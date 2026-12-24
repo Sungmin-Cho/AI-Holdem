@@ -75,6 +75,11 @@ test('every simplification label has its own sentence, and one the page does not
   assert.match(abstractionLine('eqr-v1-uncalibrated'), /표 v1.+보정 전/);
   assert.doesNotMatch(abstractionLine('eqr-v2-calibrated'), /보정 전/, 'a calibrated table is not said to be uncalibrated');
   assert.match(abstractionLine('eqr-three-additive'), /덧셈 정규화/);
+  // (DESIGN §7) The sampled three-seat table: its three-seat showdowns, and at a three-seat table the all-in of two seats after a fold
+  // (the joint model prices it from that table, with the folded seat's range); at four seats or more two seats' all-in is the exact pair table.
+  assert.match(abstractionLine('triple-table-sampled'), /3인 쇼다운 확률은 표본으로 만든 표.+RMS 0\.45%p/);
+  assert.match(abstractionLine('triple-table-sampled'), /3인 테이블에서는 한 좌석이 접은 뒤 두 좌석의 올인도 이 표에서 옵니다/);
+  assert.match(abstractionLine('triple-table-sampled'), /4인 이상에서 두 좌석만 남은 올인은 정확한 2인 표의 값입니다/);
   assert.equal(abstractionLine('a-label-of-later'), '단순화: a-label-of-later');
 });
 

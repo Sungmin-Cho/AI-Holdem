@@ -184,7 +184,12 @@ export async function runLabJourney(outDir) {
     assert.doesNotMatch(payouts.view, /좌석마다/);
     check('preflop-payouts-refused-in-its-words', { view: payouts.view });
     // A heads-up solve from an empty cache: its summary, its simplifications and the first decision's grid; down an action.
+    // (An ante percentage out of its range, left in its field once the ante is turned off: the browser's own check of the form
+    // must not stop the submission, as it would for a field it checks that is hidden.)
     assert.deepEqual(cacheFiles(cacheSpace.root), [], 'the cache folder is empty');
+    assert.equal(await evaluate(`(() => { const box = document.querySelector('#pre-ante'); box.checked = true; box.dispatchEvent(new Event('change'));
+      document.querySelector('#pre-ante-pct').value = '9'; box.checked = false; box.dispatchEvent(new Event('change'));
+      return document.querySelector('#pre-ante-pct').disabled; })()`), true);
     await evaluate(PRE_SUBMIT(2, [15, 15], 'chips'));
     const preSolved = await waitPre((value) => value.cells === 169 && value.actions.length > 1 && value.seats.length === 3, 'the preflop solve and its first decision', SOLVE_MS);
     assert.match(preSolved.line, /^풀이 완료 · 반복 \d+ · [^·]+ 경과$/, 'solved here, not read');

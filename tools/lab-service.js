@@ -24,7 +24,7 @@ import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/sol
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { startLabSolver } from './lab-solver-process.js';
 import { createPushFoldLab } from './pushfold-lab-service.js';
-import { loadVerifiedPushFoldTables, pushFoldTablesStatus } from './pushfold-tables.js';
+import { loadVerifiedPushFoldTables, pushFoldTablesStatus, TRIPLE_FILE } from './pushfold-tables.js';
 import { icmCalculator } from '../training/pushfold/pf-lab-icm.js';
 import { admitLab } from './lab-solver-job.js';
 import { LAB_MEMORY_BOUNDS_MB } from '../training/pushfold/pf-lab-job.js';
@@ -237,8 +237,9 @@ function sameRange(a, b) {
  * take of the machine, tools/solver-resources.js; `maxThreads` is the most threads a request may name, `totalMemory()` the
  * machine's memory). `icmSlot` is the large-field slot (a double), `icmMachine` the machine it is told of (`physical()`,
  * `constrained()` in bytes). `gainTarget` is the gain a preflop solve stops at (not taken over HTTP; a measurement gives
- * another), `preflopCacheDir` the folder of the preflop result cache (tools/preflop-cache.js; tests give their own) and
- * `monotonic()` the clock a preflop solve's deadline is counted on.
+ * another), `preflopCacheDir` the folder of the preflop result cache (tools/preflop-cache.js; tests give their own),
+ * `monotonic()` the clock a preflop solve's deadline is counted on and `preflopTableStatus(options)` what a preflop start reads of
+ * the all-in tables before it reckons what it is let have (tools/pushfold-tables.js pushFoldTablesStatus).
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
@@ -252,7 +253,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined, icmSlot = null, icmMachine = {},
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot, digestOf = specDigest,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS,
-  gainTarget = DEFAULT_GAIN_TARGET, preflopCacheDir = undefined, monotonic = () => performance.now() } = {}) {
+  gainTarget = DEFAULT_GAIN_TARGET, preflopCacheDir = undefined, monotonic = () => performance.now(), preflopTableStatus = pushFoldTablesStatus } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -1025,14 +1026,37 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     if (!record) throw coded('LAB_NOT_FOUND', 'unknown solve');
     return preflopMeta(record);
   };
-  // The tables a solve needs, by their size alone (nothing is read): the three-seat table is the user's to build.
+  // The tables a solve needs, by their size alone (nothing is read), before what it is let have is reckoned: a file of the wrong size
+  // is never read (the read that follows reads only a file of the size the table has). The pair table comes with the repository (its
+  // status says missing for a file of the wrong size too); the three-seat table is the user's to build.
   function preflopTablesThere(seats) {
+    const { pair, triple } = preflopTableStatus(tablesOptions());
+    if (pair !== 'present') throw Object.assign(coded('PFLAB_TABLE_MISSING', 'the two-seat all-in table is not there or is not of its size'), { table: 'pair' });
     if (seats < 3) return;
-    const { triple } = pushFoldTablesStatus(tablesOptions());
     if (triple === 'missing') throw Object.assign(coded('PFLAB_TABLE_MISSING', 'the three-seat all-in table is not there'), { table: 'triple' });
     if (triple !== 'present') throw Object.assign(coded('PFLAB_TABLE_MISMATCH', 'the three-seat all-in table is not the committed one'), { table: 'triple' });
   }
   const tableFileBytes = (table) => HEADER_BYTES + tableSpec(table).cells * tableSpec(table).recordBytes;
+  // How a preflop start reads the tables (as tools/pushfold-tables.js reads them, through `readFileSync` alone): into a buffer of the
+  // table's size, and no further. A file that is not of that size, though it was when its size was looked at, is read as no bytes
+  // (PFLAB_TABLE_MISMATCH, as a file of the wrong size is): nothing past the table's size is ever read into this process.
+  const tablesRead = {
+    readFileSync(file) {
+      const size = tableFileBytes(path.basename(file) === TRIPLE_FILE ? 3 : 2);
+      const fd = fs.openSync(file, 'r');
+      try {
+        const bytes = Buffer.alloc(size);
+        let length = 0;
+        while (length < size) {
+          const read = fs.readSync(fd, bytes, length, size - length, null);
+          if (read === 0) break;
+          length += read;
+        }
+        if (length < size || fs.readSync(fd, Buffer.alloc(1), 0, 1, null) > 0) return Buffer.alloc(0);
+        return bytes;
+      } finally { fs.closeSync(fd); }
+    },
+  };
   // What the solve is let have (twice its estimate), on the most threads it fits on: from those there are, one at a time down to one.
   function preflopAdmit(parsed) {
     const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) });
@@ -1624,7 +1648,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (pre && pre.specHash === parsed.hash) return pre.solveId;
         preflopTablesThere(parsed.request.seats);
         const admitted = preflopAdmit(parsed);
-        const tables = loadVerifiedPushFoldTables({ seats: parsed.request.seats, ...tablesOptions() });
+        const tables = loadVerifiedPushFoldTables({ seats: parsed.request.seats, ...tablesOptions(), fsApi: tablesRead });
         await clearPlace(replace, send);
         // (The flop's solver took its time to be gone.)
         if (forFlop) await passes(send, () => {});

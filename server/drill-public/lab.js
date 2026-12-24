@@ -2411,6 +2411,8 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   function syncPre() {
     $('pre-ante-field').hidden = !preForm.ante.checked;
+    // (Disabled while hidden: a value out of its range there would stop the form's submission with nothing on screen to say why.)
+    preForm.antePct.disabled = !preForm.ante.checked;
     $('pre-custom-field').hidden = preForm.payouts.value !== 'custom';
   }
   // The request as the form says it; null (and a notice) when a field is not a number of the kind asked for. Stacks that differ, and a

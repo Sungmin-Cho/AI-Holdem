@@ -283,11 +283,14 @@ test('the form: two to nine seats, a stack field per seat in BB from 15 to 100, 
   const inputs = () => [...page.$('pre-stacks').querySelectorAll('input')];
   assert.deepEqual(inputs().map((input) => [input.min, input.max, input.step, input.value]), [['15', '100', '0.01', '100'], ['15', '100', '0.01', '100']]);
   assert.match(page.$('pre-stacks').textContent, /SB 스택\(BB\)/);
-  // The ante: a value left in its field counts only while the box is checked.
+  // The ante: a value left in its field counts only while the box is checked. Its field is disabled while hidden (a browser does not
+  // check a disabled field's range: a value out of it, left there, cannot stop the submission with nothing on screen to say why).
+  assert.equal(page.$('pre-ante-pct').disabled, true, 'off at first');
   page.$('pre-ante').checked = true; page.$('pre-ante').dispatch('change');
-  page.$('pre-ante-pct').value = '50';
+  assert.equal(page.$('pre-ante-pct').disabled, false);
+  page.$('pre-ante-pct').value = '9';
   page.$('pre-ante').checked = false; page.$('pre-ante').dispatch('change');
-  assert.equal(page.$('pre-ante-field').hidden, true);
+  assert.deepEqual([page.$('pre-ante-field').hidden, page.$('pre-ante-pct').disabled], [true, true]);
   page.$('pre-form').dispatch('submit');
   await until(() => page.posts('/api/lab/preflop-solve').length === 1, 'sent');
   assert.equal(page.posts('/api/lab/preflop-solve')[0].body.anteBbPercent, 0);

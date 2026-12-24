@@ -1666,6 +1666,71 @@ test('B1: a service started before B1 (its workerData has no protocol) still sol
   assert.ok(notes.some((note) => typeof note?.pid === 'number'));
 });
 
+test('B1: a relay started with no protocol tells its child LEGACY_PROTOCOL, the literal, even beside a protocol on disk that is another', async () => {
+  const { LEGACY_PROTOCOL } = await import('../tools/lab-solver-relay.js');
+  // A copy of the relay beside a lab-solver-process.js of a later version (its CHILD_PROTOCOL is not the legacy one): a relay
+  // that took the protocol on disk for a service that names none would tell the child that one, and the child would speak it.
+  const root = createOwnedTempDir('lab-solver-process');
+  fs.mkdirSync(path.join(root, 'tools'));
+  fs.mkdirSync(path.join(root, 'shared'));
+  fs.copyFileSync(new URL('../tools/lab-solver-relay.js', import.meta.url), path.join(root, 'tools', 'lab-solver-relay.js'));
+  fs.copyFileSync(new URL('../shared/child-spawn-options.js', import.meta.url), path.join(root, 'shared', 'child-spawn-options.js'));
+  const later = `${LEGACY_PROTOCOL}9`;
+  fs.writeFileSync(path.join(root, 'tools', 'lab-solver-process.js'),
+    `export const CHILD_FLAG = ${JSON.stringify(CHILD_FLAG)};\nexport const PARENT_PIPE = ${PARENT_PIPE};\nexport const CHILD_PROTOCOL = ${JSON.stringify(later)};\n`);
+  // The relay's thread, with a spawn that says what it was asked for and makes nothing (the relay then ends its thread).
+  const entry = path.join(root, 'entry.mjs');
+  fs.writeFileSync(entry, [
+    "import { parentPort, workerData } from 'node:worker_threads';",
+    'const { relayThread } = await import(workerData.relay);',
+    "const spawnChild = (command, args) => { parentPort.postMessage({ args }); throw new Error('recorded'); };",
+    "await relayThread({ file: workerData.file, control: workerData.control, ...('protocol' in workerData ? { protocol: workerData.protocol } : {}), spawnChild });",
+  ].join('\n'));
+  const told = async (named) => {
+    const { port1, port2 } = new MessageChannel();
+    const thread = new Worker(entry, { execArgv: [], transferList: [port2], workerData: {
+      relay: String(pathToFileURL(path.join(root, 'tools', 'lab-solver-relay.js'))), file: String(new URL('../tools/lab-solver-child.js', import.meta.url)), control: port2, ...named } });
+    const ended = once(thread, 'exit');
+    const [message] = await once(thread, 'message');
+    await ended;
+    port1.close();
+    return message.args.at(-1);
+  };
+  assert.equal(await told({}), LEGACY_PROTOCOL, 'a service that names none: the literal');
+  assert.notEqual(LEGACY_PROTOCOL, later);
+  assert.equal(await told({ protocol: later }), later, 'a service that names one: that one');
+});
+
+test('B1: in one service, a solve whose child speaks another protocol fails with nothing of it kept, and the next start of the same spec solves', async (t) => {
+  let made = 0;
+  const cache = createOwnedTempDir('lab-solver-process');
+  const service = createLabService({ storeDir: createOwnedTempDir('lab-solver-process'), preflopCacheDir: cache, threads: () => 1, playing: () => false,
+    createWorker: () => startLabSolver((made += 1) === 1 ? { protocol: `${CHILD_PROTOCOL}x` } : {}) });
+  t.after(() => service.dispose().catch(() => {}));
+  // (a ref'd timer: the service unrefs its child, and this test must hear the child's end)
+  const keep = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keep));
+  const body = { seats: 2, stacksBb: [15, 15], anteBbPercent: 0, payouts: null };
+  const over = async (solveId) => {
+    let answer;
+    for (const start = performance.now(); ; await sleep(10)) {
+      answer = await service.preflopStatus(solveId, () => {});
+      if (!['starting', 'running', 'finishing'].includes(answer.preflop.state)) return answer;
+      assert.ok(performance.now() - start < MORTAL_MS, 'it ends');
+    }
+  };
+  const first = (await service.preflopSolve(body, () => {})).preflop.solveId;
+  const failed = await over(first);
+  assert.deepEqual([failed.preflop.state, failed.preflop.code, failed.summary], ['failed', 'LAB_FAILED', undefined]);
+  await assert.rejects(service.preflopNode({ id: first, node: 0 }, () => {}), { code: 'LAB_FAILED' });
+  assert.deepEqual(fs.readdirSync(cache, { recursive: true }).filter((name) => String(name).endsWith('.bin')), [], 'nothing of it in the cache');
+  // the same spec again, in the same service: a new solve on a new child, which solves it
+  const second = (await service.preflopSolve(body, () => {})).preflop.solveId;
+  assert.notEqual(second, first);
+  const done = await over(second);
+  assert.deepEqual([done.preflop.state, made, done.summary.seats], ['done', 2, 2]);
+});
+
 test('B1: the child picks its job by the first message: a preflopStart the preflop job, anything else the postflop one', async (t) => {
   const { message } = await preflopStartOf();
   // a postflop child takes a preflopStart that comes after its start as a request it does not know

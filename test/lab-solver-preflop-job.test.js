@@ -36,12 +36,14 @@ const STATUS_KEYS = ['elapsedMs', 'iteration', 'maxIterations', 'phase'];
  * The job over a stand-in runner. `steps` how many steps the solve takes (25 iterations each); each waits for the test's
  * `release()`. `onPrepare`, `onStep(n)` and `onResult` run on the clock (`clock.ms`) or throw. `hash` the prepared solve's.
  */
-function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null } = {}) {
+function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null, threads = 2 } = {}) {
   const clock = { ms: 1000 };
   const said = [];
   const calls = [];
   const solver = {
-    hash, active: [], closed: 0, iteration: 0, waiting: null,
+    // (`threads` the workers the runner made; `active` how many compute at once, as the runner says it: its last count, at most its workers)
+    hash, threads, set: [], closed: 0, iteration: 0, waiting: null,
+    get active() { return Math.min(solver.set.at(-1) ?? threads, threads); },
     step(k) {
       assert.equal(k, PREFLOP_JOB_LIMITS.stepIterations);
       return new Promise((resolve, reject) => {
@@ -56,7 +58,7 @@ function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = ()
       });
     },
     async result() { onResult(); return RESULT; },
-    setActive(count) { solver.active.push(count); },
+    setActive(count) { solver.set.push(count); },
     async close() { solver.closed += 1; },
   };
   let prepared = null;
@@ -96,6 +98,29 @@ function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = ()
   return { job, said, calls, solver, clock, begin, until, prepare, release, runOut, ask: (id, type, extra = {}) => job.handle({ id, type, ...extra }) };
 }
 const answerTo = (said, id) => said.find((message) => message.id === id);
+
+test('#498 the diagnostic says the workers the runner made and how many computed at the end, not what the solve was let have', async () => {
+  // A small tree: the runner made 5 workers of the 8 it was let have; a game was found during the solve (1 at once), and a notice
+  // heard once the solve was over changes nothing of what it says.
+  const h = harness({ steps: 2, threads: 5 });
+  h.begin({ workers: 8, active: 8 });
+  await h.prepare();
+  await h.release();
+  h.job.handle({ type: 'threads', active: 1 });
+  await h.runOut();
+  h.job.handle({ type: 'threads', active: 8 });
+  h.ask(2, 'result');
+  const measured = h.said.find((message) => message.event === 'measured');
+  assert.deepEqual([measured.threads, measured.active], [5, 1]);
+  // with no notice: all the workers it made computed, not the eight it was let have
+  const free = harness({ steps: 2, threads: 5 });
+  free.begin({ workers: 8, active: 8 });
+  await free.prepare();
+  await free.runOut();
+  free.ask(2, 'result');
+  const all = free.said.find((message) => message.event === 'measured');
+  assert.deepEqual([all.threads, all.active], [5, 5]);
+});
 
 test('a start is answered once the solve is prepared; it runs to the end and gives its bytes when asked', async () => {
   const h = harness();
@@ -163,6 +188,22 @@ test('past its deadline a solve fails with LAB_TIMEOUT and gives no value: after
   }
 });
 
+test('a result the runner cannot give after its last step fails the solve: no done, no bytes, no diagnostic, its solver let go of', async () => {
+  const h = harness({ steps: 2, onResult: () => { throw Object.assign(new Error('a worker ended'), { code: 'PREFLOP_WORKER_LOST' }); } });
+  h.begin();
+  await h.prepare();
+  const end = await h.runOut();
+  assert.deepEqual([end.event, end.code, end.status.phase], ['failed', 'LAB_FAILED', null]);
+  assert.equal(h.solver.iteration, 50, 'every step was taken');
+  assert.equal(h.said.some((message) => message.event === 'done'), false);
+  assert.equal(h.said.filter((message) => message.event === 'failed').length, 1);
+  assert.equal(h.solver.closed, 1);
+  h.ask(2, 'result');
+  assert.deepEqual(answerTo(h.said, 2), { id: 2, ok: false, code: 'LAB_FAILED', notices: 0 });
+  assert.equal(h.said.some((message) => message.event === 'measured'), false);
+  assert.doesNotMatch(JSON.stringify(h.said), /bytes|gains|"ev"|strategy/);
+});
+
 test('a solve that fails says so once and gives nothing: too large, a step that fails, a table not the pinned one, another spec', async () => {
   // the runner's admission refused it: nothing was built
   let h = harness({ startError: Object.assign(new Error('the solve needs more'), { code: 'PREFLOP_TOO_LARGE' }) });
@@ -208,12 +249,12 @@ test('threads notices: one heard while the solve is prepared applies once it is,
   h.job.handle({ type: 'threads', active: 1 });
   assert.deepEqual(h.said, [{ event: 'heard', notices: 1 }]);
   await h.prepare();
-  assert.deepEqual(h.solver.active, [1], 'the count heard during the preparation, at once');
+  assert.deepEqual(h.solver.set, [1], 'the count heard during the preparation, at once');
   assert.equal(h.calls[0].active, 2, 'the runner was started with the count of the start');
   assert.equal((await h.until((message) => message.id === 1)).notices, 1);
   h.job.handle({ type: 'threads', active: 2 });
   h.job.handle({ type: 'threads', active: 0 }); // not a count: heard, not applied
-  assert.deepEqual(h.solver.active, [1, 2]);
+  assert.deepEqual(h.solver.set, [1, 2]);
   assert.deepEqual(h.said.filter((m) => m.event === 'heard').map((m) => m.notices), [1, 2, 3]);
   await h.release();
   await h.release();
@@ -235,6 +276,41 @@ test('one solve per child: a second start is LAB_BUSY; a request it does not kno
   await h.prepare();
   assert.equal((await h.until((message) => message.id === 1)).ok, true, 'the first goes on');
   assert.equal(h.calls.length, 1);
+});
+
+test('a game noticed during a solve: the real runner computes each batch begun after the notice on one worker, those before on all', async () => {
+  // Each batch is a request to every worker (its `seq`); counted: the most requests out at once in it, and whether it began after the notice.
+  let out = 0;
+  let noticed = false;
+  const batches = new Map();
+  const createWorker = fakeWorkerFactory({
+    onRequest(message) {
+      if (message.type !== 'request') return;
+      out += 1;
+      const batch = batches.get(message.request.seq) ?? { afterNotice: noticed, most: 0 };
+      batch.most = Math.max(batch.most, out);
+      batches.set(message.request.seq, batch);
+    },
+    answer(message) { if (message.type === 'answer') out -= 1; return message; },
+  });
+  const said = [];
+  const job = createPreflopJob({ post: (message, sent) => { said.push(message); sent?.(); }, createWorker });
+  job.handle({ id: 1, type: 'preflopStart', request: { ...REQUEST, gainTarget: 0.009 }, specHash: LAB.hash,
+    tables: { pair: { bytes: PAIR, sha256: PINS.pair } }, deadlineMs: 60_000, workers: 3, active: 3, maxBytes: 2 ** 31 });
+  for (let k = 0; k < 6000 && batches.size < 4; k += 1) await sleep(1);
+  assert.ok(batches.size >= 4, 'the solve computes');
+  job.handle({ type: 'threads', active: 1 });
+  noticed = true;
+  for (let k = 0; k < 6000 && !said.some((m) => m.event === 'done' || m.event === 'failed'); k += 1) await sleep(5);
+  assert.equal(said.find((m) => m.event === 'done' || m.event === 'failed')?.event, 'done');
+  const before = [...batches.values()].filter((batch) => !batch.afterNotice);
+  const after = [...batches.values()].filter((batch) => batch.afterNotice);
+  assert.ok(before.some((batch) => batch.most === 3), 'before the notice: the three workers at once');
+  assert.ok(after.length > 0, 'batches after the notice');
+  assert.deepEqual([...new Set(after.map((batch) => batch.most))], [1], 'after it: one at a time');
+  job.handle({ id: 2, type: 'result' });
+  const measured = said.find((m) => m.event === 'measured');
+  assert.deepEqual([measured.threads, measured.active], [3, 1], 'the diagnostic says how it ran');
 });
 
 test('a real two-seat solve in this thread: the bytes are the result of the spec the service named', async () => {

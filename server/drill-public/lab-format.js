@@ -1029,7 +1029,7 @@ export function abstractionLine(label) {
   const caps = /^caps-([0-9]+)$/.exec(label);
   if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다.`;
   if (label === 'independent-seats') return '좌석 사이의 카드 제거를 무시한 독립 좌석 근사입니다.';
-  if (label === 'triple-table-sampled') return '3인 쇼다운 확률은 표본으로 만든 표에서 옵니다(몬테카를로 잡음 RMS 0.45%p).';
+  if (label === 'triple-table-sampled') return '3인 쇼다운 확률은 표본으로 만든 표에서 옵니다(몬테카를로 잡음 RMS 0.45%p). 3인 테이블에서는 한 좌석이 접은 뒤 두 좌석의 올인도 이 표에서 옵니다. 4인 이상에서 두 좌석만 남은 올인은 정확한 2인 표의 값입니다.';
   const rank = /^three-way-rank-([0-9]+)$/.exec(label);
   if (rank) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.`;
   if (label === 'three-seat-flop-pair-equity') return '3인 테이블에서 한 좌석이 접은 플랍 끝의 에퀴티는 남은 두 좌석의 2인 표 값입니다.';

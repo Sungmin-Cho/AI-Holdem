@@ -50,6 +50,11 @@ function harness(script = {}) {
   const sent = (method, route) => requests.filter((r) => r.method === method && r.path.split('?')[0] === route);
   return { controller, state: controller.state, requests, timers, tick, elapse, clock, deadlines, sent, withdrawn, cleared, set: () => set };
 }
+/** Turns until `seen()` holds: a request the controller queued is on its way (its queue runs on promise turns). */
+async function sentBy(seen, what) {
+  for (let k = 0; k < 200 && !seen(); k += 1) await new Promise((resolve) => { setImmediate(resolve); });
+  assert.ok(seen(), `${what} is on its way`);
+}
 const nodeAnswer = (path, options) => (NODES[options.body.node] ? { ok: true, node: NODES[options.body.node] } : { ok: false, code: 'LAB_SPEC_INVALID' });
 /** A page on the preflop tab whose solve was started and is done: its summary and its first node are on screen. */
 async function solved(script = {}) {
@@ -111,6 +116,9 @@ test('a cover a minute after the content came: the summary and the node come off
   const h = await solved({ '/api/lab/preflop-node': (path, options) => (options.body.node === 2 ? hold.promise : nodeAnswer(path, options)) });
   assert.ok(h.state.pre.summary);
   const asking = h.controller.preDescend(2);
+  // the node is asked for before the minute is up, and answered after it
+  await sentBy(() => h.sent('POST', '/api/lab/preflop-node').some((r) => r.body.node === 2), 'the node');
+  assert.ok(h.state.pre.summary, 'still on screen while it is asked for');
   h.elapse(60_000);
   assert.equal(h.state.veiled, true);
   assert.deepEqual([h.state.pre.summary, h.state.pre.node, h.state.pre.trail], [null, null, []]);
@@ -129,7 +137,10 @@ test('a cover a minute after the content came: the summary and the node come off
 test('the gate held for over a minute after the content came: it is covered by the minute\'s own timer, whatever the check says later', async () => {
   const gate = deferred();
   const h = await solved({ '/api/lab/gate': () => gate.promise });
+  const gates = h.requests.filter((r) => r.path.startsWith('/api/lab/gate')).length;
   const checking = h.controller.checkGate();
+  // the check is on its way, unanswered, all through the minute
+  await sentBy(() => h.requests.filter((r) => r.path.startsWith('/api/lab/gate')).length === gates + 1, 'the gate check');
   h.elapse(59_000);
   assert.ok(h.state.pre.summary, 'not before the minute');
   h.elapse(1_000);

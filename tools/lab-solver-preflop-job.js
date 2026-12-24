@@ -61,7 +61,10 @@ export function createPreflopJob({
   let failed = null;
   const state = { phase: null, iteration: 0, maxIterations: null, startedAt: null };
   const times = { prepMs: null, iterateMs: null, maxStepMs: 0, encodeMs: null };
+  // How the solve ran, as the runner says (it makes at most one worker per unit of the tree, fewer than it was let have on a small
+  // tree): its workers, and how many of them computed at once when it stopped (a notice heard after that changes neither).
   let workersUsed = null;
+  let activeUsed = null;
   let measured = false;
   let saidAt = -Infinity;
 
@@ -111,7 +114,7 @@ export function createPreflopJob({
         ...(createWorker ? { createWorker } : {}),
       });
       solver = made;
-      workersUsed = workers;
+      workersUsed = made.threads;
       times.prepMs = now() - state.startedAt;
       // (a notice heard while the solve was being prepared)
       if (active !== null) solver.setActive(active);
@@ -137,6 +140,7 @@ export function createPreflopJob({
       const encoded = preflopResultBytes(await solver.result());
       times.encodeMs = now() - encoding;
       inTime();
+      activeUsed = solver.active;
       close();
       bytes = encoded;
       state.phase = null;
@@ -160,7 +164,7 @@ export function createPreflopJob({
   const measure = () => {
     if (measured) return;
     measured = true;
-    post({ event: 'measured', maxRssBytes: rss(), threads: workersUsed, active: active ?? workersUsed, ...times, notices });
+    post({ event: 'measured', maxRssBytes: rss(), threads: workersUsed, active: activeUsed, ...times, notices });
   };
 
   function take(message) {

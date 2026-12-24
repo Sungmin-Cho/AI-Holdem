@@ -21,6 +21,7 @@ import { jointModel } from '../training/preflop-solver/model.js';
 import { pairSource } from '../training/pushfold/pf-source.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
+import { pushFoldTablesStatus } from '../tools/pushfold-tables.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { fakeWorkerFactory } from './helpers/preflop-workers.mjs';
@@ -68,7 +69,9 @@ const ticks = async (n = 4) => { for (let k = 0; k < n; k += 1) await new Promis
 /**
  * Solver children in this process. Each picks its job by the first message it is told, as the real child does: a `preflopStart`
  * the preflop job (or `preflopJob(post)`, a stand-in), anything else the postflop job. `old` makes every child one of before B1
- * (the postflop job alone). Per child: `posted`, `said`, `hold(filter)` (what it says that `filter` takes waits until let out),
+ * (the postflop job alone). Per child: `posted`, `said`, `hold(filter)` (what it says that `filter` takes waits until let out, and
+ * `holding()` is how many wait; let out with `{ late: true }`, they reach the service even once the child is gone, as messages
+ * already on their way can),
  * `lose()` (it dies), `unconfirmed` (its end is never confirmed).
  */
 function children({ preflopJob = null, old = false } = {}) {
@@ -79,7 +82,7 @@ function children({ preflopJob = null, old = false } = {}) {
     let job = null;
     const held = [];
     let filter = null;
-    const deliver = (message, sent) => { if (worker.terminated) return; worker.said.push(message); worker.emit('message', message); sent?.(); };
+    const deliver = (message, sent, late = false) => { if (worker.terminated && !late) return; worker.said.push(message); worker.emit('message', message); sent?.(); };
     const post = (message, sent) => {
       const copy = structuredClone(message);
       setImmediate(() => { if (filter?.(copy)) held.push([copy, sent]); else deliver(copy, sent); });
@@ -103,7 +106,8 @@ function children({ preflopJob = null, old = false } = {}) {
         return 1;
       },
       unref() {},
-      hold(take) { filter = take; return () => { filter = null; for (const [message, sent] of held.splice(0)) deliver(message, sent); }; },
+      hold(take) { filter = take; return ({ late = false } = {}) => { filter = null; for (const [message, sent] of held.splice(0)) deliver(message, sent, late); }; },
+      holding: () => held.length,
       lose() { worker.terminated = true; worker.emit('exit', 1); },
       types: () => worker.posted.map(({ type }) => type),
     });
@@ -134,15 +138,19 @@ function stillPushFold() {
   return { pushFold, threads };
 }
 
-/** A lab on a store of its own with a cache folder of its own. `gate.closed` says that a measurement run is open. */
+/**
+ * A lab on a store of its own with a cache folder of its own. `gate.closed` says that a measurement run is open; `gate.busy` how many
+ * tries more find the drill lock held (LOCKED), `gate.whileBusy()` what happens as one does.
+ */
 function lab(t, { solver = {}, ...options } = {}) {
   const store = options.store ?? fresh('store');
   const cache = options.preflopCacheDir ?? fresh('cache');
   const kids = children(solver);
-  const gate = { closed: false, passed: 0, closeAfter: null };
+  const gate = { closed: false, passed: 0, closeAfter: null, busy: 0, whileBusy: null };
   const { pushFold, threads: pfThreads } = stillPushFold();
   const service = createLabService({ storeDir: store, createWorker: kids.createWorker, threads: () => 2, playing: () => false, maxThreads: 8, pushFold, preflopCacheDir: cache,
     gate: async (dir, hooks) => {
+      if (gate.busy > 0) { gate.busy -= 1; gate.whileBusy?.(); throw Object.assign(new Error('the drill lock is held'), { code: 'LOCKED' }); }
       if (gate.closed) throw Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' });
       const out = await labGate(dir, hooks);
       gate.passed += 1;
@@ -341,6 +349,13 @@ test('a preflop start replaces a river or a push/fold solve only when it names i
   const wrong = await errorOf(noTriple.service.preflopSolve({ seats: 3, stacksBb: [15, 15, 15], anteBbPercent: 0, payouts: null, replace: there }, () => {}));
   assert.deepEqual([wrong.code, wrong.table], ['PFLAB_TABLE_MISMATCH', 'triple']);
   assert.equal((await noTriple.service.status(there)).solveId, there);
+  // the pair table not of its size: refused for it, heads-up too, and the river solve is left as it is
+  const noPair = lab(t, { preflopTableStatus: (options) => ({ ...pushFoldTablesStatus(options), pair: 'missing' }) });
+  const riverHere = (await noPair.service.spot(RIVER, () => {})).spotId;
+  const here = (await noPair.service.solve({ spotId: riverHere, iterations: 1000 })).solveId;
+  const noTwo = await errorOf(noPair.service.preflopSolve({ ...HU, replace: here }, () => {}));
+  assert.deepEqual([noTwo.code, noTwo.table], ['PFLAB_TABLE_MISSING', 'pair']);
+  assert.deepEqual([(await noPair.service.status(here)).solveId, noPair.made.length, noPair.made[0].terminateCalls], [here, 1, 0]);
   // (a push/fold solve holds the place here: a postflop solve would not fit in so little either)
   const small = lab(t, { memory: () => 1000 });
   const kept = (await small.service.pushfoldSolve(PUSH_FOLD)).pushfold.id;
@@ -373,6 +388,16 @@ test('a child not confirmed gone keeps every start from making another, a preflo
   assert.equal(await codeOf(it.service.pushfoldSolve(PUSH_FOLD)), 'LAB_STUCK');
   assert.equal(it.made.length, 1);
   it.made[0].unconfirmed = false;
+  // the other way: a postflop child not confirmed gone keeps a preflop start, named or not, from making a child
+  const other = lab(t, { limits: { ...LAB_LIMITS, terminateMs: 15 } });
+  const riverThere = (await other.service.spot(RIVER, () => {})).spotId;
+  const riverId = (await other.service.solve({ spotId: riverThere, iterations: 1000 })).solveId;
+  other.made[0].unconfirmed = true;
+  assert.equal(await codeOf(other.service.preflopSolve({ ...HU, replace: riverId }, () => {})), 'LAB_STUCK');
+  assert.equal(other.made[0].terminateCalls, 1);
+  assert.equal(await codeOf(other.service.preflopSolve(HU, () => {})), 'LAB_STUCK');
+  assert.equal(other.made.length, 1);
+  other.made[0].unconfirmed = false;
 });
 
 test('a child whose end was not confirmed and then exits is gone as it exits: the next start does not wait for the termination\'s limit', async (t) => {
@@ -450,13 +475,18 @@ test('a result held while the solve is stopped, replaced, ended or lost goes now
     const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
     const release = it.made[0].hold((message) => message.result?.bytes !== undefined);
     await until(async () => (await it.state(solveId)) === 'finishing');
+    // (the result's bytes are made and held, on their way)
+    await until(() => it.made[0].holding() === 1, 'the result is held');
+    let place = null;
     if (how === 'stop') assert.equal(it.service.preflopStop(solveId).preflop.state, 'stopped');
-    if (how === 'replace') { const river = (await it.service.spot(RIVER, () => {})).spotId; await it.service.solve({ spotId: river, iterations: 1, replace: solveId }); }
+    if (how === 'replace') { const river = (await it.service.spot(RIVER, () => {})).spotId; place = (await it.service.solve({ spotId: river, iterations: 1, replace: solveId })).solveId; }
     if (how === 'dispose') await it.service.dispose();
     if (how === 'lose') it.made[0].lose();
     if (how === 'error') it.made[0].emit('error', new Error('injected'));
-    release();
+    // what was on its way reaches the service after all
+    release({ late: true });
     await ticks(8);
+    assert.equal(it.made[0].said.filter((message) => message.result?.bytes !== undefined).length, 1, `${how}: the bytes were told`);
     assert.deepEqual(cacheFiles(it.cache), [], how);
     if (how === 'stop') {
       assert.deepEqual((await it.service.preflopStatus(solveId, () => {})), { preflop: { ...it.service.preflopStop(solveId).preflop } });
@@ -464,6 +494,14 @@ test('a result held while the solve is stopped, replaced, ended or lost goes now
     }
     if (how === 'replace') assert.equal(await codeOf(it.service.preflopStatus(solveId, () => {})), 'LAB_NOT_FOUND');
     if (how === 'lose' || how === 'error') assert.deepEqual((await it.service.preflopStatus(solveId, () => {})).preflop.code, 'LAB_FAILED');
+    if (how === 'dispose') continue;
+    // nothing of it was kept anywhere: the same request is solved again, by a child of its own
+    const made = it.made.length;
+    const again = (await it.service.preflopSolve({ ...HU, ...(place ? { replace: place } : {}) }, () => {})).preflop;
+    assert.notEqual(again.solveId, solveId, how);
+    assert.equal(again.state, 'starting', `${how}: not a hit`);
+    assert.equal(it.made.length, made + 1, how);
+    assert.equal(it.made.at(-1).types()[0], 'preflopStart');
   }
   // a stop once it is done, and again: done
   const it = lab(t);
@@ -515,6 +553,26 @@ test('the summary and the nodes are locked while a measurement run is open; a st
   assert.equal((await it.json('GET', `preflop-solve?id=${other.preflop.solveId}`)).summary.stacksBb[0], 16);
 });
 
+test('a summary or a node that waits for the drill lock is said only if no run opened while it waited (LOCKED, then GRID_LOCKED)', async (t) => {
+  const it = await served(t);
+  const { solveId } = (await it.json('POST', 'preflop-solve', HU)).preflop;
+  await it.over(solveId);
+  for (const [name, ask] of [['summary', () => it.json('GET', `preflop-solve?id=${solveId}`)], ['node', () => it.json('POST', 'preflop-node', { id: solveId, node: 0 })]]) {
+    // a run opens while it waits for the lock: what it waits to say is not said
+    it.gate.busy = 1;
+    it.gate.whileBusy = () => { it.gate.closed = true; };
+    assert.deepEqual(await ask(), { status: 409, ok: false, code: 'GRID_LOCKED' }, name);
+    assert.equal(it.gate.busy, 0, `${name}: it waited`);
+    it.gate.closed = false;
+    // none opens: it is said once the lock is had
+    it.gate.busy = 1;
+    it.gate.whileBusy = null;
+    const said = await ask();
+    assert.equal(said.status, 200, name);
+    assert.ok(name === 'summary' ? said.summary : said.node, name);
+  }
+});
+
 test('the summary of a record is of its own request, however its result is found: held, read back from the cache, or a hit', async (t) => {
   const it = await served(t, { limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 1 } } });
   const ids = [];
@@ -528,10 +586,34 @@ test('the summary of a record is of its own request, however its result is found
     const { summary } = await it.service.preflopStatus(solveId, () => {});
     assert.deepEqual([summary.stacksBb, summary.anteBbPercent, summary.specHash], [body.stacksBb, body.anteBbPercent, hashOf(body)]);
   }
+  // a hit of a request that is not the default's (a stack to the hundredth, an ante), read again once another result is held
+  const odd = { ...HU, stacksBb: [16.01, 16.01], anteBbPercent: 50 };
+  const cold = (await it.service.preflopSolve(odd, () => {})).preflop.solveId;
+  await it.over(cold);
+  const hit = (await it.service.preflopSolve(odd, () => {})).preflop;
+  assert.deepEqual([hit.state, hit.solveId === cold], ['done', false], 'a hit, a record of its own');
+  await it.over((await it.service.preflopSolve({ ...HU, stacksBb: [17, 17] }, () => {})).preflop.solveId);
+  for (const solveId of [hit.solveId, cold]) {
+    const { summary } = await it.service.preflopStatus(solveId, () => {});
+    assert.deepEqual([summary.stacksBb, summary.anteBbPercent, summary.specHash], [odd.stacksBb, 50, hashOf(odd)]);
+  }
   // a result that is neither held nor cached any more is gone
   for (const name of fs.readdirSync(it.cache, { recursive: true })) { const file = path.join(it.cache, String(name)); if (fs.statSync(file).isFile()) fs.rmSync(file); }
   assert.deepEqual(await it.json('GET', `preflop-solve?id=${ids[0][0]}`), { status: 404, ok: false, code: 'LAB_NOT_FOUND', reason: 'gone' });
   assert.deepEqual(await it.json('POST', 'preflop-node', { id: ids[0][0], node: 0 }), { status: 404, ok: false, code: 'LAB_NOT_FOUND', reason: 'gone' });
+});
+
+test('a failed solve has no content even once another solve commits the same spec', async (t) => {
+  const it = lab(t);
+  const failed = (await it.service.preflopSolve(HU, () => {})).preflop.solveId;
+  it.made[0].lose();
+  await until(async () => (await it.state(failed)) === 'failed', 'it failed');
+  const other = (await it.service.preflopSolve(HU, () => {})).preflop.solveId;
+  await it.over(other);
+  assert.equal(cacheFiles(it.cache).length, 1);
+  const status = await it.service.preflopStatus(failed, () => {});
+  assert.deepEqual([status.preflop.state, status.preflop.code, status.summary], ['failed', 'LAB_FAILED', undefined]);
+  assert.equal(await codeOf(it.service.preflopNode({ id: failed, node: 0 }, () => {})), 'LAB_FAILED');
 });
 
 // ---------------------------------------------------------------- a request about a flop, gate by gate (DESIGN §11.2, §11.4)
@@ -615,6 +697,54 @@ test('a hit and the same live solve, asked for in a flop\'s place: said in the g
   assert.deepEqual(await live.json('POST', 'preflop-solve', { ...HU, replace: `flop-${'e'.repeat(24)}` }), LOCKED_ANSWER);
 });
 
+test('a hit, the same live solve and a place another solve holds, asked for in a flop\'s place: said in the gate, whichever gate a run opens after', async (t) => {
+  const STALE = `flop-${'e'.repeat(24)}`;
+  // Each case: how its fixture is made, and the request (each names a flop, so each answer is said in the gate).
+  const cases = {
+    hit: { make: () => withFlop(t, { cached: true }), body: (it) => ({ ...HU, replace: it.flopId }), status: 200 },
+    // (the flop solve is let go of here: the place is the preflop solve's, and it is that one that is left as it is)
+    live: {
+      make: async () => {
+        const it = await withFlop(t, { solver: { preflopJob: stalled } });
+        it.placeId = (await it.json('POST', 'preflop-solve', { ...HU, replace: it.flopId })).preflop.solveId;
+        await until(async () => (await it.state(it.placeId)) === 'running');
+        return it;
+      },
+      body: () => ({ ...HU, replace: STALE }), status: 200,
+    },
+    // (another spec, naming a flop that is not the one in the place: the place is told of, as LAB_OCCUPIED)
+    occupied: { make: () => withFlop(t), body: () => ({ ...HU, stacksBb: [20, 20], replace: STALE }), status: 409 },
+  };
+  for (const [name, { make, body, status }] of Object.entries(cases)) {
+    // the gates there are, with none closing: the answer is said in the last one
+    const open = await make();
+    const made = open.made.length;
+    open.gate.passed = 0;
+    const answer = await open.json('POST', 'preflop-solve', body(open));
+    assert.equal(answer.status, status, name);
+    if (name === 'occupied') assert.equal(answer.code, 'LAB_OCCUPIED');
+    const gates = open.gate.passed;
+    assert.ok(gates >= 2, `${name}: at least the entrance and its turn (${gates})`);
+    assert.equal(open.made.length, made, `${name}: nothing is made`);
+    // a run that opens after any gate but the last: locked, and nothing of the flop solve or the place changes
+    for (let k = 1; k < gates; k += 1) {
+      const it = await make();
+      const before = it.made.length;
+      it.gate.passed = 0;
+      it.gate.closeAfter = k;
+      assert.deepEqual(await it.json('POST', 'preflop-solve', body(it)), LOCKED_ANSWER, `${name}: the run opens after gate ${k} of ${gates}`);
+      await ticks(8);
+      // (the run is over again, to look: a flop's state passes the gate too)
+      it.gate.closed = false;
+      it.gate.closeAfter = null;
+      if (it.placeId) assert.equal(await it.state(it.placeId), 'running', `${name}: the preflop solve in the place is left as it is`);
+      else assert.equal((await it.service.status(it.flopId)).state, 'running', `${name}: the flop solve is left as it is`);
+      assert.equal(it.made.length, before);
+      assert.equal(it.made.at(-1).terminateCalls, 0);
+    }
+  }
+});
+
 // ---------------------------------------------------------------- what a child says, and what is let in
 test('a failure the child tells keeps its code when it is one of the solve\'s own, LAB_FAILED otherwise; a node of it is refused with that code', async (t) => {
   for (const [said, kept] of [['LAB_TIMEOUT', 'LAB_TIMEOUT'], ['LAB_TOO_LARGE', 'LAB_TOO_LARGE'], ['PFLAB_TABLE_MISMATCH', 'PFLAB_TABLE_MISMATCH'], ['LAB_BUSY', 'LAB_FAILED'], ['OTHER', 'LAB_FAILED']]) {
@@ -677,6 +807,17 @@ test('the checks of a start come in their order: the tables there, then the memo
   const read = await errorOf(roomy.service.preflopSolve(THREE, () => {}));
   assert.deepEqual([read.code, read.table], ['PFLAB_TABLE_MISMATCH', 'triple']);
   assert.equal(roomy.made.length + tight.made.length, 0);
+  // The pair table, which comes with the repository, is looked at by its size first too, at every seat count (heads-up included):
+  // a file of the wrong size is never read, and nothing of the memory is reckoned for it.
+  const asked = [];
+  const pairGone = (options) => { asked.push(options); return { ...pushFoldTablesStatus(options), pair: 'missing' }; };
+  for (const body of [HU, THREE]) {
+    const broken = lab(t, { pushFoldTablesDir: tables, memory: () => 1000, preflopTableStatus: pairGone });
+    const refused = await errorOf(broken.service.preflopSolve(body, () => {}));
+    assert.deepEqual([refused.code, refused.table], ['PFLAB_TABLE_MISSING', 'pair'], `${body.seats} seats`);
+    assert.equal(broken.made.length, 0);
+  }
+  assert.deepEqual(asked, [{ dir: tables }, { dir: tables }], 'the status is asked of the folder the service reads the tables from');
   // the threads: as many as fit, from those there are down to one
   const two = allowanceOf(HU, 2);
   const one = allowanceOf(HU, 1);
@@ -691,6 +832,43 @@ test('the checks of a start come in their order: the tables there, then the memo
 });
 
 // ---------------------------------------------------------------- what is told of a solve, and what is held (mutations that lived)
+test('a table that is not of its size by the time it is read is read no further than its size, and refused as not the committed one', async (t) => {
+  const THREE = { seats: 3, stacksBb: [15, 15, 15], anteBbPercent: 0, payouts: null };
+  const tables = fresh('tables');
+  const file = path.join(tables, 'allin3-v1.bin');
+  // (its size looked at before it grew: the status says it is there)
+  const grown = (options) => ({ ...pushFoldTablesStatus(options), triple: 'present' });
+  const it = lab(t, { pushFoldTablesDir: tables, preflopTableStatus: grown });
+  // Larger than any file this process reads whole (2 GiB; a sparse file, nothing of it is written): read whole, it could not be
+  // read at all (said as missing); read up to its table's size, it is a file of another size.
+  fs.writeFileSync(file, '');
+  fs.truncateSync(file, 2 ** 31 + 7);
+  const large = await errorOf(it.service.preflopSolve(THREE, () => {}));
+  assert.deepEqual([large.code, large.table], ['PFLAB_TABLE_MISMATCH', 'triple']);
+  // one byte short of it, and none at all
+  fs.truncateSync(file, tableBytes(3) - 1);
+  assert.equal((await errorOf(it.service.preflopSolve(THREE, () => {}))).code, 'PFLAB_TABLE_MISMATCH');
+  fs.truncateSync(file, 0);
+  assert.equal((await errorOf(it.service.preflopSolve(THREE, () => {}))).code, 'PFLAB_TABLE_MISMATCH');
+  assert.equal(it.made.length, 0);
+});
+
+test('the committed three-seat table with a byte more is not it: the read looks one byte past the table', { skip: process.env.PF_ALLIN3_FILE ? false : 'set PF_ALLIN3_FILE to the built three-way table to run this check' }, async (t) => {
+  const THREE = { seats: 3, stacksBb: [15, 15, 15], anteBbPercent: 0, payouts: null };
+  const tables = fresh('tables');
+  const file = path.join(tables, 'allin3-v1.bin');
+  fs.copyFileSync(process.env.PF_ALLIN3_FILE, file);
+  fs.appendFileSync(file, Buffer.from([0]));
+  const it = lab(t, { pushFoldTablesDir: tables, preflopTableStatus: (options) => ({ ...pushFoldTablesStatus(options), triple: 'present' }) });
+  const longer = await errorOf(it.service.preflopSolve(THREE, () => {}));
+  assert.deepEqual([longer.code, longer.table], ['PFLAB_TABLE_MISMATCH', 'triple']);
+  // the table itself: read and solved on
+  fs.copyFileSync(process.env.PF_ALLIN3_FILE, file);
+  const started = await it.service.preflopSolve(THREE, () => {});
+  assert.equal(started.preflop.state, 'starting');
+  assert.equal(it.made.length, 1);
+});
+
 test('what a child says of its solve is told field by field: a phase it does not know, or a count that is not a whole number, is not', async (t) => {
   let say;
   const it = lab(t, { solver: { preflopJob: (post) => { say = post; return { handle(message) {
