@@ -1,11 +1,14 @@
 // #509: the browser install step of the UI browser jobs: `agent-browser install --with-deps`, capped per
 // attempt and retried once. The slow runs were apt, not the browser: the runner's azure mirror served the
 // font packages at about 100 kB/s (6-13 min; Chrome itself downloads in seconds), so the second attempt
-// also drops that mirror and apt goes to archive.ubuntu.com. apt resumes the partly fetched packages.
+// also drops that mirror and apt goes to archive.ubuntu.com. apt resumes the partly fetched packages; the
+// partly unpacked browser is removed, since agent-browser takes an existing `chrome` file for an installed one.
 // Only this step retries, and a second failure fails the job. Runs on the hosted Ubuntu runner only.
 // Every attempt leaves one `browser-install: attempt=...` line, so slow or failed installs can be counted.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const AGENT_BROWSER = 'agent-browser@0.36.0';
@@ -23,6 +26,7 @@ export const CONFIGURE_CAP_MS = 30_000;
 export const STEP_BUDGET_MS = [...ATTEMPTS.map((attempt) => attempt.capMs), MIRROR_CAP_MS, LOCK_WAIT_MS, CONFIGURE_CAP_MS]
   .reduce((sum, capMs) => sum + capMs + 3 * GRACE_MS, 0);
 export const MIRROR_LIST = '/etc/apt/apt-mirrors.txt';
+export const BROWSERS_DIR = path.join(os.homedir(), '.agent-browser', 'browsers'); // where agent-browser unpacks Chrome
 export const APT_LOCKS = ['/var/lib/dpkg/lock-frontend', '/var/lib/dpkg/lock', '/var/lib/apt/lists/lock', '/var/cache/apt/archives/lock'];
 // dpkg and apt hold fcntl locks, which flock(1) does not see. Exits 0 once every lock can be taken, 1 when one
 // is still held after argv[1] seconds.
@@ -47,6 +51,10 @@ export function withoutAzureMirror(text) {
   const usable = kept.some((line) => /^https?:\/\//.test(line.trim()));
   return kept.length < lines.length && usable ? kept.join('\n') : null;
 }
+
+const entriesOf = (dir) => {
+  try { return fs.readdirSync(dir); } catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+};
 
 /** Rows of `ps -e -o pid=,ppid=,pgid=,stat=`. */
 export function processRows(table) {
@@ -127,9 +135,18 @@ export function runCapped(command, args, { capMs, graceMs, stdio = 'inherit', in
   });
 }
 
-// Before the second attempt: the other mirror, free apt locks, and no half configured package. Returns why the
-// attempt must not start, or null: it would run into what the first one left behind.
-async function recover(attempt, { run, readFile, log, ms }) {
+// Before the second attempt: none of the first one's browser files, the other mirror, free apt locks and no half
+// configured package. Returns why the attempt must not start, or null: it would run into what the first left.
+async function recover(attempt, { run, readFile, log, ms, browsersDir, before, remove }) {
+  try {
+    for (const name of entriesOf(browsersDir).filter((entry) => !before.has(entry))) {
+      remove(path.join(browsersDir, name));
+      log(`browser-install: removed ${name}, left by the attempt before`);
+    }
+  } catch (error) {
+    log(`browser-install: ${browsersDir} not cleared (${error.code ?? error.message})`);
+    return 'the browser files of the attempt before it are still there';
+  }
   if (attempt.dropAzureMirror) {
     let text = null;
     try { text = readFile(MIRROR_LIST); } catch (error) { log(`browser-install: mirror: unchanged, ${MIRROR_LIST} not read (${error.code ?? error.message})`); }
@@ -161,12 +178,14 @@ async function recover(attempt, { run, readFile, log, ms }) {
  */
 export async function installBrowser({
   run = runCapped, readFile = (file) => fs.readFileSync(file, 'utf8'), log = console.log, now = Date.now, scale = 1,
+  browsersDir = BROWSERS_DIR, remove = (target) => fs.rmSync(target, { recursive: true, force: true }),
 } = {}) {
   const ms = (value) => value * scale;
+  const before = new Set(entriesOf(browsersDir));
   let blocked = null;
   for (const [index, attempt] of ATTEMPTS.entries()) {
     if (index > 0) {
-      blocked ??= await recover(attempt, { run, readFile, log, ms });
+      blocked ??= await recover(attempt, { run, readFile, log, ms, browsersDir, before, remove });
       if (blocked) {
         log(`browser-install: attempt=${index + 1}/${ATTEMPTS.length} result=skipped reason=${blocked}`);
         throw new Error(`browser install failed: attempt ${index + 1} was not started, ${blocked}`);
