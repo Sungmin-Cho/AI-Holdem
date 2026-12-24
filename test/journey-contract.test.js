@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { readWorkflow, UI_JOBS } from './helpers/workflow-contract.mjs';
 
 const journeys = fs.readdirSync(new URL('./browser/', import.meta.url)).filter(name => name.endsWith('-journey.mjs'));
 test('all seven required browser journeys exist', () => {
@@ -39,21 +41,45 @@ test('shared completion prioritizes the original failure and rejects omissions',
   const failure = new Error('original failure');
   assert.throws(() => finishJourney({ required: ['a'], recorded: [], failure }), error => error === failure);
 });
-test('UI browser CI executes every journey', () => {
-  const workflow = fs.readFileSync(new URL('../.github/workflows/test.yml', import.meta.url), 'utf8');
-  const browserJob = workflow.split('  ui-browser:')[1].split(/\n  [a-z][\w-]*:/)[0];
+test('UI browser CI executes every journey exactly once across its jobs', () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const wf = readWorkflow(root);
   const scripts = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url))).scripts;
-  const runLines = browserJob.split('\n').filter(line => /^        run: /.test(line)).join('\n');
-  const expanded = runLines.replace(/npm run ([\w:]+)/g, (_, name) => scripts[name] || '');
-  assert.doesNotMatch(browserJob, /continue-on-error:/);
-  const conditions = browserJob.split('\n').filter(line => /\bif:/.test(line));
-  assert.deepEqual(conditions.map(line => line.trim()), ['if: always()']);
-  for (const line of expanded.split('\n').filter(line => line.includes('test/browser/'))) {
-    assert.doesNotMatch(line, /\|\||;/, 'journey failures must propagate');
+  const expand = (run) => run.replace(/npm run ([\w:]+)/g, (_, name) => scripts[name] || '');
+  const commands = [];
+  for (const id of UI_JOBS) {
+    const steps = wf.jobs[id].steps;
+    assert.doesNotMatch(JSON.stringify(wf.jobs[id]), /continue-on-error/, id);
+    assert.deepEqual(steps.filter((step) => step.if !== undefined).map((step) => step.if), ['always()'], `${id}: conditions`);
+    for (const step of steps.filter((step) => typeof step.run === 'string')) commands.push(expand(step.run));
   }
-  assert.match(browserJob, /mkdir -p "\$GITHUB_WORKSPACE\/game"/);
-  assert.match(browserJob, /--user-store-dir "\$GITHUB_WORKSPACE\/game"/);
-  for (const name of journeys) assert.ok(expanded.split('\n').some(line => line.trim().startsWith(`run: node test/browser/${name} `)), `${name} absent from browser CI`);
+  for (const line of commands.filter((line) => line.includes('test/browser/'))) {
+    assert.doesNotMatch(line, /\|\||;|&&/, 'journey failures must propagate');
+  }
+  // #509: each job prepares its own protected default store before its first journey.
+  for (const id of UI_JOBS) {
+    const runs = wf.jobs[id].steps.filter((step) => typeof step.run === 'string').map((step) => expand(step.run));
+    const made = runs.indexOf('mkdir -p "$GITHUB_WORKSPACE/game"');
+    assert.ok(made >= 0 && made < runs.findIndex((line) => line.includes('test/browser/')), `${id}: the store is prepared before the journeys`);
+  }
+  // A journey step runs the real checks: no self-test controls, and the presentation checks in CI mode.
+  for (const line of commands.filter((line) => line.includes('test/browser/'))) assert.doesNotMatch(line, /--self-test|--omit/);
+  // Every journey but the presentation checks is told where its evidence goes; most stop without it.
+  for (const line of commands.filter((line) => line.includes('test/browser/') && !line.includes('/ui-presentation-journey.mjs '))) {
+    assert.match(line, / --out-dir output\//, line);
+  }
+  assert.ok(commands.includes('node test/browser/ui-presentation-journey.mjs -- --ci'));
+  // The journeys of one job share an artifact, so each writes into its own directory of the uploaded folder.
+  for (const id of UI_JOBS) {
+    const dirs = wf.jobs[id].steps.filter((step) => typeof step.run === 'string').map((step) => expand(step.run))
+      .filter((line) => line.includes('test/browser/')).map((line) => line.match(/--out-dir (\S+)/)?.[1] ?? 'output/playwright/ui-journey');
+    for (const dir of dirs) assert.match(dir, /^output\/playwright\/ui-journey(\/[\w-]+)?$/, `${id}: ${dir}`);
+    assert.equal(new Set(dirs).size, dirs.length, `${id}: one evidence directory per journey`);
+  }
+  assert.ok(commands.some((line) => line.includes('--user-store-dir "$GITHUB_WORKSPACE/game"')));
+  for (const name of journeys) {
+    assert.equal(commands.filter((line) => line.startsWith(`node test/browser/${name} `)).length, 1, `${name}: runs in browser CI`);
+  }
 });
 
 test('cleanup runs every step and preserves the original error', async () => {
