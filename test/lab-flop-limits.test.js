@@ -24,6 +24,8 @@ const refused = (run, code = 'SOLVER_SPEC_INVALID', more = {}) => assert.throws(
 });
 const FLOP = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'flop', board: ['Ks', '9d', '4c'], tree: 'minimal', depth: 5 };
 const flop = (over = {}) => presetSpot({ ...FLOP, ...over }, chartOf);
+// Six seats in the preflop order; the button (5) and the big blind (12) are the players.
+const ICM = { stacks: [30, 25, 20, 5, 15, 12], payouts: 'sng-50-30-20' };
 const TURN = { ...FLOP, street: 'turn', flopLine: 'xx', board: ['Ks', '9d', '4c', '7h'], tree: 'light' };
 delete TURN.depth;
 // Every pot a preset flop starts with: twice what each put in, and the blinds that folded.
@@ -82,10 +84,13 @@ test('the flop\'s trees: one more preset, and sizes of the user\'s own; the turn
   for (const street of ['turn', 'river']) {
     const spot = { ...TURN, street, turnLine: 'xx', board: undefined };
     refused(() => presetSpot({ ...spot, tree: { bet: [0.5], raise: [], maxRaises: 0 } }, chartOf), 'SOLVER_SPEC_INVALID', { reason: 'flop-option' });
-    refused(() => presetSpot({ ...spot, depth: 100 }, chartOf), 'SOLVER_SPEC_INVALID', { reason: 'flop-option' });
+    // A starting depth is every street's (#445 PR-C): the turn and the river have deeper ones and no 5-wide gap.
+    assert.equal(presetSpot({ ...spot, depth: 150, board: ['Qs', '8d', '3c', '7h', '2d'].slice(0, street === 'turn' ? 4 : 5) }, chartOf).context.depth, 150);
+    refused(() => presetSpot({ ...spot, depth: 30 }, chartOf), 'SOLVER_SPEC_INVALID', { reason: undefined });
     refused(() => presetSpot({ ...spot, tree: 'minimal' }, chartOf), 'SOLVER_SPEC_INVALID', { reason: undefined });
   }
   assert.equal(Object.hasOwn(presetSpot(TURN, chartOf).context, 'depth'), false, 'a turn spot says what it said before');
+  refused(() => flop({ depth: 150 }), 'SOLVER_SPEC_INVALID', { reason: undefined });
   const options = presetOptions();
   assert.deepEqual(options.streetTrees, { flop: ['minimal', 'light', 'standard', 'big'], turn: ['light', 'standard', 'big'], river: ['light', 'standard', 'big'] });
   assert.deepEqual(options.flopTrees.minimal, { bet: [0.5], raise: [], maxRaises: 0 });
@@ -164,8 +169,9 @@ const spotOf = (over) => prepareKernelSpot(normalizeSpec(flop(over).spec), { max
 
 test('what a flop solve holds: its solver, what its queries hold on the main thread and on each worker, and the child', () => {
   assert.equal(VIEW_LIMITS.strategies, SOLUTION_LIMITS.maxPath + 1);
-  // Three actions at most in the smallest tree (check, the bet, all in), four in a wider one.
-  for (const [spot, actions] of [[spotOf({ depth: 10 }), 3], [spotOf({ depth: 40, tree: 'standard' }), 4]]) {
+  // Three actions at most in the smallest tree (check, the bet, all in), four in a wider one; two at 5BB (the bet is all
+  // in). A tournament spot's solve has no lanes (#445 PR-C): its query arena is the one without them.
+  for (const [spot, actions, general] of [[spotOf({ depth: 10 }), 3, false], [spotOf({ depth: 40, tree: 'standard' }), 4, false], [spotOf({ depth: 5, icm: ICM }), 2, true]]) {
     let widest = 0;
     // (a deal has one child in a template: what is widest is a decision)
     for (const T of spot.templateSet.templates) for (const count of T.childCount) widest = Math.max(widest, count);
@@ -174,13 +180,31 @@ test('what a flop solve holds: its solver, what its queries hold on the main thr
     // The answer of one decision.
     const answer = actions * reach;
     const main = 2 * (SOLUTION_LIMITS.maxPath + 1 + 1) * answer + 3 * reach;
-    const choice = laneChoice(spot.templateSet.templates, null, false);
+    const choice = laneChoice(spot.templateSet.templates, null, general);
     const upper = queryArenaVectors(spot, choice, false) * reach + queryTableBytes(spot);
     const shard = queryArenaVectors(spot, choice, true) * reach + queryTableBytes(spot);
     assert.equal(flopQueryBytes(spot, 1), main + answer + upper + shard + 2 * reach, 'one worker has both parts');
     for (const threads of [2, 3, 5]) assert.equal(flopQueryBytes(spot, threads), main + answer + upper + threads * (answer + shard + 2 * reach), `${threads} workers`);
     for (const threads of [1, 2, 5]) assert.equal(flopBytes(spot, threads), estimateKernelBytes(spot, { threads }).total + FLOP_CHILD_BYTES + flopQueryBytes(spot, threads));
   }
+});
+
+test('a tournament flop is estimated as the solve it is, and admitted or refused by that estimate to the byte', () => {
+  // The smallest flop (minimal tree, 5BB), in chips and as a tournament spot: the numbers a reviewer computed on its own
+  // (#445 PR-C, design review cd2).
+  const chips = spotOf({ depth: 5 });
+  const icm = spotOf({ depth: 5, icm: ICM });
+  assert.deepEqual([flopQueryBytes(chips, 1), flopQueryBytes(icm, 1)], [596_280, 556_216]);
+  assert.deepEqual([flopBytes(chips, 1), flopBytes(icm, 1)], [468_486_076, 468_354_060]);
+  for (const threads of [0, 1, 2, 4]) {
+    assert.deepEqual(estimateKernelBytes(icm, { threads }), estimateKernelBytes(icm, { threads, general: true }), `${threads} threads`);
+    assert.notEqual(estimateKernelBytes(icm, { threads }).total, estimateKernelBytes(icm, { threads, general: false }).total, `${threads} threads`);
+    assert.deepEqual(estimateKernelBytes(chips, { threads }), estimateKernelBytes(chips, { threads, general: false }), `${threads} threads`);
+  }
+  // At the tournament spot's own need it fits on one worker, a byte below it does not; the chip twin does not fit there.
+  assert.deepEqual(admitFlop(icm, { threads: 1, limit: 468_354_060 }), { fits: true, threads: 1, bytes: 468_354_060, limit: 468_354_060 });
+  assert.deepEqual(admitFlop(icm, { threads: 1, limit: 468_354_059 }), { fits: false, threads: 1, bytes: 468_354_060, limit: 468_354_059 });
+  assert.equal(admitFlop(chips, { threads: 1, limit: 468_354_060 }).fits, false);
 });
 
 test('a flop solve is admitted on the most workers with which it fits, and refused when one does not', () => {

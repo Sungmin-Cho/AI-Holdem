@@ -123,7 +123,9 @@ function readRawBody(req, res) {
 // What a refusal of the lab says besides its code, by what it is about: these names, and no other a thrown error carries.
 const LAB_REASONS = Object.freeze({
   LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'] }),
-  LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [] }),
+  LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [],
+    // A tournament spot's inputs (training/solver/presets.js, spot.js).
+    depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [] }),
 });
 function labReason(code, error) {
   const reasons = Object.hasOwn(LAB_REASONS, code) ? LAB_REASONS[code] : {};
@@ -223,6 +225,9 @@ const labStacks = (value) => Array.isArray(value) && value.length >= 2 && value.
 const labPayouts = (value) => value === null || (typeof value === 'string' && /^[a-z0-9-]{1,32}$/.test(value))
   || (Array.isArray(value) && value.length >= 1 && value.length <= 9 && value.every((share) => Number.isInteger(share) && share >= 1 && share <= 10000));
 const wholeNumber = (value) => Number.isSafeInteger(value);
+// The ICM of a preset spot: the calculator's shapes, with payouts named (no default structure).
+const labSpotIcm = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join(',') === 'payouts,stacks'
+  && labStacks(value.stacks) && value.payouts !== null && labPayouts(value.payouts);
 // (No ceiling: a large guaranteed prize is a valid request; what the numbers may be is the estimators' to say.)
 const plainNumber = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const labObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -245,7 +250,9 @@ const LAB_FIELDS = {
   'pushfold-node': [{ id: labToken, key: string(32) }, ['id', 'key']],
   'pushfold-stop': [{ id: labToken }, ['id']],
   spot: [{ seated: (value) => Number.isInteger(value) && value >= 2 && value <= 9, potType: string(8), opener: string(8), defender: string(8),
-    street: string(8), flopLine: string(16), turnLine: string(16), board: cards(3, 5), tree: labTree, depth: (value) => Number.isInteger(value) && value >= 1 && value <= 1000 },
+    street: string(8), flopLine: string(16), turnLine: string(16), board: cards(3, 5), tree: labTree, depth: (value) => Number.isInteger(value) && value >= 1 && value <= 1000,
+    // A tournament spot (#445): a big-blind ante, and every seat's stack with the payouts. Shapes only, as the calculator's.
+    ante: (value) => value === 'bb', icm: labSpotIcm },
   ['seated', 'potType', 'opener', 'defender', 'street']],
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16) },
     ['gameId', 'handNo', 'decisionId']],
@@ -380,7 +387,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
             }
             fail('NOT_FOUND');
           }
-          if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) fail('NOT_FOUND');
+          // A method or route no lab request has: a flop named in its query is a form no route has (USAGE, as a GET's), told
+          // inside the gate by the catch below; its body is not read (no route reads one).
+          if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) { nowhereElse(query); fail('NOT_FOUND'); }
           // (A body that cannot be read is refused as it is, whatever else the request says.)
           send.flop = false;
           const read = await readJson(req, res); if (read === undefined) return;

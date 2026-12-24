@@ -4,7 +4,11 @@
 // (nodes x hands) and card removal between the two ranges is exact.
 //
 // Utilities are zero-sum around the starting pot: winning a pot is worth half
-// the starting pot plus what the loser added, losing it costs the same.
+// the starting pot plus what the loser added, losing it costs the same. A
+// general utility (an ICM spot: training/solver/icm-table.js) gives each player
+// its own value at every terminal instead; the kernel's general utility
+// (kernel-utility.js) holds the same values, and kernel.js computes with them in
+// the order used here.
 import { scoreCards } from '../../shared/poker-eval.js';
 import { checkBlocking, checkStrategy } from './locks.js';
 import { BOARD_CARDS } from './tree.js';
@@ -54,8 +58,12 @@ export function pairMass(hands) {
  *
  * `locks`, if given, is a Map of decision nodes of `tree` to the strategy each keeps (locks.js): it becomes the node's
  * `lock`, and the traversals read it there. A lock left on the tree by an earlier solve is taken off.
+ *
+ * `utility`, if given, is a general utility: `terminal(type, folder, amount)` gives a fold { u: [u0, u1] } and a
+ * showdown { win, lose, tie }, each [player 0's, player 1's] (icm-table.js icmModel). Read once per terminal node. Its
+ * exploitability is then { gains: [g0, g1] }, and there is no exact best response (`bestResponse`). Without it, chip EV.
  */
-export function createSolver({ tree, board, hands, float64 = false, locks = null }) {
+export function createSolver({ tree, board, hands, float64 = false, locks = null, utility = null }) {
   const size = [hands[0].c1.length, hands[1].c1.length];
   if (!size[0] || !size[1]) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left');
   const rootBoardSize = board.length;
@@ -133,6 +141,21 @@ export function createSolver({ tree, board, hands, float64 = false, locks = null
   }
   const cardSum = new Float64Array(52);
 
+  // A general utility's values of a terminal node, read once.
+  const general = utility !== null;
+  const ends = new WeakMap();
+  function endOf(node) {
+    let values = ends.get(node);
+    if (!values) {
+      values = utility.terminal(node.type, node.type === 'fold' ? node.folder : null, node.amount);
+      ends.set(node, values);
+    }
+    return values;
+  }
+  const sweepW = new Float64Array(maxN);
+  const sweepL = new Float64Array(maxN);
+  const sweepC = new Float64Array(maxN);
+
   // out[i] = sum of the opponent's reach over hands that share no card with i.
   function compatible(pl, opp, out) {
     const other = hands[1 - pl];
@@ -156,11 +179,12 @@ export function createSolver({ tree, board, hands, float64 = false, locks = null
 
   function foldValue(node, pl, opp, out) {
     compatible(pl, opp, out);
-    const amount = node.folder === pl ? -node.amount : node.amount;
+    const amount = general ? endOf(node).u[pl] : node.folder === pl ? -node.amount : node.amount;
     for (let i = 0; i < size[pl]; i += 1) out[i] *= amount;
   }
 
   function showdownValue(node, pl, opp, out, dealt) {
+    if (general) { generalShowdown(node, pl, opp, out, dealt); return; }
     const table = strengthsFor(dealt);
     const mine = hands[pl];
     const other = hands[1 - pl];
@@ -196,6 +220,61 @@ export function createSolver({ tree, board, hands, float64 = false, locks = null
         j -= 1;
       }
       out[i] -= amount * (sum - cardSum[mine.c1[i]] - cardSum[mine.c2[i]]);
+    }
+  }
+
+  // A general utility's showdown, as kernel.js computes it: the reach of the hands each hand beats (W) and of those it
+  // loses to (L), in the sweeps above; then win W + lose L, and a tie its share of the rest of the compatible reach.
+  function generalShowdown(node, pl, opp, out, dealt) {
+    const { win: wins, lose: loses, tie: ties } = endOf(node);
+    const win = wins[pl];
+    const lose = loses[pl];
+    const tie = ties[pl];
+    const table = strengthsFor(dealt);
+    const mine = hands[pl];
+    const other = hands[1 - pl];
+    const { strength: sMine, order: oMine } = table[pl];
+    const { strength: sOther, order: oOther } = table[1 - pl];
+    const n = size[pl];
+    const m = size[1 - pl];
+    const W = tie === 0 ? out : sweepW;
+    cardSum.fill(0);
+    let sum = 0;
+    let j = 0;
+    for (let k = 0; k < n; k += 1) {
+      const i = oMine[k];
+      const s = sMine[i];
+      while (j < m && sOther[oOther[j]] < s) {
+        const o = oOther[j];
+        const reach = opp[o];
+        if (reach !== 0) { sum += reach; cardSum[other.c1[o]] += reach; cardSum[other.c2[o]] += reach; }
+        j += 1;
+      }
+      const beaten = sum - cardSum[mine.c1[i]] - cardSum[mine.c2[i]];
+      W[i] = tie === 0 ? win * beaten : beaten;
+    }
+    cardSum.fill(0);
+    sum = 0;
+    j = m - 1;
+    for (let k = n - 1; k >= 0; k -= 1) {
+      const i = oMine[k];
+      const s = sMine[i];
+      while (j >= 0 && sOther[oOther[j]] > s) {
+        const o = oOther[j];
+        const reach = opp[o];
+        if (reach !== 0) { sum += reach; cardSum[other.c1[o]] += reach; cardSum[other.c2[o]] += reach; }
+        j -= 1;
+      }
+      const beating = sum - cardSum[mine.c1[i]] - cardSum[mine.c2[i]];
+      if (tie === 0) out[i] += lose * beating;
+      else sweepL[i] = beating;
+    }
+    if (tie === 0) return;
+    compatible(pl, opp, sweepC);
+    for (let i = 0; i < n; i += 1) {
+      out[i] = win * sweepW[i];
+      out[i] += lose * sweepL[i];
+      out[i] += tie * (sweepC[i] - sweepW[i] - sweepL[i]);
     }
   }
 
@@ -412,6 +491,18 @@ export function createSolver({ tree, board, hands, float64 = false, locks = null
    * of the game they leave: a player cannot gain by leaving a locked strategy.
    */
   function exploitability() {
+    if (general) {
+      // What each player could gain by best-responding (kernel-split.js exploitabilitySteps, in the same order).
+      const gains = [];
+      for (let pl = 0; pl < 2; pl += 1) {
+        const best = valueOf(pl, 1);
+        const value = valueOf(pl, 2);
+        const gain = best - value;
+        if (!Number.isFinite(gain) || gain < -1e-9 * (1 + Math.abs(best) + Math.abs(value))) throw coded('SOLVER_INTERNAL', 'a best-response gain is not a non-negative number');
+        gains.push(Math.max(0, gain));
+      }
+      return { gains };
+    }
     const first = valueOf(0, 1);
     const second = valueOf(1, 1);
     const gap = (first + second) / 2;
@@ -428,6 +519,7 @@ export function createSolver({ tree, board, hands, float64 = false, locks = null
    * row there too, which says nothing.
    */
   function bestResponse(pl) {
+    if (general) throw coded('SOLVER_SPEC_INVALID', 'an exact best response is of chip EV only');
     if (!tree.decisions.every((node) => Boolean(node.lock) === (node.player !== pl))) {
       throw coded('SOLVER_SPEC_INVALID', 'a best response needs every decision of the opponent locked, and none of the player');
     }
@@ -452,6 +544,7 @@ export function createSolver({ tree, board, hands, float64 = false, locks = null
     return out;
   }
 
+  // `utility` says which game the values are of (null: chip EV), for what reads them (solution.js).
   return { size, iterate, exploitability, bestResponse, gameValue, valuesAt, averageStrategy, compatible, compatibleExact,
-    get iteration() { return iteration; }, pairs };
+    get iteration() { return iteration; }, pairs, utility };
 }
