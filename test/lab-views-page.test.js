@@ -788,6 +788,11 @@ test('a played decision compared while its hand\'s flop list is refused: that it
     assert.equal(page.view().includes(LAB_MINE_CHIP_UNKNOWN_KO), false, String(tournament));
     assert.equal(page.view().includes(LAB_MINE_CHIP_ONLY_KO), tournament);
   }
+  // An older study service (no labViews) is asked for no flop list, and the comparison says neither, as on main (r5).
+  const old = await comparedPlayed(t, 'turn', playedService('turn', { presets: PRESETS }));
+  assert.ok(old.controller.state.mine);
+  assert.equal(old.svc.sent('/api/lab/hand').some((request) => request.search.includes('street=flop')), false);
+  assert.equal(old.view().includes(LAB_MINE_CHIP_UNKNOWN_KO) || old.view().includes(LAB_MINE_CHIP_ONLY_KO), false, old.view());
 });
 
 // ---------------------------------------------------------------- r4 of the implementation review
@@ -798,7 +803,7 @@ test('a hand without a strategy at a node that is shown (it meets too little of 
     const said = base(body, query);
     if (!said.ok || said.node.kind !== 'decision') return said;
     // AsAd has no strategy here (reached false at a node that is shown); AhAc has one and meets no hand of the opponent's.
-    const node = { ...said.node, ...(body.detail ? { detail: [{ cards: ['As', 'Ad'], reached: false }, { cards: ['Ah', 'Ac'], reached: true, share: 0.1, freq: [0.25, 0.75], ev: [1, 2] }] } : {}) };
+    const node = { ...said.node, ...(body.detail ? { detail: [{ cards: ['As', 'Ad'], reached: false }, { cards: ['Ah', 'Ac'], reached: true, share: 0.1, freq: [0.5, 0.5], ev: [3, 4] }] } : {}) };
     return { ...said, node,
       ...(said.extra ? { extra: { ...said.extra, ...(body.detail ? { detail: [{ value: null, made: 'full-house', draws: [] }, { value: 1.75, made: 'overpair', draws: [] }] } : {}) } } : {}),
       ...(said.equity ? { equity: { classes: [{ cls: 'AA', value: 0.8276 }, { cls: 'AKs', value: null }], ...(body.detail ? { detail: [1, null] } : {}) } } : {}) };
@@ -824,6 +829,8 @@ test('a hand without a strategy at a node that is shown (it meets too little of 
   assert.equal(rows[1].includes('이 자리에서 가질 수 없음'), false, rows[1]);
   assert.ok(rows[1].includes(categoryLabel('made', 'full-house')) && rows[1].includes('100.0%'), rows[1]);
   assert.ok(rows[2].includes('+1.75') && rows[2].endsWith('값 없음'), rows[2]);
+  // (The class's row is the class's: its combo with a strategy plays otherwise, r5.)
+  assert.ok(rows[2].includes('50% · 3.00') && rows[2].includes('50% · 4.00'), rows[2]);
 });
 
 test('the equity view picked while a node read without them is out: the node read then has its equities read, and none is said of a value not read (r4 of #445 PR-D)', async (t) => {
@@ -902,4 +909,136 @@ test('an equity refused for its cost on screen goes with the views when the solv
   await page.settled();
   assert.equal(page.controller.state.equityRefused, null);
   assert.equal(page.view().includes(said), false, page.view());
+});
+
+test('the equities re-read for a node that came without them, left with the tab and come back to: read again, and shown (r5 of #445 PR-D)', async (t) => {
+  const page = await open(t, { svc: viewsService() });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  page.press('전략');
+  await page.settled();
+  const held = page.svc.hold((route, body) => route === '/api/lab/node' && JSON.stringify(body?.path) === '[0]' && body?.equity === undefined);
+  const going = page.controller.descend(0);
+  await held.reached;
+  page.press('에퀴티');
+  const again = page.svc.hold((route, body) => route === '/api/lab/node' && JSON.stringify(body?.path) === '[0]' && body?.equity === true);
+  held.go();
+  await again.reached;
+  // The re-read is out, and the tab is left: its answer is not shown.
+  page.$('tab-trainer').click();
+  again.go();
+  await going;
+  await page.settled();
+  const reads = page.svc.sent('/api/lab/node').length;
+  page.$('tab-spot').click();
+  await page.settled();
+  // Back on the tab, the node kept on screen without its equities: they are read now, once, and shown.
+  const fresh = page.svc.sent('/api/lab/node').slice(reads).map((request) => request.body);
+  assert.deepEqual(fresh.map((body) => [body.path, body.extra, body.equity]), [[[0], true, true]], JSON.stringify(fresh));
+  assert.deepEqual(state.path, [0]);
+  assert.ok(state.more?.equity?.classes, 'the equities of the node on screen');
+  assert.equal(page.view().includes(LAB_VIEWS_READING_KO), false, page.view());
+  assert.equal(page.$('lab-view').querySelector('[data-lab-cell="node:equity:AA"]').getAttribute('aria-label'), 'AA: 승률 83%');
+});
+
+test('an equity refused for its cost is of the class it was asked with: another class, or none, asks for its own (r5 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  const COST = { code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 2101, limit: 2000 };
+  // The equities of AA's combos one by one are what tips the work over: AA is refused, the node and KQs are not.
+  svc.answers['/api/lab/node'] = (body, query) => (body.equity && body.detail === 'AA' ? { ok: false, ...COST } : base(body, query));
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  const said = labError(COST.code, COST);
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(state.more?.equity?.classes);
+  await page.controller.select('AA');
+  await page.settled();
+  assert.equal(state.detail, 'AA');
+  assert.ok(page.view().includes(said), page.view());
+  // The class closed: the node with no class open asks for its equities again, and the refusal of AA's is not said.
+  let reads = page.svc.sent('/api/lab/node').length;
+  await page.controller.select('AA');
+  await page.settled();
+  assert.equal(state.detail, null);
+  let fresh = page.svc.sent('/api/lab/node').slice(reads).map((request) => request.body);
+  assert.deepEqual(fresh.map((body) => [body.detail ?? null, body.equity ?? false]), [[null, true]], JSON.stringify(fresh));
+  assert.equal(page.view().includes(said), false, page.view());
+  assert.ok(state.more?.equity?.classes);
+  // AA refused again, its read without equities held, and KQs picked meanwhile: KQs asks for its own equities.
+  await page.controller.select('AA');
+  await page.settled();
+  assert.ok(page.view().includes(said));
+  await page.controller.select('AA');
+  await page.settled();
+  const fallback = page.svc.hold((route, body) => route === '/api/lab/node' && body?.detail === 'AA' && body?.equity === undefined);
+  const refused = page.controller.select('AA');
+  await fallback.reached;
+  reads = page.svc.sent('/api/lab/node').length;
+  const other = page.controller.select('KQs');
+  fallback.go();
+  await refused;
+  await other;
+  await page.settled();
+  assert.equal(state.detail, 'KQs');
+  fresh = page.svc.sent('/api/lab/node').slice(reads).map((request) => request.body);
+  assert.deepEqual(fresh.map((body) => [body.detail ?? null, body.equity ?? false]), [['KQs', true]], JSON.stringify(fresh));
+  assert.equal(page.view().includes(said), false, page.view());
+});
+
+test('a turn or river solve heard to be gone through the range editor (its spot unknown): what the views read goes at once, and is not shown again without a read (r5 of #445 PR-D)', async (t) => {
+  for (const route of ['/api/lab/spot-ranges', '/api/lab/spot-edit']) {
+    const svc = viewsService();
+    const base = svc.answers['/api/lab/node'];
+    let gone = false;
+    // (As the service answers once the solve is replaced: it knows neither the solve nor, 16 spots later, its spot.)
+    svc.answers['/api/lab/node'] = (body, query) => (gone ? { ok: false, code: 'LAB_NOT_FOUND' } : base(body, query));
+    const page = await open(t, { svc });
+    await riverSolved(page);
+    const { state } = page.controller;
+    page.press('에퀴티');
+    await page.settled();
+    assert.ok(state.more?.equity?.classes, route);
+    if (route === '/api/lab/spot-edit') {
+      page.controller.openEditor();
+      await page.settled();
+      page.controller.resetAll();
+    }
+    gone = true;
+    page.svc.refusals[route] = { ok: false, code: 'LAB_NOT_FOUND' };
+    const reads = page.svc.sent('/api/lab/node').length;
+    await (route === '/api/lab/spot-ranges' ? page.controller.openEditor() : page.controller.submitEdit());
+    assert.equal(page.svc.sent(route).at(-1)?.body?.spotId, 'spot-1', route);
+    // Heard in the editor's answer, before anything else is read: the values are off the page, the node is not (as on main).
+    assert.equal(page.svc.sent('/api/lab/node').length, reads, route);
+    assert.deepEqual([state.more, state.equityRefused], [null, null], route);
+    assert.equal(page.$('lab-view').querySelector('[data-lab-cell="node:equity:AA"]')?.getAttribute('aria-label') ?? null, null, `${route}: ${page.view()}`);
+    assert.match(page.view(), /팟 40\d{3}BB/, route);
+    // Another view shows none of them either: what it asks for is read, and that read hears the solve gone.
+    page.press('EV');
+    await page.settled();
+    assert.equal(page.$('lab-view').querySelector('[data-lab-cell="node:ev:AA"]')?.getAttribute('aria-label') ?? null, null, `${route}: ${page.view()}`);
+    assert.equal(state.more, null, route);
+  }
+});
+
+test('a trainer answer that hears the solve failed (it names its question, not the solve): what the views read of that solve goes, the spot tab\'s too (r5 of #445 PR-D)', async (t) => {
+  const page = await open(t, { svc: viewsService() });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  page.$('tab-trainer').click();
+  await page.settled();
+  assert.ok(state.question, page.view());
+  assert.ok(state.more?.equity?.classes, 'the spot tab\'s views are kept while the trainer is on screen');
+  page.svc.refusals['/api/lab/answer'] = { ok: false, code: 'LAB_FAILED' };
+  await page.controller.answer(0);
+  const sent = page.svc.sent('/api/lab/answer').at(-1).body;
+  assert.equal('solveId' in sent, false, JSON.stringify(sent));
+  assert.deepEqual([state.more, state.equityRefused], [null, null]);
 });

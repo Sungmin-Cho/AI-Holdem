@@ -217,13 +217,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (authLost() && !restricts(answer, route)) return { ok: false, code: lostBy };
     return answer;
   }
-  // One request. After the page was left nothing is sent and no answer is used.
+  // One request. After the page was left nothing is sent and no answer is used. `about` names the solve a request is about
+  // when its body does not (a trainer answer names its question); it is not sent.
   async function ask(path, options) {
     if (disposed) return GONE;
     takeHeldRefusal();
     if (authLost()) return { ok: false, code: lostBy };
+    const { about = null, ...sent } = options ?? {};
     let answer;
-    try { answer = await api(path, options); } catch { answer = { ok: false, code: 'CONNECTION' }; }
+    try { answer = await api(path, options ? sent : options); } catch { answer = { ok: false, code: 'CONNECTION' }; }
     if (disposed) return GONE;
     takeHeldRefusal();
     // Refused while this request was on its way (the keepalive, another request): final. The reply is not handed to
@@ -235,7 +237,21 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // that arrives after its request was superseded is dropped by its caller): everything the service gave comes off
     // the page, and nothing more is sent. The caller still puts up its own notice.
     if (answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN') lose(answer.code);
+    // The solve on screen heard to be gone or failed, by any request about it, whoever asked and whatever the caller does with
+    // the answer: what the lab's views read of it comes off the page here, and only here (#445 PR-D design 10). Its node stays
+    // where it always did (what else goes is the caller's, as on main).
+    if (heardGone(path, sent.body, about, answer)) dropViews();
     return answer;
+  }
+  // Whether an answer says that the solve on screen is gone or failed: a request that names it (in its body, as a trainer
+  // answer's `about`, or as the id of a progress read), or its spot (the service always knows the live solve's spot, so a spot
+  // it does not know is a solve it no longer has).
+  function heardGone(path, body, about, answer) {
+    if (answer?.code !== 'LAB_NOT_FOUND' && answer?.code !== 'LAB_FAILED') return false;
+    const solve = state.solve;
+    if (typeof solve?.solveId !== 'string') return false;
+    const progressOf = path.startsWith('/api/lab/solve?') ? new URLSearchParams(path.slice(path.indexOf('?') + 1)).get('id') : null;
+    return [about, progressOf, body?.solveId].includes(solve.solveId) || (typeof body?.spotId === 'string' && body.spotId === solve.spotId);
   }
 
   const NO_CONTENT = { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false, retryContent: null,
@@ -337,7 +353,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   function failure(code, slot = 'error') {
     if (code === 'DISPOSED') return;
-    if (code === 'LAB_FAILED') dropViews();
     if (hidesContent(code)) { lockScreen(code); return; }
     // Off the page already if the refusal came through `ask`, and taken off once more here, whatever a caller put in
     // place meanwhile; then the notice that says so, in the caller's slot.
@@ -872,7 +887,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       return;
     }
     if (state.mode === 'trainer') { if (!state.question && !dealsWaiting) await dealNow(latest); return; }
-    if (state.node) return;
+    // A node kept on screen whose views are not all there (their read was left with the tab, or they went with a failure):
+    // read now, with what the view asks of it (design 3.2, 10).
+    if (state.node) {
+      if (viewsMissing()) await goNow(state.path, state.steps, state.view !== 'opponent' ? state.detail : null, latest);
+      return;
+    }
     const at = isFlop() && flopWanted?.solveId === state.solve.solveId ? flopWanted : { path: [], steps: [], detail: null };
     await goNow(at.path, at.steps, state.view !== 'opponent' ? at.detail : null, latest);
   }
@@ -892,7 +912,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     owed = null;
     const flop = isFlop();
     const hear = hearing(flop);
-    const { answer, current } = hear(await ask(route, { method: 'POST', body, ...(flop ? patience('flop') : {}) }));
+    const { answer, current } = hear(await ask(route, { method: 'POST', body, about: solveId, ...(flop ? patience('flop') : {}) }));
     const release = () => { if (grading && gradingFor === grading) { gradingFor = null; state.grading = false; } };
     if (answer.code === 'DISPOSED') return null;
     // Content reads are sent only on an uncovered page, and nothing lifts a cover while one is on its way (only a gate
@@ -909,10 +929,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // A flop solve that failed: nothing read of it holds any more, whoever asked for this and however long ago.
       // (A trainer answer names its question, not the solve: the solve is the question's.)
       if (answer.code === 'LAB_FAILED' && flop && solveId === state.solve?.solveId) { flopFailed(); emit(); return null; }
-      // Of a turn or river solve that failed, what the lab's views read of it goes at once, whoever asked and whether or not
-      // the read is still wanted (design 10, dd4): it is shown again only after a read that succeeds. Its node without them
-      // stays, as it always did.
-      if (answer.code === 'LAB_FAILED' && solveId === state.solve?.solveId) { dropViews(); emit(); }
+      // (Of a turn or river solve that failed, what the lab's views read of it went in `ask`, whoever asked and whether or not
+      // the read is still wanted (design 10, dd4): it is shown again only after a read that succeeds. Its node stays.)
+      if (answer.code === 'LAB_FAILED' && solveId === state.solve?.solveId) emit();
       // (Of a flop that has left the screen since: what is wanted of it is asked for as it comes back.)
       if (!current) return null;
       // A refusal the caller answers itself (no retry: asking again gets the same answer), in this same turn.
@@ -999,6 +1018,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // Where a node was read, for what the lab's views say of it.
   const nodeKey = (path) => `${state.solve?.solveId}|${state.solve?.revision}|${JSON.stringify(path)}`;
+  // What an equity refusal is of: what the values asked for are of, the class open included (its combos add to the work).
+  const refusalKey = (path, detail) => `${nodeKey(path)}|${detail ?? ''}`;
   async function goNow(path, steps, detail, latest = () => true) {
     if (state.spot.hero ? state.mode !== 'mine' : state.mode !== 'spot') return;
     // The combos of a class are read for the views of the acting range only: not asked for, and not shown, on the opponent's.
@@ -1009,7 +1030,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // asks for the equities too, unless they were refused at this node for what they would take: then the node is read without
     // them, and the refusal is said in their place (design 3.2).
     const views = viewsOn();
-    const key = nodeKey(path);
+    const key = refusalKey(path, detail);
     const equity = views && state.view === 'equity' && state.equityRefused?.at !== key;
     const body = reading({ path, ...(detail ? { detail } : {}), ...(views ? { extra: true } : {}), ...(equity ? { equity: true } : {}) });
     let costly = null;
@@ -1063,17 +1084,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // combos one by one when a class is open, and in the equity view the equities (unless refused there for what they take).
   // (Only a decision has them: a deal or the hand's end has nothing more to read.)
   const viewsMissing = () => viewsOn() && state.node?.kind === 'decision' && (!state.more?.extra || (state.detail !== null && state.view !== 'opponent' && !state.more.extra.detail)
-    || (state.view === 'equity' && (!state.more?.equity || (state.detail !== null && !state.more.equity.detail)) && state.equityRefused?.at !== nodeKey(state.path)));
+    || (state.view === 'equity' && (!state.more?.equity || (state.detail !== null && !state.more.equity.detail)) && state.equityRefused?.at !== refusalKey(state.path, state.detail)));
   /**
    * The lab's views of the node of a played decision's comparison: what its hands are worth and hold (`extra`) and, in the
    * equity view, their equities. The node itself stays the comparison's.
    */
   async function moreNow(path, latest = () => true) {
     if (!viewsOn() || !state.spot?.hero || state.mode !== 'mine') return;
-    const key = nodeKey(path);
-    const equity = state.view === 'equity' && state.equityRefused?.at !== key;
     // (The class open on screen is read with them: its combos' categories and equities are the views' too.)
     const detail = state.view !== 'opponent' ? state.detail : null;
+    const key = refusalKey(path, detail);
+    const equity = state.view === 'equity' && state.equityRefused?.at !== key;
     const here = () => JSON.stringify(state.path) === JSON.stringify(path) && state.detail === detail;
     let costly = null;
     let put = false;
@@ -2817,7 +2838,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (views && view !== 'opponent') renderFilters(box, more?.extra);
     const kept = views ? keptBy(more?.extra) : null;
     if (view === 'ev' || view === 'equity') {
-      const refused = view === 'equity' && state.equityRefused?.at === nodeKeyOf(state.path) ? state.equityRefused.answer : null;
+      const refused = view === 'equity' && state.equityRefused?.at === refusalKeyOf(state.path, state.detail) ? state.equityRefused.answer : null;
       if (refused) box.append(el('p', labError(refused.code, refused), 'ui-banner ui-banner--warn'));
       const source = view === 'ev' ? more?.extra?.classes : more?.equity?.classes;
       const values = new Map((source ?? []).map((row) => [row.cls, row.value]));
@@ -2847,7 +2868,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (view === 'ev' || view === 'opponent') { box.append(el('p', LAB_RARE_VIEWS_KO, 'ui-caption')); return; }
     renderFilters(box, more?.extra);
     if (view === 'equity') {
-      const refused = state.equityRefused?.at === nodeKeyOf(state.path) ? state.equityRefused.answer : null;
+      const refused = state.equityRefused?.at === refusalKeyOf(state.path, state.detail) ? state.equityRefused.answer : null;
       if (refused) box.append(el('p', labError(refused.code, refused), 'ui-banner ui-banner--warn'));
       const source = more?.equity?.classes;
       if (source) renderMatrix(box, node, 'equity', { picked, select, key, values: new Map(source.map((row) => [row.cls, row.value])), kept: keptBy(more?.extra) });
@@ -2858,6 +2879,8 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   const tournament = () => state.spot?.spec?.utility !== undefined && state.spot?.spec?.utility !== null;
   const nodeKeyOf = (path) => `${state.solve?.solveId}|${state.solve?.revision}|${JSON.stringify(path)}`;
+  // (The controller's `refusalKey`: an equity refusal is said only of the node and class it was asked with.)
+  const refusalKeyOf = (path, detail) => `${nodeKeyOf(path)}|${detail ?? ''}`;
   // Trends the state no longer holds (a lost authorization, a cover, a lock, another period, the tab left) come off
   // the card last painted with them first, on their own, before the rest is painted again: a paint that fails after
   // this leaves no withdrawn trends on screen. Leaving the page takes them off too.

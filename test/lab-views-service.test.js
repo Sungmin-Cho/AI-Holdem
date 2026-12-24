@@ -434,7 +434,8 @@ test('an equity refused for its cost, held at the gate while its solve is lost o
     const error = await asked.then(() => null, (refusal) => refusal);
     assert.ok(error && error.code !== 'LAB_SPEC_INVALID', `${what}: ${JSON.stringify(error)}`);
     assert.deepEqual([error.reason, error.needed, error.limit], [undefined, undefined, undefined], what);
-    if (what === 'moved on') assert.equal(error.code, 'LAB_STALE');
+    // (What became of it is said: moved on, or failed, r5.)
+    assert.equal(error.code, what === 'moved on' ? 'LAB_STALE' : 'LAB_FAILED', what);
   }
   // A solve that stands where it was asked about: the refusal is said with its numbers (the control).
   let clock = 0;
@@ -786,10 +787,16 @@ test('a flop question drawn at a revision is answered at it after the solve was 
   const { solveId, revision } = await solved(spotId, { iterations: 4 });
   const { question } = await service.deal({ solveId, revision }, () => {});
   const nodeAt = async () => { let said = null; await service.node({ solveId, path: [], revision, extra: true, equity: true }, (payload) => { said = payload; }); return JSON.stringify([said.node, said.extra, said.equity]); };
-  // (A grade at that revision too, of the question's hand where it was dealt: nothing of it is recorded.)
-  const gradeAt = async () => { let said = null; await service.grade({ solveId, path: question.path, side: question.side, hand: question.hand, action: 0, revision }, (payload) => { said = payload; }); return JSON.stringify(said.grade); };
+  // (A grade at that revision too, of the question's hand where it was dealt: nothing of it is recorded. It is not asked for
+  // before the stop, so the one after is computed then, and held against the same grade of another service's solve of the same
+  // spot to the same revision: the kernel's values do not depend on the run, r5.)
+  const gradeOf = async (on, id) => { let said = null; await on.grade({ solveId: id, path: question.path, side: question.side, hand: question.hand, action: 0, revision }, (payload) => { said = payload; }); return JSON.stringify(said.grade); };
+  const gradeAt = () => gradeOf(service, solveId);
+  const reference = lab(t);
+  const referred = await reference.solved(await reference.spot(), { iterations: 4 });
+  assert.equal(referred.revision, revision);
+  const graded = await gradeOf(reference.service, referred.solveId);
   const before = await nodeAt();
-  const graded = await gradeAt();
   assert.ok(JSON.parse(before)[2]?.classes?.length > 0 && JSON.parse(graded) !== null);
   let open;
   gate = new Promise((resolve) => { open = resolve; });
@@ -803,7 +810,7 @@ test('a flop question drawn at a revision is answered at it after the solve was 
   const status = await until(async () => { const now = await service.status(solveId); return now.state === 'running' || now.state === 'starting' ? null : now; }, 'the solve stands');
   assert.equal(status.revision, revision, 'no iteration since the question was drawn');
   // The strategy and the values are those the question was drawn from, byte for byte (r3), and so are the equities and a
-  // grade (r4).
+  // grade computed after the stop (r4, r5).
   assert.equal(await nodeAt(), before);
   assert.equal(await gradeAt(), graded);
   const reply = await service.answer({ questionId: question.questionId, action: 0 }, () => {});
