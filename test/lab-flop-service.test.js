@@ -484,7 +484,8 @@ test('what a request that names a flop has done is done in a gate or right after
     'push/fold for a flop': [(it) => ['pushfold-solve', { ...PUSH_FOLD, replace: it.live }], 'a flop solve that stands', ['', 'tables', 'end', 'thread pf-idle', ''], 'end thread tables pf-idle pf-idle'],
     // What is over as it comes in.
     'a node': [(it) => ['node', { solveId: it.live, path: [] }], 'a flop solve that stands', ['node idle', ''], 'node idle'],
-    'a question': [(it) => ['deal', { solveId: it.live }], 'a flop solve that stands', ['idle', ''], 'idle'],
+    // (A flop question is asked for at the revision on screen — #445 PR-D: one asked without it is not let through.)
+    'a question': [(it) => ['deal', { solveId: it.live, revision: it.revision }], 'a flop solve that stands', ['deal idle', ''], 'deal idle'],
     'an estimate': [(it) => ['estimate', { spotId: it.flop }], 'no solve', ['', ''], ''],
     'a spot': [() => ['spot', FLOP], 'no solve', ['', ''], ''],
   };
@@ -492,6 +493,7 @@ test('what a request that names a flop has done is done in a gate or right after
     const seen = [];
     for (let k = 1; k <= 8; k += 1) {
       const it = await begun(t, state);
+      if (it.live !== null) it.revision = (await it.service.status(it.live)).revision;
       const start = it.did();
       Object.assign(it.gate, { passed: 0, closeAfter: k });
       const answer = await it.ask('POST', ...request(it));
@@ -499,7 +501,7 @@ test('what a request that names a flop has done is done in a gate or right after
       const { before } = it.gate;
       it.over();
       if (before === undefined) {
-        assert.equal(answer.status, name === 'a question' ? 400 : 200, `${name}: ${answer.text}`);
+        assert.equal(answer.status, 200, `${name}: ${answer.text}`);
         assert.equal(did(start, it.did()), whole, name);
         break;
       }
@@ -1300,15 +1302,20 @@ test('every answer and every refusal about a flop solve is written while the dri
   await service.status(solveId, send);
   await service.node({ solveId, path: [], revision }, send);
   await service.estimate({ spotId }, send);
+  // A question and a grade, the flop's since #445 PR-D, and the answer to the question.
+  const { question } = await service.deal({ solveId, revision }, send);
+  await service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision }, send);
+  await service.answer({ questionId: question.questionId, action: 0 }, send);
   await service.stop(solveId, send);
   await service.solve({ spotId, iterations: 6 }, send);
-  assert.deepEqual(said.splice(0).map((one) => [one.code, one.locked]), Array.from({ length: 5 }, () => [undefined, true]));
+  assert.deepEqual(said.splice(0).map((one) => [one.code, one.locked]), Array.from({ length: 8 }, () => [undefined, true]));
   await until(async () => (await service.status(solveId)).state === 'done');
   const refusals = [
     [() => service.node({ solveId, path: [], revision: 99 }, send), 'LAB_STALE'], [() => service.node({ solveId, path: [9] }, send), 'LAB_SPEC_INVALID'],
     [() => service.node({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'] }, send), 'LAB_SPEC_INVALID', 'flop-hand'],
-    [() => service.deal({ solveId }, send), 'LAB_SPEC_INVALID', 'flop-trainer'], [() => service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0 }, send), 'LAB_SPEC_INVALID', 'flop-trainer'],
+    [() => service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: 99 }, send), 'LAB_STALE'],
     [() => service.answer({ questionId: 'a'.repeat(24), action: 0 }, send), 'LAB_QUESTION_GONE'],
+    [() => service.answer({ questionId: `flop-${'a'.repeat(24)}`, action: 0 }, send), 'LAB_QUESTION_GONE'],
     [() => service.solve({ spotId, threads: 1 }, send), 'LAB_OCCUPIED'], [() => service.solve({ spotId, threads: 99 }, send), 'LAB_SPEC_INVALID'],
     [() => service.estimate({ spotId, memoryShare: 0.7 }, send), 'LAB_SPEC_INVALID'], [() => service.spot({ ...FLOP, depth: 7 }, send), 'LAB_SPEC_INVALID'],
     [() => service.spot({ ...FLOP, tree: 'standard', depth: 100 }, send), 'LAB_TOO_LARGE', 'shape'],
@@ -1742,14 +1749,17 @@ test('a flop solve goes on, stops, and runs out of its own time', async (t) => {
   await service.stop(done.solveId);
 });
 
-test('a flop solve asks no question and writes no trainer row; a question of the solve before it is gone', async (t) => {
+test('a flop solve\'s question is recorded apart, never in the record compared over time; a question of the solve before it is gone', async (t) => {
   const { store, service, solved, spot } = lab(t);
   const river = await solved((await service.spot(RIVER, () => {})).spotId, { iterations: 5 });
   const { question } = await service.deal({ solveId: river.solveId }, () => {});
   const { solveId, revision } = await solved(await spot(), { iterations: 5, replace: river.solveId });
   assert.equal(await codeOf(service.answer({ questionId: question.questionId, action: 0 }, () => {})), 'LAB_QUESTION_GONE');
-  assert.equal(await codeOf(service.deal({ solveId, revision }, () => {})), 'LAB_SPEC_INVALID');
+  const flop = await service.deal({ solveId, revision }, () => {});
+  assert.match(flop.question.questionId, /^flop-[0-9a-f]{24}$/);
+  assert.equal((await service.answer({ questionId: flop.question.questionId, action: 0 }, () => {})).recorded, true);
   assert.equal(fs.existsSync(training(store, 'lab-trainer.json')), false);
+  assert.equal(JSON.parse(fs.readFileSync(training(store, 'lab-trainer-flop-icm.json'), 'utf8')).rows.length, 1);
 });
 
 test('a flop solve that failed is let go of as soon as what was asked of it is answered; it is still said to have failed', async (t) => {
@@ -2171,8 +2181,12 @@ test('the flop over HTTP: a spot, its estimate, a solve, a node, and refusals th
   assert.deepEqual([node.status, node.node.kind, node.node.detail.length, node.solve.revision], [200, 'decision', 6, done.revision]);
   const refused = async (route, body) => { const { status, text } = await ask('POST', route, body); return [status, JSON.parse(text)]; };
   assert.deepEqual(await refused('node', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'] }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-hand' }]);
-  assert.deepEqual(await refused('deal', { solveId }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-trainer' }]);
-  assert.deepEqual(await refused('grade', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: done.revision }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-trainer' }]);
+  // A flop question is asked for at the revision seen (#445 PR-D); a grade always was.
+  assert.deepEqual(await refused('deal', { solveId }), [400, { ok: false, code: 'USAGE' }]);
+  const graded = await json('POST', 'grade', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: done.revision });
+  assert.deepEqual([graded.status, graded.solve.revision, typeof graded.grade.gap], [200, done.revision, 'number']);
+  const dealt = await json('POST', 'deal', { solveId, revision: done.revision });
+  assert.match(dealt.question.questionId, /^flop-[0-9a-f]{24}$/);
   assert.deepEqual(await refused('spot', { ...FLOP, tree: 'standard', depth: 60 }), [413, { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: 5_389_756, maxActions: FLOP_MAX_ACTIONS, depth: 60 }]);
   // (A depth is every street's since #445 PR-C: one the river does not offer is refused, as the flop's.)
   assert.deepEqual(await refused('spot', { ...RIVER, depth: 30 }), [400, { ok: false, code: 'LAB_SPEC_INVALID' }]);

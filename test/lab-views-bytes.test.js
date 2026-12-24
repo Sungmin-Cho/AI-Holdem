@@ -10,7 +10,8 @@
 //   LAB_VIEWS_BYTES_RECORD=1 node --test test/lab-views-bytes.test.js
 // which writes the fixture there. On main a request with `extra` or `equity` is refused (USAGE) and changes nothing. Ids
 // are fixed (crypto's random bytes and UUIDs are a counter while this file runs), and so are the clocks, the deal seed and
-// the thread count: nothing here depends on the machine or the moment.
+// the thread count: nothing here depends on the machine or the moment. (LAB_VIEWS_BYTES_DUMP=<file> appends each answer as it
+// was said, a line each, to tell two runs apart where their digests differ.)
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -33,18 +34,29 @@ const TOKEN = 'lab-views-bytes-token';
 const AT = '2026-12-20T03:00:00.000Z';
 const NOW = Date.parse(AT);
 
-// Random bytes and UUIDs from a counter: the ids the lab and the store draw are the same on every run.
+// The ids the lab draws (tools/lab-service.js: its spots, solves and questions) and the UUIDs the store draws (a game's id),
+// each from a counter of its own: the same on every run, whatever else draws random bytes meanwhile (the drill lock does,
+// once each time the gate is passed, and the views pass it more often than main's refusals of them do).
 const real = { randomBytes: crypto.randomBytes, randomUUID: crypto.randomUUID };
-let drawn = 0;
 function fixRandom() {
-  drawn = 0;
+  let ids = 0;
+  let uuids = 0;
+  const counted = (label, count, size) => crypto.createHash('sha256').update(`${label} ${count}`).digest().subarray(0, size);
   crypto.randomBytes = (size, callback) => {
-    const bytes = Buffer.alloc(size);
-    for (let k = 0; k < size; k += 1) { drawn += 1; bytes[k] = (drawn * 131 + 7) % 256; }
+    // (Drawn by the lab itself: the frame that called this one is in tools/lab-service.js. The lock, called from deeper
+    // down the same stack, draws its own.)
+    const caller = (new Error().stack ?? '').split('\n')[2] ?? '';
+    if (!/[\\/]tools[\\/]lab-service\.js:/.test(caller) || size > 32) return real.randomBytes(size, callback);
+    ids += 1;
+    const bytes = Buffer.from(counted('id', ids, size));
     if (callback) { callback(null, bytes); return undefined; }
     return bytes;
   };
-  crypto.randomUUID = () => { const hex = crypto.randomBytes(16).toString('hex'); return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`; };
+  crypto.randomUUID = () => {
+    uuids += 1;
+    const hex = counted('uuid', uuids, 16).toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  };
   syncBuiltinESMExports();
 }
 after(() => { Object.assign(crypto, real); syncBuiltinESMExports(); });
@@ -54,6 +66,7 @@ const recorded = RECORD ? { steps: {} } : JSON.parse(fs.readFileSync(FIXTURE, 'u
 after(() => { if (RECORD) fs.writeFileSync(FIXTURE, `${JSON.stringify(recorded, null, 2)}\n`); });
 /** One answer of the program: on main it is written down, here it is compared with what main said. */
 function step(name, text) {
+  if (process.env.LAB_VIEWS_BYTES_DUMP) fs.appendFileSync(process.env.LAB_VIEWS_BYTES_DUMP, `${name}\t${text}\n`);
   if (RECORD) { assert.equal(Object.hasOwn(recorded.steps, name), false, `${name} twice`); recorded.steps[name] = { sha256: sha(text), bytes: Buffer.byteLength(text) }; return; }
   const want = recorded.steps[name];
   assert.ok(want, `${name} is in the fixture`);
@@ -92,16 +105,24 @@ const TREES = ['light', 'standard', 'big'];
 test('turn and river answers without the views are main\'s, before and after the same request with them, and so are the records they write', async (t) => {
   fixRandom();
   const { ask, file } = await served(t);
+  let previous = null;
   for (const [street, spot] of SPOTS) {
     for (const tree of TREES) {
       const name = `${street} ${tree}`;
       const made = await ask('POST', 'spot', { ...spot, tree });
       step(`${name} spot`, made.text);
       const { spotId } = JSON.parse(made.text);
-      const started = await ask('POST', 'solve', { spotId, iterations: 3 });
-      const { solveId } = JSON.parse(started.text);
+      const started = await ask('POST', 'solve', { spotId, iterations: 3, ...(previous ? { replace: previous } : {}) });
+      step(`${name} solve`, started.text);
+      const { solveId } = JSON.parse(started.text).solve;
+      previous = solveId;
       let status;
-      for (;;) { status = JSON.parse((await ask('GET', `solve?id=${solveId}`)).text); if (status.state !== 'running' && status.state !== 'starting') break; await sleep(5); }
+      for (;;) {
+        const said = JSON.parse((await ask('GET', `solve?id=${solveId}`)).text);
+        status = said.solve ?? said;
+        if (status.state !== 'running' && status.state !== 'starting') break;
+        await sleep(5);
+      }
       assert.equal(status.state, 'done', name);
       const { revision } = status;
       // Asked without the views, with them, and without them again: the answers without them are main's, each time.

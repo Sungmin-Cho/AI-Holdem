@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { presetOptions, treePreset } from '../training/solver/presets.js';
 import { createLabController, mountLab } from '../server/drill-public/lab.js';
-import { LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSEEN_KO, LAB_FLOP_UNSOLVED_KO, LAB_HONESTY_KO, bytesLabel, durationLabel, flopEstimateLines, labError, limitLabel, parseSizes,
+import { LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSEEN_KO, LAB_FLOP_UNSOLVED_KO, LAB_HONESTY_KO, bytesLabel, durationLabel, flopEstimateLines, flopEstimateNotes, labError, limitLabel, parseSizes,
   solveLine, spotLines } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
@@ -275,7 +275,8 @@ test('a flop spot: made with its stack and tree, what solving it takes is shown 
   assert.deepEqual(page.svc.sent('/api/lab/spot').map((request) => request.body), [{ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'flop', depth: 10, tree: 'minimal' }]);
   assert.equal(page.svc.sent('/api/lab/solve').length, 0, 'nothing is solved yet');
   assert.equal(page.$('flop-panel').hidden, false);
-  assert.equal(page.estimate(), flopEstimateLines(ESTIMATE).join(''));
+  // (With a time per iteration, what it is worth follows: an order of size, not a promise — #445 PR-D.)
+  assert.equal(page.estimate(), [...flopEstimateLines(ESTIMATE), ...flopEstimateNotes()].join(''));
   assert.equal(page.svc.sent('/api/lab/estimate').length, 0, 'what the spot came with is not asked for again');
   assert.match(page.view(), /시작 스택 10BB · 레인지는 100BB 기준표 그대로입니다\(얕은 스택의 실제 레인지는 다릅니다\)/);
   assert.match(page.view(), /최소 · 벳 50%, 레이즈 없음/);
@@ -2122,8 +2123,8 @@ test('what the flop form and panel draw: the starting values of sizes given by h
   const svc = page.svc;
   svc.estimate = { ...ESTIMATE, fits: false, threads: 1 };
   await flopSpot(page);
-  // The line that says it does not fit is the warning; the others are not.
-  assert.deepEqual([...page.$('flop-estimate').children].map((node) => node.className), [null, null, 'ui-banner ui-banner--warn'].map((cls) => cls ?? ''));
+  // The line that says it does not fit is the warning; the others are not (the time's note a caption).
+  assert.deepEqual([...page.$('flop-estimate').children].map((node) => node.className), [null, null, 'ui-banner ui-banner--warn', 'ui-caption'].map((cls) => cls ?? ''));
   svc.estimate = ESTIMATE;
   await page.controller.setFlop('threads', 2);
   await page.controller.setFlop('memoryShare', 0.5);

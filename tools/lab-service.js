@@ -1361,7 +1361,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (namesFlop(solveId)) {
         return flopContent(solveId, 'deal', { side, seed: dealSeed(), revision }, send, (result, entry) => {
           const question = handed(result.question);
-          if (recordableApart(entry.entry)) question.questionId = issue(entry, result.question, revision);
+          // (Asked without a revision, which the route does not let through, it is of the revision it was drawn at.)
+          if (recordableApart(entry.entry)) question.questionId = issue(entry, result.question, revision ?? result.status.revision);
           return { question };
         }, { long: true, revision });
       }

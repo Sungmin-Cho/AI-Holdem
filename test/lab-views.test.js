@@ -11,7 +11,7 @@ import {
   madeCategory, rangeCategories,
 } from '../training/solver/views.js';
 import { rangeHands } from '../training/solver/ranges.js';
-import { HAND_CLASSES, cardInt, scoreCards } from '../shared/poker-eval.js';
+import { HAND_CLASSES, cardInt, categoryOfScore, scoreCards, toCardInts } from '../shared/poker-eval.js';
 
 // A double as an exact rational: its numerator over 2^1100 (every finite double, subnormals too, is a whole multiple of 2^-1074).
 function big(x) {
@@ -252,4 +252,89 @@ test('a hand that only ties is ½ exactly', () => {
   const out = run(equitySteps(input));
   for (let i = 0; i < input.hands[0].c1.length; i += 1) if (!Number.isNaN(out.combos[i])) assert.equal(out.combos[i], 0.5);
   assert.equal(out.classes.get(HAND_CLASSES.indexOf('AA')), 0.5);
+});
+
+// ---- hand categories against a rule written out here, combo by combo ----------------------------------------------------
+// The categories are the evaluator's (shared/poker-eval.js) under the lab's own names. Here they are worked out again from
+// the ranks alone, for every two cards a board leaves, so a name put on the wrong hands (top pair for second pair, a draw
+// for another) is seen.
+const RANK_CHARS = '23456789TJQKA';
+const DECK = [...RANK_CHARS].flatMap((rank) => ['c', 'd', 'h', 's'].map((suit) => `${rank}${suit}`));
+const MADE_BY_CATEGORY = ['high-card', null, 'two-pair', null, 'straight', 'flush', 'full-house', 'quads', 'straight-flush'];
+function madeByRule(hole, board) {
+  const rankOf = (card) => RANK_CHARS.indexOf(card[0]);
+  const score = scoreCards(toCardInts([...hole, ...board]));
+  const category = categoryOfScore(score);
+  if (board.length === 5 && scoreCards(toCardInts(board)) === score) return 'plays-board';
+  if (MADE_BY_CATEGORY[category]) return MADE_BY_CATEGORY[category];
+  const [a, b] = hole.map(rankOf);
+  const ranks = board.map(rankOf);
+  const distinct = [...new Set(ranks)].sort((x, y) => y - x);
+  if (category === 3) {
+    const all = [a, b, ...ranks];
+    const tripled = all.find((rank) => all.filter((other) => other === rank).length === 3);
+    const fromHole = [a, b].filter((rank) => rank === tripled).length;
+    return ['board-trips', 'trips', 'set'][fromHole];
+  }
+  if (a === b) return a > distinct[0] ? 'overpair' : a < distinct.at(-1) ? 'underpair' : 'middle-pair';
+  const paired = [a, b].find((rank) => ranks.includes(rank));
+  if (paired === undefined) return 'board-pair';
+  return paired === distinct[0] ? 'top-pair' : paired === distinct[1] ? 'second-pair' : 'weak-pair';
+}
+function drawsByRule(hole, board) {
+  if (board.length >= 5) return [];
+  const all = [...hole, ...board];
+  if (categoryOfScore(scoreCards(toCardInts(all))) >= 5) return [];
+  const out = [];
+  const suits = (cards) => cards.map((card) => card[1]);
+  if (['c', 'd', 'h', 's'].some((suit) => suits(all).filter((each) => each === suit).length === 4 && suits(hole).includes(suit))) out.push('flush-draw');
+  // A rank completes a straight when, added to the hand, five in a row are there (the ace low as well), the board alone with it
+  // not being one, and the hand not being one already.
+  const present = (cards) => { const set = new Set(cards.map((card) => RANK_CHARS.indexOf(card[0]))); if (set.has(12)) set.add(-1); return set; };
+  const straight = (set) => { for (let low = -1; low <= 8; low += 1) if ([0, 1, 2, 3, 4].every((k) => set.has(low + k))) return true; return false; };
+  const withRank = (cards, rank) => { const set = present(cards); set.add(rank); if (rank === 12) set.add(-1); return set; };
+  if (!straight(present(all))) {
+    const completing = [];
+    for (let rank = 0; rank <= 12; rank += 1) if (straight(withRank(all, rank)) && !straight(withRank(board, rank))) completing.push(rank);
+    if (completing.length === 1) out.push('gutshot');
+    else if (completing.length >= 2) {
+      // Open-ended: four in a row held, both the rank below and the one above completing it.
+      const held = present(all);
+      const below = (low) => (low === 0 ? 12 : low - 1);
+      const open = Array.from({ length: 10 }, (_, k) => k - 1).some((low) => [0, 1, 2, 3].every((k) => held.has(low + k)) && low + 4 <= 12 && low >= 0
+        && completing.includes(below(low)) && completing.includes(low + 4));
+      out.push(open ? 'open-ended' : 'double-gutshot');
+    }
+  }
+  return out;
+}
+
+test('each hand of a board is in the made-hand category, and has the draws, a rule written from its ranks says (every combo, flop to river)', () => {
+  const boards = [['Ks', '9d', '4c'], ['7h', '7d', '2c'], ['Jh', '8h', '3h'], ['9c', '8d', '6s'], ['4h', '7h', 'Th'], ['Ks', '9d', '4c', '7h'], ['5c', '4d', '3h', 'Ts'],
+    ['Qd', 'Jd', '9s', '2d'], ['Ks', '9d', '4c', '7h', '2s'], ['As', 'Ah', 'Kd', 'Qc', 'Js'], ['8c', '8d', '8h', '3s', '2d'], ['5c', '6d', '7h', '8s', '9c'], ['Ac', 'Kc', 'Qc', 'Jc', '3d']];
+  const seen = { made: new Set(), draws: new Set() };
+  let combos = 0;
+  for (const board of boards) {
+    const left = DECK.filter((card) => !board.includes(card));
+    const boardInts = toCardInts(board);
+    for (let i = 0; i < left.length; i += 1) {
+      for (let j = i + 1; j < left.length; j += 1) {
+        const hole = [left[i], left[j]];
+        const made = madeCategory(toCardInts(hole), boardInts);
+        const draws = drawCategories(toCardInts(hole), boardInts);
+        assert.equal(made, madeByRule(hole, board), `${hole.join(' ')} on ${board.join(' ')}`);
+        assert.deepEqual(draws, drawsByRule(hole, board), `${hole.join(' ')} on ${board.join(' ')}: draws`);
+        seen.made.add(made);
+        for (const draw of draws) seen.draws.add(draw);
+        combos += 1;
+      }
+    }
+  }
+  assert.equal(combos, [3, 4, 5].reduce((sum, n) => sum + boards.filter((board) => board.length === n).length * ((52 - n) * (51 - n)) / 2, 0));
+  // The boards are chosen so that every category comes up (the test would say nothing of one that never does).
+  assert.deepEqual([...seen.made].sort(), [...MADE_CATEGORIES].sort());
+  assert.deepEqual([...seen.draws].sort(), [...DRAW_CATEGORIES].sort());
+  // The design's example: a high card with a flush draw and a double gutshot.
+  assert.deepEqual([madeCategory(toCardInts(['6h', '8d']), toCardInts(['4h', '7h', 'Th'])), drawCategories(toCardInts(['6h', '8d']), toCardInts(['4h', '7h', 'Th']))],
+    ['high-card', ['flush-draw', 'double-gutshot']]);
 });
