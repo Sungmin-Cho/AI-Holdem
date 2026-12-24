@@ -51,6 +51,22 @@ export function checkStrategy(strategy, actions, n) {
 }
 
 /**
+ * Divides the probabilities of hand i ([a * n + i] for a < actions) by their sum, so that they sum to 1 within the
+ * rounding checkStrategy takes. A maker of locks (a policy's conversion, frequencies set by hand) sends what this gives;
+ * a solve never divides what it is sent. SOLVER_SPEC_INVALID unless they are finite, 0 or more, and sum above 0.
+ */
+export function normalizeRow(strategy, actions, n, i) {
+  let total = 0;
+  for (let a = 0; a < actions; a += 1) {
+    const x = strategy[a * n + i];
+    if (!(x >= 0 && x < Infinity)) throw coded('SOLVER_SPEC_INVALID', 'a row of probabilities has a number that is none');
+    total += x;
+  }
+  if (!(total > 0)) throw coded('SOLVER_SPEC_INVALID', 'a row of probabilities sums to nothing');
+  for (let a = 0; a < actions; a += 1) strategy[a * n + i] /= total;
+}
+
+/**
  * The locks of a kernel solve, from a Map of decision nodes to strategies: `nodes` are the tree's decisions by kernel
  * ordinal (kernel-tree.js bindTree). Returns { index, cells } on shared memory, so that every worker of a solve reads one
  * copy: index[k] is where the strategy of decision k starts in `cells`, or -1; the strategies follow each other in the
