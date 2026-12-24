@@ -13,7 +13,7 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
   FGS_NOTE_KO, FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm,
   ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_EXPLOIT_SHARES_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_ELSEWHERE_VIEWS_KO, LAB_FLOP_ROW_WAIT_KO, LAB_ICM_SPOT_KO,
-  LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel } from './lab-format.js';
+  LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_UNREAD_KO, LAB_HAND_READING_KO, LAB_HAND_MISSED_KO, LAB_HAND_UNREAD_KO, LAB_READ_AGAIN_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -141,6 +141,36 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let owed = null;
   let took = null;
   const clicks = new Set();
+  // The lab's views (#445 PR-D design 3.2, 10): the reads of what they show that wait in the queue or are on their way, by what
+  // they are of — a node's views by `refusalKey` (solve, revision, node, class open), a trainer answer's own by its question —, and
+  // why the last read of one ended without its values (`viewMisses`: the answer; `solve|revision|*`, of every view of that solve
+  // as it stood, when the page heard it gone or failed). Only while a read of exactly the view on screen waits or is out does the
+  // view say its values are on their way; otherwise it says why they are not there, with its own way to read them again.
+  const viewReads = new Map();
+  const viewMisses = new Map();
+  const allOf = (key) => (typeof key === 'string' ? `${key.split('|', 2).join('|')}|*` : `${key.solveId}|${key.revision}|*`);
+  // The view on screen whose values are read: the node's (its class open), or a trainer answer's own.
+  const onScreen = (key) => key === state.question || key === refusalKey(state.path, state.detail);
+  function counted(key, by) {
+    if (key === null || key === undefined) return;
+    const n = (viewReads.get(key) ?? 0) + by;
+    if (n > 0) viewReads.set(key, n); else viewReads.delete(key);
+    // (A view on screen that was not waiting for its values is told, as the read is asked for, that they are on their way.)
+    if (by > 0 && n === 1 && onScreen(key)) emit();
+  }
+  // A read of `key` goes out: why the last one ended without its values (or what was heard of its solve) is not said any more.
+  function readOut(key) {
+    viewMisses.delete(key);
+    viewMisses.delete(allOf(key));
+    counted(key, 1);
+  }
+  function viewMissed(key, answer) {
+    viewMisses.delete(key);
+    viewMisses.set(key, { ...answer });
+    if (viewMisses.size > 64) viewMisses.delete(viewMisses.keys().next().value);
+  }
+  /** What the view of `key` says while its values are not on the page: that they are on their way, or why not. */
+  const viewWait = (key) => (viewReads.has(key) ? { reading: true, missed: null } : { reading: false, missed: viewMisses.get(key) ?? viewMisses.get(allOf(key)) ?? null });
   // The solve this page last started, shown or not: the one it may ask the service to replace.
   let ownSolveId = null;
   // The push/fold solve this page holds (the last one the service accepted): one solve of either kind lives at a time, so a start
@@ -180,11 +210,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // What an operation says that changed nothing of what is on screen: the page is not painted again for it.
   const NOTHING_NEW = Symbol('nothing new');
   // Runs `op` after everything asked before it; an operation never overlaps another.
-  function enqueue(op) {
+  // (`about`: the view this operation reads, if it is one that reads what the tab shows — a `show`, a selection — counted as a
+  // read of it from now until it is over.)
+  function enqueue(op, about = op === show ? shownViews() : null) {
+    counted(about, 1);
     const run = queue.then(async () => {
-      if (disposed) return;
+      if (disposed) { counted(about, -1); return; }
       let said;
-      try { said = await op(); } finally { follow(); if (said !== NOTHING_NEW) emit(); }
+      try { said = await op(); } finally { counted(about, -1); follow(); if (said !== NOTHING_NEW || about !== null) emit(); }
     });
     queue = run.catch(() => {});
     return run;
@@ -240,7 +273,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // The solve on screen heard to be gone or failed, by any request about it, whoever asked and whatever the caller does with
     // the answer: what the lab's views read of it comes off the page here, and only here (#445 PR-D design 10). Its node stays
     // where it always did (what else goes is the caller's, as on main).
-    if (heardGone(path, sent.body, about, answer)) dropViews();
+    if (heardGone(path, sent.body, about, answer)) dropViews(answer);
     return answer;
   }
   // Whether an answer says that the solve on screen is gone or failed: a request that names it (in its body, as a trainer
@@ -270,13 +303,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const viewed = Boolean(state.more || state.feedbackMore);
     supersede();
     Object.assign(state, NO_CONTENT);
+    viewMisses.clear();
     owed = null;
     // (What the lab's views said comes off the screen in this step, whatever paints next: dropViews.)
     if (viewed) offScreen('views');
   }
   // What the lab's views read of the solve on screen goes, of a turn or river solve too: the solve failed, or was replaced
   // (#445 PR-D design 10). It is read again by the next read that succeeds.
-  function dropViews() {
+  // (`answer`: what was heard of the solve, said in their place until a read of one of them goes out.)
+  function dropViews(answer = null) {
+    if (answer && typeof state.solve?.solveId === 'string') viewMissed(`${state.solve.solveId}|${state.solve.revision}|*`, answer);
     if (!state.more && !state.feedbackMore && !state.equityRefused) return;
     // (A refusal of the equities says how long they would take at a node of that solve: it goes with them.)
     Object.assign(state, { more: null, feedbackMore: null, equityRefused: null });
@@ -680,7 +716,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (started.code === 'LAB_OCCUPIED') {
         state.occupied = started.solve ?? {};
         // (Another solve holds the place: the one on screen was replaced, and what the views read of it goes — design 10.)
-        if (typeof started.solve?.solveId === 'string' && started.solve.solveId !== state.solve?.solveId) dropViews();
+        if (typeof started.solve?.solveId === 'string' && started.solve.solveId !== state.solve?.solveId) dropViews(started);
       }
       else if (started.code === 'CONNECTION' && state.solve) {
         // The answer was lost, not the request: the service may well have taken it. Ask where the solve stands
@@ -906,7 +942,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * reservation this read may release.
    */
   async function content(route, body, again, valid, install, { detail = false, own = [], refuse = () => {}, final = [], redo, arrived = () => {}, waiting = null, grading = null,
-    solveId = body.solveId } = {}) {
+    solveId = body.solveId, missed = () => {} } = {}) {
     // A read sent now is newer than the one owed, if any: that one was sent before the cover, and whatever has its
     // turn since queued after it (or is the owed read itself, made again).
     owed = null;
@@ -982,6 +1018,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // Any other failure of a read can be tried again by the user (unless asking again cannot change the answer).
       state.readError = answer.code;
       state.retryContent = final.includes(answer.code) ? null : { again, valid, detail };
+      // (Why, to the view the read was of, for as long as no other read of it goes out: the notice above can go with a click.)
+      missed(answer);
       if (serviceLost(answer.code)) lose(answer.code);
       return null;
     }
@@ -1002,7 +1040,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return answer;
   }
   // A selection: of those still waiting in the queue only the last one is made.
-  function selection(run) {
+  function selection(run, about = null) {
     const at = here();
     supersede();
     const mine = turn;
@@ -1014,7 +1052,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (await look()) { void enqueue(show); return; }
       if (mine !== turn) return;
       if (same(at) && readable() && visible()) await run(() => mine === turn);
-    });
+    }, about);
   }
   // Where a node was read, for what the lab's views say of it.
   const nodeKey = (path) => `${state.solve?.solveId}|${state.solve?.revision}|${JSON.stringify(path)}`;
@@ -1035,27 +1073,31 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const body = reading({ path, ...(detail ? { detail } : {}), ...(views ? { extra: true } : {}), ...(equity ? { equity: true } : {}) });
     let costly = null;
     let put = false;
-    await content('/api/lab/node', body, () => go(path, steps, detail), wanted,
-      (answer) => {
-        const kept = state.equityRefused?.at === key ? state.equityRefused : null;
-        Object.assign(state, { node: answer.node, path, steps, detail, more: views ? { extra: answer.extra ?? null, equity: answer.equity ?? null } : null, equityRefused: kept });
-        put = true;
-      },
-      { detail: Boolean(detail), redo: () => goNow(path, steps, detail, latest), own: equity ? ['LAB_SPEC_INVALID'] : [],
-        refuse: (code, answer) => { costly = answer; } });
-    // The view may have changed while the node was on its way (the equity view picked over the node that was on screen then,
-    // which had them): what it asks of this node is read now (design 3.2, 10).
-    if (put && viewsMissing() && wanted()) { await goNow(path, steps, state.detail, latest); return; }
-    if (!costly) return;
-    if (costly.reason === 'equity-cost') {
-      state.equityRefused = { at: key, answer: costly };
-      await goNow(path, steps, detail, latest);
-      return;
-    }
-    state.readError = costly.code;
+    if (views) readOut(key);
+    try {
+      await content('/api/lab/node', body, () => go(path, steps, detail), wanted,
+        (answer) => {
+          const kept = state.equityRefused?.at === key ? state.equityRefused : null;
+          Object.assign(state, { node: answer.node, path, steps, detail, more: views ? { extra: answer.extra ?? null, equity: answer.equity ?? null } : null, equityRefused: kept });
+          put = true;
+        },
+        { detail: Boolean(detail), redo: () => goNow(path, steps, detail, latest), own: equity ? ['LAB_SPEC_INVALID'] : [],
+          refuse: (code, answer) => { costly = answer; }, missed: (answer) => { if (views) viewMissed(key, answer); } });
+      // The view may have changed while the node was on its way (the equity view picked over the node that was on screen then,
+      // which had them): what it asks of this node is read now (design 3.2, 10).
+      if (put && viewsMissing() && wanted()) { await goNow(path, steps, state.detail, latest); return; }
+      if (!costly) return;
+      if (costly.reason === 'equity-cost') {
+        state.equityRefused = { at: key, answer: costly };
+        await goNow(path, steps, detail, latest);
+        return;
+      }
+      state.readError = costly.code;
+      if (views) viewMissed(key, costly);
+    } finally { if (views) counted(key, -1); }
   }
   /** Opens a node of the solution. `steps` are the labels of the path, for the breadcrumb. */
-  const go = (path, steps, detail = null) => selection((latest) => goNow(path, steps, detail, latest));
+  const go = (path, steps, detail = null) => selection((latest) => goNow(path, steps, detail, latest), refusalKey(path, detail));
   // A click on a node that has just left the screen goes nowhere.
   const descend = (index) => (state.node?.actions?.[index] ? go([...state.path, index], [...state.steps, actionLabel(state.node.actions[index], state.node)]) : Promise.resolve());
   const dealCard = (card) => (state.node ? go([...state.path, card], [...state.steps, `${card} 딜`]) : Promise.resolve());
@@ -1077,9 +1119,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     emit();
     // The equities of a turn or river node are read when the equity view asks for them (they take a while), unless refused there;
     // and what its hands are worth and hold, when that is not on the page (it went with a failure, design 10).
-    if (viewsMissing()) return state.spot?.hero ? selection((latest) => moreNow(state.path, latest)) : go(state.path, state.steps, state.detail);
-    return Promise.resolve();
+    return readViews();
   }
+  /** The views of the node on screen read, when they are not all there: a view picked, or the view's own "read again". */
+  function readViews() {
+    if (!viewsMissing()) return Promise.resolve();
+    return state.spot?.hero ? selection((latest) => moreNow(state.path, latest), refusalKey(state.path, state.view !== 'opponent' ? state.detail : null))
+      : go(state.path, state.steps, state.detail);
+  }
+  // What a `show` waiting in the queue reads of the views on screen: those of the spot tab's node, or of a played decision's
+  // compared node, when they are not all there (`show` reads them then, and only then).
+  const shownViews = () => ((state.mode === 'spot' || (state.mode === 'mine' && state.mine)) && viewsMissing() ? refusalKey(state.path, state.view !== 'opponent' ? state.detail : null) : null);
   // Whether what the lab's views say of the node on screen is not all there: what its hands are worth and hold, its class's
   // combos one by one when a class is open, and in the equity view the equities (unless refused there for what they take).
   // (Only a decision has them: a deal or the hand's end has nothing more to read.)
@@ -1098,19 +1148,24 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const here = () => JSON.stringify(state.path) === JSON.stringify(path) && state.detail === detail;
     let costly = null;
     let put = false;
-    await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}), extra: true, ...(equity ? { equity: true } : {}) }),
-      () => selection((later) => moreNow(path, later)), () => latest() && Boolean(state.mine) && here(),
-      (answer) => { Object.assign(state, { more: { extra: answer.extra ?? null, equity: answer.equity ?? null } }); put = true; },
-      { detail: Boolean(detail), redo: () => moreNow(path, latest), own: equity ? ['LAB_SPEC_INVALID'] : [], refuse: (code, answer) => { costly = answer; } });
-    // (As in goNow: what the view picked meanwhile asks of this node is read now.)
-    if (put && viewsMissing() && latest() && Boolean(state.mine)) { await moreNow(state.path, latest); return; }
-    if (!costly) return;
-    if (costly.reason === 'equity-cost') {
-      state.equityRefused = { at: key, answer: costly };
-      await moreNow(path, latest);
-      return;
-    }
-    state.readError = costly.code;
+    readOut(key);
+    try {
+      await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}), extra: true, ...(equity ? { equity: true } : {}) }),
+        () => selection((later) => moreNow(path, later), key), () => latest() && Boolean(state.mine) && here(),
+        (answer) => { Object.assign(state, { more: { extra: answer.extra ?? null, equity: answer.equity ?? null } }); put = true; },
+        { detail: Boolean(detail), redo: () => moreNow(path, latest), own: equity ? ['LAB_SPEC_INVALID'] : [], refuse: (code, answer) => { costly = answer; },
+          missed: (answer) => viewMissed(key, answer) });
+      // (As in goNow: what the view picked meanwhile asks of this node is read now.)
+      if (put && viewsMissing() && latest() && Boolean(state.mine)) { await moreNow(state.path, latest); return; }
+      if (!costly) return;
+      if (costly.reason === 'equity-cost') {
+        state.equityRefused = { at: key, answer: costly };
+        await moreNow(path, latest);
+        return;
+      }
+      state.readError = costly.code;
+      viewMissed(key, costly);
+    } finally { counted(key, -1); }
   }
   /** A played hand's flop decisions asked for again (their list was refused). */
   function relistFlop() {
@@ -1182,6 +1237,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // one of its own, painted before the answer is awaited; not over another click's.
   async function answerNow(question, index, mark = { question }) {
     clicks.delete(mark);
+    // (With the lab's views, the answer's own read follows its grade in this same turn: its view says so from the grade on.)
+    const viewing = viewsOn() ? question : null;
+    counted(viewing, 1);
     try {
       // Its question must still be the one on screen, unanswered, of the solve that stands there.
       // (A click queued while an earlier one was on its way finds the question closed if that one was refused for good.)
@@ -1222,22 +1280,35 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // there is worth to the player who acts (a tournament spot's gap is said against it).
       if (state.feedback && state.question === question && viewsOn()) await feedbackMoreNow(question, state.feedback);
     } finally {
+      counted(viewing, -1);
       if (gradingFor === mark) { gradingFor = null; state.grading = false; }
     }
   }
   // Whether the spot on screen is solved in prize-equivalent big blinds (a tournament spot made from the form).
   const tournament = () => state.spot?.spec?.utility !== undefined && state.spot?.spec?.utility !== null;
   // (`equity` false: asked again without the equity, refused for what it would take; why is kept with what is read.)
+  // (Counted as a read of its question's view while it is out; why it ended without its values is said there, and a class picked
+  // in the feedback since does not take that away: `selectFeedback`.)
   async function feedbackMoreNow(question, feedback, { equity = true, refused = null } = {}) {
     const current = () => state.question === question && state.feedback === feedback;
     if (!current() || !readable() || !visible()) return;
     let costly = null;
-    await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side, hand: question.hand,
-      extra: true, ...(equity ? { equity: true } : {}) }, () => enqueue(() => feedbackMoreNow(question, feedback, { equity, refused })),
-    current, (answered) => { state.feedbackMore = { ...(answered.extra ?? {}), handEquity: equity ? (answered.equity?.hand ?? null) : null, equityRefused: refused }; },
-    { redo: () => feedbackMoreNow(question, feedback, { equity, refused }), solveId: question.solveId, own: equity ? ['LAB_SPEC_INVALID'] : [],
-      refuse: (code, answer) => { costly = answer; } });
-    if (costly?.reason === 'equity-cost') await feedbackMoreNow(question, feedback, { equity: false, refused: costly });
+    readOut(question);
+    try {
+      await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side, hand: question.hand,
+        extra: true, ...(equity ? { equity: true } : {}) }, () => enqueue(() => feedbackMoreNow(question, feedback, { equity, refused }), question),
+      current, (answered) => { state.feedbackMore = { ...(answered.extra ?? {}), handEquity: equity ? (answered.equity?.hand ?? null) : null, equityRefused: refused }; },
+      { redo: () => feedbackMoreNow(question, feedback, { equity, refused }), solveId: question.solveId, own: equity ? ['LAB_SPEC_INVALID'] : [],
+        refuse: (code, answer) => { costly = answer; }, missed: (answer) => viewMissed(question, answer) });
+      if (costly?.reason === 'equity-cost') await feedbackMoreNow(question, feedback, { equity: false, refused: costly });
+      else if (costly) viewMissed(question, costly);
+    } finally { counted(question, -1); }
+  }
+  /** A trainer answer's own read made again (the answered hand's equity, and what the pot is worth there): its view's button. */
+  function readHand() {
+    const { question, feedback } = state;
+    if (!question || !feedback || state.feedbackMore || !viewsOn()) return Promise.resolve();
+    return enqueue(() => feedbackMoreNow(question, feedback), question);
   }
   /** The combos of one hand class at the node of the answered question (the feedback's own node, not the browser's). */
   function selectFeedback(cls) {
@@ -1801,6 +1872,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => {
       try {
         if (watching !== pfWatch) return;
+        // Asked to replace the turn or river solve on screen: what the lab's views read of it goes as the request goes, as it does
+        // when a postflop start is sent (`begin`) — the service may let that solve go whatever its answer says. If it is still
+        // there, they are read again as the spot tab shows it (`show`; design 10).
+        if (old && old === state.solve?.solveId) dropViews();
         // (It takes its turn behind whatever solve is being asked for, as a postflop one does.)
         const answer = usable(await ask('/api/lab/pushfold-solve', { method: 'POST', ...patience('river', { queued: true }), body: { ...input, ...(old ? { replace: old } : {}) } }));
         if (answer.code === 'DISPOSED') return;
@@ -1815,7 +1890,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
           // Another solve is open (another tab's, or this page's from before a reload): the page says so and offers to replace it by name.
           if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && watching === pfWatch) state.pf.occupied = { id: answer.solve.solveId, input };
           // (A postflop solve this page showed is not the one in the place: what the views read of it goes — design 10.)
-          if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && answer.solve.solveId !== state.solve?.solveId) dropViews();
+          if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && answer.solve.solveId !== state.solve?.solveId) dropViews(answer);
           pfFail(answer.code, gen);
           return;
         }
@@ -2061,6 +2136,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // The refused authorization, while it holds (the status line says so whatever else was cleared since).
   const refusal = () => (authLost() ? lostBy : null);
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
+    readViews, readHand, viewWait,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, flopStartable, estimateAgain, setFilter, viewsOn, flopTab, relistFlop,
@@ -2842,9 +2918,9 @@ export function mountLab({ doc = document, location = window.location, history =
       if (refused) box.append(el('p', labError(refused.code, refused), 'ui-banner ui-banner--warn'));
       const source = view === 'ev' ? more?.extra?.classes : more?.equity?.classes;
       const values = new Map((source ?? []).map((row) => [row.cls, row.value]));
-      // (Values not read yet are not values of none: the view says they are on their way.)
+      // (Values not read yet are not values of none: the view says they are on their way, or why they are not there.)
       if (source) renderMatrix(box, node, view, { picked, select, key, values, unit, kept });
-      else if (!refused) box.append(el('p', LAB_VIEWS_READING_KO, 'ui-muted lab-views-reading'));
+      else if (!refused) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       box.append(el('p', view === 'ev' ? LAB_EV_NOTE_KO : LAB_EQUITY_NOTE_KO, 'ui-caption'));
       renderDetail(box, node, picked, { more, unit, filter: state.filter });
       return;
@@ -2872,12 +2948,24 @@ export function mountLab({ doc = document, location = window.location, history =
       if (refused) box.append(el('p', labError(refused.code, refused), 'ui-banner ui-banner--warn'));
       const source = more?.equity?.classes;
       if (source) renderMatrix(box, node, 'equity', { picked, select, key, values: new Map(source.map((row) => [row.cls, row.value])), kept: keptBy(more?.extra) });
-      else if (!refused) box.append(el('p', LAB_VIEWS_READING_KO, 'ui-muted lab-views-reading'));
+      else if (!refused) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       box.append(el('p', LAB_EQUITY_NOTE_KO, 'ui-caption'));
     } else box.append(el('p', LAB_RARE_VIEWS_KO, 'ui-caption'));
     renderDetail(box, node, picked, { more, unit: tournament() ? ICM_UNIT_KO : 'BB', filter: state.filter });
   }
   const tournament = () => state.spot?.spec?.utility !== undefined && state.spot?.spec?.utility !== null;
+  // Values of a view that are not on the page (#445 PR-D design 3.2, 10): on their way only while a read of that very view waits or
+  // is out; otherwise why they are not there, and the view's own way to read them again.
+  function renderViewsWait(box, key, { texts = VIEWS_WAIT_KO, again = () => controller.readViews(), mark = 'views-again' } = {}) {
+    const wait = controller.viewWait(key);
+    if (wait.reading) { box.append(el('p', texts.reading, 'ui-muted lab-views-reading')); return; }
+    box.append(el('p', wait.missed ? `${texts.missed} ${labError(wait.missed.code, wait.missed)}` : texts.unread, `ui-banner ui-banner--warn lab-views-missed`));
+    const b = button(LAB_READ_AGAIN_KO, again, 'ui-btn ui-btn--secondary');
+    b.dataset.lab = mark;
+    box.append(b);
+  }
+  const VIEWS_WAIT_KO = { reading: LAB_VIEWS_READING_KO, missed: LAB_VIEWS_MISSED_KO, unread: LAB_VIEWS_UNREAD_KO };
+  const HAND_WAIT_KO = { reading: LAB_HAND_READING_KO, missed: LAB_HAND_MISSED_KO, unread: LAB_HAND_UNREAD_KO };
   const nodeKeyOf = (path) => `${state.solve?.solveId}|${state.solve?.revision}|${JSON.stringify(path)}`;
   // (The controller's `refusalKey`: an equity refusal is said only of the node and class it was asked with.)
   const refusalKeyOf = (path, detail) => `${nodeKeyOf(path)}|${detail ?? ''}`;
@@ -3519,6 +3607,8 @@ export function mountLab({ doc = document, location = window.location, history =
         const worth = state.feedbackMore;
         if (worth?.equityRefused) lab.append(el('p', labError(worth.equityRefused.code, worth.equityRefused), 'ui-caption lab-hand-equity'));
         else if (worth && Object.hasOwn(worth, 'handEquity')) lab.append(el('p', handEquityLine(worth.handEquity), 'ui-caption lab-hand-equity'));
+        // (Not read yet: on its way, or why not, with its own way to read it again.)
+        else if (!worth && controller.viewsOn()) renderViewsWait(lab, state.question, { texts: HAND_WAIT_KO, again: () => controller.readHand(), mark: 'hand-again' });
         if (state.recorded === false) lab.append(el('p', LAB_NOT_RECORDED_KO, 'ui-banner ui-banner--warn lab-unrecorded'));
         const node = el('div', null, 'lab-node');
         renderNode(node, { ...state.feedback.node, detail: state.feedbackRows }, { navigate: false, picked: state.feedbackDetail,

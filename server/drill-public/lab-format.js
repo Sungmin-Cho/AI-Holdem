@@ -365,6 +365,14 @@ function rareMatrix(values) {
 }
 /** Said in a view's place while what it shows of the node on screen is on its way. */
 export const LAB_VIEWS_READING_KO = '이 노드의 값을 읽는 중입니다.';
+// Said only while a read of that very view waits or is out; otherwise why its values are not there, with its own "read again"
+// (#445 PR-D design 3.2, 10). The same of a trainer answer's own read (the answered hand's equity, what the pot is worth there).
+export const LAB_VIEWS_MISSED_KO = '이 노드의 값을 읽지 못했습니다.';
+export const LAB_VIEWS_UNREAD_KO = '이 노드의 값을 아직 읽지 않았습니다.';
+export const LAB_HAND_READING_KO = '이 패의 에퀴티를 읽는 중입니다.';
+export const LAB_HAND_MISSED_KO = '이 패의 에퀴티를 읽지 못했습니다.';
+export const LAB_HAND_UNREAD_KO = '이 패의 에퀴티를 아직 읽지 않았습니다.';
+export const LAB_READ_AGAIN_KO = '다시 읽기';
 /** What a line too rare for the strategy display shows of the lab's views, said where a view has nothing of it. */
 export const LAB_RARE_VIEWS_KO = '이 라인은 드물어 전략·EV·상대 레인지를 보이지 않습니다. 패 분류와 에퀴티는 이 라인에 오는 레인지로 봅니다.';
 /** Whether a hand of the listed detail is of the category picked (`filter` { group, id }), by what the views said of it. */
