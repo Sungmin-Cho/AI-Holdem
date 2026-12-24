@@ -62,6 +62,17 @@ test('#416: the command prints what the tool\'s own command function answers', a
   assert.deepEqual([result.status, result.stdout.trim().split('\n')], [expected.code, expected.lines]);
 });
 
+test('#416: the entry that cannot load the plan module refuses and reads nothing', () => {
+  // The entry alone in an empty folder: its plan module is not beside it.
+  const dir = fs.realpathSync(createOwnedTempDir('holdem-recovery-entry-alone'));
+  const alone = path.join(dir, 'study-recovery-run.cjs');
+  fs.copyFileSync(ENTRY, alone);
+  const s = leftoverStore();
+  const result = node([alone, s.root], { cwd: dir });
+  assert.deepEqual([result.status, result.stdout.trim().split('\n')], [1, ['refused runtime (cannot load the plan module)', 'plan withheld']], result.stderr);
+  assert.ok(intact(s));
+});
+
 // What a program that loads the entry is watched by: a preload that records every file system call whose path is in
 // the store (and the working directory changes), and writes the record when the process ends.
 function observer(dir) {

@@ -88,7 +88,7 @@ const code = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8').split('\n'
 
 test('#416: the command entry has no export, no static import, one worker_threads require and one import() inside its guard', () => {
   const source = code(ENTRY);
-  assert.deepEqual(source.split('\n').filter((line) => /^\s*import\b/.test(line)), [], 'a static import');
+  assert.deepEqual(source.split('\n').filter((line) => /^\s*import\b(?!\s*\()/.test(line)), [], 'a static import');
   assert.ok(!/\bexport\b|\bmodule\.exports\b|\bexports\s*[.[=]/.test(source), 'the entry exports something');
   assert.deepEqual([...source.matchAll(/\brequire\s*\(\s*(['"])([^'"]+)\1\s*\)/g)].map((match) => match[2]), ['node:worker_threads'], 'the entry requires something');
   assert.ok(!/\bcreateRequire\b|\brequire\s*\(\s*[^'"\s]/.test(source), 'the entry loads a module another way');
