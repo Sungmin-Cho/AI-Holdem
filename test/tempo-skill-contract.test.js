@@ -59,7 +59,7 @@ test('S8 문서: 기본 학습, 독립 study 소유권과 버전 보존 복구�
     assert.match(doc, /v2/);
   }
   const readme = read('docs/operations.ko.md');
-  assert.match(readme, /npm run study -- \/absolute\/store/);
+  assert.match(readme, /node tools\/study-service\.js open '\/absolute\/store'/);
   assert.match(readme, /--mode tournament/);
   assert.match(readme, /roll-forward/);
   assert.doesNotMatch(readme, /nohup node tools\/game-loop\.js --store-dir game --ai 3/);

@@ -197,7 +197,7 @@ node engine/cli.js end --result abort --game-dir "$SESSION_DIR"
 
 종료 정리가 실패하면(`loop-state.json`에 `cleanupFailedAt`·`cleanupError`가 남고 프로세스가 비정상 종료) 그 프로세스는 이미 끝났으므로 **같은 프로세스에서 재시도되지 않는다.** 복구는 **새 `--resume` 프로세스**가 한다 — 락·서버·미해소 게시를 다시 들고 정리한다. 원인(자식 종료 미확인·디스크 오류 등)을 먼저 해소한 뒤 §5의 `--resume`을 띄운다.
 
-학습 서비스는 `tools/study-service.js`가 store별 별도 수명으로 소유한다. 게임 relay와 loop 종료는 study를 죽이지 않는다. 게임 종료 후 study URL로 요약·드릴을 계속 쓰며, 다음 게임은 현재 검증된 URL의 서비스를 재사용한다. 살아 있는 store loop 또는 인증된 학습 요청이 없으면 10분 유휴 후 정지한다. 다시 열기는 `npm run study -- /absolute/store`, 명시 정지는 `npm run study:stop -- /absolute/store`다. helper가 pid·startTime·store identity·토큰을 검증하므로 descriptor를 손으로 수정하거나 PID만 보고 kill하지 않는다. 재시작하면 URL 토큰이 바뀌므로 이전 링크 대신 새 URL을 사용한다. URL의 fragment와 private control token은 공유하지 않는다.
+학습 서비스는 `tools/study-service.js`가 store별 별도 수명으로 소유한다. 게임 relay와 loop 종료는 study를 죽이지 않는다. 게임 종료 후 study URL로 요약·드릴을 계속 쓰며, 다음 게임은 현재 검증된 URL의 서비스를 재사용한다. 살아 있는 store loop 또는 인증된 학습 요청이 없으면 10분 유휴 후 정지한다. 다시 열기는 `node tools/study-service.js open '/absolute/store'`, 명시 정지는 같은 명령의 `stop`이다(경로는 따옴표로 — `npm run`은 인자를 셸이 펼친다). helper가 pid·startTime·store identity·토큰을 검증하므로 descriptor를 손으로 수정하거나 PID만 보고 kill하지 않는다. 재시작하면 URL 토큰이 바뀌므로 이전 링크 대신 새 URL을 사용한다. URL의 fragment와 private control token은 공유하지 않는다.
 
 ---
 

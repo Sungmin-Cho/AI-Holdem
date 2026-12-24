@@ -114,7 +114,7 @@ test('#384: a new game whose running study service refuses its loop shows the up
       t.mock.restoreAll();
       // The answer as the client names it in the error's message (`status=… code=…`), where it does.
       const detail = /status=\S+ code=\S+/.exec(String(error?.message))?.[0] ?? null;
-      seen.push([label, error?.code, error?.cause?.code ?? null, /study:stop/.test(String(error?.message)), detail, service.read().attaches,
+      seen.push([label, error?.code, error?.cause?.code ?? null, /study-service\.js stop/.test(String(error?.message)), detail, service.read().attaches,
         reserved, resolveCurrentSession(store), fs.existsSync(path.join(store, 'loop.lock.d'))]);
     });
   }

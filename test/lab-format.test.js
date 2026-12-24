@@ -129,7 +129,7 @@ test('spots, lines, reasons and errors have words; unknown codes fall back to a 
   // A solver whose end was not confirmed: what ends it is the end of the study service, and the page says how.
   assert.match(labError('LAB_STUCK'), /학습 서비스를 다시 시작하면 풀립니다/);
   // Both commands as they are run (the store's absolute path, a placeholder here), and the idle way, with what it needs.
-  assert.match(labError('LAB_STUCK'), /npm run study:stop -- <store 절대 경로>.*npm run study -- <store 절대 경로>/);
+  assert.match(labError('LAB_STUCK'), /node tools\/study-service\.js stop '<store 절대 경로>'.*node tools\/study-service\.js open '<store 절대 경로>'/);
   assert.match(labError('LAB_STUCK'), /학습실 페이지를 모두 닫고 그 store에서 게임이 돌지 않는 채로 10분/);
   // A bet beyond what the shorter stack can call: the all-in of the model, with what was recorded beside it.
   assert.equal(stepLabel({ kind: 'allin', to: 27.5, raw: 40 }), '올인 27.5까지(기록 40)');
