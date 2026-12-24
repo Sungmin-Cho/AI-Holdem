@@ -232,6 +232,15 @@ test('the engine replays a preset to its spot: the pot, both stacks, and the pla
   const flop = state.hand.actions.filter((action) => action.street === 'flop');
   assert.deepEqual(flop.map(({ playerId, action, amount }) => [pids.indexOf(playerId), action, amount]), [[0, 'check', 0], [1, 'raise', 18150], [0, 'call', 18150]]);
   assert.equal(state.seats.find((seat) => seat.playerId === pids[0]).stack, 956850);
+  // In a single-raised pot the opener bets the line, also out of position: the cutoff opens, the button calls, and the
+  // cutoff bets a third of 6.5 bb on the flop. The button's call is the hand's eighth action, so the bot's first decision
+  // id (its seed) is d-1-turn-8.
+  const led = preset({ opener: 'CO', defender: 'BTN', street: 'turn', flopLine: 'bet33-call' });
+  const ledRoot = replaySpot(led.spec, led.replay);
+  assert.deepEqual(ledRoot.state.hand.actions.filter((action) => action.street === 'flop').map(({ playerId, action, amount }) => [ledRoot.pids.indexOf(playerId), action, amount]),
+    [[0, 'raise', 21450], [1, 'call', 21450]]);
+  assert.equal(snapshotDecision(ledRoot.state, ledRoot.pids[0], null, { blinds: blindsForLevel(ledRoot.state.level, ledRoot.state.config.blinds0), legal: legalFor(ledRoot.state) }).decisionId,
+    'd-1-turn-8');
   // In a 3-bet pot the 3-bettor is the aggressor: the cutoff opens to 2.5 bb, the button 3-bets to 8.5 bb, and after
   // the cutoff's call the button bets three quarters of the flop's 18.5 bb from in position.
   const threeBet = replaySpot(TURN_3BP.spec, TURN_3BP.replay);
@@ -346,7 +355,7 @@ test('a conversion is the policy\'s own, asked as the game loop asks it, for eve
   // decision whose seeds are weighed by all of the bot's earlier probabilities, not by its last one alone.
   for (const key of Object.keys(seen)) assert.ok(seen[key] > 0, `${key}: ${JSON.stringify(seen)}`);
   // Some raises were moved by a size, and on more than one node of a conversion.
-  assert.ok(sized.some((sizes) => sizes.max > 0 && sizes.nodes.filter((node) => node.mapped > 0).length > 1), JSON.stringify(sized));
+  assert.ok(sized.some((sizes) => sizes.nodes.filter((node) => node.max > 0).length > 1), JSON.stringify(sized));
 });
 
 test('the lock is worth what the bot is worth: a strategy against it earns the mean of what it earns against each block', async () => {
@@ -375,6 +384,28 @@ test('the lock is worth what the bot is worth: a strategy against it earns the m
       if (name === 'river' && what === 'uniform') assert.ok(new Set(blocks).size > 2, `${name} ${what}: ${blocks}`);
     }
   }
+});
+
+test('a spec as presetSpot gives it is converted in its normal form: the same tree, lock and sizes', async () => {
+  // presetSpot's spec has no all-in settings of its tree: read as it is, the 3-bet pot's river is another tree (six
+  // decisions on the light tree, not eight), where the policy's all-ins would become bets.
+  const raw = { ...SHORT_SPOT.made.spec, ranges: SHORT_SPOT.spec.ranges };
+  assert.deepEqual(normalizeSpec(raw), SHORT_SPOT.spec);
+  assert.deepEqual([prepareSpot(raw).tree.decisions.length, prepareSpot(SHORT_SPOT.spec).tree.decisions.length], [6, 8]);
+  const got = await converted({ spec: raw, replay: SHORT_SPOT.replay }, 'maniac-v3', 1, { workers: 2 });
+  const want = await convertedOnce('short', SHORT_SPOT, 'maniac-v3', 1);
+  assert.equal(digest(got.cells), digest(want.cells));
+  assert.deepEqual([[...got.offsets], got.length, got.calls, got.sizes], [[...want.offsets], want.length, want.calls, want.sizes]);
+  // The preset's own ranges on the standard tree (ten decisions as it is, eight in its normal form): laid out the same.
+  const whole = presetSpot({ seated: 6, potType: '3bp', opener: 'CO', defender: 'BTN', street: 'river', flopLine: 'bet33-call', turnLine: 'bet75-call', board: RIVER, tree: 'standard' }, chartOf);
+  assert.deepEqual([prepareSpot(whole.spec).tree.decisions.length, prepareSpot(normalizeSpec(whole.spec)).tree.decisions.length], [10, 8]);
+  const layouts = [];
+  for (const spec of [whole.spec, normalizeSpec(whole.spec)]) {
+    const conversion = createConversion({ spec, replay: replayOf(whole.context), policyId: 'maniac-v3', side: 1 });
+    layouts.push([[...conversion.offsets], conversion.length]);
+    await conversion.close();
+  }
+  assert.deepEqual(layouts[0], layouts[1]);
 });
 
 test('threads, ranges of hands and stops change no byte of a conversion', async () => {
@@ -469,6 +500,9 @@ test('what is not a conversion is refused before any worker starts', async () =>
     for (const side of [2, -1, '1', null]) assert.equal(start({ side })?.code, 'SOLVER_SPEC_INVALID', String(side));
     assert.equal(start({ replay: { ...RIVER_SPOT.replay, seated: 10 } })?.code, 'SOLVER_SPEC_INVALID');
     assert.equal(start({ spec: { ...RIVER_SPOT.spec, pot: RIVER_SPOT.spec.pot + 1 } })?.code, 'SOLVER_INTERNAL');
+    // The lab's flop presets are solved, not converted: a flop spot is refused as it is, and with its replay.
+    const flop = presetSpot({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'flop', board: RIVER.slice(0, 3) }, chartOf);
+    assert.equal(start({ spec: flop.spec, replay: replayOf(flop.context) })?.code, 'SOLVER_SPEC_INVALID');
     // A whole turn of the standard tree asks the policy more often than the limit allows.
     const big = preset({ street: 'turn', tree: 'standard' });
     const prepared = prepareSpot(big.spec);
@@ -556,16 +590,53 @@ test('a failure is final: a part a worker finishes after it is no result, no wor
   assert.equal(fine.conversion.result().sizes.mapped, 3);
   await fine.conversion.close();
 
-  // A run the conversion is closed in (or whose worker ends in the middle of its work) fails; it is not left waiting.
-  // (The run's outcome is taken before close(), which rejects it while close() is awaited; close() resolves only after
-  // every worker's exit, so by then the run has settled.)
+  // A run the conversion is closed in fails at once; parts already on their way are not counted and give no worker more,
+  // and a later run is refused. (The run's outcome is taken before close(), which rejects it.)
   const closing = start(2);
   let ended = 'pending';
   closing.conversion.run().then(() => { ended = 'resolved'; }, (error) => { ended = error; });
-  await closing.conversion.close();
+  const shut = closing.conversion.close();
+  for (const thread of closing.threads) thread.emit('message', part(thread.posts[0].task));
+  await shut;
   await null;
   assert.equal(ended?.code, 'SOLVER_INTERNAL');
-  assert.match(ended.message, /ended in the middle/);
+  assert.match(ended.message, /closed during a run/);
+  assert.deepEqual(closing.threads.map((thread) => thread.posts.length), [1, 1]);
+  assert.equal(caught(() => closing.conversion.result()), ended);
+  assert.equal(await settled(closing.conversion.run()), ended);
+
+  // A conversion closed between two runs refuses the next one, and a part that comes after close() is not counted and
+  // gives its worker no other range.
+  const between = start(1);
+  const once = between.conversion.run({ units: 1 });
+  between.threads[0].emit('message', { type: 'paused', task: between.threads[0].posts[0].task, used: 1 });
+  assert.deepEqual(await once, { finished: false });
+  await between.conversion.close();
+  between.threads[0].emit('message', part(between.threads[0].posts[0].task));
+  assert.equal(between.threads[0].posts.length, 1);
+  const refusedRun = await settled(between.conversion.run());
+  assert.equal(refusedRun?.code, 'SOLVER_INTERNAL');
+  assert.match(refusedRun.message, /is closed/);
+
+  // A worker that ends before close() fails the conversion: in the middle of a unit the run fails, and between two units
+  // (with no error) the next run is refused at once rather than left waiting for it.
+  const crash = start(1);
+  const crashing = crash.conversion.run();
+  crash.threads[0].emit('exit', 1);
+  const crashed = await settled(crashing);
+  assert.equal(crashed?.code, 'SOLVER_INTERNAL');
+  assert.match(crashed.message, /ended before close/);
+  await crash.conversion.close();
+  const quiet = start(2);
+  const first = quiet.conversion.run({ units: 1 });
+  for (const thread of quiet.threads) thread.emit('message', { type: 'paused', task: thread.posts[0].task, used: 1 });
+  assert.deepEqual(await first, { finished: false });
+  quiet.threads[1].emit('exit', 0);
+  const after = await settled(quiet.conversion.run());
+  assert.equal(after?.code, 'SOLVER_INTERNAL');
+  assert.match(after.message, /ended before close/);
+  assert.equal(caught(() => quiet.conversion.result()), after);
+  await quiet.conversion.close();
 
   // A worker that cannot be made: the ones made before it are ended, and the error is the caller's.
   const refused = new Error('no thread');
@@ -574,6 +645,26 @@ test('a failure is final: a part a worker finishes after it is no result, no wor
     createWorker: () => { if (made.length === 2) throw refused; const thread = new FakeWorker(); made.push(thread); return thread; } }));
   assert.equal(thrown, refused);
   assert.deepEqual(made.map((thread) => thread.ended), [true, true]);
+});
+
+test('a worker whose unit throws fails its conversion for good: the run, the next run and the result', async () => {
+  // A real worker given the lock of all the seeds but not the blocks': its first unit throws as it mixes a hand.
+  const threads = [];
+  const conversion = createConversion({ spec: RIVER_SPOT.spec, replay: RIVER_SPOT.replay, policyId: 'tag-v3', side: 1,
+    createWorker: (workerData) => {
+      const thread = new Worker(new URL('../tools/lab-solver-policy.js', import.meta.url), { workerData: { ...workerData, cells: workerData.cells.slice(0, 1) } });
+      threads.push(thread);
+      return thread;
+    } });
+  try {
+    let failure = null;
+    await assert.rejects(conversion.run(), (error) => { failure = error; return error.code === 'SOLVER_INTERNAL'; });
+    assert.equal(await settled(conversion.run()), failure);
+    assert.equal(caught(() => conversion.result()), failure);
+  } finally {
+    await conversion.close();
+    await Promise.all(threads.map((thread) => thread.terminate()));
+  }
 });
 
 test('the other seats\' cards are no input: the bot\'s snapshot and policy are the same whatever they hold, and so is the order of its own two', () => {

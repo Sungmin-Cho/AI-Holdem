@@ -77,9 +77,11 @@ function tableFor({ seated, opener, defender }) {
  * open and the defender calling (or 3-betting, and the opener calling), then the earlier streets' lines. `holes` gives
  * [out of position, in position] their cards and `upcoming` the board cards after the spot's (both optional; the others
  * are any cards left). The hand's number is `handNo`. Returns { state, pids } (pids[side]: OOP 0, IP 1), or
- * SOLVER_INTERNAL when the engine's root is not the spot's: street, board, pot, both stacks and OOP to act.
+ * SOLVER_INTERNAL when the engine's root is not the spot's: street, board, pot, both stacks and OOP to act. The spot is
+ * read in its normal form (normalizeSpec), as the solver reads it.
  */
-export function replaySpot(spec, replay, { handNo = 1, holes = null, upcoming = [] } = {}) {
+export function replaySpot(given, replay, { handNo = 1, holes = null, upcoming = [] } = {}) {
+  const spec = normalizeSpec(given);
   const { seated, potType, opener, defender, lines } = readReplay(replay);
   if (lines.length !== BOARD_CARDS[spec.street] - 3) throw coded('SOLVER_SPEC_INVALID', 'the replay of a spot');
   const order = postflopOrder(seated);
@@ -90,7 +92,7 @@ export function replaySpot(spec, replay, { handNo = 1, holes = null, upcoming = 
 
   // The deck: each holder's two cards in the engine's dealing order, then the board, then what comes after. The board as
   // the solver reads it (a spec may spell a card another way the solver takes, such as `ks`; the engine reads only `Ks`).
-  const { board } = normalizeSpec(spec);
+  const { board } = spec;
   const fixed = [...board, ...upcoming, ...(holes ? holes.flat() : [])];
   if (new Set(fixed).size !== fixed.length) throw internal('a card of the replay is dealt twice');
   const pool = Array.from({ length: 52 }, (_, card) => cardStr(card)).filter((card) => !fixed.includes(card));
@@ -260,14 +262,18 @@ function hasDecision(node) {
   return node.type === 'decision' || (node.type === 'chance' && node.children.some(hasDecision));
 }
 
-/** What a worker of a conversion (and the conversion's own checks) needs: the spot, the policy, the engine at the root. */
-function setUp({ spec, replay, policyId, side }) {
+/**
+ * What a worker of a conversion (and the conversion's own checks) needs: the spot in its normal form (the tree the solver
+ * builds from it: a spec as presetSpot gives it has no all-in settings of its tree), the policy, the engine at the root.
+ */
+function setUp({ spec: given, replay, policyId, side }) {
   if (!EXPLOIT_POLICY_IDS.includes(policyId)) throw coded('SOLVER_SPEC_INVALID', 'a policy of the catalog\'s v3 personas');
   const config = policyById(policyId);
   if (side !== 0 && side !== 1) throw coded('SOLVER_SPEC_INVALID', 'the side of the bot');
+  const spec = normalizeSpec(given);
   const plan = seedPlan(spec.street);
   const prepared = prepareSpot(spec);
-  return { plan, prepared, config, root: replaySpot(spec, replay) };
+  return { spec, plan, prepared, config, root: replaySpot(spec, replay) };
 }
 
 /**
@@ -280,10 +286,11 @@ function setUp({ spec, replay, policyId, side }) {
  *                   worker) holds every worker between two units ({ finished: false }); a later run goes on from there
  *   stop()          holds the workers after the unit each is in
  *   result()        once finished, and not failed: { plan, offsets, length, cells, calls, sizes } (sizes: sizeSummaries)
- *   close()         ends the workers (a run in progress fails); resolves when every one of them has exited
+ *   close()         ends the workers (a run in progress fails, a later run is refused); resolves when every one of them
+ *                   has exited. A worker that ends before close() fails the conversion.
  */
 export function createConversion({ spec, replay, policyId, side, workers = 1, chunk = CHUNK_HANDS, createWorker = null }) {
-  const { plan, prepared } = setUp({ spec, replay, policyId, side });
+  const { spec: normal, plan, prepared } = setUp({ spec, replay, policyId, side });
   const n = prepared.hands[side].c1.length;
   checkPolicyCalls(policyCalls(prepared, side, plan.seeds));
   const { offsets, length } = offsetsOf(prepared.tree, side, n);
@@ -294,10 +301,11 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
   const tasks = Array.from({ length: Math.ceil(n / chunk) }, (_, t) => ({ from: t * chunk, to: Math.min(n, (t + 1) * chunk) }));
   const queue = tasks.map((_, t) => t);
   const done = new Map();
-  const data = { kind: WORKER, spec, replay, policyId, side, offsets: shared, cells, halt, tasks };
+  const data = { kind: WORKER, spec: normal, replay, policyId, side, offsets: shared, cells, halt, tasks };
   const make = createWorker ?? ((workerData) => new Worker(new URL(import.meta.url), { workerData }));
   const pool = [];
   let failed = null;
+  let closed = false;
   let current = null; // { resolve, reject } of the run in progress
 
   const settle = () => {
@@ -324,14 +332,17 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
       const worker = { thread, task: null, busy: false, budget: 0, post: (message) => thread.postMessage(message) };
       worker.exited = new Promise((resolve) => {
         thread.once('exit', () => {
-          // A worker that ends in the middle of its work (close() during a run, or a crash) fails the conversion.
-          if (worker.busy) { worker.busy = false; fail(internal('a worker of the conversion ended in the middle of its work')); }
+          // A worker that ends before close() (a crash, in the middle of a unit or between two) fails the conversion: the
+          // range it holds is not done.
+          worker.busy = false;
+          if (!closed) fail(internal('a worker of the conversion ended before close()'));
           resolve();
         });
       });
       thread.on('message', (message) => {
-        // After a failure nothing a worker says counts, and no worker is given more.
-        if (failed || message.type === 'failed') { worker.busy = false; fail(failed ?? coded(message.code ?? 'SOLVER_INTERNAL', message.message)); return; }
+        // After a failure or close() nothing a worker says counts, and no worker is given more.
+        if (failed || closed) { worker.busy = false; return; }
+        if (message.type === 'failed') { worker.busy = false; fail(coded(message.code ?? 'SOLVER_INTERNAL', message.message)); return; }
         worker.budget -= message.used;
         if (message.type === 'done') {
           done.set(message.task, { calls: message.calls, errors: message.errors, at: message.at, unmapped: message.unmapped });
@@ -354,6 +365,7 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
     plan, offsets, length, cells,
     run({ units = Infinity } = {}) {
       if (failed) return Promise.reject(failed);
+      if (closed) return Promise.reject(internal('the conversion is closed'));
       if (current) return Promise.reject(internal('a conversion runs once at a time'));
       if (done.size === tasks.length) return Promise.resolve({ finished: true });
       Atomics.store(halt, 0, 0);
@@ -372,6 +384,9 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ch
       return { plan, offsets, length, cells, calls: parts.reduce((sum, part) => sum + part.calls, 0), sizes: sizeSummaries(all('errors'), all('at'), all('unmapped')) };
     },
     async close() {
+      closed = true;
+      // A run in progress fails at once: what its workers hold is not done (a part already on its way is not counted).
+      if (current) fail(internal('the conversion was closed during a run'));
       await Promise.all(pool.map((worker) => worker.thread.terminate()));
       await Promise.all(pool.map((worker) => worker.exited));
     },

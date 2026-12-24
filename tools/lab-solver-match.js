@@ -91,7 +91,8 @@ export function fitAction(legal, action, amount) {
 
 /**
  * The best answer of the hero (the side that is not the bot's) to the bot's lock (one of a conversion's cells):
- * { value, strategy } with strategy Map(node id => one-hot row block [a * n + i]).
+ * { value, strategy } with strategy Map(node id => one-hot row block [a * n + i]). `prepared` is prepareSpot of the
+ * spot's normal form (normalizeSpec), the tree the conversion locked.
  */
 export function bestAnswer(prepared, conversion, side, cells = conversion.cells[0]) {
   const { tree, board, hands } = prepared;
@@ -226,8 +227,10 @@ function playHand(ctx, d, rounded) {
  * after the root, [player id, action, amount]) }) }. `strategy` is the hero's (bestAnswer).
  * SOLVER_SPEC_INVALID for an unknown kind, or a check or paired match whose hands or start are not a multiple of K.
  */
-export function runMatch({ spec, replay, policyId, side, strategy, kind, seed, hands, from = 0, trace = false }) {
+export function runMatch({ spec: given, replay, policyId, side, strategy, kind, seed, hands, from = 0, trace = false }) {
   if (!MATCH_KINDS.includes(kind)) throw coded('SOLVER_SPEC_INVALID', 'the kind of a match');
+  // The spot in its normal form: the tree the solver builds from it, and the one the conversion locked.
+  const spec = normalizeSpec(given);
   const K = seedPlan(spec.street).seeds;
   if (!(Number.isInteger(hands) && hands > 0) || !(Number.isInteger(from) && from >= 0)
     || (kind !== 'real' && (hands % K !== 0 || from % K !== 0))) {

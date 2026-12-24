@@ -25,17 +25,17 @@ const bytes = (values) => createHash('sha256').update(Buffer.from(values.buffer,
 
 function spot({ street, tree = 'light', ranges, flopLine = 'xx', turnLine = 'xx', potType = 'srp', opener = 'BTN', defender = 'BB' }) {
   const made = presetSpot({ seated: 6, potType, opener, defender, street, flopLine, turnLine, board: street === 'river' ? RIVER : TURN, tree }, chartOf);
-  return { spec: normalizeSpec({ ...made.spec, ranges }), replay: replayOf(made.context) };
+  return { spec: normalizeSpec({ ...made.spec, ranges }), replay: replayOf(made.context), raw: { ...made.spec, ranges } };
 }
 
 /** A spot, the bot's lock and the hero's best answer to it. */
-async function answered({ spec, replay }, policyId, side) {
+async function answered({ spec, replay, raw }, policyId, side) {
   const conversion = createConversion({ spec, replay, policyId, side, workers: 3 });
   try {
     while (!(await conversion.run()).finished);
     const converted = conversion.result();
     const prepared = prepareSpot(spec);
-    return { spec, replay, policyId, side, prepared, converted, ...bestAnswer(prepared, converted, side) };
+    return { spec, replay, raw, policyId, side, prepared, converted, ...bestAnswer(prepared, converted, side) };
   } finally {
     await conversion.close();
   }
@@ -50,6 +50,9 @@ const riverFitted = () => once('river-fit', () => { const s = spot({ street: 'ri
 const riverLight = () => once('river-light', () => answered(spot({ street: 'river', ranges: RIVER_RANGES }), 'maniac-v3', 1));
 const turnLight = () => once('turn-light', () => answered(spot({ street: 'turn', ranges: [{ AA: 1, KQs: 1 }, { KK: 1, '98s': 1 }] }), 'lag-v3', 1));
 // A 3-bet pot's turn after a flop bet of three quarters: all-ins called on the turn, which the engine runs out.
+// A 3-bet pot's river after bets on both streets, where the tree's all-in settings make it another tree.
+const riverShort = () => once('river-3bp', () => answered(spot({ street: 'river', potType: '3bp', opener: 'CO', defender: 'BTN', flopLine: 'bet33-call', turnLine: 'bet75-call',
+  ranges: [{ AA: 1, KK: 1, '77': 1, AKs: 1 }, { AKs: 1, K9s: 1, '99': 1, QQ: 1, A4s: 1 }] }), 'maniac-v3', 0));
 const turnDeep = () => once('turn-3bp', () => answered(spot({ street: 'turn', potType: '3bp', opener: 'CO', defender: 'BTN', flopLine: 'bet75-call',
   ranges: [{ AA: 1, KK: 1, AKs: 1, QJs: 1 }, { KQs: 1, '99': 1, AKs: 1, '76s': 1 }] }), 'maniac-v3', 1));
 
@@ -77,6 +80,18 @@ test('the hero\'s answer is the exact best response to the lock, one action a ha
       assert.deepEqual(picks.filter((p) => p !== 0), [1], `${node.id} ${i}`);
     }
   }
+  // A block's answer is the best response to that block's lock (the seeds' error of the value, §3.6), and the blocks of
+  // the bot out of position are not one lock.
+  const f = await riverFitted();
+  const lockOf = (cells) => locksOf(f.prepared.tree, f.converted.offsets, cells, f.prepared.hands[f.side].c1.length);
+  const blocks = f.converted.cells.slice(1).map((cells) => {
+    const { value } = bestAnswer(f.prepared, f.converted, f.side, cells);
+    assert.equal(value, createSolver({ tree: f.prepared.tree, board: f.prepared.board, hands: f.prepared.hands, locks: lockOf(cells) }).bestResponse(1 - f.side));
+    return value;
+  });
+  assert.equal(blocks.length, 8);
+  assert.ok(new Set(blocks).size > 1, String(blocks));
+  assert.ok(!blocks.includes(f.value), String(blocks));
 });
 
 test('a hand at the tree\'s amounts is settled as the tree settles it, along the hero\'s strategy and the bot\'s lock', async () => {
@@ -359,6 +374,11 @@ test('the real and the rounding match share no dealt hand, and a row whose two d
   assert.equal(codeOf(() => matchRow({ value: a.value, seValue: 0.01, check, real, paired: runMatch({ ...a, kind: 'paired', seed: 'real', hands: 32 }) })), 'SOLVER_INTERNAL');
   assert.equal(codeOf(() => matchRow({ value: a.value, seValue: 0.01, check, real, paired: runMatch({ ...a, kind: 'paired', seed: 'real', hands: 32, from: 32 }) })), 'SOLVER_INTERNAL');
   assert.equal(codeOf(() => matchRow({ value: a.value, seValue: 0.01, check, real, paired: runMatch({ ...a, kind: 'paired', seed: 'real', hands: 32, from: 64 }) })), null);
+  // A real match that starts past its seed's first hands is compared from its own start: the same hands are refused,
+  // the hands before them are not.
+  const part = (seed, from, hands) => ({ seed, from, hands, counts: check.counts, interval: check.interval });
+  assert.equal(codeOf(() => matchRow({ value: a.value, seValue: 0.01, check, real: part('same', 64, 32), paired: part('same', 64, 32) })), 'SOLVER_INTERNAL');
+  assert.equal(codeOf(() => matchRow({ value: a.value, seValue: 0.01, check, real: part('same', 64, 32), paired: part('same', 0, 32) })), null);
 });
 
 test('a row says whether the check interval holds the value, whether the real gain is above zero, and whether the rounding explains the gap', () => {
@@ -384,6 +404,37 @@ test('a row says whether the check interval holds the value, whether the real ga
   // A gap of 0.5 is explained by a rounding share of 0.5, and not by a share of nothing.
   assert.equal(row(1, { real: match('real', 1.5, 0.01), paired: match('paired', 0.5, 0.01) }).explained, true);
   assert.equal(row(1, { real: match('real', 1.5, 0.01), paired: match('paired', 0, 0.01) }).explained, false);
+  // Each match's own error counts: a gap of 0.5 left over is within 1.96 times the root of 0.3² + 0.01² + 0.01², whichever
+  // of the two matches the 0.3 is the error of, and not within it with 0.01 on all three.
+  assert.equal(row(1, { real: match('real', 1.5, 0.3), paired: match('paired', 0, 0.01) }).explained, true);
+  assert.equal(row(1, { real: match('real', 1.5, 0.01), paired: match('paired', 0, 0.3) }).explained, true);
+  assert.equal(row(1, { real: match('real', 1.5, 0.01), paired: match('paired', 0, 0.01) }).explained, false);
+});
+
+test('a spot as presetSpot gives it plays as its normal form, and each match\'s interval is its hands\' own', async () => {
+  const a = await riverShort();
+  assert.deepEqual(normalizeSpec(a.raw), a.spec);
+  assert.deepEqual([prepareSpot(a.raw).tree.decisions.length, a.prepared.tree.decisions.length], [6, 8]);
+  for (const [kind, seed] of [['check', 'check'], ['real', 'real'], ['paired', 'rounding']]) {
+    const normal = runMatch({ ...a, kind, seed, hands: 64 });
+    const given = runMatch({ ...a, spec: a.raw, kind, seed, hands: 64 });
+    assert.equal(bytes(given.values), bytes(normal.values), kind);
+    assert.deepEqual(given.counts, normal.counts, kind);
+    // The paired match's values are what the rounding adds, nothing on this spot: its two plays are compared too, and
+    // its first play is the one that wins and loses.
+    if (kind === 'paired') {
+      assert.deepEqual([bytes(given.parts.tree), bytes(given.parts.kept)], [bytes(normal.parts.tree), bytes(normal.parts.kept)]);
+      assert.ok([...normal.values].every((value) => value === 0));
+    }
+    // The interval is the mean of the hands' own results, which win and lose, and the error of that mean.
+    const values = [...normal.values];
+    const played = kind === 'paired' ? [...normal.parts.tree] : values;
+    assert.ok(played.some((value) => value < 0) && played.some((value) => value > 0), kind);
+    const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+    const se = Math.sqrt(values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / (values.length - 1) / values.length);
+    assert.ok(Math.abs(normal.interval.mean - mean) <= 1e-12 && Math.abs(normal.interval.se - se) <= 1e-12, `${kind}: ${JSON.stringify(normal.interval)} ${mean} ${se}`);
+    assert.deepEqual([normal.interval.low, normal.interval.high], [normal.interval.mean - 1.96 * normal.interval.se, normal.interval.mean + 1.96 * normal.interval.se]);
+  }
 });
 
 test('the fitted tree is the design\'s, a setting of the harness alone', () => {
