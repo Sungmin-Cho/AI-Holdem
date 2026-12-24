@@ -223,8 +223,10 @@ test('a first attempt over its cap is gone, orphans included, when the second at
   const logs = [];
   const attempt = await installBrowser({
     scale: 1 / 20,
+    // Only the caps are shortened here. The grace keeps its real length: it also limits each `ps`, which on
+    // a busy machine takes longer than a twentieth of that.
     run: (command, args, options) => (command === 'npx'
-      ? runCapped(process.execPath, [fake, 'install', pidFile], { ...options, stdio: 'ignore', signal: ownSignal })
+      ? runCapped(process.execPath, [fake, 'install', pidFile], { ...options, graceMs: GRACE_MS, stdio: 'ignore', signal: ownSignal })
       : Promise.resolve(OK)),
     readFile: () => MIRRORS,
     log: (line) => logs.push(line),
