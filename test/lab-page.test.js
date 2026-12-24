@@ -1732,3 +1732,67 @@ test('#371 a page opened out of view starts covered, and reads nothing for the s
   assert.equal(page.sent.filter((line) => line === 'POST /api/lab/node').length, 1, 'its root read once');
   assert.equal(order.find((event) => event === 'gate answered' || event === 'node sent'), 'gate answered', 'the gate answered before the root was read');
 });
+
+test('#487 a solve against a bot: picked on the form, named by every request to solve, said by phase, its findings shown once it has ended', async (t) => {
+  const page = await open(t);
+  // The bot is offered on the turn and the river (not the flop), its seat once one is picked.
+  assert.ok(page.$('f-bot-field'), 'the form has a field for the bot');
+  assert.ok(page.shown('f-bot-field'));
+  assert.equal(page.shown('f-bot-side-wrap'), false);
+  page.$('f-street').value = 'flop';
+  page.$('f-street').dispatch('change');
+  assert.equal(page.shown('f-bot-field'), false);
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  assert.ok(page.shown('f-bot-field'));
+  page.$('f-bot').value = 'calling-station-v3';
+  page.$('f-bot').dispatch('change');
+  assert.ok(page.shown('f-bot-side-wrap'));
+  // The bot acts first: the root is its decision.
+  page.$('f-bot-side').value = '0';
+  // What is asked: the spot without the bot, every solve with it. The first answer is made one of a solve that stood still
+  // at its deadline in its equilibrium phase (the page cannot tell), so that "more" is asked for.
+  const bodies = [];
+  const answers = [];
+  page.faults.push({ keep: true, match: (pathname, init) => { if (pathname === '/api/lab/spot') bodies.push(['spot', JSON.parse(init.body)]); return false; } });
+  page.faults.push({ keep: true, match: (pathname, init) => { if (pathname !== '/api/lab/solve' || init.method !== 'POST') return false; bodies.push(['solve', JSON.parse(init.body)]); return true; },
+    answer: (body) => {
+      answers.push(body);
+      if (answers.length > 1) return body;
+      return { ...body, solve: { ...body.solve, state: 'done', running: false, stopped: 'deadline', iteration: 5, revision: 5, exploit: { ...body.solve.exploit, phase: 'solve' } } };
+    } });
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.shown('solve-more'), 'a solve that stood still offers more');
+  assert.match(page.text('solve-line'), /콜을 많이 하는 유형\(콜링 스테이션\) 상대 · 균형 풀이 중/);
+  assert.match(page.view(), /최적 대응까지 끝나야 내용을 보입니다/);
+  assert.equal(page.sent.some((line) => line.startsWith('POST /api/lab/node')), false, 'nothing is read before it has ended');
+  page.click('solve-more');
+  await until(() => page.has('.lab-matrix'), 'the solution is on screen', 120_000);
+  const spots = bodies.filter(([kind]) => kind === 'spot').map(([, body]) => body);
+  const solves = bodies.filter(([kind]) => kind === 'solve').map(([, body]) => body);
+  assert.equal(spots.length, 1);
+  assert.equal(Object.hasOwn(spots[0], 'exploit'), false, 'the spot is made without the bot');
+  assert.equal(solves.length, 2);
+  for (const body of solves) assert.deepEqual(body.exploit, { policyId: 'calling-station-v3', side: 0 });
+  assert.equal(answers[1].solve.solveId, answers[0].solve.solveId, 'the same solve went on');
+  assert.match(page.text('solve-line'), /최적 대응까지 끝/);
+  assert.match(page.view(), /상대 봇: 콜을 많이 하는 유형\(콜링 스테이션\) · 봇 자리: BB/);
+  assert.match(page.view(), /봇의 결정입니다: 봇 정책을 이 트리로 옮긴 고정 전략입니다\./);
+  assert.match(page.view(), /봇 공략 결과/);
+  assert.match(page.view(), /최적 대응 값: 쌍당 -?[0-9.]+BB ± /);
+  assert.match(page.view(), /공략 이득: /);
+  assert.match(page.text('lab-honesty'), /봇 공략 값은/);
+  assert.equal(page.shown('solve-more'), false, 'a solve against a bot that has ended has nothing to go on with');
+  // The trainer: questions of the hero's side (the bot sits on side 0), graded by the old route, the answer said apart from
+  // the practice mean.
+  const deals = [];
+  page.faults.push({ keep: true, match: (pathname, init) => { if (pathname === '/api/lab/deal') deals.push(JSON.parse(init.body)); return false; } });
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  page.click('tab-trainer');
+  await until(() => choices().length > 1, 'a question');
+  assert.equal(deals.at(-1).side, 1);
+  choices()[0].click();
+  await until(() => page.view().includes('고른 행동'), 'its feedback');
+  assert.deepEqual([page.sent.includes('POST /api/lab/answer'), page.sent.includes('POST /api/lab/grade')], [false, true]);
+  assert.match(page.view(), /이 창의 연습: 문제 0개 · 견줄 수 있었던 답 0개 · 고정한 상대로 답한 1개는 이 평균과 따로입니다/);
+});

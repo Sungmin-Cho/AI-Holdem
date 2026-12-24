@@ -11,7 +11,8 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView,
   ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
-  FGS_NOTE_KO, FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm } from './lab-format.js';
+  FGS_NOTE_KO, FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm,
+  LAB_BOT_HONESTY_KO, LAB_BOT_SPOT_KO, LAB_BOT_UNREAD_KO, botLabel, botNodeLine, botPhaseLine, botSummaryLines } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -231,7 +232,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
 
   const NO_CONTENT = { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false, retryContent: null,
-    questionClosed: null, recorded: null };
+    questionClosed: null, recorded: null, botSummary: null };
   // Whatever was being read for the screen as it was is no longer wanted: a read still waiting is skipped, and the
   // retry and the notice of one that failed go with it (so a retry that is on offer is always one that still applies).
   function supersede() {
@@ -340,7 +341,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (It came through the gate just now, and is on the screen for as long as what the gate let through may be.)
     opened();
   }
-  const readable = () => !state.starting && state.solve?.state === 'done' && (state.solve.iteration ?? 0) >= 1 && state.solve.spotId === state.spot?.spotId;
+  // (A solve against a bot has content once it has ended, its best responses made: not while it stands between phases.)
+  const readable = () => !state.starting && state.solve?.state === 'done' && (state.solve.iteration ?? 0) >= 1 && state.solve.spotId === state.spot?.spotId
+    && (!state.solve.exploit || state.solve.exploit.phase === 'done');
   // A played hand's spot belongs to the "my hands" tab, a preset spot to the other two.
   // A played hand's spot is shown under the hand it came from.
   const ofListedHand = () => Boolean(state.hand && state.spot?.origin && state.spot.origin.gameId === state.hand.gameId && state.spot.origin.handNo === state.hand.handNo);
@@ -563,7 +566,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       emit();
       const flop = form.street === 'flop';
       const hear = hearing(flop);
-      const { answer: made, current } = hear(await ask('/api/lab/spot', { method: 'POST', body: form }));
+      // (A bot to solve against is the solve's, not the spot's: it is not sent with the spot.)
+      const { exploit = null, ...spotForm } = form;
+      const { answer: made, current } = hear(await ask('/api/lab/spot', { method: 'POST', body: spotForm }));
       state.notice = '';
       // A change voids the selections before it. This one did not take the screen: what the tab shows of the solve
       // that is still there is read again.
@@ -574,7 +579,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         void enqueue(show);
         return;
       }
-      install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: null, form, estimate: current ? made.estimate : null });
+      install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: null, form, exploit: flop ? null : exploit, estimate: current ? made.estimate : null });
       await begun();
     });
   }
@@ -600,8 +605,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state, { starting: true, progressError: null });
     emit();
     const named = replace ?? ownSolveId ?? pfHeld;
+    // Every request to start, go on with or replace the solve of a spot names the bot it is solved against, if any: the
+    // same spot without it is another solve (#487).
+    const bot = flop ? null : state.spot.exploit ?? null;
     const body = going !== null ? { spotId, solveId: going, ...(iterations ? { iterations } : {}) } : { spotId, ...(iterations ? { iterations } : {}),
-      ...(asked?.threads == null ? {} : { threads: asked.threads }), ...(asked?.memoryShare == null ? {} : { memoryShare: asked.memoryShare }), ...(named ? { replace: named } : {}) };
+      ...(asked?.threads == null ? {} : { threads: asked.threads }), ...(asked?.memoryShare == null ? {} : { memoryShare: asked.memoryShare }), ...(named ? { replace: named } : {}),
+      ...(bot ? { exploit: { policyId: bot.policyId, side: bot.side } } : {}) };
     const hear = hearing(flop);
     const { answer: started, current } = hear(await ask('/api/lab/solve', { method: 'POST', ...patience(state.spot.spec?.street, { queued: true }), body }));
     state.starting = false;
@@ -890,6 +899,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (state.veiled) { owe(); return null; }
     state.retryContent = null;
     if (!state.stalled) state.readError = null;
+    // (What a solve against a bot found comes with every content answer of it, and is shown with that content.)
+    if (answer.exploit) state.botSummary = answer.exploit;
     // Put on screen in this very turn, the one in which it was found usable and still wanted, and painted in it too:
     // nothing (a refused keepalive, another tab, the page closing) can come in between, and a refusal heard later
     // never paints it first.
@@ -948,7 +959,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     gradingFor = null;
     Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, questionClosed: null, recorded: null });
     emit();
-    const body = reading(state.side === null ? {} : { side: state.side });
+    // (Against a bot the questions are the hero's, whatever seat is picked: the bot's decisions are its own.)
+    const bot = state.solve?.exploit ?? null;
+    const seat = bot ? 1 - bot.side : state.side;
+    const body = reading(seat === null ? {} : { side: seat });
     // It remembers the solve and the revision it was dealt from.
     // (Owed, it is dealt again as the tab stands then: a question that was never on screen, for the seat chosen now.)
     await content('/api/lab/deal', body, () => deal(), latest, (answer) => { state.question = { ...answer.question, solveId: body.solveId, revision: body.revision }; },
@@ -1011,7 +1025,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // Three states: saved (the service said so), not saved, and not said (worded as neither).
         state.recorded = logged ? (graded.recorded === true ? true : graded.recorded === false ? false : null) : null;
         state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
-          converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0 }];
+          converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0, ...(state.solve.exploit ? { locked: true } : {}) }];
       };
       // Answered elsewhere, or no longer answerable: this question is over; the next one is what is left.
       // (A retry of it that a busy service left on offer goes too: it would be refused the same way.)
@@ -1275,7 +1289,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (made.ok) {
           readAgain = false;
           Object.assign(state, { retry: null, error: null, refused: null });
-          install({ spotId: made.spotId, spec: made.spec, context: made.context, defaults: made.defaults, hero: null, form, estimate: current ? made.estimate : null });
+          // (An edited spot is not solved against a bot: the policy does not know the edit.)
+          install({ spotId: made.spotId, spec: made.spec, context: made.context, defaults: made.defaults, hero: null, form, exploit: null, estimate: current ? made.estimate : null });
           await begun();
           return;
         }
@@ -1947,7 +1962,7 @@ export function mountLab({ doc = document, location = window.location, history =
   // ---- the form -------------------------------------------------------------------------------------------
   const form = { seated: $('f-seated'), potType: $('f-pot'), pair: $('f-pair'), street: $('f-street'), flopLine: $('f-flop'), turnLine: $('f-turn'),
     board: $('f-board'), random: $('f-random'), tree: $('f-tree'), side: $('f-side'),
-    depth: $('f-depth'), bet: $('f-bet'), raise: $('f-raise'), raises: $('f-raises') };
+    depth: $('f-depth'), bet: $('f-bet'), raise: $('f-raise'), raises: $('f-raises'), bot: $('f-bot'), botSide: $('f-bot-side') };
   const flopForm = { threads: $('flop-threads'), memory: $('flop-memory') };
   const option = (value, text) => { const o = el('option', text); o.value = value; return o; };
   // The form is filled from the presets by the first paint after they arrive, and by every paint after it until a fill
@@ -1980,6 +1995,10 @@ export function mountLab({ doc = document, location = window.location, history =
     form.street.value = streets.includes('turn') ? 'turn' : streets[0];
     for (const select of [form.flopLine, form.turnLine]) select.replaceChildren(...presets.lines.map((line) => option(line, lineLabel(line))));
     if (flopOffered()) fillFlop();
+    // The bots of a service that solves against them (#487); none is picked to begin with.
+    const bots = Array.isArray(presets.exploit?.policies) ? presets.exploit.policies : [];
+    form.bot.replaceChildren(option('', '없음(균형 풀이)'), ...bots.map((id) => option(id, botLabel(id))));
+    form.bot.value = '';
     fillPairs();
     syncForm();
   }
@@ -2023,6 +2042,9 @@ export function mountLab({ doc = document, location = window.location, history =
     $('f-flop-field').hidden = flop;
     $('f-turn-field').hidden = form.street.value !== 'river';
     $('f-depth-field').hidden = !flop;
+    // (Against a bot: the turn and the river of a service that offers it.)
+    $('f-bot-field').hidden = flop || !(state.presets?.exploit?.policies?.length > 0);
+    $('f-bot-side-wrap').hidden = form.bot.value === '';
     form.board.disabled = form.random.checked;
     form.board.placeholder = { flop: 'Ks 9d 4c', river: 'Ks 9d 4c 7h 2s' }[form.street.value] ?? 'Ks 9d 4c 7h';
     syncTree();
@@ -2052,7 +2074,8 @@ export function mountLab({ doc = document, location = window.location, history =
     const tree = flop && form.tree.value === 'custom' ? readCustom() : form.tree.value;
     if (!tree) return null;
     const input = { seated: Number(form.seated.value), potType: form.potType.value, opener, defender, street, ...(flop ? { depth: Number(form.depth.value) } : { flopLine: form.flopLine.value }), tree,
-      ...(street === 'river' ? { turnLine: form.turnLine.value } : {}) };
+      ...(street === 'river' ? { turnLine: form.turnLine.value } : {}),
+      ...(!flop && form.bot.value !== '' ? { exploit: { policyId: form.bot.value, side: Number(form.botSide.value) } } : {}) };
     if (!form.random.checked) {
       const board = parseBoard(form.board.value, state.presets.boardCards[street]);
       if (!board) { $('f-board-error').textContent = `보드는 서로 다른 카드 ${state.presets.boardCards[street]}장입니다(예: ${form.board.placeholder}).`; return null; }
@@ -2065,6 +2088,7 @@ export function mountLab({ doc = document, location = window.location, history =
   form.random.addEventListener('change', syncForm);
   form.street.addEventListener('change', () => { syncForm(); syncSubmit(); });
   form.tree.addEventListener('change', syncTree);
+  form.bot.addEventListener('change', syncForm);
   flopForm.threads.addEventListener('change', () => controller.setFlop('threads', flopForm.threads.value === '' ? null : Number(flopForm.threads.value)));
   flopForm.memory.addEventListener('change', () => controller.setFlop('memoryShare', flopForm.memory.value === '' ? null : Number(flopForm.memory.value)));
   $('flop-solve').addEventListener('click', () => controller.solve());
@@ -2411,6 +2435,9 @@ export function mountLab({ doc = document, location = window.location, history =
     const head = el('p', null, 'lab-node-head');
     head.append(cards(node.board), el('span', ` ${who} 차례 · 팟 ${bb(node.pot)}BB${node.toCall > 0 ? ` · 콜 ${bb(node.toCall)}BB` : ''}`));
     box.append(head);
+    // (A decision of the bot a solve is against: its strategy is the bot's, laid on the tree, not solved.)
+    const held = botNodeLine(node);
+    if (held) box.append(el('p', held, 'ui-caption lab-bot-node'));
     if (!node.reached) { box.append(el('p', '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 보여 줄 전략이 없습니다.', 'ui-banner ui-banner--warn')); return; }
     box.append(el('p', `이 보드에서 이 라인이 나오는 비율 ${pct(node.lineShare, 1)}`, 'ui-caption'));
     renderLegend(box, node, { navigate });
@@ -2862,7 +2889,7 @@ export function mountLab({ doc = document, location = window.location, history =
     $('icm-form').hidden = state.mode !== 'icm' || !pfOffered;
     $('pf-form').hidden = state.mode !== 'pushfold' || !pfOffered;
     $('help-pf').hidden = !pfMode;
-    $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : fiMode ? FIELD_ICM_NOTE_KO : LAB_HONESTY_KO;
+    $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : fiMode ? FIELD_ICM_NOTE_KO : state.solve?.exploit ? `${LAB_HONESTY_KO} ${LAB_BOT_HONESTY_KO}` : LAB_HONESTY_KO;
     $('f-side-field').hidden = state.mode !== 'trainer';
     // After a refused authorization nothing more can be asked of the service from this page.
     const asking = !controller.authLost();
@@ -2878,6 +2905,8 @@ export function mountLab({ doc = document, location = window.location, history =
     // The solve is continued from the tab that shows its spot.
     const shown = controller.onItsTab() && !state.veiled;
     const unread = solve?.state === 'done' && (solve.iteration ?? 0) < 1;
+    // A solve against a bot that stands between its phases has nothing to show yet (#487).
+    const botWaits = solve?.state === 'done' && Boolean(solve.exploit) && solve.exploit.phase !== 'done';
     $('solve-panel').hidden = pfMode || fiMode || (!solve && !state.occupied);
     const flop = state.spot?.spec?.street === 'flop';
     // (Of a flop solve nothing is known while it starts, after it failed, and until its status comes again.)
@@ -2885,11 +2914,12 @@ export function mountLab({ doc = document, location = window.location, history =
     const stopping = Boolean(solve) && state.stopping === solve.solveId;
     $('solve-line').textContent = !solve ? '' : flop && state.locked && state.error !== 'STUDY_BUSY' && !stopping ? LAB_FLOP_LOCKED_KO
       : flop && state.mode !== 'spot' && !stopping ? LAB_FLOP_ELSEWHERE_KO : flop && state.starting && !stopping ? solveLine({ state: 'starting' })
-        : flop && state.stalled && !stopping ? LAB_FLOP_STALLED_KO : solveLine(solve, { stopping });
-    $('solve-note').textContent = solve && measured ? (unread ? LAB_NOTHING_SOLVED_KO : EXPLOITABILITY_NOTE_KO) : '';
+        : flop && state.stalled && !stopping ? LAB_FLOP_STALLED_KO : [botPhaseLine(solve), solveLine(solve, { stopping })].filter(Boolean).join(' · ');
+    $('solve-note').textContent = solve && measured ? (botWaits ? LAB_BOT_UNREAD_KO : unread ? LAB_NOTHING_SOLVED_KO : EXPLOITABILITY_NOTE_KO) : '';
     $('solve-stop').hidden = !(solve?.state === 'running' || solve?.state === 'starting' || solve?.runs);
     $('solve-stop').disabled = !asking || stopping;
-    $('solve-more').hidden = solve?.state !== 'done' || state.starting || !shown || solve.iteration >= maxIterationsOf(state.presets, state.spot?.spec?.street);
+    // (A solve against a bot that has ended has nothing to go on with.)
+    $('solve-more').hidden = solve?.state !== 'done' || state.starting || !shown || solve.iteration >= maxIterationsOf(state.presets, state.spot?.spec?.street) || solve.exploit?.phase === 'done';
     $('solve-more').disabled = state.busy || !asking;
     $('solve-recheck').hidden = !state.stalled || !asking;
     // The help says what this service does with trainer answers (an older service, still running, keeps none).
@@ -2967,6 +2997,16 @@ export function mountLab({ doc = document, location = window.location, history =
     for (const line of spotLines(state.spot.spec, state.spot.context)) summary.append(el('p', line));
     // About the solve, not the spot: said only while the solve on screen is this spot's.
     if (edited && state.solve?.spotId === state.spot.spotId) summary.append(el('p', LAB_EDITED_NOTE_KO, 'ui-caption'));
+    // The bot it is solved against (#487), and what that found: content, read with the solution and shown with it.
+    const bot = state.spot.exploit ?? null;
+    if (bot) summary.append(el('p', `상대 봇: ${botLabel(bot.policyId)} · 봇 자리: ${state.spot.context.positions?.[bot.side] ?? (bot.side === 0 ? '먼저 행동하는 쪽' : '나중에 행동하는 쪽')}`));
+    else if (edited && state.spot.form?.exploit) summary.append(el('p', LAB_BOT_SPOT_KO, 'ui-caption'));
+    if (bot && state.botSummary && !state.veiled) {
+      const found = el('div', null, 'lab-bot-summary');
+      found.append(el('h2', '봇 공략 결과', 'ui-h3'));
+      for (const line of botSummaryLines(state.botSummary)) found.append(el('p', line));
+      summary.append(found);
+    }
     if (state.mode === 'spot' && !state.spot.hero && state.spot.context.origin === 'preset' && state.presets?.edit && !controller.authLost()) summary.append(editorToggle());
     lab.append(summary);
     // (Nothing is asked on the flop.)
@@ -2978,7 +3018,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (state.mode === 'trainer' && !state.spot.hero) {
       const question = state.question;
       if (!question) {
-        const waiting = unread ? LAB_NOTHING_SOLVED_KO : state.stalled ? LAB_STALLED_KO : state.retryContent || state.readError ? '' : solve?.state === 'done' && !state.starting ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.';
+        const waiting = botWaits ? LAB_BOT_UNREAD_KO : unread ? LAB_NOTHING_SOLVED_KO : state.stalled ? LAB_STALLED_KO : state.retryContent || state.readError ? '' : solve?.state === 'done' && !state.starting ? '문제를 준비하고 있습니다.' : '풀이가 끝나면 문제가 나옵니다.';
         if (waiting) lab.append(el('p', waiting, 'ui-muted'));
         if (records) lab.append(historyCard());
         return;
@@ -3028,6 +3068,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (!state.node) {
       if (state.stalled) lab.append(el('p', LAB_STALLED_KO, 'ui-muted'));
       else if (flop && !solve && !state.starting && controller.flopStartable()) lab.append(el('p', LAB_FLOP_UNSOLVED_KO, 'ui-muted'));
+      else if (botWaits) lab.append(el('p', LAB_BOT_UNREAD_KO, 'ui-muted'));
       else if (solve?.state === 'done' && !unread && !state.starting && !state.readError) lab.append(el('p', '풀이를 불러오고 있습니다.', 'ui-muted'));
       return;
     }

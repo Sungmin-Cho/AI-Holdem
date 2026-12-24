@@ -19,6 +19,7 @@ import { BOARD_CARDS } from '../training/solver/tree.js';
 import { admitFlop, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopShape, perIterationMs } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
+import { checkPolicyCalls, EXPLOIT_POLICY_IDS, exploitRequestHash, policyCalls, replayOf, seedPlan } from '../training/solver/exploit.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { startLabSolver } from './lab-solver-process.js';
 import { createPushFoldLab } from './pushfold-lab-service.js';
@@ -127,6 +128,36 @@ function translate(error) {
     return Object.assign(coded(SOLVER_CODES[error.code], error.message), typeof error.reason === 'string' ? { reason: error.reason } : {});
   }
   return error;
+}
+
+// A solve against a bot (#487): which persona of the catalog plays which side of the spot, by its name (no seat of a live
+// game). Absent (null), it is a solve as main's.
+function readExploit(exploit) {
+  if (exploit === null) return null;
+  if (Object.keys(exploit).sort().join() !== 'policyId,side' || !EXPLOIT_POLICY_IDS.includes(exploit.policyId) || (exploit.side !== 0 && exploit.side !== 1)) {
+    throw reasoned('LAB_SPEC_INVALID', 'exploit');
+  }
+  return exploit;
+}
+const sameBot = (bot, exploit) => (bot === null ? exploit === null : exploit !== null && bot.policyId === exploit.policyId && bot.side === exploit.side);
+// What a solve against a bot says it locked: how many decisions, and a digest (training/solver/exploit.js), or null. (The
+// count is always compared with the service's own.)
+const lockedOf = (value) => (value != null && Object.keys(value).sort().join() === 'hash,nodes' && /^[0-9a-f]{64}$/.test(value.hash) ? value : null);
+// What the progress of a solve against a bot says: the fields a solve's progress has always had, of the forms they have, and
+// what the service itself knows of the bot. Nothing else the solver's status carries leaves with it (its locked strategies
+// and their values are content: they pass the gate with a content answer only).
+const PROGRESS_FIELDS = ['iteration', 'revision', 'target', 'running', 'stopped', 'exploitabilityBb', 'exploitabilityShare', 'measuredAt', 'converged', 'elapsedMs', 'decisions'];
+const BOT_PHASES = ['convert', 'solve', 'done'];
+function botStatus(status, bot) {
+  const told = {};
+  for (const key of PROGRESS_FIELDS) {
+    const value = status?.[key];
+    if (value === null || ['number', 'boolean', 'string'].includes(typeof value)) told[key] = value;
+  }
+  const { hands } = status ?? {};
+  if (Array.isArray(hands) && hands.length === 2 && hands.every(Number.isSafeInteger)) told.hands = [...hands];
+  const phase = status?.exploit?.phase;
+  return { ...told, exploit: { policyId: bot.policyId, side: bot.side, seeds: bot.seeds, phase: BOT_PHASES.includes(phase) ? phase : null } };
 }
 
 // What the service keeps of a spot is its own: a caller of these methods in the same process (a test, a host) that
@@ -453,6 +484,23 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // are graded (`grade`) and not recorded: they carry no id (#445; the record of them is the page's next step).
   const recordable = (entry) => entry.hero === null && entry.spec.utility === undefined && entry.context?.ante === undefined
     && entry.context?.depth === undefined;
+  /**
+   * What a solve against a bot asks of the solver, counted before the live solve is touched (design 3.7): a preset spot of
+   * the turn or the river in chips, of 100 big blinds and no ante, with the ranges it was made with (the policy reads its
+   * own view of the hand, not an edit of the ranges), whose conversion asks the policy no more than the limit. What is
+   * kept: the request the solver is sent, its digest, and how many of the bot's decisions it is to lock. (A flop is
+   * refused on its own way, `solveFlop`; a played hand's spot is not `recordable`: it has a hero.)
+   */
+  function botOf(entry, exploit) {
+    const { spec, context } = entry;
+    if (!recordable(entry) || context.edited?.some((one) => one)) throw reasoned('LAB_SPEC_INVALID', 'exploit-spot');
+    const prepared = prepareSpot(spec);
+    const { seeds, blocks } = seedPlan(spec.street);
+    try { checkPolicyCalls(policyCalls(prepared, exploit.side, seeds)); } catch { throw reasoned('LAB_TOO_LARGE', 'policy-calls'); }
+    const request = { policyId: exploit.policyId, side: exploit.side, seeds, blocks, replay: replayOf(context) };
+    const nodes = prepared.tree.decisions.filter((node) => node.player === exploit.side).length;
+    return Object.freeze({ policyId: exploit.policyId, side: exploit.side, seeds, nodes, request: frozenCopy(request), hash: exploitRequestHash(request) });
+  }
 
   function randomBoard(count) {
     const cards = [];
@@ -594,6 +642,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (Number.isSafeInteger(message.notices) && message.notices > entry.heard && message.notices <= entry.notices) entry.heard = message.notices;
       if (message.event) {
         if (message.status) entry.status = message.status;
+        // A solve against a bot that has ended says what it locked, and that is what every content answer of it must say
+        // (design 3.4); one that stood still on the way (a stop, its deadline) says nothing of it and is not over.
+        if (message.event === 'done' && entry.bot && message.status?.exploit?.phase === 'done') {
+          const locked = lockedOf(message.locked);
+          if (!locked || locked.nodes !== entry.bot.nodes) { entry.failed = 'LAB_FAILED'; void retire(entry, 'the solver did not say what it locked'); return; }
+          entry.locked = locked;
+        }
         if (message.event === 'done') { entry.state = 'done'; entry.stoodMs = entry.status?.elapsedMs ?? 0; clearTimeout(entry.watchdog); }
         // From progress only once the worker has heard every notice it was sent (it says how many with each progress
         // event): progress read late, a notice still unread, tells nothing more. Beside a request to go on, below, one
@@ -647,6 +702,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     if (entry.flop && entry.moving && entry.state === 'done' && !entry.failed) return { solveId, spotId, state: 'starting' };
     // (What the time of one that runs may come to: each time it is told to go on it is given the whole of it again.)
     const limited = entry.flop && !entry.failed && entry.state === 'running' && entry.status ? { limitMs: entry.stoodMs + entry.bounds.deadlineMs } : {};
+    if (entry.bot) return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...botStatus(entry.status, entry.bot) };
     return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...entry.status, ...limited };
   };
   // The solve that keeps another from starting, as anyone may be told of it: of a flop solve, only which it is.
@@ -711,12 +767,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   const turnOf = (flop, send, run) => inTurn(flop ? async () => { await passes(send, () => {}); return run(); } : run);
   // Makes a solver for a spot and owns it: nothing that can still fail comes between the two. (The id first, as in main.) A
   // solver that cannot be made throws as main's did (the HTTP route answers it as an internal error).
-  function own(spotId, entry, state) {
+  function own(spotId, entry, state, bot = null) {
     const flop = entry.spec.street === 'flop';
     const solveId = idOn(entry.spec.street);
     const worker = createWorker();
     const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state, status: null, failed: null, retired: false, gone: null,
-      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0, stoodMs: 0 };
+      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0, stoodMs: 0, bot, locked: null };
     owned.add(fresh);
     attach(fresh);
     return fresh;
@@ -734,9 +790,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const going = ask(live, 'more', { target, deadlineMs: live.bounds.deadlineMs });
     // (One without a place was not sent: a stop that is out still counts.)
     if (live.next !== before) live.stopping = null;
-    try { await going; } catch (error) { live.moving = false; throw error; }
-    live.state = 'running';
+    let answered;
+    try { answered = await going; } catch (error) { live.moving = false; throw error; }
     live.moving = false;
+    // A bot's solve with nothing left to go on with (one that has ended) says so: it stays done, and nothing waits for a
+    // done. (A solve without a bot is told to run as in main.)
+    if (live.bot && answered?.status?.running === false) return;
+    live.state = 'running';
     watch(live);
   }
   // Content computed from a solve leaves only while that solve is the live one and has not moved on.
@@ -785,22 +845,39 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     } catch (error) { return refuse(send, error, judge); }
     return say(entry.entry.spotKeys, send, () => ({ node: result.node, solve: progress(entry) }), () => { judge(); unchanged(entry, result.status.revision)(); });
   }
+  // A content answer of a solve against a bot leaves only when it says it was read from the strategies the finished solve
+  // said it locked: otherwise the solve is let go of (LAB_FAILED). Every content request (node, grade, deal) asks here.
+  async function answered(entry, type, body) {
+    let result;
+    try { result = await ask(entry, type, body); } catch (error) { throw translate(error); }
+    if (!entry.bot) return result;
+    const locked = lockedOf(result?.locked);
+    if (!locked || !entry.locked || locked.nodes !== entry.locked.nodes || locked.hash !== entry.locked.hash) {
+      entry.failed = 'LAB_FAILED';
+      void retire(entry, 'the solver answered from strategies it did not lock');
+      throw coded('LAB_FAILED', 'the solve failed');
+    }
+    return result;
+  }
+  // What a content answer of a solve against a bot carries besides (content: it passes the gate with it).
+  const botFacts = (entry, result) => (entry.bot ? { locked: { ...entry.locked }, exploit: handed(result.exploit) } : {});
   async function content(solveId, type, body, shape, send) {
     open();
     if (namesFlop(solveId)) return flopContent(solveId, type, body, send);
     const entry = liveSolve(solveId);
-    let result;
-    try { result = await ask(entry, type, body); } catch (error) { throw translate(error); }
-    const payload = { ...shape(result), solve: progress(entry) };
+    const result = await answered(entry, type, body);
+    const payload = { ...shape(result), ...botFacts(entry, result), solve: progress(entry) };
     await release(entry.entry.spotKeys, handing(send, () => send(payload)), unchanged(entry, result.status.revision));
     return payload;
   }
 
   // The solve method, for a flop spot.
-  async function solveFlop({ spotId, iterations, replace, solveId = null, ...asked }, send) {
+  async function solveFlop({ spotId, iterations, replace, solveId = null, exploit = null, ...asked }, send) {
     let judge;
     const mine = send?.turn ?? (turns += 1);
     try {
+      // A flop is not solved against a bot (#487: the turn and the river).
+      if (exploit !== null) throw reasoned('LAB_SPEC_INVALID', 'exploit-spot');
       // A flop solve goes on by its id and its new target alone: the threads and the memory are those it was started with.
       if (solveId !== null && (!namesFlop(solveId) || replace !== null || asked.threads != null || asked.memoryShare != null)) throw coded('USAGE', 'a flop solve goes on by its id and its target alone');
       const entry = spotFor(spotId);
@@ -909,7 +986,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // The push/fold and ICM tabs: which all-in tables there are (a size check; nothing is read). No chart content.
         pushFold: { tables: pushFoldTablesStatus({ ...(pushFoldTablesDir === undefined ? {} : { dir: pushFoldTablesDir }) }) },
         // The large-field ICM tab: the deadlines the page waits for (no chart content).
-        fieldIcm: { fieldMs: ICM_LIMITS.fieldMs, fgsMs: ICM_LIMITS.fgsMs } };
+        fieldIcm: { fieldMs: ICM_LIMITS.fieldMs, fgsMs: ICM_LIMITS.fgsMs },
+        // The bots a turn or river solve may be asked against (#487): personas of the catalog, by name.
+        exploit: { policies: [...EXPLOIT_POLICY_IDS] } };
     },
 
     /** Whether lab content may be shown right now. Writes nothing. */
@@ -1111,21 +1190,28 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      *
      * A flop solve may be asked for with settings (`threads`, `memoryShare`), which stay with it: the same spot with others,
      * or with none (the lab's own), is another solve. It is said to be `starting` inside the gate that admitted it; how it went, its status says.
+     *
+     * A turn or river solve may be asked against a bot (`exploit: { policyId, side }`, #487): the same spot with another
+     * bot, or with none, is another solve too, so a solve goes on only when the spot and the bot are both its own. Every
+     * request about it names the same bot (the page sends it with each).
      */
-    async solve({ spotId, iterations, replace = null, threads: count = null, memoryShare = null, solveId = null }, send) {
+    async solve({ spotId, iterations, replace = null, threads: count = null, memoryShare = null, solveId = null, exploit: given = null }, send) {
       open();
-      if (namesFlop(spotId)) return solveFlop({ spotId, iterations, replace, solveId, threads: count, memoryShare }, send);
+      if (namesFlop(spotId)) return solveFlop({ spotId, iterations, replace, solveId, threads: count, memoryShare, exploit: given }, send);
       // (Only a flop solve goes on by its id.)
       if (solveId !== null) throw coded('USAGE', 'a flop solve goes on by its id and its target alone');
       const entry = spotFor(spotId);
       settingsOf(entry.spec.street, { threads: count, memoryShare });
+      const exploit = readExploit(given);
+      // Counted before the live solve is touched: a request refused here changes nothing.
+      const bot = exploit === null ? null : botOf(entry, exploit);
       const target = Math.min(limits.maxIterations, iterations ?? limits.defaultIterations[entry.spec.street]);
       const forFlop = namesFlop(replace);
       if (!forFlop) flopInTheWay(replace);
       const turn = () => turnOf(forFlop, send, async () => {
         open();
         const live = alive();
-        if (live && live.spotId === spotId) {
+        if (live && live.spotId === spotId && sameBot(live.bot, exploit)) {
           touch();
           if (goesOn(live, target)) await goOn(live, target);
           return progress(live);
@@ -1135,11 +1221,18 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (forFlop) await passes(send, () => {});
         // (Looked at in the very step in which the solver is made: a lab that closes owns none it does not know of.)
         open();
-        const fresh = own(spotId, entry, 'running');
+        const fresh = own(spotId, entry, 'running', bot);
         try {
           fresh.workers = threadsNow();
           fresh.active = playing() ? 1 : fresh.workers;
-          await ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs: limits.deadlineMs, workers: fresh.workers, active: fresh.active, maxBytes: memory() });
+          const started = await ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs: limits.deadlineMs, workers: fresh.workers, active: fresh.active, maxBytes: memory(),
+            ...(bot ? { exploit: handed(bot.request) } : {}) });
+          // A solver that took the start of a solve against a bot says so, with the digest of what it was asked and how many
+          // decisions it locks: one that answers otherwise (main's, which would solve the spot without the bot) is let go of.
+          if (bot) {
+            const locked = lockedOf(started?.locked);
+            if (!locked || locked.nodes !== bot.nodes || locked.hash !== bot.hash) throw coded('LAB_FAILED', 'the solver did not take the bot');
+          }
         } catch (error) {
           await retire(fresh, 'failed to start');
           throw translate(error);
@@ -1205,14 +1298,14 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       open();
       if (namesFlop(solveId)) return flopContent(solveId, 'deal', {}, send);
       const entry = liveSolve(solveId);
-      let result;
-      try { result = await ask(entry, 'deal', { side, seed: dealSeed(), revision }); } catch (error) { throw translate(error); }
+      const result = await answered(entry, 'deal', { side, seed: dealSeed(), revision });
       const asked = result.status.revision;
       let payload;
       await release(entry.entry.spotKeys, handing(send, () => {
         const question = handed(result.question);
-        if (recordable(entry.entry)) question.questionId = issue(entry, result.question, asked);
-        payload = { question, solve: progress(entry) };
+        // (An answer against a bot is not one of the trainer record's: its question has no id to answer it by.)
+        if (recordable(entry.entry) && !entry.bot) question.questionId = issue(entry, result.question, asked);
+        payload = { question, ...botFacts(entry, result), solve: progress(entry) };
         send(payload);
       }), unchanged(entry, asked));
       return payload;

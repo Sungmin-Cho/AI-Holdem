@@ -128,6 +128,16 @@ test('error codes keep their HTTP statuses, and another tab\'s solve is named in
   const a = await solved(first.spotId);
   const occupied = await call('POST', '/api/lab/solve', { spotId: second.spotId });
   assert.deepEqual([occupied.status, occupied.code, occupied.solve.solveId], [409, 'LAB_OCCUPIED', a.solveId]);
+  // Why a bot is refused is said with the refusal (#487), before anything is done with the live solve.
+  const unknownBot = await call('POST', '/api/lab/solve', { spotId: first.spotId, exploit: { policyId: 'tag-v2', side: 0 } });
+  assert.deepEqual([unknownBot.status, unknownBot.code, unknownBot.reason], [400, 'LAB_SPEC_INVALID', 'exploit']);
+  const ante = await call('POST', '/api/lab/spot', { ...RIVER, ante: 'bb' });
+  const anteBot = await call('POST', '/api/lab/solve', { spotId: ante.spotId, exploit: { policyId: 'tag-v3', side: 0 } });
+  assert.deepEqual([anteBot.status, anteBot.code, anteBot.reason], [400, 'LAB_SPEC_INVALID', 'exploit-spot']);
+  const { turnLine: _turnLine, ...turnOf } = RIVER;
+  const large = await call('POST', '/api/lab/spot', { ...turnOf, opener: 'CO', defender: 'BTN', street: 'turn', board: RIVER.board.slice(0, 4), tree: 'standard' });
+  const largeBot = await call('POST', '/api/lab/solve', { spotId: large.spotId, exploit: { policyId: 'tag-v3', side: 0 } });
+  assert.deepEqual([largeBot.status, largeBot.code, largeBot.reason], [413, 'LAB_TOO_LARGE', 'policy-calls']);
   const pairs = [
     [await call('POST', '/api/lab/node', { solveId: a.solveId, path: [15] }), 400, 'LAB_SPEC_INVALID'],
     [await call('POST', '/api/lab/node', { solveId: a.solveId, path: [], revision: a.revision + 5 }), 409, 'LAB_STALE'],
@@ -137,8 +147,9 @@ test('error codes keep their HTTP statuses, and another tab\'s solve is named in
     [await call('POST', '/api/lab/spot', { ...RIVER, seated: 2, opener: 'SB', defender: 'BB' }), 400, 'LAB_SPEC_INVALID'],
     [await call('GET', '/api/lab/nothing'), 404, 'NOT_FOUND'],
     [await call('POST', '/api/lab/nothing', {}), 404, 'NOT_FOUND'],
-    // The solver child can solve against a bot (#487), but no route asks it to yet.
+    // A solve against a bot is asked for on the solve route (#487), by a persona the lab knows; there is no route of its own.
     [await call('POST', '/api/lab/exploit', { spotId: first.spotId, policyId: 'tag-v3', side: 0 }), 404, 'NOT_FOUND'],
+    [await call('POST', '/api/lab/solve', { spotId: first.spotId, exploit: { policyId: 'tag-v2', side: 0 } }), 400, 'LAB_SPEC_INVALID'],
     [await call('GET', '/api/lab/solve'), 400, 'USAGE'],
     [await call('GET', '/api/lab/solve?id=x'), 400, 'USAGE'],
     [await call('GET', '/api/lab/hand?game=x&hand=0'), 400, 'USAGE'],
@@ -158,7 +169,10 @@ test('error codes keep their HTTP statuses, and another tab\'s solve is named in
     // An answer without the revision of its question is not graded against whatever the solve has become.
     ['grade', { solveId: a.solveId, path: [], side: 0, hand: ['Ah', 'Kh'], action: 0 }],
     ['hand-spot', { gameId: 'g', handNo: 0, decisionId: 'd' }],
-    ['solve', { spotId: first.spotId, exploit: { policyId: 'tag-v3', side: 0 } }], ['spot', { ...RIVER, exploit: { policyId: 'tag-v3', side: 0 } }]]) {
+    // The form of a bot to solve against: a name and a side, nothing else; it is the solve's, not the spot's.
+    ['solve', { spotId: first.spotId, exploit: { policyId: 'tag-v3', side: 2 } }], ['solve', { spotId: first.spotId, exploit: { policyId: 'tag-v3' } }],
+    ['solve', { spotId: first.spotId, exploit: { policyId: 'tag-v3', side: 0, seeds: 32 } }], ['solve', { spotId: first.spotId, exploit: 'tag-v3' }],
+    ['solve', { spotId: first.spotId, exploit: { policyId: 7, side: 0 } }], ['spot', { ...RIVER, exploit: { policyId: 'tag-v3', side: 0 } }]]) {
     const answer = await call('POST', `/api/lab/${route}`, body);
     assert.deepEqual([answer.status, answer.code], [400, 'USAGE'], `${route} ${JSON.stringify(body)}`);
   }

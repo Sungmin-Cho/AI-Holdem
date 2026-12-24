@@ -50,6 +50,7 @@
           <p id="f-board-error" class="ui-error" role="alert"></p>
         </div>
         <div class="ui-field"><label class="ui-label" for="f-tree">벳 크기 설정</label><span class="ui-select-wrap"><select id="f-tree" class="ui-select"></select></span></div>
+        <div class="ui-field" id="f-bot-field" hidden><label class="ui-label" for="f-bot">상대 봇(공략)</label><span class="ui-select-wrap"><select id="f-bot" class="ui-select" aria-describedby="f-bot-note"></select></span><span class="ui-select-wrap" id="f-bot-side-wrap" hidden><select id="f-bot-side" class="ui-select" aria-label="봇 자리"><option value="0">봇이 먼저 행동하는 쪽</option><option value="1">봇이 나중에 행동하는 쪽</option></select></span><p id="f-bot-note" class="ui-caption">봇을 고르면 그 봇의 전략을 트리에 고정하고, 그 봇에 대한 최적 대응을 풉니다(턴·리버).</p></div>
         <div id="f-custom" class="lab-custom" hidden>
           <div class="ui-field"><label class="ui-label" for="f-bet">벳 크기(팟 대비 %, 쉼표로)</label><input id="f-bet" class="ui-input" type="text" autocomplete="off" spellcheck="false" aria-describedby="f-custom-error"></div>
           <div class="ui-field"><label class="ui-label" for="f-raise">레이즈 크기(팟 대비 %, 쉼표로)</label><input id="f-raise" class="ui-input" type="text" autocomplete="off" spellcheck="false" aria-describedby="f-custom-error"></div>

@@ -122,8 +122,8 @@ function readRawBody(req, res) {
 }
 // What a refusal of the lab says besides its code, by what it is about: these names, and no other a thrown error carries.
 const LAB_REASONS = Object.freeze({
-  LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'] }),
-  LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [],
+  LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'], 'policy-calls': [] }),
+  LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [], exploit: [], 'exploit-spot': [],
     // A tournament spot's inputs (training/solver/presets.js, spot.js).
     depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [] }),
 });
@@ -235,6 +235,9 @@ const labObject = (value) => value !== null && typeof value === 'object' && !Arr
 const labSizes = (value) => Array.isArray(value) && value.length <= 8 && value.every(finiteNumber);
 const labTree = (value) => string(16)(value) || (value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).sort().join(',') === 'bet,maxRaises,raise' && labSizes(value.bet) && labSizes(value.raise) && Number.isInteger(value.maxRaises));
+// A solve against a bot (#487): a persona of the catalog by its name and the side it plays. The form only; which names
+// there are, the lab says.
+const labExploit = (value) => labObject(value) && Object.keys(value).sort().join() === 'policyId,side' && string(32)(value.policyId) && side(value.side);
 // What a flop solve may be asked to take of the machine.
 const LAB_SETTINGS = { threads: (value) => Number.isInteger(value) && value >= 1 && value <= 1024, memoryShare: (value) => finiteNumber(value) && value <= 1 };
 const LAB_FIELDS = {
@@ -259,7 +262,7 @@ const LAB_FIELDS = {
   'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
   // (`solveId`: a flop solve to go on, by its id and its new target alone.)
-  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labId, solveId: labId, ...LAB_SETTINGS }, ['spotId']],
+  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labId, solveId: labId, exploit: labExploit, ...LAB_SETTINGS }, ['spotId']],
   estimate: [{ spotId: labId, ...LAB_SETTINGS }, ['spotId']],
   stop: [{ solveId: labId }, ['solveId']],
   node: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],
