@@ -301,13 +301,18 @@ const running = (pid) => {
   return row.status === 0 && !row.stdout.trim().startsWith('Z');
 };
 
+// The two tests below run on Windows too, where the helper is never used and `ps` takes no -o: their failing
+// commands leave nothing behind, so they are given an empty process table.
+const noProcesses = () => '';
+
 test('a command that ends inside its cap reports its own code', async () => {
-  const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore' };
+  const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore', table: noProcesses };
   assert.deepEqual(await runCapped(process.execPath, ['-e', 'process.exit(3)'], limits), { code: 3, timedOut: false, left: [] });
 });
 
 test('a command that cannot start is a failure, not a hang', async () => {
-  const result = await runCapped('holdem-no-such-command', [], { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore' });
+  const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore', table: noProcesses };
+  const result = await runCapped('holdem-no-such-command', [], limits);
   assert.equal(result.timedOut, false);
   assert.notEqual(result.code, 0);
 });
