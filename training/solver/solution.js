@@ -13,7 +13,7 @@
 import { HAND_CLASSES, cardInt, cardStr, scoreCards } from '../../shared/poker-eval.js';
 import { handCards, handIndex } from './ranges.js';
 import { icmKey } from './icm-table.js';
-import { classMixValues, drawCategories, madeCategory, rangeCategories } from './views.js';
+import { classMixValues, rangeCategories } from './views.js';
 
 export const SOLUTION_LIMITS = Object.freeze({
   maxPath: 24,
@@ -367,11 +367,9 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
       more = { classes: mix.classes, categories: { made: kinds.made, draws: kinds.draws },
         ...(utility === null ? {} : { potValue: round(utility.potValue(p, at.node.commit), 6) }) };
       if (detail !== null) more.detail = listed.map(one);
-      if (hand !== null) {
-        const cards = hand.map((card) => cardInt(card));
-        // A hand outside the range has no mix of its own; what it holds on the board, the board and its cards say.
-        more.hand = own >= 0 ? one(own) : { value: null, made: madeCategory(cards, board), draws: drawCategories(cards, board) };
-      }
+      // A hand outside the range has nothing here: no mix of its own, and no category (the views say nothing of a hand the
+      // spot's range does not hold, design 4). Its hypothetical values are the node's, as before.
+      if (hand !== null) more.hand = own >= 0 ? one(own) : { value: null, made: null, draws: [] };
     }
     const input = equity && view.reached ? { p, reach: [Float64Array.from(at.reach[0]), Float64Array.from(at.reach[1])], board, listed, own } : null;
     return { node: view, extra: more, equity: input };

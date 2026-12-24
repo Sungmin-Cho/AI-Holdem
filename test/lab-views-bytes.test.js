@@ -24,6 +24,7 @@ import { labGate } from '../tools/drill-cli.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { flopWorkers, openRun } from './helpers/lab-flop-worker.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
+import { HOST_ID } from '../training/solver/from-replay.js';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -168,6 +169,58 @@ test('turn and river answers without the views are main\'s, before and after the
   assert.equal(file('lab-trainer-flop-icm.json'), null);
 });
 
+// Tournament spots (#445 PR-C, made from the API): their answers without the views, the question of a page that does not ask
+// for its id (`apart`) included, are main's; nothing is recorded. (The question with an id is asked for last, once every
+// answer was compared: issuing its id draws an id main never drew.)
+const TOURNAMENT = [
+  ['icm turn', { ...SPOTS[0][1], tree: 'light', depth: 10, icm: { stacks: [30, 25, 20, 10, 15, 12], payouts: 'sng-50-30-20' } }],
+  ['icm river', { ...SPOTS[1][1], tree: 'light', icm: { stacks: [130, 125, 120, 100, 115, 112], payouts: 'sng-50-30-20' } }],
+];
+test('a tournament turn or river spot\'s answers without the views are main\'s: its question, asked without `apart`, has no id; nothing is recorded', async (t) => {
+  fixRandom();
+  const { ask, file } = await served(t);
+  let previous = null;
+  const kept = [];
+  for (const [name, spot] of TOURNAMENT) {
+    const made = await ask('POST', 'spot', spot);
+    step(`${name} spot`, made.text);
+    const { spotId } = JSON.parse(made.text);
+    const started = await ask('POST', 'solve', { spotId, iterations: 3, ...(previous ? { replace: previous } : {}) });
+    step(`${name} solve`, started.text);
+    const { solveId } = JSON.parse(started.text).solve;
+    previous = solveId;
+    let status;
+    for (;;) {
+      const said = JSON.parse((await ask('GET', `solve?id=${solveId}`)).text);
+      status = said.solve ?? said;
+      if (status.state !== 'running' && status.state !== 'starting') break;
+      await sleep(5);
+    }
+    assert.equal(status.state, 'done', name);
+    const { revision } = status;
+    step(`${name} root before`, (await ask('POST', 'node', { solveId, path: [] })).text);
+    const more = await ask('POST', 'node', { solveId, path: [], revision, extra: true, equity: true });
+    if (!RECORD) assert.equal(more.status, 200, `${name}: ${more.text.slice(0, 200)}`);
+    step(`${name} root after`, (await ask('POST', 'node', { solveId, path: [] })).text);
+    const dealt = await ask('POST', 'deal', { solveId, side: 0 });
+    step(`${name} deal`, dealt.text);
+    const { question } = JSON.parse(dealt.text);
+    step(`${name} grade`, (await ask('POST', 'grade', { solveId, path: question.path, side: 0, hand: question.hand, action: 0, revision })).text);
+    step(`${name} deal with a revision`, (await ask('POST', 'deal', { solveId, side: 1, revision })).text);
+    kept.push({ name, solveId, revision });
+  }
+  step('icm trainer record', file('lab-trainer.json') ?? 'none');
+  step('icm trends', (await ask('POST', 'trainer-history', { period: 'all' })).text);
+  if (RECORD) return;
+  // The page of the lab's views asks for the id: the last solve's question has one, and its answer is kept apart.
+  const { solveId, revision } = kept.at(-1);
+  const asked = JSON.parse((await ask('POST', 'deal', { solveId, revision, apart: true })).text).question;
+  assert.equal(typeof asked.questionId, 'string');
+  assert.equal(JSON.parse((await ask('POST', 'answer', { questionId: asked.questionId, action: 0 })).text).recorded, true);
+  assert.equal(file('lab-trainer.json'), null);
+  assert.equal(JSON.parse(file('lab-trainer-flop-icm.json')).rows.length, 1);
+});
+
 test('a played hand\'s list of decisions and a played turn decision\'s spot, asked without `street`, are main\'s; so while a measurement run is open', async (t) => {
   fixRandom();
   const scratch = newStore();
@@ -177,7 +230,9 @@ test('a played hand\'s list of decisions and a played turn decision\'s spot, ask
   // Hand 2 is hand 1 with its turn decision named as no turn decision is: by a flop's name, then by another hand's river's
   // (design dc5 and dd4: the id does not choose the way; the row is not the decision it names).
   const replay = game.replays[0];
-  const turnAt = replay.actions.findIndex((action) => action.street === 'turn' && typeof action.decisionId === 'string');
+  // (The host's own turn decision: the big blind acts first on the turn, and a row of another seat is no host decision at all.)
+  const turnAt = replay.actions.findIndex((action) => action.street === 'turn' && action.playerId === HOST_ID && typeof action.decisionId === 'string');
+  assert.ok(turnAt >= 0 && replay.actions[turnAt].playerId === HOST_ID, 'the host\'s turn decision is the one renamed');
   const renamed = (id) => { const copy = structuredClone(replay); copy.actions[turnAt].decisionId = id; return copy; };
   const hands = [replay, renamed('d-1-flop-6'), renamed('d-88-river-77')];
   const readHand = async (_gameId, handNo) => ({ replay: hands[handNo - 1] });

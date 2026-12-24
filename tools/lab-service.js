@@ -637,11 +637,16 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     return coded(code);
   }
   // One long read of a solve (an equity, a flop solve's question) is out at a time: the next waits here, not in the solver's
-  // line, where what comes after it (a stop, a request to go on) would wait behind it as well (#445 PR-D design 2a).
-  function longRead(entry, run) {
+  // line, where what comes after it (a stop, a request to go on) would wait behind it as well (#445 PR-D design 2a). A read
+  // counts from the moment it is asked until it is answered, the one out at the solver included: no more than
+  // limits.pending of them, however they come. One that waited behind another asks `again` first as its turn comes (a
+  // flop's: the gate, before anything is sent to the solver).
+  function longRead(entry, run, again = null) {
     if (entry.longWaiting >= limits.pending) return Promise.reject(coded('LAB_BUSY', 'too many questions are waiting for this solve'));
+    const waited = entry.longWaiting > 0;
     entry.longWaiting += 1;
-    const turn = entry.long.then(() => { entry.longWaiting -= 1; return run(); });
+    const turn = entry.long.then(async () => { if (waited && again) await again(); return run(); })
+      .finally(() => { entry.longWaiting -= 1; });
     entry.long = turn.catch(() => {});
     return turn;
   }
@@ -815,8 +820,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       // read the whole tree below the node, the solver refuses: flop-hand.)
       if (entry.pending.size < limits.pending) share(entry);
       const asking = () => ask(entry, type, type === 'deal' ? body : { ...body, hand });
-      result = await (long ? longRead(entry, asking) : asking());
-    } catch (error) { return refuse(send, error, judge); }
+      // A long read that waited for its turn may find a measurement run open by then: it asks the gate again before anything
+      // is sent to the solver (what keeps it out is said in there), and the solve as it stands then (#445 PR-D design 2a).
+      result = await (long ? longRead(entry, asking, () => passes(send, judge)) : asking());
+    } catch (error) {
+      if (said.has(error)) throw error;
+      return refuse(send, error, judge);
+    }
     return say(entry.entry.spotKeys, send, () => ({ ...shape(result, entry), solve: progress(entry) }),
       () => { judge(); unchanged(entry, revision ?? result.status.revision)(); });
   }
@@ -1353,9 +1363,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     /**
      * A training question from the solution: a hand, the play so far and the actions on offer. A question of a preset
      * spot's solve the record can describe (`recordable`) carries a `questionId`, issued as it leaves: the one the lab
-     * takes an answer to (`answer`).
+     * takes an answer to (`answer`). So does one of a flop solve's, and one of a tournament spot's when the page asks for it
+     * (`apart`, a page of the lab's views): their answers are kept apart (`recordableApart`). Asked without it, a tournament
+     * spot's question is what it was before #445 PR-D, byte for byte: graded, with no id.
      */
-    async deal({ solveId, side = null, revision = null }, send) {
+    async deal({ solveId, side = null, revision = null, apart = false }, send) {
       open();
       // A flop solve's question is drawn one strategy at a time (a long read), at the revision asked for.
       if (namesFlop(solveId)) {
@@ -1373,7 +1385,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       let payload;
       await release(entry.entry.spotKeys, handing(send, () => {
         const question = handed(result.question);
-        if (recordable(entry.entry) || recordableApart(entry.entry)) question.questionId = issue(entry, result.question, asked);
+        if (recordable(entry.entry) || (apart === true && recordableApart(entry.entry))) question.questionId = issue(entry, result.question, asked);
         payload = { question, solve: progress(entry) };
         send(payload);
       }), unchanged(entry, asked));

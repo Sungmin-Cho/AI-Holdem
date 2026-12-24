@@ -115,7 +115,30 @@ const blockedMass = (hands, reach) => {
     reach[1][j] = blocked ? 1 : 1e-12 * (1 + (j % 7));
   }
 };
+// The reaches of named hands, every other hand of both sides at none: `picks` a side each, { 'As Ah': reach }.
+const reachOf = (picks) => (hands, reach) => {
+  for (const side of [0, 1]) {
+    reach[side].fill(0);
+    for (const [text, value] of Object.entries(picks[side])) {
+      const [a, b] = text.split(' ').map(cardInt);
+      const i = hands[side].c1.findIndex((c, k) => (c === a && hands[side].c2[k] === b) || (c === b && hands[side].c2[k] === a));
+      assert.ok(i >= 0, `${text} is in the range`);
+      reach[side][i] = value;
+    }
+  }
+};
+const MIN = Number.MIN_VALUE;
+// Ties at the least reach there is (the implementation reviews of #445 PR-D, r1): half of a subnormal reach is none, so a tie
+// is counted whole and the half taken after the division, in both sweeps.
+const TIES = [
+  ['a subnormal tie with a heavy blocked hand (sol r1, the second sweep)', ['2s 3h 4d 8c 9s', { AA: 1 }, { AA: 1, 88: 1, AKo: 1 },
+    reachOf([{ 'As Ah': 1 }, { 'Ac Ad': MIN, '8d 8h': MIN, 'As Kd': 1 }])]],
+  ['a subnormal tie alone (sol r1, the sweep)', ['2s 3h 4d 8c 9s', { AA: 1 }, { AA: 1, 88: 1 }, reachOf([{ 'As Ah': 1 }, { 'Ac Ad': MIN, '8d 8h': MIN }])]],
+  ['a class of a subnormal tie and a loss (astra r1)', ['Ah Ad 8c 3c 2c', { AKs: 1 }, { AKo: 1, 88: 1 },
+    reachOf([{ 'As Ks': 1, 'Ac Kc': 1 }, { 'Ac Kh': MIN, '8h 8s': MIN, 'As Kc': 1 }])]],
+];
 const CASES = [
+  ...TIES,
   ['the same class both ways (ties)', ['2s 3h 4d 8c 9s', { AA: 1 }, { AA: 1 }]],
   ['every hand blocked (no value)', ['As Ah Ad Ks Kh', { AKs: 1, QQ: 1 }, { AKs: 0.1, AKo: 0.2, KK: 0.3 }]],
   ['dd2 (sol): one opponent class blocked', ['Ad Kh Kd Kc 2c', { AA: 1 }, { AKs: 0.1, A2s: 0.1 }]],
@@ -150,6 +173,44 @@ test('mutations: the second sweep off and the class weights unscaled are caught;
   const tiny = spot('2c 7d 9h 3s 4c', { KK: 1, JJ: 1 }, { AA: 0.125, QQ: 0.0625 }, subnormal('KK'));
   assert.ok(faults(tiny, { scale: false }).bad.some(([kind, cls]) => kind === 'class' && cls === 'KK'), 'unscaled: the subnormal class loses its value');
   for (const input of [heavyRiver, heavyTurn, tiny]) assert.deepEqual(faults(input, { slack: 1 }).bad, []);
+});
+
+test('subnormal ties: the second sweep alone gives the exact value (a quarter, a sixth of the class), so does the first where nothing heavy is blocked, and each with a slack of 1', () => {
+  for (const [name, args] of TIES) {
+    const input = spot(...args);
+    // (Where a heavy blocked hand cancels the prefix sums, the first sweep alone has nothing left: that is the second's case.)
+    const tunes = [{ threshold: -1 }, { slack: 1 }, ...(name.includes('alone') ? [{ threshold: Infinity }] : [])];
+    for (const tune of tunes) assert.deepEqual(faults(input, tune).bad, [], `${name} ${JSON.stringify(tune)}`);
+  }
+  // The values themselves: As Ah ties one of two opponent hands of the same reach and loses to the other; of the AKs class,
+  // As Ks does that and Ac Kc loses to the one it meets, which is half the reach.
+  const sol = run(equitySteps(spot(...TIES[1][1])));
+  assert.deepEqual([...sol.combos].filter((value) => !Number.isNaN(value)), [0.25]);
+  const astra = run(equitySteps(spot(...TIES[2][1])));
+  assert.deepEqual([...astra.combos].filter((value) => !Number.isNaN(value)).sort(), [0, 0.25]);
+  assert.ok(Math.abs(astra.classes.get(HAND_CLASSES.indexOf('AKs')) - 1 / 6) <= 1e-15);
+});
+
+test('computeEquity: a clock past the limit once the work is done is refused, nothing given; a second sweep is weighed before it starts', async () => {
+  // A river spot with no hand summed again: one runout, one step. The clock passes the limit only as the work ends.
+  const plain = spot('Qh Jd 7c 4s 2h', { AKs: 1, QJs: 1, 77: 0.5 }, { AA: 0.3, KQs: 1, JTs: 0.7, 44: 1, '72o': 0.2 });
+  let again = null;
+  run(equitySteps(plain, { report: (seen) => { again = seen.again; } }));
+  assert.deepEqual(again, []);
+  let calls = 0;
+  await assert.rejects(computeEquity(plain, { now: () => ((calls += 1) >= 3 ? 2001 : 0), pause: async () => {} }),
+    (error) => error.code === 'LAB_SPEC_INVALID' && error.reason === 'equity-cost' && error.needed === 2001 && error.limit === 2000);
+  // A spot whose hand is summed again: with more than half the limit gone by the end of the first sweep, it is refused before
+  // the second (twice as long), and with less it is done. A spot with no second sweep at the same clock is done.
+  const heavy = spot('Qh Jd 7c 4s 2h', { AKs: 1 }, EVERY, blockedMass);
+  run(equitySteps(heavy, { report: (seen) => { again = seen.again; } }));
+  assert.ok(again.length > 0);
+  const after = (ms) => { let n = 0; return () => ((n += 1) === 1 ? 0 : ms); };
+  await assert.rejects(computeEquity(heavy, { now: after(1100), pause: async () => {} }),
+    (error) => error.code === 'LAB_SPEC_INVALID' && error.reason === 'equity-cost' && error.needed === 2200 && error.limit === 2000);
+  const done = await computeEquity(heavy, { now: after(900), pause: async () => {} });
+  assert.deepEqual([...done.combos].map(String), [...run(equitySteps(heavy)).combos].map(String));
+  assert.ok(await computeEquity(plain, { now: after(1100), pause: async () => {} }));
 });
 
 test('the threshold between the sweep and the second sweep: a hand just past it is summed again, one at it is not, both within the bound', () => {
@@ -218,6 +279,24 @@ test('classMixValues: a class is its hands\' Σ freq × value weighted by reach;
   // A hand without reach is not a part of its class.
   const unreached = classMixValues({ ...numbers, weight: [1, 0, 0.5, 0.5, 2] }, hands);
   assert.equal(unreached.classes[0].value, Math.round(mix(0) * 1000) / 1000);
+});
+
+test('classMixValues: a hand of the class that plays an action the solve did not train makes it none, even a hand whose own values are left out (r1 of #445 PR-D)', () => {
+  // AA: hand 0 meets too little of the opponent to have values of its own (`possible` false), and shoves; the shove is not
+  // trained (`supported` false). Hand 1 folds (0). The class's mix has no value, not hand 1's 0.
+  const hands = [{ cls: [0, 0] }, { cls: [] }];
+  const average = [0, 1, /* shove */ 1, 0];
+  const numbers = { p: 0, n: 2, actions: 2, average, weight: [1e-12, 1], supported: [true, false],
+    possible: (i) => i === 1, ev: (a, i) => (a === 1 || i === 0 ? null : 0) };
+  const { classes, combos } = classMixValues(numbers, hands, { indexes: new Set([0, 1]) });
+  assert.deepEqual(classes, [{ cls: HAND_CLASSES[0], value: null }]);
+  assert.deepEqual([combos.get(0), combos.get(1)], [null, 0]);
+  // The same hand not shoving: the class is the folding hand's.
+  const folds = classMixValues({ ...numbers, average: [1, 1, 0, 0] }, hands);
+  assert.deepEqual(folds.classes, [{ cls: HAND_CLASSES[0], value: 0 }]);
+  // A trained action the hand plays with a sliver of the opponent's reach is left out with the hand, as before.
+  const trained = classMixValues({ ...numbers, supported: [true, true] }, hands);
+  assert.deepEqual(trained.classes, [{ cls: HAND_CLASSES[0], value: 0 }]);
 });
 
 test('hand categories: a made hand in one category, draws in as many as it has, shares of the node\'s weight', () => {

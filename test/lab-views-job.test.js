@@ -156,6 +156,15 @@ test('a river solve\'s node with its views says what its solution says; asked of
       assert.equal(JSON.stringify(without(answer.result)), JSON.stringify(at.views(path, options)), JSON.stringify([path, options]));
     }
   }
+  // A hand outside the range: the views say nothing of it (no mix, no category: design 4, r1 of the implementation review), and
+  // the node's hypothetical values are what they are without the views.
+  const player = at.solution.locate([]).node.player;
+  const stranger = player === 0 ? ['3h', '3d'] : ['2h', '2d'];
+  const viewed = await lab.ask('node', { path: [], revision: 30, extra: true, side: player, hand: stranger });
+  const plain = await lab.ask('node', { path: [], revision: 30, side: player, hand: stranger });
+  assert.equal(plain.result.node.hand.outside, true);
+  assert.deepEqual(viewed.result.extra.hand, { value: null, made: null, draws: [] });
+  assert.equal(JSON.stringify(viewed.result.node), JSON.stringify(plain.result.node));
   // (A river's hand outside its range is valued as before: the views say it has no mix, and the node says what it always said.)
   const flop = await solvedTo(SPEC, 3);
   const outside = await flop.ask('node', { path: [], revision: 3, extra: true, side: 0, hand: ['2h', '2d'] });

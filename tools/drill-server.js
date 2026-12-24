@@ -268,7 +268,9 @@ const LAB_FIELDS = {
   // (`extra`, `equity`: what the lab's views read besides the node, asked for by name; with either, `revision` is required.)
   node: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision,
     extra: (value) => value === true, equity: (value) => value === true }, ['solveId', 'path']],
-  deal: [{ solveId: labId, side, revision }, ['solveId']],
+  // (`apart`: a page of the lab's views asks for a tournament spot's question to carry an id, its answer kept apart; without it
+  // such a question is graded and not recorded, as before #445 PR-D.)
+  deal: [{ solveId: labId, side, revision, apart: (value) => value === true }, ['solveId']],
   grade: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
     // An answer is graded against the strategy its question came from: the revision is not optional here.
     ['solveId', 'path', 'side', 'hand', 'action', 'revision']],

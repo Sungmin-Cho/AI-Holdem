@@ -102,6 +102,46 @@ test('what the views read and a flop solve\'s question are of the revision the c
   void service;
 });
 
+test('an answer is said against the revision asked for, not the one the solver says it answered at: a solver that answered at a newer one is not heard', async (t) => {
+  // A solver that drops the revision it is asked at (the child refuses another one itself: this is the service's own check).
+  const solver = flopWorkers();
+  const createWorker = () => {
+    const worker = solver.createWorker();
+    const post = worker.postMessage;
+    worker.postMessage = (message) => {
+      if (!['node', 'deal', 'grade'].includes(message.type)) return post.call(worker, message);
+      const { revision, ...rest } = message;
+      void revision;
+      return post.call(worker, rest);
+    };
+    return worker;
+  };
+  for (const input of [FLOP, RIVER]) {
+    const { store, service, spot, solved } = lab(t, { createWorker });
+    const spotId = await spot(input);
+    const { solveId, revision: before } = await solved(spotId, { iterations: 3 });
+    // (A turn or river solve goes on by its spot.)
+    const { solveId: still, revision: now } = await solved(spotId, { ...(input === FLOP ? { solveId } : {}), iterations: before + 1 });
+    assert.deepEqual([still, now > before], [solveId, true]);
+    const views = fileOf(store, 'grid-exposure-log.json');
+    const asks = [['the views', (send) => service.node({ solveId, path: [], revision: before, extra: true }, send)]];
+    if (input === FLOP) {
+      asks.push(['a question', (send) => service.deal({ solveId, revision: before }, send)],
+        ['a grade', (send) => service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: before }, send)]);
+    }
+    for (const [what, asked] of asks) {
+      const sent = [];
+      assert.equal(await codeOf(asked((payload) => { sent.push(payload); })), 'LAB_STALE', `${input.street}: ${what}`);
+      assert.deepEqual(sent, [], `${input.street}: ${what}: nothing was said`);
+    }
+    assert.equal(fileOf(store, 'grid-exposure-log.json'), views, 'no view was recorded');
+    // At the revision the solve stands at, the same reads are answered.
+    const sent = [];
+    await service.node({ solveId, path: [], revision: now, extra: true }, (payload) => { sent.push(payload); });
+    assert.equal(sent.length, 1, input.street);
+  }
+});
+
 test('a flop question is asked of the solver with the revision, the side and the seed: the side asked for, and the same seed the same question', async (t) => {
   let seed = 61;
   const { service, spot, solved, made } = lab(t, { dealSeed: () => seed });
@@ -213,6 +253,27 @@ test('one long read of a solve goes to its solver at a time: the next waits in t
   await Promise.all([long, short]);
 });
 
+test('a flop read that waited behind another asks the gate as its turn comes: a run opened meanwhile keeps it from the solver, GRID_LOCKED', async (t) => {
+  const { store, json, spot, solved, made } = await served(t);
+  const { solveId, revision } = await solved(await spot(), { iterations: 4 });
+  const equityReads = () => postedOf(made[0], 'node').filter((message) => message.equity).length;
+  const release = made[0].hold();
+  const first = json('POST', 'node', { solveId, path: [], revision, equity: true });
+  await until(() => equityReads() === 1, 'the first read is out');
+  // The second passes the gate as it comes, and waits for the first.
+  const second = json('POST', 'node', { solveId, path: [], revision, equity: true });
+  await sleep(100);
+  session(store, openRun());
+  release();
+  assert.deepEqual(await first, { status: 409, ok: false, code: 'GRID_LOCKED' });
+  assert.deepEqual(await second, { status: 409, ok: false, code: 'GRID_LOCKED' });
+  await sleep(50);
+  assert.equal(equityReads(), 1, 'nothing of the second reached the solver');
+  // Once the run is over, a read is answered.
+  session(store, null);
+  assert.equal((await json('POST', 'node', { solveId, path: [], revision, equity: true })).status, 200);
+});
+
 test('long reads of one solve wait in the service, one at its solver: past as many as a solve has places they are refused LAB_BUSY, the first come answered', async (t) => {
   const { service, spot, solved, made } = lab(t, { limits: undefined });
   const spotId = await spot(RIVER);
@@ -228,6 +289,23 @@ test('long reads of one solve wait in the service, one at its solver: past as ma
   // As many as a solve has places (the one at the solver among them), the first come.
   const answered = LAB_LIMITS.pending;
   assert.deepEqual(codes, [...Array(answered).fill('ok'), ...Array(40 - answered).fill('LAB_BUSY')]);
+});
+
+test('a long read out at the solver counts against the places until it is answered: reads that come one by one after it is out are refused past them', async (t) => {
+  const { service, spot, solved, made } = lab(t, { limits: undefined });
+  const spotId = await spot(RIVER);
+  const { solveId, revision } = await solved(spotId, { iterations: 4 });
+  const release = made[0].hold();
+  const reads = [service.node({ solveId, path: [], revision, equity: true }, () => {}).then(() => 'ok', (error) => error.code)];
+  await until(() => postedOf(made[0], 'node').filter((message) => message.equity).length === 1, 'the first read is out');
+  // Each in a turn of its own, the first already at the solver.
+  for (let k = 0; k < LAB_LIMITS.pending; k += 1) {
+    reads.push(service.node({ solveId, path: [], revision, equity: true }, () => {}).then(() => 'ok', (error) => error.code));
+    await sleep(2);
+  }
+  release();
+  const codes = await Promise.all(reads);
+  assert.deepEqual(codes, [...Array(LAB_LIMITS.pending).fill('ok'), 'LAB_BUSY']);
 });
 
 // ---------------------------------------------------------------- equity that would take too long
@@ -282,19 +360,18 @@ test('a flop solve\'s question on the turn has a flop\'s id too; one past the re
   const { store, json, service, spot, solved } = await served(t);
   const spotId = await spot();
   const { solveId, revision } = await solved(spotId, { iterations: 4 });
-  // Seeds until a question on the turn comes up.
+  // Questions until one on the turn comes up (the service draws each with a seed of its own).
   let turn = null;
-  for (let seed = 1; seed < 400 && !turn; seed += 1) {
+  for (let k = 0; k < 400 && !turn; k += 1) {
     const { question } = await service.deal({ solveId, revision }, () => {});
-    if (question.node.street !== 'flop') turn = question;
-    void seed;
+    if (question.node.street === 'turn') turn = question;
   }
-  assert.ok(turn, 'a question below the flop came up');
+  assert.ok(turn, 'a question on the turn came up');
   assert.match(turn.questionId, /^flop-/);
-  // Told to go on and stopped before its first new iteration, the solve stands where it stood: the question is answered.
-  const { question } = await service.deal({ solveId, revision }, () => {});
-  const graded = await json('POST', 'answer', { questionId: question.questionId, action: 0 });
+  // That very question is answered, and kept apart.
+  const graded = await json('POST', 'answer', { questionId: turn.questionId, action: 0 });
   assert.equal(graded.status, 200);
+  assert.equal(graded.recorded, true);
   const pending = await service.deal({ solveId, revision }, () => {});
   await solved(spotId, { solveId, iterations: revision + 2 });
   assert.deepEqual(await json('POST', 'answer', { questionId: pending.question.questionId, action: 0 }), { status: 409, ok: false, code: 'LAB_QUESTION_GONE' });
@@ -316,7 +393,11 @@ test('two first answers that cross: the same action gets the same grade, another
     for (const actions of [[0, 0], [0, 1]]) {
       const { store, service, spot, solved } = lab(t);
       const { solveId, revision } = await solved(await spot(input, ranges), { iterations });
-      const { question } = await service.deal({ solveId, revision }, () => {});
+      // A tournament spot's question carries an id when the page asks for it (`apart`), and only then: as before #445 PR-D, a
+      // question of a page that does not ask is graded and has none. A flop's has one either way (no page before asked one).
+      const plain = (await service.deal({ solveId, revision }, () => {})).question;
+      assert.equal(Object.hasOwn(plain, 'questionId'), label === 'flop', `${label}: asked without apart`);
+      const { question } = await service.deal({ solveId, revision, apart: true }, () => {});
       assert.ok(question.questionId, `${label}: the question has an id`);
       const replies = await Promise.all(actions.map((action) => service.answer({ questionId: question.questionId, action }, () => {}).then((reply) => reply, (error) => error.code)));
       if (actions[0] === actions[1]) assert.deepEqual(replies[0], replies[1], label);
@@ -372,7 +453,13 @@ test('a played hand\'s flop decisions are asked for by street=flop, behind the g
 test('a played flop decision\'s spot (street: \'flop\') is made behind the gate: while a run is open GRID_LOCKED, whatever the replay or the tree would say', async (t) => {
   let reads = 0;
   let busy = false;
-  const it = await served(t, { readHand: async () => { reads += 1; if (busy) throw Object.assign(new Error('busy'), { code: 'REPLAY_BUSY' }); return { replay: { rulesVersion: 2, blinds: [25, 50], actions: [], handNo: 1 } }; } });
+  let openBefore = null;
+  const it = await served(t, { readHand: async () => {
+    reads += 1;
+    if (openBefore) openBefore();
+    if (busy) throw Object.assign(new Error('busy'), { code: 'REPLAY_BUSY' });
+    return { replay: { rulesVersion: 2, blinds: [25, 50], actions: [], handNo: 1 } };
+  } });
   const { store, json } = it;
   session(store, openRun());
   for (const body of [{ decisionId: 'd-1-flop-6' }, { decisionId: 'd-1-flop-6', tree: 'huge' }, { decisionId: 'd-1-turn-9' }]) {
@@ -391,6 +478,20 @@ test('a played flop decision\'s spot (street: \'flop\') is made behind the gate:
   busy = true;
   const busyAnswer = await json('POST', 'hand-spot', { gameId: 'g1', handNo: 1, decisionId: 'd-1-flop-6', street: 'flop' });
   assert.equal(busyAnswer.code, 'REPLAY_BUSY');
+  // A run that opens as the replay is read, just before it is refused as busy: the refusal is said in the gate, GRID_LOCKED.
+  openBefore = () => { session(store, openRun()); };
+  assert.deepEqual(await json('POST', 'hand-spot', { gameId: 'g1', handNo: 1, decisionId: 'd-1-flop-6', street: 'flop' }), { status: 409, ok: false, code: 'GRID_LOCKED' });
+  assert.deepEqual(await json('GET', 'hand?game=g1&hand=1&street=flop'), { status: 409, ok: false, code: 'GRID_LOCKED' });
+  // So says the service itself, the route aside.
+  for (const asked of [(send) => it.service.handSpot({ gameId: 'g1', handNo: 1, decisionId: 'd-1-flop-6', street: 'flop', tree: 'minimal' }, send),
+    (send) => it.service.handFlop({ gameId: 'g1', handNo: 1 }, send)]) {
+    session(store, null);
+    const sent = [];
+    assert.equal(await codeOf(asked((payload) => { sent.push(payload); })), 'GRID_LOCKED');
+    assert.deepEqual(sent, []);
+  }
+  openBefore = null;
+  session(store, null);
   busy = false;
   const missing = await json('POST', 'hand-spot', { gameId: 'g1', handNo: 1, decisionId: 'd-1-flop-6', street: 'flop' });
   assert.equal(missing.status !== 200 || missing.eligible === false, true, JSON.stringify(missing));

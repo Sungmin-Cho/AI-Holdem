@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { ICM_UNIT_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, gradeView, inCategory, labError, matrixModel, sessionSummary, solveLine,
   trainerHistoryView, valueMatrixModel } from '../server/drill-public/lab-format.js';
 import { summarizeTrainer } from '../tools/lab-trainer-log.js';
-import { DRAW_CATEGORIES, MADE_CATEGORIES } from '../training/solver/views.js';
+import { DRAW_CATEGORIES, MADE_CATEGORIES, drawCategories, madeCategory } from '../training/solver/views.js';
+import { cardInt } from '../shared/poker-eval.js';
 
 const NODE = { kind: 'decision', street: 'river', player: 1, pot: 12, toCall: 4, commit: [4, 0], board: ['Ks', '9d', '4c', '7h', '2s'], reached: true, lineShare: 0.4,
   actions: [{ kind: 'fold', to: null, supported: true }, { kind: 'call', to: 4, supported: true }, { kind: 'raise', to: 14, supported: true }, { kind: 'allin', to: 60, supported: false }],
@@ -33,8 +34,20 @@ test('the best action is the one the grade names: a gap that rounds to nothing i
   // Another is better by less than a thousandth (gapShare 0 once rounded, 4.6e-5 before): not the best.
   const tiny = gradeView(graded({ action: 1, gap: 0, gapShare: 0, band: 'close' }));
   assert.equal(tiny.lines[0], '이 패에서 값이 가장 높은 행동: 레이즈 14까지. 고른 행동과의 차이: 0.001BB 미만.');
-  assert.equal(gradeView(graded({ action: 1, gap: 0, gapShare: 0, band: 'close' }), { icm: true, potValue: 1.2 }).lines[0],
-    `이 패에서 값이 가장 높은 행동: 레이즈 14까지. 고른 행동과의 차이: 0.001${ICM_UNIT_KO} 미만.`);
+  // Of a tournament spot, its share of what the pot is worth to the player is said all the same (dd3: 45% of a short stack's).
+  assert.equal(gradeView(graded({ action: 1, gap: 0, gapShare: 0.45, band: 'wide' }), { icm: true, potValue: 1.2 }).lines[0],
+    `이 패에서 값이 가장 높은 행동: 레이즈 14까지. 고른 행동과의 차이: 0.001${ICM_UNIT_KO} 미만(그 사람 몫의 팟 값 1.2${ICM_UNIT_KO} 대비 45.0%).`);
+});
+
+test('small gaps and small pot values keep what they are: three decimals where two would say nothing, "less than" below a thousandth (r1 of #445 PR-D)', () => {
+  // astra's three seats: a gap of 0.001 is a third of what the pot is worth (0.002061) to the player who folds there.
+  assert.equal(gradeView(graded({ gap: 0.001, gapShare: 0.3338, band: 'wide' }), { icm: true, potValue: 0.002061 }).lines[0],
+    `이 패에서 값이 가장 높은 행동: 레이즈 14까지. 고른 행동과의 차이: 0.001${ICM_UNIT_KO}(그 사람 몫의 팟 값 0.002${ICM_UNIT_KO} 대비 33.4%).`);
+  assert.equal(gradeView(graded({ gap: 0.003, gapShare: 0.0003, band: 'close' })).lines[0], '이 패에서 값이 가장 높은 행동: 레이즈 14까지. 고른 행동과의 차이: 0.003BB(팟의 0.0%).');
+  assert.equal(gradeView(graded({ gap: 0, gapShare: 0.6, band: 'wide' }), { icm: true, potValue: 0.0003 }).lines[0],
+    `이 패에서 값이 가장 높은 행동: 레이즈 14까지. 고른 행동과의 차이: 0.001${ICM_UNIT_KO} 미만(그 사람 몫의 팟 값 0.001${ICM_UNIT_KO} 미만 대비 60.0%).`);
+  // Two decimals where they say it, as before.
+  assert.equal(gradeView(graded({ gap: 0.236, gapShare: 0.02 })).lines[0], '이 패에서 값이 가장 높은 행동: 레이즈 14까지. 고른 행동과의 차이: 0.24BB(팟의 2.0%).');
 });
 
 test('a window\'s practice sums chip answers and tournament answers each on its own: two units are never averaged together', () => {
@@ -101,6 +114,22 @@ test('the value views: a cell for each class of the acting range, its value in w
   assert.deepEqual(VIEW_LABELS, { strategy: '전략', ev: 'EV', equity: '에퀴티', opponent: '상대 레인지' });
   assert.match(LAB_EV_NOTE_KO, /근사 균형/);
   assert.match(LAB_EQUITY_NOTE_KO, /베팅은 보지 않으므로 EV와 다릅니다/);
+});
+
+test('each hand category is named for what it is: a hand the views put in it is called so (two names swapped are caught)', () => {
+  const of = (text) => text.split(' ').map(cardInt);
+  const MADE = [
+    ['2c 3c', 'As Ah Kd Qc Js', '보드 플레이'], ['9h 8h', 'Th Jh Qh 2c 3d', '스트레이트 플러시'], ['As Ad', 'Ah Ac 7d', '포카드'],
+    ['Ks Kd', 'Kh 7d 7c', '풀하우스'], ['2h 3h', 'Ah 7h Th', '플러시'], ['8s 9d', 'Th Jc Qd', '스트레이트'], ['7s 7h', 'Ah 7d 2c', '셋'],
+    ['Ah 7s', '7d 7c 2h', '트립스'], ['Ks Qd', '7d 7c 7h', '보드 트리플'], ['Ah 7s', 'Ad 7d 2c', '투페어'], ['Ks Kh', 'Qd 7c 2h', '오버페어'],
+    ['As Ks', 'Ah 7d 2c', '탑페어'], ['Kd Kc', 'Ah 7d 2c', '미들 포켓페어'], ['Qs 7s', 'Ah 7d 2c', '세컨드페어'], ['3s 3h', 'Ah 7d 5c', '언더페어'],
+    ['Qs 2s', 'Ah 7d 2c', '약한 페어'], ['Qs Js', 'Ah 7d 7c', '보드 페어'], ['Qs Js', 'Ah 8d 3c', '하이카드'],
+  ];
+  assert.deepEqual(new Set(MADE.map(([hole, board]) => madeCategory(of(hole), of(board)))), new Set(MADE_CATEGORIES), 'one hand of every category');
+  for (const [hole, board, name] of MADE) assert.equal(categoryLabel('made', madeCategory(of(hole), of(board))), name, `${hole} / ${board}`);
+  const DRAWS = [['6h 8d', '4h 7h Th', ['플러시 드로', '더블 거트샷']], ['8s 9d', 'Th Jc 2d', ['오픈엔드 스트레이트 드로']], ['As Kd', 'Qh Jc 5s', ['거트샷']]];
+  assert.deepEqual(new Set(DRAWS.flatMap(([hole, board]) => drawCategories(of(hole), of(board)))), new Set(DRAW_CATEGORIES), 'one hand of every draw');
+  for (const [hole, board, names] of DRAWS) assert.deepEqual(drawCategories(of(hole), of(board)).map((id) => categoryLabel('draws', id)), names, `${hole} / ${board}`);
 });
 
 test('every hand category the views put a hand in has a name of its own, and a filter keeps the hands of it', () => {

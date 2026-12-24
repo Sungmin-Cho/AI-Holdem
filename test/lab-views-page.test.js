@@ -11,6 +11,7 @@ const VIEWS = { ...PRESETS, labViews: 1 };
 const EXTRA = { classes: [{ cls: 'AA', value: 1.5 }], categories: { made: [{ id: 'overpair', combos: 6, share: 1, classes: ['AA'] }], draws: [{ id: 'gutshot', combos: 2, share: 0.25, classes: ['AA'] }] },
   detail: [{ value: 1.5, made: 'overpair', draws: [] }] };
 const EQUITY = { classes: [{ cls: 'AA', value: 0.8276 }], detail: [0.8276] };
+const HAND_EQUITY = 0.7514;
 const FLOP_QUESTION = (n) => ({ questionId: `flop-${String(n).repeat(24)}`, side: 0, hand: ['As', 'Ad'], path: [], history: [],
   node: { kind: 'decision', street: 'flop', player: 0, pot: 5.5, toCall: 0, commit: [0, 0], base: 0, board: ['Ks', '9d', '4c'], actions: [{ kind: 'check', to: null }, { kind: 'bet', to: 2.75 }] } });
 const GRADED = (action) => ({ node: { ...FLOP_QUESTION(1).node, actions: [{ kind: 'check', to: null, supported: true }, { kind: 'bet', to: 2.75, supported: true }], overall: [0.5, 0.5], classes: [], opponent: [],
@@ -24,7 +25,7 @@ function viewsService({ presets = VIEWS, answers = {} } = {}) {
     '/api/lab/node': (body, query, svc, base) => {
       const said = base(body, query);
       if (!said.ok) return said;
-      return { ...said, ...(body.extra ? { extra: EXTRA } : {}), ...(body.equity ? { equity: EQUITY } : {}) };
+      return { ...said, ...(body.extra ? { extra: EXTRA } : {}), ...(body.equity ? { equity: { ...EQUITY, ...(body.hand ? { hand: HAND_EQUITY } : {}) } } : {}) };
     },
     '/api/lab/deal': (body, query, svc) => {
       if (svc.locked) return { ok: false, code: svc.locked };
@@ -113,13 +114,19 @@ test('an older study service (no labViews) is asked for nothing new: no views, n
   assert.deepEqual(page.svc.sent('/api/lab/node').map((request) => request.body), [{ solveId: 'solve-1', revision: 40, path: [] }]);
   assert.deepEqual(segments(page), ['전략', '상대 레인지']);
   assert.equal(page.view().includes(LAB_FILTER_NOTE_KO), false);
+  // A river question is asked for as before (no `apart`), and its answer reads nothing of the views.
+  page.$('tab-trainer').click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/deal').map((request) => request.body), [{ solveId: 'solve-1', revision: 40 }]);
+  page.$('tab-spot').click();
+  await page.settled();
   // A flop solve on the trainer tab: as before, nothing is asked of it.
   page.pick('f-street', 'flop');
   await stoppedFlopAfterRiver(page);
   page.$('tab-trainer').click();
   await page.settled();
   assert.ok(page.view().includes(LAB_FLOP_NO_TRAINER_KO));
-  assert.equal(page.svc.sent('/api/lab/deal').length, 0);
+  assert.equal(page.svc.sent('/api/lab/deal').length, 1, 'the river question only');
   const played = await open(t, { svc: viewsService({ presets: PRESETS }), search: `?game=${GAME}&hand=3` });
   await played.settled();
   assert.deepEqual(played.svc.requests.filter((request) => request.route === '/api/lab/hand').map((request) => request.search.includes('street=')), [false]);
@@ -127,7 +134,7 @@ test('an older study service (no labViews) is asked for nothing new: no views, n
   // Nothing of the views, of a flop question or of a played hand's flop decisions was asked for, anywhere.
   for (const request of [...page.svc.requests, ...played.svc.requests]) {
     const what = JSON.stringify(request);
-    assert.equal(Object.hasOwn(request.body ?? {}, 'extra') || Object.hasOwn(request.body ?? {}, 'equity'), false, what);
+    assert.equal(Object.hasOwn(request.body ?? {}, 'extra') || Object.hasOwn(request.body ?? {}, 'equity') || Object.hasOwn(request.body ?? {}, 'apart'), false, what);
     assert.equal(request.route === '/api/lab/hand-spot' && Object.hasOwn(request.body ?? {}, 'street'), false, what);
     assert.equal(request.search.includes('street='), false, what);
   }
@@ -152,7 +159,8 @@ test('a flop solve\'s trainer: a question asked for at the revision on screen, a
   page.$('tab-trainer').click();
   await page.settled();
   assert.equal(page.view().includes(LAB_FLOP_NO_TRAINER_KO), false);
-  assert.deepEqual(page.svc.sent('/api/lab/deal').map((request) => request.body), [{ solveId: 'solve-1', revision: 40 }]);
+  // (A page of the lab's views asks for the question's id whatever the spot: `apart`.)
+  assert.deepEqual(page.svc.sent('/api/lab/deal').map((request) => request.body), [{ solveId: 'solve-1', revision: 40, apart: true }]);
   assert.match(page.view(), /내 패 AA/);
   page.press('벳 2.75');
   await page.settled();
@@ -218,6 +226,24 @@ test('a played hand\'s flop list during a measurement run is not shown: GRID_LOC
   assert.equal(page.controller.state.flopHand, null);
   assert.equal(page.$('flop-hand-panel').textContent.includes('d-3-flop'), false);
   assert.ok(page.controller.state.locked || page.controller.state.veiled, 'the lab is covered');
+});
+
+test('a played hand\'s flop list on screen with nothing else of the lab: a measurement run that opens takes it off at the next gate check', async (t) => {
+  const list = { ok: true, gameId: GAME, handNo: 3, bigBlind: 100, tournament: false, decisions: [{ decisionId: 'd-3-flop-7', street: 'flop', action: 'bet', amount: 90, eligible: true, reason: null }] };
+  const svc = viewsService({ answers: { '/api/lab/hand': (body, query) => (query.get('street') === 'flop' ? list : { ok: true, bigBlind: 100, decisions: [] }) } });
+  const page = await open(t, { svc, search: `?game=${GAME}&hand=3` });
+  await page.settled();
+  assert.equal(page.controller.state.spot, null, 'no spot: the list is the only content');
+  assert.ok(page.$('flop-hand-panel').textContent.includes('핸드 3의 플랍 결정'));
+  const gates = page.svc.sent('/api/lab/gate').length;
+  svc.locked = 'GRID_LOCKED';
+  await page.controller.checkGate();
+  await page.settled();
+  assert.ok(page.svc.sent('/api/lab/gate').length > gates, 'the gate was asked: the list is content');
+  assert.equal(page.controller.state.flopHand, null);
+  assert.equal(page.$('flop-hand-panel').textContent.includes('d-3-flop'), false);
+  assert.equal([...page.$('flop-hand-panel').querySelectorAll('button')].length, 0);
+  assert.ok(page.controller.state.locked, 'the lab is covered');
 });
 
 // A service whose spot is a tournament's when the form asks for one (its spec carries the utility), and whose node read with
@@ -326,9 +352,116 @@ test('a tournament spot\'s values are in prize-equivalent big blinds, and an ans
   const reads = page.svc.sent('/api/lab/node').length;
   page.press('체크');
   await page.settled();
-  // After the grade, the node of the question is read with the views, at the question's revision, for what the pot is worth there.
-  assert.deepEqual(page.svc.sent('/api/lab/node').slice(reads).map((request) => request.body), [{ solveId: 'solve-1', revision: 40, path: [], extra: true }]);
+  // After the grade, the node of the question is read with the views, at the question's revision, for what the pot is worth
+  // there and the answered hand's equity.
+  const asked = page.controller.state.question;
+  assert.deepEqual(page.svc.sent('/api/lab/node').slice(reads).map((request) => request.body),
+    [{ solveId: 'solve-1', revision: 40, path: asked.path, side: asked.side, hand: asked.hand, extra: true, equity: true }]);
   const expected = gradeView(GRADED(0), { icm: true, potValue: POT_VALUE });
   for (const line of expected.lines) assert.ok(page.view().includes(line), `${line}\n${page.view()}`);
   assert.match(expected.lines.join(' '), /그 사람 몫의 팟 값/);
+});
+
+// ---------------------------------------------------------------- r1 of the implementation review
+test('a turn or river solve that fails once its equities are shown: what the views read goes at once, and is read again before it is shown again', async (t) => {
+  const page = await open(t, { svc: viewsService() });
+  await riverSolved(page);
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(page.controller.state.more?.equity && page.controller.state.more?.extra);
+  const nodes = () => page.svc.sent('/api/lab/node').length;
+  const before = nodes();
+  // The solve is lost: a read of another node is refused LAB_FAILED.
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+  await page.controller.descend(0);
+  await page.settled();
+  assert.equal(nodes(), before + 1);
+  assert.equal(page.controller.state.more, null, 'the views went with the failure');
+  assert.equal(page.controller.state.node === null, false, 'the node without them stays, as before');
+  // Back to the values: they are read again (not drawn from what was read before the failure).
+  page.press('EV');
+  await page.settled();
+  assert.equal(nodes(), before + 2);
+  assert.deepEqual(page.svc.sent('/api/lab/node').at(-1).body.extra, true);
+  assert.ok(page.controller.state.more?.extra);
+});
+
+test('a flop trainer answer and a played flop decision\'s comparison go with another view, and are read anew (a question dealt again)', async (t) => {
+  const page = await open(t, { svc: viewsService() });
+  await stoppedFlop(page);
+  page.$('tab-trainer').click();
+  await page.settled();
+  page.press('벳 2.75');
+  await page.settled();
+  assert.ok(page.controller.state.feedback);
+  // The answered hand's equity at its node is read after the grade (design 3.2), and said.
+  assert.deepEqual(page.svc.sent('/api/lab/node').at(-1).body, { solveId: 'solve-1', revision: 40, path: [], side: 0, hand: ['As', 'Ad'], extra: true, equity: true });
+  assert.ok(page.view().includes('내 패의 에퀴티: 75.1%'), page.view());
+  const deals = page.svc.sent('/api/lab/deal').length;
+  // Another view: the grade and its question are off the page in that same step, and a question is dealt anew.
+  const step = page.controller.setView('opponent');
+  assert.deepEqual([page.controller.state.question, page.controller.state.feedback, page.controller.state.feedbackMore], [null, null, null]);
+  await step;
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/deal').length, deals + 1);
+  assert.equal(page.view().includes('내 패의 에퀴티'), false);
+});
+
+// A played decision of `street`, made into a spot by the service, its comparison graded and its node read with the views.
+function playedService(street) {
+  const flop = street === 'flop';
+  const decision = { decisionId: `d-3-${street}-7`, street, action: 'bet', amount: 90, eligible: true, reason: null };
+  const hero = { side: 1, hand: ['As', 'Kd'], line: [{ player: 0, kind: 'check' }], chosen: { player: 1, kind: 'bet', to: 1.8 }, path: [0], action: 1 };
+  return viewsService({ answers: {
+    '/api/lab/hand': (body, query) => ({ ok: true, gameId: GAME, handNo: 3, bigBlind: 100, tournament: false,
+      decisions: (query.get('street') === 'flop') === flop ? [decision] : [] }),
+    '/api/lab/hand-spot': (body, query, svc) => {
+      svc.spot = { spotId: 'spot-h1', street };
+      svc.streets['spot-h1'] = street;
+      return { ok: true, eligible: true, spotId: 'spot-h1', spec: { street, board: ['Ks', '9d', '4c', '7h'].slice(0, flop ? 3 : 4), pot: 5.5, stack: 37.5, tree: treePreset(flop ? 'minimal' : 'light', street),
+        line: [{ player: 0, kind: 'check' }], observed: { player: 1, kind: 'bet', to: 1.8 } },
+      context: { origin: 'replay', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], lines: [], tree: flop ? 'minimal' : 'light', gameId: GAME, handNo: 3, decisionId: decision.decisionId, depthBb: 40 },
+      hero, ...(flop ? { estimate: ESTIMATE } : {}) };
+    },
+    '/api/lab/grade': (body, query, svc) => (body.revision !== svc.solve.revision ? { ok: false, code: 'LAB_STALE' }
+      : { ok: true, grade: { ...GRADED(body.action), node: { ...GRADED(body.action).node, reached: true, lineShare: 1 } }, solve: svc.solve }),
+  } });
+}
+async function comparedPlayed(t, street) {
+  const page = await open(t, { svc: playedService(street), search: `?game=${GAME}&hand=3` });
+  await page.settled();
+  if (street === 'flop') { page.pick('f-street', 'flop'); page.pick('f-tree', 'minimal'); }
+  await page.controller.pick(`d-3-${street}-7`, street === 'flop' ? 'minimal' : 'light', street === 'flop' ? 'flop' : null);
+  await page.settled();
+  if (street === 'flop') { page.$('flop-solve').click(); await page.settled(); }
+  page.svc.at(40, 'done');
+  await page.poll();
+  await page.settled();
+  return page;
+}
+
+test('a played decision\'s comparison comes with the views of its node, a turn decision\'s as well; on a flop another view compares it again', async (t) => {
+  for (const street of ['turn', 'flop']) {
+    const page = await comparedPlayed(t, street);
+    const grades = () => page.svc.sent('/api/lab/grade').length;
+    const viewReads = () => page.svc.sent('/api/lab/node').filter((request) => request.body.extra === true);
+    assert.equal(grades(), 1, street);
+    assert.ok(page.controller.state.mine, street);
+    assert.deepEqual(viewReads().map((request) => request.body), [{ solveId: 'solve-1', revision: 40, path: [0], extra: true }], street);
+    assert.ok(page.controller.state.more?.extra, `${street}: the values of the compared node are on the page`);
+    page.press('EV');
+    await page.settled();
+    if (street === 'turn') {
+      // Read with the comparison: nothing to read again for its values.
+      assert.deepEqual([grades(), viewReads().length], [1, 1]);
+    } else {
+      // A flop's comparison goes with the view, and is made again with its node's views.
+      assert.deepEqual([grades(), viewReads().length], [2, 2]);
+      assert.ok(page.controller.state.mine && page.controller.state.more?.extra);
+    }
+    page.press('에퀴티');
+    await page.settled();
+    assert.deepEqual(viewReads().at(-1).body, { solveId: 'solve-1', revision: 40, path: [0], extra: true, equity: true }, street);
+    assert.ok(page.controller.state.more?.equity, street);
+  }
 });

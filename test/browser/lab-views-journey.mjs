@@ -44,7 +44,8 @@ const UI_EXPRESSION = `JSON.stringify((() => {
   const line = text('#solve-line');
   const [, done] = /반복 (\\d+)/.exec(line) ?? [];
   const view = q('#lab-view');
-  return { form: q('#spot-form')?.hidden === false && q('#f-tree').options.length > 0, status: text('#lab-status'), line, view: view?.textContent ?? '',
+  return { form: q('#spot-form')?.hidden === false && q('#f-tree').options.length > 0, formReady: (q('#f-tree')?.options.length ?? 0) > 0,
+    status: text('#lab-status'), line, view: view?.textContent ?? '',
     iteration: done === undefined ? null : Number(done), running: line.startsWith('푸는 중'), more: q('#solve-more')?.hidden === false && !q('#solve-more').disabled,
     head: text('#lab-view .lab-node .lab-node-head'),
     segments: [...document.querySelectorAll('#lab-view .ui-segmented button')].map((node) => [node.textContent, node.getAttribute('aria-pressed')]),
@@ -54,7 +55,8 @@ const UI_EXPRESSION = `JSON.stringify((() => {
     choices: [...document.querySelectorAll('#lab-view .lab-choices button')].map((node) => [node.textContent, node.disabled]),
     flopHand: q('#flop-hand-panel')?.hidden === false ? [...document.querySelectorAll('#flop-hand-panel button')].map((node) => [node.textContent, node.disabled]) : null,
     estimate: q('#flop-panel')?.hidden === false ? text('#flop-estimate') : '', mayStart: q('#flop-solve')?.hidden === false && !q('#flop-solve').disabled,
-    mayStop: q('#solve-stop')?.hidden === false && !q('#solve-stop').disabled };
+    mayStop: q('#solve-stop')?.hidden === false && !q('#solve-stop').disabled,
+    occupied: q('#occupied')?.hidden === false && q('#occupied-replace')?.disabled === false };
 })())`;
 const total = (actions) => actions.reduce((sum, [, share]) => sum + Number.parseFloat(share), 0);
 const isStrategy = (ui) => ui.actions.length > 1 && ui.cells > 0 && Math.abs(total(ui.actions) - 100) < 0.5;
@@ -150,14 +152,20 @@ export async function runLabViewsJourney(outDir) {
     await browser(['screenshot', path.join(outDir, 'flop-question-answered.png')]);
 
     // A played hand's flop decision: listed apart from the turn and river ones, made with the smallest flop tree, solved, compared.
+    // (The replay opens on the My Hand tab, where the spot form is hidden: its choices are there all the same, and set as they are.)
     await browser(['open', `http://127.0.0.1:${server.port}/lab.html?game=${game.gameId}&hand=1#token=${token}`]);
-    const listed = await waitUi((value) => value.form && Array.isArray(value.flopHand) && value.flopHand.length > 0, 'the played hand\'s flop decisions');
+    await waitUi((value) => value.formReady, 'the form\'s choices');
+    const listed = await waitUi((value) => Array.isArray(value.flopHand) && value.flopHand.length > 0 && value.flopHand.some(([, disabled]) => !disabled), 'the played hand\'s flop decisions');
     check('played-flop-decision-listed', { rows: listed.flopHand });
     await setForm({ '#f-street': 'flop', '#f-tree': 'minimal' });
     assert.equal(await press('#flop-hand-panel button', '/./'), true, 'the flop decision');
     const estimate = await waitUi((value) => value.mayStart && /메모리/.test(value.estimate), 'what solving the played flop takes');
     check('played-flop-estimate-shown', { estimate: estimate.estimate });
     await browser(['click', '#flop-solve']);
+    // The trainer's flop solve is still the service's, and this page (another document) did not start it: it is asked to take
+    // that solve's place.
+    const placed = await waitUi((value) => value.occupied || value.iteration > 0, 'the played flop solve, or the solve in its place', SOLVE_MS);
+    if (placed.occupied) await browser(['click', '#occupied-replace']);
     await waitUi((value) => value.iteration > 0 && value.mayStop, 'the played flop solve under way', SOLVE_MS);
     await browser(['click', '#solve-stop']);
     const compared = await waitUi((value) => value.view.includes('내 선택:'), 'the host\'s action compared', SOLVE_MS);

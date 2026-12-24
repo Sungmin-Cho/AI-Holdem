@@ -35,11 +35,12 @@ const round = (value, digits) => { const k = 10 ** digits; return Math.round(val
 /**
  * Of every hand class of the acting player that is reached: what its hands' mix is worth, Σ_a freq_a × ev_a hand by hand
  * (unrounded), weighted by each hand's share of the node (`numbers.weight`, its reach times the opponent reach it meets).
- * A hand with no values (it meets too little of the opponent) is left out, as the class's mean values leave it out; a hand
- * that plays an action that has no value is a class whose mix has none (null). `numbers` is solution.js decisionNumbers.
+ * A hand that plays an action that has no value (one the solve did not train, `supported`) is a class whose mix has none
+ * (null), whatever else is true of the hand; otherwise a hand with no values (it meets too little of the opponent) is left
+ * out, as the class's mean values leave it out. `numbers` is solution.js decisionNumbers.
  */
 export function classMixValues(numbers, hands, { indexes = null } = {}) {
-  const { p, n, actions, average, weight, possible, ev } = numbers;
+  const { p, n, actions, average, weight, possible, ev, supported = null } = numbers;
   const rows = new Map();
   const combos = [];
   for (let i = 0; i < n; i += 1) {
@@ -47,6 +48,14 @@ export function classMixValues(numbers, hands, { indexes = null } = {}) {
     const k = hands[p].cls[i];
     let row = rows.get(k);
     if (!row) rows.set(k, row = { sum: 0, weight: 0, missing: false });
+    // (Before the hand's own conditioning: a sliver of the opponent's reach does not make an untrained action valued.)
+    let untrained = false;
+    if (supported) for (let a = 0; a < actions && !untrained; a += 1) untrained = average[a * n + i] > 0 && !supported[a];
+    if (untrained) {
+      row.missing = true;
+      if (indexes?.has(i)) combos.push([i, null]);
+      continue;
+    }
     if (!possible(i)) continue;
     let value = 0;
     let missing = false;
@@ -261,7 +270,9 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
       const sNet = sReach - sR[a] - sR[b];
       const iNet = iReach - iR[a] - iR[b] + wSame;
       const tNet = tReach - tR[a] - tR[b] + wSame;
-      N[i] += 0.5 * (sNet + iNet);
+      // Twice the value: the reach beaten twice and the reach tied once, halved only after the division (half a subnormal
+      // reach is no reach: a tie at Number.MIN_VALUE would be lost).
+      N[i] += sNet + iNet;
       D[i] += tNet;
       A[i] += sReach + sR[a] + sR[b] + iReach + iR[a] + iR[b] + tReach + tR[a] + tR[b] + 2 * wSame;
       const sN = sCount - sC[a] - sC[b];
@@ -286,16 +297,19 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
     if (wins[i] === 0 && ties[i] === 0) exact.set(i, 0);
     else if (wins[i] === meets[i]) exact.set(i, 1);
     else if (ties[i] === meets[i]) exact.set(i, 0.5);
-    const estimate = D[i] > 0 ? slack * chain * UNIT * A[i] / D[i] : Infinity;
+    // (The ratio first: of subnormal reaches, A × u is no number at all.)
+    const estimate = D[i] > 0 ? slack * chain * UNIT * (A[i] / D[i]) : Infinity;
     met[i] = D[i];
     estimates?.set(i, estimate);
     if (exact.has(i)) value[i] = exact.get(i);
     if (direct && !(estimate <= threshold)) { again.push(i); continue; }
-    if (!exact.has(i)) value[i] = Math.min(1, Math.max(0, N[i] / D[i]));
+    if (!exact.has(i)) value[i] = Math.min(1, Math.max(0, (N[i] / D[i]) * 0.5));
   }
   report?.({ estimates, again: [...again] });
-  // The second sweep: each hand past the threshold against each opponent hand, runout by runout.
+  // The second sweep: each hand past the threshold against each opponent hand, runout by runout. Its driver is told before it
+  // starts (SECOND_SWEEP), to weigh what it takes: as much as the first, at the least.
   if (again.length > 0) {
+    yield SECOND_SWEEP;
     const n2 = new Float64Array(n);
     const d2 = new Float64Array(n);
     for (const runout of runouts) {
@@ -313,7 +327,8 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
           const r = rThem[j];
           met += r;
           const t = strengthThem[j];
-          if (t < s) win += r; else if (t === s) win += 0.5 * r;
+          // (Twice the value, as in the first sweep.)
+          if (t < s) win += 2 * r; else if (t === s) win += r;
         }
         n2[i] += win;
         d2[i] += met;
@@ -322,7 +337,7 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
     }
     for (const i of again) {
       met[i] = d2[i];
-      if (!exact.has(i)) value[i] = d2[i] > 0 ? Math.min(1, Math.max(0, n2[i] / d2[i])) : NaN;
+      if (!exact.has(i)) value[i] = d2[i] > 0 ? Math.min(1, Math.max(0, (n2[i] / d2[i]) * 0.5)) : NaN;
     }
   }
   // The classes: their hands' values weighted by reach × met reach (D), each weight as mantissa × 2^exponent, scaled by the
@@ -356,11 +371,15 @@ export function* equitySteps({ hands, p, reach, board }, tune = {}) {
   return { combos: value, classes };
 }
 
+/** What equitySteps yields before its second sweep (any other step yields nothing). */
+export const SECOND_SWEEP = Symbol('the second sweep');
+
 /**
  * Runs equitySteps to its end: `now()` a clock in ms, `pause()` a promise that gives the event loop a turn, `check()` throws
  * when the answer may no longer be given (the solve failed). Past EQUITY_LIMITS.ms it throws LAB_SPEC_INVALID with
- * `reason: 'equity-cost'`, `needed` and `limit` (ms), before then when the estimate says it would take longer. Nothing of a
- * computation that did not end is returned.
+ * `reason: 'equity-cost'`, `needed` and `limit` (ms): before any is done when the estimate says it would take longer, before
+ * the second sweep when twice the time taken so far is past it (that sweep takes as long as the first at the least), between
+ * two runouts, and once it is done (the last pause included). Nothing of a computation that did not end within it is returned.
  */
 export async function computeEquity(input, { now, pause, check = () => {}, limitMs = EQUITY_LIMITS.ms, tune } = {}) {
   const tooLong = (needed) => Object.assign(coded('LAB_SPEC_INVALID', 'equity-cost'), { reason: 'equity-cost', needed, limit: limitMs });
@@ -371,9 +390,11 @@ export async function computeEquity(input, { now, pause, check = () => {}, limit
   const steps = equitySteps(input, tune);
   for (;;) {
     const { value, done } = steps.next();
-    if (done) { check(); return value; }
     const at = now();
+    if (done) check();
     if (at - started > limitMs) throw tooLong(Math.ceil(at - started));
+    if (done) return value;
+    if (value === SECOND_SWEEP && 2 * (at - started) > limitMs) throw tooLong(Math.ceil(2 * (at - started)));
     if (at - slice >= EQUITY_LIMITS.sliceMs) {
       await pause();
       check();

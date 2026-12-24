@@ -111,6 +111,16 @@ export const serviceLost = (code) => code === 'CONNECTION' || code === 'UNAUTHOR
 
 /** An amount in big blinds as it is shown: two decimals at most. */
 export const bb = (value) => (Number.isFinite(value) ? `${Math.round(value * 100) / 100}` : '—');
+/**
+ * An amount that two decimals may say nothing of (a grade's gap, what a tournament pot is worth to a short stack), with its
+ * unit: two decimals, three where two would round it to nothing, and "less than a thousandth" below that.
+ */
+export const fineAmount = (value, unit) => {
+  if (!Number.isFinite(value)) return '—';
+  if (value === 0 || Math.round(value * 100) !== 0) return `${bb(value)}${unit}`;
+  const third = Math.round(value * 1000) / 1000;
+  return third !== 0 ? `${third}${unit}` : `0.001${unit} 미만`;
+};
 export const pct = (share, digits = 0) => (Number.isFinite(share) ? `${(share * 100).toFixed(digits)}%` : '—');
 const signed = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${(Math.round(value * 100) / 100).toFixed(2)}` : '—');
 
@@ -304,6 +314,10 @@ const DRAW_LABELS = { 'flush-draw': '플러시 드로', 'open-ended': '오픈엔
 /** A hand category's name: `group` 'made' (one per hand) or 'draws' (a hand may have several). */
 export const categoryLabel = (group, id) => (group === 'made' ? MADE_LABELS : DRAW_LABELS)[id] ?? id;
 export const LAB_EV_NOTE_KO = '칸마다 그 패가 이 노드에서 실제로 섞어 쓰는 전략의 값(콤보별 빈도×값을 도달 무게로 모은 것)입니다. 근사 균형에서 두 사람 모두 이 풀이의 평균 전략으로 이후를 플레이한다고 볼 때의 값이며, 값 없는 행동을 쓰는 콤보가 있는 패는 "값 없음"입니다.';
+/** A trainer answer's hand: its equity at the question's node (design 3.2), to a tenth of a percent; null when it meets no hand. */
+export const handEquityLine = (value) => (Number.isFinite(value)
+  ? `내 패의 에퀴티: ${pct(value, 1)}(그 풀이에서 이 노드까지 온 상대 레인지에 대한 승률이며, 베팅은 보지 않습니다).`
+  : '내 패의 에퀴티: 값 없음(이 노드까지 온 상대 레인지와 만나는 패가 없습니다).');
 export const LAB_EQUITY_NOTE_KO = '칸마다 그 풀이에서 이 노드까지 온 상대 레인지에 대한 승률(남은 카드를 모두 깔았을 때, 비기면 절반)입니다. 베팅은 보지 않으므로 EV와 다릅니다. 표시는 반올림 경계에서 한 단위 다를 수 있습니다.';
 export const LAB_FILTER_NOTE_KO = '분류는 이 노드의 보드에서 행동하는 쪽 레인지의 패를 나눈 것입니다. 메이드 핸드는 한 패가 한 곳에만, 드로는 여러 곳에 들 수 있습니다. 비율은 이 노드에 오는 무게 기준입니다.';
 export const LAB_ICM_SPOT_KO = '토너먼트($EV) 스팟입니다. 행동 값·EV·차이는 상금 등가 BB이고, 벳·팟·스택은 칩 BB입니다.';
@@ -424,7 +438,7 @@ export function gradeView(grade, { own = '고른 행동', icm = false, potValue 
   // to the player who acts (`potValue`, read with the lab's views; said when it is known).
   const unit = icm ? ICM_UNIT_KO : 'BB';
   const shareOf = (share) => (!icm ? `팟의 ${pct(share, 1)}` : Number.isFinite(potValue)
-    ? `그 사람 몫의 팟 값 ${bb(potValue)}${ICM_UNIT_KO} 대비 ${pct(share, 1)}` : `그 사람 몫의 팟 값 대비 ${pct(share, 1)}`);
+    ? `그 사람 몫의 팟 값 ${fineAmount(potValue, ICM_UNIT_KO)} 대비 ${pct(share, 1)}` : `그 사람 몫의 팟 값 대비 ${pct(share, 1)}`);
   const chosen = actionLabel(node.actions[grade.action], node);
   const notes = [];
   if (!grade.comparable) return { title: `${own}: ${chosen}`, comparable: false, band: null, lines: [INCOMPARABLE[grade.reason] ?? '견줄 수 없습니다.'], notes, rows: [] };
@@ -433,8 +447,10 @@ export function gradeView(grade, { own = '고른 행동', icm = false, potValue 
   // Best is what the grade says is best (`bestAction`), never a gap that rounds to nothing (#445 PR-D design 5).
   if (grade.alternatives < 2) lines.push('이 자리에서 값이 있는 행동이 이것뿐이라 견줄 다른 행동이 없습니다.');
   else if (grade.bestAction === grade.action) lines.push('이 패에서 값이 가장 높은 행동을 골랐습니다.');
-  else if (grade.gap === 0) lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: 0.001${unit} 미만.`);
-  else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${bb(grade.gap)}${unit}(${shareOf(grade.gapShare)}).`);
+  // (Of a tournament spot, a gap of nothing in prize-equivalent big blinds can be much of what a short stack's pot is worth:
+  // its share and that worth are said all the same, dd3.)
+  else if (grade.gap === 0) lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: 0.001${unit} 미만${icm ? `(${shareOf(grade.gapShare)})` : ''}.`);
+  else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${fineAmount(grade.gap, unit)}(${shareOf(grade.gapShare)}).`);
   if (grade.frequency != null) lines.push(`모델이 이 패로 고른 행동을 쓰는 빈도: ${pct(grade.frequency)}.`);
   // What the gap is a gap of depends on how the hand's values were computed: one explanation, never both.
   if (grade.outside) notes.push('이 패는 추정 레인지에 없습니다. 상대는 이 풀이의 평균 전략 그대로, 이 패는 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교입니다. 레인지 안의 패와 같은 기준이 아니고, 오차 한계도 아닙니다.');

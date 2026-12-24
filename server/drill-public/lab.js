@@ -7,7 +7,7 @@ import { startReplayHeartbeat } from './replay-library-state.js';
 import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
   LAB_FLOP_ELSEWHERE_KO, LAB_FLOP_ESTIMATE_AGAIN_KO, LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STALLED_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSOLVED_KO, flopEstimateLines, limitLabel, parseSizes,
   LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
-  labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
+  handEquityLine, labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView,
   ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
@@ -890,6 +890,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // A flop solve that failed: nothing read of it holds any more, whoever asked for this and however long ago.
       // (A trainer answer names its question, not the solve: the solve is the question's.)
       if (answer.code === 'LAB_FAILED' && flop && solveId === state.solve?.solveId) { flopFailed(); emit(); return null; }
+      // Of a turn or river solve that failed, what the lab's views read of it goes at once, whoever asked and whether or not
+      // the read is still wanted (design 10, dd4): it is shown again only after a read that succeeds. Its node without them
+      // stays, as it always did.
+      if (answer.code === 'LAB_FAILED' && solveId === state.solve?.solveId) { dropViews(); emit(); }
       // (Of a flop that has left the screen since: what is wanted of it is asked for as it comes back.)
       if (!current) return null;
       // A refusal the caller answers itself (no retry: asking again gets the same answer), in this same turn.
@@ -1016,7 +1020,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (isFlop() && view !== state.view) {
       state.view = view;
       // The other view is a node of its own to be read (the solver may be gone since this one was); one on its way is not it.
-      dropFlopNode();
+      // So is everything else a flop solve said on any tab — a trainer question and its grade, a played decision's comparison
+      // (design 10): read again, a question dealt anew.
+      dropFlopContent();
       emit();
       return enqueue(show);
     }
@@ -1024,18 +1030,38 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // The combos of a class are a thing of the acting range's views: a retry for them does not follow to the opponent's.
     if (view === 'opponent' && state.retryContent?.detail) { state.retryContent = null; if (!state.stalled) state.readError = null; }
     emit();
-    // The equities of a turn or river node are read when the equity view asks for them (they take a while), unless refused there.
-    if (view === 'equity' && viewsOn() && state.node && !state.more?.equity && state.equityRefused?.at !== nodeKey(state.path)) {
-      return go(state.path, state.steps, state.detail);
-    }
+    // The equities of a turn or river node are read when the equity view asks for them (they take a while), unless refused there;
+    // and what its hands are worth and hold, when that is not on the page (it went with a failure, design 10).
+    const missing = viewsOn() && state.node && (!state.more?.extra || (view === 'equity' && !state.more?.equity && state.equityRefused?.at !== nodeKey(state.path)));
+    if (missing) return state.spot?.hero ? selection((latest) => moreNow(state.path, latest)) : go(state.path, state.steps, state.detail);
     return Promise.resolve();
+  }
+  /**
+   * The lab's views of the node of a played decision's comparison: what its hands are worth and hold (`extra`) and, in the
+   * equity view, their equities. The node itself stays the comparison's.
+   */
+  async function moreNow(path, latest = () => true) {
+    if (!viewsOn() || !state.spot?.hero || state.mode !== 'mine') return;
+    const key = nodeKey(path);
+    const equity = state.view === 'equity' && state.equityRefused?.at !== key;
+    let costly = null;
+    await content('/api/lab/node', reading({ path, extra: true, ...(equity ? { equity: true } : {}) }), () => enqueue(show), () => latest() && Boolean(state.mine),
+      (answer) => { Object.assign(state, { more: { extra: answer.extra ?? null, equity: answer.equity ?? null } }); },
+      { redo: () => moreNow(path, latest), own: equity ? ['LAB_SPEC_INVALID'] : [], refuse: (code, answer) => { costly = answer; } });
+    if (!costly) return;
+    if (costly.reason === 'equity-cost') {
+      state.equityRefused = { at: key, answer: costly };
+      await moreNow(path, latest);
+      return;
+    }
+    state.readError = costly.code;
   }
   /** Filters the range on screen by one hand category (`{ group: 'made' | 'draws', id }`), or by none. A flop's node is read again. */
   function setFilter(filter) {
     const same = (filter?.group ?? null) === (state.filter?.group ?? null) && (filter?.id ?? null) === (state.filter?.id ?? null);
     if (same) return Promise.resolve();
     state.filter = filter ? { group: filter.group, id: filter.id } : null;
-    if (isFlop()) { dropFlopNode(); emit(); return enqueue(show); }
+    if (isFlop()) { dropFlopContent(); emit(); return enqueue(show); }
     emit();
     return Promise.resolve();
   }
@@ -1046,7 +1072,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     gradingFor = null;
     Object.assign(state, { question: null, feedback: null, feedbackDetail: null, feedbackRows: null, feedbackMore: null, grading: false, questionClosed: null, recorded: null });
     emit();
-    const body = reading(state.side === null ? {} : { side: state.side });
+    // (A service of the lab's views is asked for an id of a tournament spot's question too, its answer kept apart: `apart`.)
+    const body = reading({ ...(state.side === null ? {} : { side: state.side }), ...(viewsOn() ? { apart: true } : {}) });
     // It remembers the solve and the revision it was dealt from.
     // (Owed, it is dealt again as the tab stands then: a question that was never on screen, for the seat chosen now.)
     await content('/api/lab/deal', body, () => deal(), latest, (answer) => { state.question = { ...answer.question, solveId: body.solveId, revision: body.revision }; },
@@ -1128,19 +1155,26 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         await content('/api/lab/grade', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side,
           hand: question.hand, action: sent }, () => answer(sent, question), valid, install, { final, ...owing });
       }
-      // A tournament spot's gap is said against what the pot is worth to the player who acts there: read at the question's node.
-      if (state.feedback && state.question === question && tournament() && viewsOn()) await potValueNow(question, state.feedback);
+      // With the lab's views, the answered hand's equity is read at the question's node (design 3.2), and with it what the pot
+      // there is worth to the player who acts (a tournament spot's gap is said against it).
+      if (state.feedback && state.question === question && viewsOn()) await feedbackMoreNow(question, state.feedback);
     } finally {
       if (gradingFor === mark) { gradingFor = null; state.grading = false; }
     }
   }
   // Whether the spot on screen is solved in prize-equivalent big blinds (a tournament spot made from the form).
   const tournament = () => state.spot?.spec?.utility !== undefined && state.spot?.spec?.utility !== null;
-  async function potValueNow(question, feedback) {
+  // (`equity` false: asked again without the equity, refused for what it would take; why is kept with what is read.)
+  async function feedbackMoreNow(question, feedback, { equity = true, refused = null } = {}) {
     const current = () => state.question === question && state.feedback === feedback;
     if (!current() || !readable() || !visible()) return;
-    await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, extra: true }, () => enqueue(() => potValueNow(question, feedback)),
-      current, (answered) => { state.feedbackMore = answered.extra ?? null; }, { redo: () => potValueNow(question, feedback) });
+    let costly = null;
+    await content('/api/lab/node', { solveId: question.solveId, revision: question.revision, path: question.path, side: question.side, hand: question.hand,
+      extra: true, ...(equity ? { equity: true } : {}) }, () => enqueue(() => feedbackMoreNow(question, feedback, { equity, refused })),
+    current, (answered) => { state.feedbackMore = { ...(answered.extra ?? {}), handEquity: equity ? (answered.equity?.hand ?? null) : null, equityRefused: refused }; },
+    { redo: () => feedbackMoreNow(question, feedback, { equity, refused }), solveId: question.solveId, own: equity ? ['LAB_SPEC_INVALID'] : [],
+      refuse: (code, answer) => { costly = answer; } });
+    if (costly?.reason === 'equity-cost') await feedbackMoreNow(question, feedback, { equity: false, refused: costly });
   }
   /** The combos of one hand class at the node of the answered question (the feedback's own node, not the browser's). */
   function selectFeedback(cls) {
@@ -1171,7 +1205,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     await content('/api/lab/grade', reading({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), () => enqueue(show), latest,
       (graded) => { Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps: hero.line.map((step) => stepLabel(step)), detail: null, mineRefused: null }); },
       { redo: () => compareNow(latest), ...(flop ? { own: ['LAB_SPEC_INVALID'], refuse: (code, answer) => { outside = answer; } } : {}) });
-    if (!outside) return;
+    // Compared: with the lab's views, what the node's hands are worth and hold is read too (a turn or river decision's as well).
+    if (!outside) { if (state.mine) await moreNow(hero.path, latest); return; }
     if (outside.reason !== 'flop-hand') { state.readError = outside.code; return; }
     Object.assign(state, { mine: null, mineRefused: outside, node: null, more: null });
     emit();
@@ -3343,6 +3378,10 @@ export function mountLab({ doc = document, location = window.location, history =
       if (state.questionClosed) lab.append(el('p', labError(state.questionClosed), 'ui-banner ui-banner--warn'), next());
       if (state.feedback) {
         renderGrade(lab, state.feedback, '고른 행동', { potValue: state.feedbackMore?.potValue ?? null });
+        // The answered hand's equity at its node (design 3.2), once read; or why it was not computed.
+        const worth = state.feedbackMore;
+        if (worth?.equityRefused) lab.append(el('p', labError(worth.equityRefused.code, worth.equityRefused), 'ui-caption lab-hand-equity'));
+        else if (worth && Object.hasOwn(worth, 'handEquity')) lab.append(el('p', handEquityLine(worth.handEquity), 'ui-caption lab-hand-equity'));
         if (state.recorded === false) lab.append(el('p', LAB_NOT_RECORDED_KO, 'ui-banner ui-banner--warn lab-unrecorded'));
         const node = el('div', null, 'lab-node');
         renderNode(node, { ...state.feedback.node, detail: state.feedbackRows }, { navigate: false, picked: state.feedbackDetail,
