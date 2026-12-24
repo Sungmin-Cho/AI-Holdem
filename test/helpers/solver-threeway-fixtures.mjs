@@ -72,6 +72,20 @@ export function writeStrategy(spot, pages, address, strategy) {
   for (let x = 0; x < strategy.length; x += 1) pages.sums[page][at + x] = strategy[x];
 }
 
+/**
+ * How far rounding may take two ways to the same number apart, in big blinds: a fixed amount while there is little money, and
+ * a share of all of it (the pot and three stacks) from then on, because what the sums that take out shared cards err by goes
+ * with the money. One formula, so there is no pot at which it jumps.
+ *   solve   values and gains of a solve. Worst of the money, over random ranges that can hardly be dealt together: the sum of
+ *           the three values 3.0e-12 (some 27,000 spots, 3.3 times below), the same strategies under other names of the suits
+ *           1.3e-12 (36,000 comparisons, 7.7 times below).
+ *   read    a value of a hand that is shown. Worst 1.55e-9 of the money (the same spots, 3.2 times below), always of a hand just
+ *           above the least share it must meet (1e-7 of the others' reaches): dividing by so little makes the rounding as much
+ *           larger. In the largest spot there is, 8000 big blinds, that allows 0.00004: values are shown to 0.001.
+ */
+const moneyOf = ({ pot, stack }) => pot + 3 * stack;
+export const within = { solve: (spot) => Math.max(1e-9, 1e-11 * moneyOf(spot)), read: (spot) => Math.max(1e-6, 5e-9 * moneyOf(spot)) };
+
 /** The largest difference between two lists of numbers of the same length. */
 export function farthest(a, b) {
   if (a.length !== b.length) throw new Error(`lengths ${a.length} and ${b.length}`);

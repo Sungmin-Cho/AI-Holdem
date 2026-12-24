@@ -10,7 +10,7 @@ import { THREEWAY_VIEW, createThreewaySolution } from '../training/solver/threew
 import { createLocalThreeway } from '../training/solver/threeway-split.js';
 import { makeThreeway } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES } from '../training/solver/threeway-tree.js';
-import { decisionsOf, handsOf, ints, random, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { decisionsOf, handsOf, ints, random, within, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 import { playOut } from './helpers/solver-threeway-reference.mjs';
 
 const ICM = { kind: 'icm', stacks: [6.1, 6.1, 6.1, 14, 3], starts: [8.6, 8.8, 8.33, 14.5, 3], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
@@ -88,8 +88,8 @@ function stepsOf(paths, { path }) {
   return path.flatMap((action, k) => { if (typeof action === 'string') return []; const at = byPath.get(JSON.stringify(path.slice(0, k))); return [{ address: { ...at.where, node: at.node }, action, at }]; });
 }
 
-/** Holds every number of a decision against the count; the tolerance of a value is `loose`. */
-async function hold(spot, solver, wanted = () => true, { cards = [], loose = 1e-6 } = {}) {
+/** Holds every number of a decision against the count. */
+async function hold(spot, solver, wanted = () => true, { cards = [] } = {}) {
   const paths = pathsOf(spot, cards);
   const solution = createThreewaySolution({ spot, solver });
   const count = counter(spot, solver);
@@ -130,7 +130,7 @@ async function hold(spot, solver, wanted = () => true, { cards = [], loose = 1e-
       for (let a = 0; a < actions; a += 1) {
         if (got.ev[a] === null) continue;
         if (!valued) { assert.ok(Number.isNaN(got.ev[a][i])); continue; }
-        near(got.ev[a][i], expected.ev[a][i], loose, `${what} hand ${i} action ${a}`);
+        near(got.ev[a][i], expected.ev[a][i], within.read(spot), `${what} hand ${i} action ${a}`);
         if (spot.utility === null && expected.meta.actions[a].kind === 'fold') assert.equal(got.ev[a][i], 0);
         seen.values += 1;
       }
@@ -230,7 +230,7 @@ test('hands that meet hardly anything count, and are valued only where the value
   const seen = await hold(hidden, solveOf(hidden, 5).solver);
   assert.ok(seen.hidden > 0, JSON.stringify(seen));
   // On either side of the least share, at a large pot (1.04e-8 and 1.07e-7 of the others' reaches): the value that is shown is
-  // good to 1e-6.
+  // good.
   for (const [KK, shown] of [[0.0001, false], [0.00032, true]]) {
     const large = ranged({ board: PAIRED, pot: 84.5, stack: 172, ranges: [{ AA: 1, 22: 0.2 }, { AA: 0.8, KK }, { AA: 0.8, KK }] });
     const { solver } = solveOf(large, 20);
@@ -345,6 +345,6 @@ test('in a large pot the rounding goes with the money, and is not seen', async (
   const aces = [...spot.hands[2].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[2].c2[i]) === 'Ad');
   const share = facing[aces] / (sum([...reach[0]]) * sum([...reach[1]]));
   assert.ok(valued[aces] && share < 2e-7, `${share}`);
-  near(ev[0][aces], pot, 1e-9 * (pot + 3 * stack), 'a check behind');
+  near(ev[0][aces], pot, within.read(spot), 'a check behind');
   assert.equal((await solution.node([0, 0], { side: 2, hand: ['Ah', 'Ad'] })).hand.ev[0], pot);
 });
