@@ -104,8 +104,10 @@ export function measuredSpec({ trio, street, tree, depth, icm }) {
   const [size, given] = depth.split('/').map(Number);
   const pot = given ?? 9;
   const behind = given === undefined ? size - 2.5 : size;
-  const dead = Math.round((pot - 7.5) * 10_000) / 10_000;
-  const utility = { kind: 'icm', stacks: [behind, behind, behind, 15, 32, 7], starts: [behind + 2.5, behind + 2.5, behind + 2.5, 15 + dead, 32, 7], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
+  // What each of the three has put in; the rest of the pot is a folded blind and the ante.
+  const paid = pot < 7.5 ? 2 : 2.5;
+  const dead = Math.round((pot - 3 * paid) * 10_000) / 10_000;
+  const utility = { kind: 'icm', stacks: [behind, behind, behind, 15, 32, 7], starts: [behind + paid, behind + paid, behind + paid, 15 + dead, 32, 7], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
   return { schemaVersion: 1, kind: 'threeway', street, board: BOARD.slice(0, { flop: 3, turn: 4, river: 5 }[street]), pot, stacks: [behind, behind, behind],
     ranges: calls === 'sb' ? [caller, bb, opener] : [bb, opener, caller], tree, line: null, observed: null, ...(icm ? { utility } : {}) };
 }

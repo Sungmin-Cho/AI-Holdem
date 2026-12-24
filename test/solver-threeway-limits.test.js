@@ -149,6 +149,11 @@ test('the workers are as many as fit in the memory, and the time is the time on 
     assert.deepEqual([answer.fits, answer.threads, answer.bytes], [true, threads, bytes[threads - 1]]);
     assert.equal(answer.perIterationMs, threewayEstimate(spot, { threads }).perIterationMs);
   }
+  // Fewer workers take longer, each number by what was measured of it.
+  for (const street of ['flop', 'turn']) {
+    const said = [1, 2, 3, 4, 5].map((threads) => threewayEstimate(spotOf({ street, stack: 2.5 }), { threads }).perIterationMs);
+    THREEWAY_SPEEDUP[street].forEach((times, k) => assert.ok(Math.abs(said[0] / said[k] - times) < 1e-9, `${street} ${k + 1}`));
+  }
   const none = admit(spot, { limit: bytes[0] - 1 });
   assert.deepEqual([none.fits, none.reason, none.threads], [false, 'memory', 1]);
   // More threads than were measured count as the most that were, and never more than there are cards.
