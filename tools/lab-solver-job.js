@@ -518,6 +518,8 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       const average = await fromWorkers(() => strategy(step.value));
       step = steps.next(average);
     }
+    // (A draw done by a strategy that came back past the time is past it too: the time is the question's, not the reads'.)
+    if (step.value && now() > until) step = { done: true, value: null };
     standing();
     if (!step.value) throw coded('LAB_NO_QUESTION', 'no decision came up for that side');
     return { question: step.value, status: snapshot() };

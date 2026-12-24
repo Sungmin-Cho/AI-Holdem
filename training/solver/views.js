@@ -47,7 +47,7 @@ export function classMixValues(numbers, hands, { indexes = null } = {}) {
     if (!(weight[i] > 0)) continue;
     const k = hands[p].cls[i];
     let row = rows.get(k);
-    if (!row) rows.set(k, row = { sum: 0, weight: 0, missing: false });
+    if (!row) rows.set(k, row = { hands: [], top: 0, missing: false });
     // (Before the hand's own conditioning: a sliver of the opponent's reach does not make an untrained action valued.)
     let untrained = false;
     if (supported) for (let a = 0; a < actions && !untrained; a += 1) untrained = average[a * n + i] > 0 && !supported[a];
@@ -68,11 +68,19 @@ export function classMixValues(numbers, hands, { indexes = null } = {}) {
     }
     if (indexes?.has(i)) combos.push([i, missing ? null : value]);
     if (missing) { row.missing = true; continue; }
-    row.sum += weight[i] * value;
-    row.weight += weight[i];
+    row.hands.push(i, value);
+    if (weight[i] > row.top) row.top = weight[i];
   }
+  // The mean is taken on the weights over the class's largest: a product of tiny weights and values would round in the
+  // subnormal range before it is divided (a weight is a product of reaches, which can be as small as a double goes).
+  const mean = (row) => {
+    let sum = 0;
+    let total = 0;
+    for (let j = 0; j < row.hands.length; j += 2) { const w = weight[row.hands[j]] / row.top; sum += w * row.hands[j + 1]; total += w; }
+    return sum / total;
+  };
   const classes = [...rows.entries()].sort((x, y) => x[0] - y[0]).map(([k, row]) => ({ cls: HAND_CLASSES[k],
-    value: row.missing || !(row.weight > 0) ? null : round(row.sum / row.weight, 3) }));
+    value: row.missing || !(row.top > 0) ? null : round(mean(row), 3) }));
   return { classes, combos: new Map(combos.map(([i, value]) => [i, value === null ? null : round(value, 3)])) };
 }
 

@@ -344,8 +344,8 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
    *            potValue (a tournament spot's: what the pot is worth to the acting player at this node), and of the hands
    *            of `detail` and of `hand` the same, one by one }
    *   equity   what the equity of the node is computed from, once the answer stands (views.js equitySteps): the acting
-   *            player, both reaches and the node's board; null where there is nothing to compute (not a decision, a line
-   *            not reached)
+   *            player, both reaches and the node's board, whether or not the line is shown (its reaches are its own); null
+   *            where there is nothing to compute (not a decision)
    * Returns { node, extra (or null), equity (or null) }.
    */
   function nodeMore(path, { side = null, hand = null, detail = null, extra = false, equity = false } = {}) {
@@ -361,8 +361,10 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     const indexes = new Set([...listed, ...(own >= 0 ? [own] : [])]);
     let more = null;
     if (extra) {
+      // (A line the strategy display leaves out — played too rarely to show — still has its reaches: its hands' categories
+      // and equities are theirs. What a class's mix is worth needs values, which a line that rare does not have.)
       const mix = view.reached ? classMixValues(numbers, hands, { indexes }) : { classes: [], combos: new Map() };
-      const kinds = view.reached ? rangeCategories(numbers, hands, board, { indexes }) : { made: [], draws: [], combos: new Map() };
+      const kinds = rangeCategories(numbers, hands, board, { indexes });
       const one = (i) => ({ value: mix.combos.get(i) ?? null, ...(kinds.combos.get(i) ?? { made: null, draws: [] }) });
       more = { classes: mix.classes, categories: { made: kinds.made, draws: kinds.draws },
         ...(utility === null ? {} : { potValue: round(utility.potValue(p, at.node.commit), 6) }) };
@@ -371,7 +373,9 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
       // spot's range does not hold, design 4). Its hypothetical values are the node's, as before.
       if (hand !== null) more.hand = own >= 0 ? one(own) : { value: null, made: null, draws: [] };
     }
-    const input = equity && view.reached ? { p, reach: [Float64Array.from(at.reach[0]), Float64Array.from(at.reach[1])], board, listed, own } : null;
+    // The equity is the node's reaches' whatever the display does with the line (design 3.2: none only where no opponent hand
+    // can be met).
+    const input = equity ? { p, reach: [Float64Array.from(at.reach[0]), Float64Array.from(at.reach[1])], board, listed, own } : null;
     return { node: view, extra: more, equity: input };
   }
 

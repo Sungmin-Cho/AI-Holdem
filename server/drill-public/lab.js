@@ -661,7 +661,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (Asked again as it was asked: a start with the settings as they are by then, going on with that same solve.)
     const again = () => (going === null ? solve({ iterations, replace }) : goOn(going, iterations));
     if (!started.ok) {
-      if (started.code === 'LAB_OCCUPIED') state.occupied = started.solve ?? {};
+      if (started.code === 'LAB_OCCUPIED') {
+        state.occupied = started.solve ?? {};
+        // (Another solve holds the place: the one on screen was replaced, and what the views read of it goes — design 10.)
+        if (typeof started.solve?.solveId === 'string' && started.solve.solveId !== state.solve?.solveId) dropViews();
+      }
       else if (started.code === 'CONNECTION' && state.solve) {
         // The answer was lost, not the request: the service may well have taken it. Ask where the solve stands
         // (now: the write is in doubt); what the tab shows is read as an operation of its own, behind what waits.
@@ -849,7 +853,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (A flop decision whose hand is outside its range has no comparison: the range's node is read instead.)
     if (state.spot.hero) {
       if (state.mineRefused) { if (!state.node) await goNow(state.spot.hero.path, state.spot.hero.line.map((step) => stepLabel(step)), null, latest); return; }
-      if (!state.mine) await compareNow(latest);
+      if (!state.mine) {
+        // A flop's comparison made again (its view or filter changed) goes back to where the user was on its tree afterwards.
+        const place = isFlop() && flopWanted?.solveId === state.solve.solveId ? flopWanted : null;
+        const away = place && (JSON.stringify(place.path) !== JSON.stringify(state.spot.hero.path) || place.detail !== null);
+        await compareNow(latest, { views: !away });
+        if (away && state.mine && latest()) await goNow(place.path, place.steps, state.view !== 'opponent' ? place.detail : null, latest);
+        return;
+      }
+      // A comparison kept on screen whose views are not (they went with a failure, or their read was refused or left): read now.
+      if (viewsMissing()) await moreNow(state.path, latest);
       return;
     }
     if (state.mode === 'trainer') { if (!state.question && !dealsWaiting) await dealNow(latest); return; }
@@ -1032,10 +1045,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     emit();
     // The equities of a turn or river node are read when the equity view asks for them (they take a while), unless refused there;
     // and what its hands are worth and hold, when that is not on the page (it went with a failure, design 10).
-    const missing = viewsOn() && state.node && (!state.more?.extra || (view === 'equity' && !state.more?.equity && state.equityRefused?.at !== nodeKey(state.path)));
-    if (missing) return state.spot?.hero ? selection((latest) => moreNow(state.path, latest)) : go(state.path, state.steps, state.detail);
+    if (viewsMissing()) return state.spot?.hero ? selection((latest) => moreNow(state.path, latest)) : go(state.path, state.steps, state.detail);
     return Promise.resolve();
   }
+  // Whether what the lab's views say of the node on screen is not all there: what its hands are worth and hold, its class's
+  // combos one by one when a class is open, and in the equity view the equities (unless refused there for what they take).
+  const viewsMissing = () => viewsOn() && Boolean(state.node) && (!state.more?.extra || (state.detail !== null && state.view !== 'opponent' && !state.more.extra.detail)
+    || (state.view === 'equity' && (!state.more?.equity || (state.detail !== null && !state.more.equity.detail)) && state.equityRefused?.at !== nodeKey(state.path)));
   /**
    * The lab's views of the node of a played decision's comparison: what its hands are worth and hold (`extra`) and, in the
    * equity view, their equities. The node itself stays the comparison's.
@@ -1044,10 +1060,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!viewsOn() || !state.spot?.hero || state.mode !== 'mine') return;
     const key = nodeKey(path);
     const equity = state.view === 'equity' && state.equityRefused?.at !== key;
+    // (The class open on screen is read with them: its combos' categories and equities are the views' too.)
+    const detail = state.view !== 'opponent' ? state.detail : null;
+    const here = () => JSON.stringify(state.path) === JSON.stringify(path) && state.detail === detail;
     let costly = null;
-    await content('/api/lab/node', reading({ path, extra: true, ...(equity ? { equity: true } : {}) }), () => enqueue(show), () => latest() && Boolean(state.mine),
+    await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}), extra: true, ...(equity ? { equity: true } : {}) }),
+      () => selection((later) => moreNow(path, later)), () => latest() && Boolean(state.mine) && here(),
       (answer) => { Object.assign(state, { more: { extra: answer.extra ?? null, equity: answer.equity ?? null } }); },
-      { redo: () => moreNow(path, latest), own: equity ? ['LAB_SPEC_INVALID'] : [], refuse: (code, answer) => { costly = answer; } });
+      { detail: Boolean(detail), redo: () => moreNow(path, latest), own: equity ? ['LAB_SPEC_INVALID'] : [], refuse: (code, answer) => { costly = answer; } });
     if (!costly) return;
     if (costly.reason === 'equity-cost') {
       state.equityRefused = { at: key, answer: costly };
@@ -1055,6 +1075,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       return;
     }
     state.readError = costly.code;
+  }
+  /** A played hand's flop decisions asked for again (their list was refused). */
+  function relistFlop() {
+    if (!state.flopHand?.error) return Promise.resolve();
+    dropFlopHand();
+    emit();
+    return enqueue(show);
   }
   /** Filters the range on screen by one hand category (`{ group: 'made' | 'draws', id }`), or by none. A flop's node is read again. */
   function setFilter(filter) {
@@ -1195,7 +1222,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       () => selectFeedback(cls), current, (answered) => { Object.assign(state, { feedbackDetail: cls, feedbackRows: answered.node.detail ?? null }); },
       { detail: true, redo: () => feedbackNow(question, cls, current) });
   }
-  async function compareNow(latest = () => true) {
+  async function compareNow(latest = () => true, { views = true } = {}) {
     const hero = state.spot.hero;
     if (!hero || state.mode !== 'mine') return;
     // A flop decision whose hand is outside its range is not compared (design 9): why is said on its own, and the range's node is
@@ -1203,10 +1230,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const flop = isFlop();
     let outside = null;
     await content('/api/lab/grade', reading({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), () => enqueue(show), latest,
-      (graded) => { Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps: hero.line.map((step) => stepLabel(step)), detail: null, mineRefused: null }); },
+      (graded) => {
+        Object.assign(state, { mine: graded.grade, node: graded.grade.node, path: hero.path, steps: hero.line.map((step) => stepLabel(step)), detail: null, mineRefused: null });
+        // (Where the user is on a flop's tree: the comparison's node, until they go elsewhere.)
+        if (flop) flopWanted = { solveId: state.solve.solveId, path: hero.path, steps: state.steps, detail: null };
+      },
       { redo: () => compareNow(latest), ...(flop ? { own: ['LAB_SPEC_INVALID'], refuse: (code, answer) => { outside = answer; } } : {}) });
     // Compared: with the lab's views, what the node's hands are worth and hold is read too (a turn or river decision's as well).
-    if (!outside) { if (state.mine) await moreNow(hero.path, latest); return; }
+    if (!outside) { if (state.mine && views) await moreNow(hero.path, latest); return; }
     if (outside.reason !== 'flop-hand') { state.readError = outside.code; return; }
     Object.assign(state, { mine: null, mineRefused: outside, node: null, more: null });
     emit();
@@ -1251,7 +1282,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (list.code === 'UNAUTHORIZED' || list.code === 'FORBIDDEN' || hidesContent(list.code)) { failure(list.code); return; }
     // (Asked for a list that has left the screen since: nothing of it is shown.)
     if (gen !== flopHandGen || state.hand !== hand || state.mode !== 'mine' || state.veiled || state.locked) return;
-    if (!list.ok) { state.flopHand = { gameId: hand.gameId, handNo: hand.handNo, decisions: [], error: list.code, tournament: false }; return; }
+    // (Refused: whether the hand is a tournament's is not known either; the list can be asked for again.)
+    if (!list.ok) { state.flopHand = { gameId: hand.gameId, handNo: hand.handNo, decisions: [], error: list.code, tournament: null }; return; }
     // It came through the gate just now.
     opened();
     state.flopHand = { gameId: hand.gameId, handNo: hand.handNo, decisions: list.decisions, error: null, tournament: list.tournament === true };
@@ -1745,6 +1777,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
           }
           // Another solve is open (another tab's, or this page's from before a reload): the page says so and offers to replace it by name.
           if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && watching === pfWatch) state.pf.occupied = { id: answer.solve.solveId, input };
+          // (A postflop solve this page showed is not the one in the place: what the views read of it goes — design 10.)
+          if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && answer.solve.solveId !== state.solve?.solveId) dropViews();
           pfFail(answer.code, gen);
           return;
         }
@@ -1992,7 +2026,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
-    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, flopStartable, estimateAgain, setFilter, viewsOn, flopTab,
+    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, flopStartable, estimateAgain, setFilter, viewsOn, flopTab, relistFlop,
     pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
     // The large-field lane: one computation at a time, on a lane of its own (FIELD_ROUTE, FGS_ROUTE).
     icmRun, FIELD_ROUTE, FGS_ROUTE,
@@ -2661,7 +2695,8 @@ export function mountLab({ doc = document, location = window.location, history =
     table.append(head);
     node.detail.forEach((combo, k) => {
       const kinds = rows?.[k] ?? null;
-      if (filter && kinds && !inCategory(filter, kinds)) return;
+      // (A filter keeps the combos it knows to be of its category: one whose categories have not come is not shown yet.)
+      if (filter && (!kinds || !inCategory(filter, kinds))) return;
       const tr = el('tr');
       const th = el('th');
       th.append(cards(combo.cards));
@@ -3189,7 +3224,13 @@ export function mountLab({ doc = document, location = window.location, history =
     const listed = state.flopHand;
     if (!listed || listed.gameId !== state.hand.gameId || listed.handNo !== state.hand.handNo) { flopHandBox.append(el('p', LAB_FLOP_ROW_WAIT_KO, 'ui-muted')); return; }
     flopHandBox.append(el('h2', `핸드 ${listed.handNo}의 플랍 결정`, 'ui-h3'));
-    if (listed.error) { flopHandBox.append(el('p', labError(listed.error), 'ui-muted')); return; }
+    if (listed.error) {
+      flopHandBox.append(el('p', labError(listed.error), 'ui-muted'));
+      const again = button('다시 읽기', () => controller.relistFlop(), 'ui-btn ui-btn--ghost');
+      again.disabled = state.busy || !asking;
+      flopHandBox.append(again);
+      return;
+    }
     if (!listed.decisions.length) { flopHandBox.append(el('p', '이 핸드에는 플랍의 내 결정이 없습니다.', 'ui-muted')); return; }
     const list = el('ul', null, 'lab-decisions');
     for (const raw of listed.decisions) {

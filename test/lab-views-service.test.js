@@ -74,7 +74,7 @@ const postedOf = (worker, type) => worker.posted.filter((message) => message.typ
 
 // ---------------------------------------------------------------- the revision asked for (design 2a)
 test('what the views read and a flop solve\'s question are of the revision the caller saw: without it the route refuses, and the solver is not asked', async (t) => {
-  const { json, spot, solved, service, made } = await served(t);
+  const { json, spot, solved, service, made, store } = await served(t);
   const river = await solved(await spot(RIVER), { iterations: 4 });
   const before = made[0].posted.length;
   for (const body of [{ extra: true }, { equity: true }, { extra: true, equity: true, detail: 'AA' }]) {
@@ -87,6 +87,19 @@ test('what the views read and a flop solve\'s question are of the revision the c
   assert.equal(made[0].posted.length, before, 'the solver was asked nothing');
   // A turn or river question is asked for as it always was.
   assert.equal((await json('POST', 'deal', { solveId: river.solveId })).status, 200);
+  // `apart` is asked for by name too: true, or nothing; the solver is not asked of any other.
+  const asked = made[0].posted.length;
+  for (const apart of [false, 'true', 1, null, {}]) {
+    assert.deepEqual(await json('POST', 'deal', { solveId: river.solveId, revision: river.revision, apart }), { status: 400, ok: false, code: 'USAGE' }, JSON.stringify(apart));
+  }
+  assert.equal(made[0].posted.length, asked, 'the solver was asked nothing of them');
+  // A chip spot's question asked for with it is what it is without: an id, its answer in the record of the turn and river.
+  const chip = await json('POST', 'deal', { solveId: river.solveId, revision: river.revision, apart: true });
+  assert.equal(chip.status, 200);
+  assert.match(chip.question.questionId, /^[0-9a-f]{24}$/);
+  assert.equal((await json('POST', 'answer', { questionId: chip.question.questionId, action: 0 })).status, 200);
+  assert.equal(rowsOf(store, 'lab-trainer.json').length, 1);
+  assert.equal(fileOf(store, 'lab-trainer-flop-icm.json'), null);
   const flop = await solved(await spot(), { iterations: 3, replace: river.solveId });
   const flopBefore = made[1].posted.length;
   assert.deepEqual(await json('POST', 'deal', { solveId: flop.solveId }), { status: 400, ok: false, code: 'USAGE' });
@@ -254,15 +267,18 @@ test('one long read of a solve goes to its solver at a time: the next waits in t
 });
 
 test('a flop read that waited behind another asks the gate as its turn comes: a run opened meanwhile keeps it from the solver, GRID_LOCKED', async (t) => {
-  const { store, json, spot, solved, made } = await served(t);
+  let gates = 0;
+  const { store, json, spot, solved, made } = await served(t, { gate: (dir, hooks) => { gates += 1; return labGate(dir, hooks); } });
   const { solveId, revision } = await solved(await spot(), { iterations: 4 });
   const equityReads = () => postedOf(made[0], 'node').filter((message) => message.equity).length;
   const release = made[0].hold();
   const first = json('POST', 'node', { solveId, path: [], revision, equity: true });
   await until(() => equityReads() === 1, 'the first read is out');
-  // The second passes the gate as it comes, and waits for the first.
+  // The second passes the gate as it comes, and waits for the first (it has passed it before the run opens).
+  const passed = gates;
   const second = json('POST', 'node', { solveId, path: [], revision, equity: true });
-  await sleep(100);
+  await until(() => gates > passed, 'the second passed the gate as it came');
+  await sleep(20);
   session(store, openRun());
   release();
   assert.deepEqual(await first, { status: 409, ok: false, code: 'GRID_LOCKED' });
@@ -404,6 +420,9 @@ test('two first answers that cross: the same action gets the same grade, another
       else assert.deepEqual(replies.filter((reply) => reply === 'LAB_ANSWERED').length, 1, `${label}: ${JSON.stringify(replies)}`);
       assert.equal(rowsOf(store, 'lab-trainer-flop-icm.json').length, 1, label);
       assert.equal(fileOf(store, 'lab-trainer.json'), null, label);
+      // `apart` is the request's, not the solve's: the next question asked without it is as before.
+      const after = (await service.deal({ solveId, revision }, () => {})).question;
+      assert.equal(Object.hasOwn(after, 'questionId'), label === 'flop', `${label}: asked without apart after one with it`);
     }
   }
 });
@@ -626,4 +645,48 @@ test('the health says labViews where the lab is offered and nowhere else, a valu
   }
   const replay = fs.readFileSync(new URL('../server/drill-public/replay.js', import.meta.url), 'utf8');
   assert.equal(replay.includes('labViews'), false, 'the replay page does not read it');
+});
+
+test('the lab stopped with an equity read out at its solver and another waiting behind it: both are answered, and the stop is not held up by them', async (t) => {
+  const { service, spot, solved, made } = lab(t);
+  const { solveId, revision } = await solved(await spot(TURN, QUICK), { iterations: 4 });
+  const equityReads = () => postedOf(made[0], 'node').filter((message) => message.equity).length;
+  made[0].hold();
+  const settle = (promise) => promise.then(() => 'answered', (error) => error.code ?? 'failed');
+  const first = settle(service.node({ solveId, path: [], revision, extra: true, equity: true }, () => {}));
+  await until(() => equityReads() === 1, 'the first read is out');
+  const second = settle(service.node({ solveId, path: [], revision, extra: true, equity: true }, () => {}));
+  await sleep(20);
+  const started = Date.now();
+  await service.dispose();
+  assert.ok(Date.now() - started < 5000, `the stop took ${Date.now() - started} ms`);
+  assert.equal(made[0].terminated, true, 'its solver ended');
+  const said = await Promise.race([Promise.all([first, second]), sleep(5000).then(() => 'still waiting')]);
+  assert.notEqual(said, 'still waiting');
+  // (The one at its solver fails with it; the one waiting finds no solve.)
+  assert.deepEqual(said, ['LAB_FAILED', 'LAB_NOT_FOUND']);
+  assert.equal(equityReads(), 1, 'the one waiting was not sent to a solver');
+});
+
+test('a flop question drawn at a revision is answered at it after the solve was told to go on and stopped before another iteration', async (t) => {
+  // (The job waits at `pause` before each iteration once `gate` is set: the stop is heard there, and no iteration follows.)
+  let gate = null;
+  const { store, service, spot, solved, made } = lab(t, { workers: { pause: () => gate ?? Promise.resolve() } });
+  const spotId = await spot();
+  const { solveId, revision } = await solved(spotId, { iterations: 4 });
+  const { question } = await service.deal({ solveId, revision }, () => {});
+  let open;
+  gate = new Promise((resolve) => { open = resolve; });
+  await service.solve({ spotId, solveId, iterations: 50 });
+  await until(() => made[0].types().includes('more'), 'told to go on');
+  const stopping = service.stop(solveId).catch((error) => error);
+  await until(() => made[0].said.some((message) => message.ok && message.result?.status && made[0].posted.some((sent) => sent.type === 'stop' && sent.id === message.id)), 'the stop heard');
+  gate = null;
+  open();
+  await stopping;
+  const status = await until(async () => { const now = await service.status(solveId); return now.state === 'running' || now.state === 'starting' ? null : now; }, 'the solve stands');
+  assert.equal(status.revision, revision, 'no iteration since the question was drawn');
+  const reply = await service.answer({ questionId: question.questionId, action: 0 }, () => {});
+  assert.ok(reply.grade, JSON.stringify(reply));
+  assert.equal(rowsOf(store, 'lab-trainer-flop-icm.json').length, 1);
 });

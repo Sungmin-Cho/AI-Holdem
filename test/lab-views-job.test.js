@@ -10,8 +10,9 @@ import { createLabJob, createLabSolve, FLOP_SAMPLE_MS } from '../tools/lab-solve
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createSolution } from '../training/solver/solution.js';
 import { normalizeSpec } from '../training/solver/spot.js';
-import { equitySteps, equityView } from '../training/solver/views.js';
-import { cardStr, xorshift32 } from '../shared/poker-eval.js';
+import { equitySteps, equityView, madeCategory } from '../training/solver/views.js';
+import { TREE_PRESETS } from '../training/solver/presets.js';
+import { cardStr, toCardInts, xorshift32 } from '../shared/poker-eval.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { referenceFor, spec as spotOf } from './helpers/solver-kernel-fixtures.mjs';
 
@@ -171,6 +172,36 @@ test('a river solve\'s node with its views says what its solution says; asked of
   assert.deepEqual([outside.ok, outside.code, outside.reason], [false, 'LAB_SPEC_INVALID', 'flop-hand']);
 });
 
+test('a line too rare for the strategy display still has its reaches: its hands\' equities and categories are theirs, none only where no opponent hand is met (r2 of #445 PR-D)', async () => {
+  // AA against QQ on a dry river, 20 iterations: some lines are played less than the display's 0.1% (`reached` false). Every
+  // AA beats every QQ here, so an AA hand's equity is exactly 1 and a QQ hand's exactly 0 wherever the other side reaches.
+  const board = ['Ks', '9d', '4c', '7h', '2s'];
+  const spec = normalizeSpec(spotOf({ street: 'river', board, pot: 5.5, stack: 97.5, ranges: [{ AA: 1 }, { QQ: 1 }], tree: TREE_PRESETS.light }));
+  const at = reference(spec, 20);
+  const lab = await solvedTo(spec, 20);
+  const rare = pathsOf(at.tree).filter((path) => at.solution.node(path).reached === false);
+  assert.ok(rare.length >= 2, JSON.stringify(rare));
+  for (const path of rare) {
+    const { node, reach } = at.solution.locate(path);
+    const side = node.player;
+    // (The line is played: both sides reach it, if rarely.)
+    assert.ok(reach[0].some((x) => x > 0) && reach[1].some((x) => x > 0), JSON.stringify(path));
+    const hand = side === 0 ? ['Ah', 'Ad'] : ['Qh', 'Qd'];
+    const answer = await lab.ask('node', { path, revision: 20, extra: true, equity: true, side, hand, detail: side === 0 ? 'AA' : 'QQ' });
+    assert.equal(answer.ok, true, answer.code);
+    const { result } = answer;
+    assert.equal(result.node.reached, false);
+    const won = side === 0 ? 1 : 0;
+    assert.equal(result.equity.hand, won, JSON.stringify(path));
+    assert.deepEqual(result.equity.classes, [{ cls: side === 0 ? 'AA' : 'QQ', value: won }]);
+    assert.ok(result.equity.detail.length === 6 && result.equity.detail.every((value) => value === won), JSON.stringify(result.equity.detail));
+    assert.equal(result.extra.hand.made, madeCategory(toCardInts(hand), toCardInts(board)));
+    assert.ok(result.extra.categories.made.length > 0);
+    // What a class's mix is worth needs values, which a line this rare does not have.
+    assert.deepEqual([result.extra.classes, result.extra.hand.value], [[], null]);
+  }
+});
+
 test('the views neither read nor fill the nodes kept: a node kept is computed again with them, and one computed with them is not kept', async () => {
   for (const [spec, iterations] of [[RIVER, 20], [SPEC, 4]]) {
     const calls = { node: 0, nodeMore: 0 };
@@ -284,6 +315,26 @@ test('a flop question takes at most its time: past it no strategy more is fetche
   assert.deepEqual([answer.ok, answer.code], [false, 'LAB_NO_QUESTION']);
   assert.equal(fetched, 2, 'the second fetch went past the time; none more was asked for');
   assert.equal(FLOP_SAMPLE_MS, 2000);
+});
+
+test('a flop question whose last strategy came back past its time is not given either: the clock is read once the draw is done (r2 of #445 PR-D)', async () => {
+  // A draw that reads two strategies and is done: each read moves the clock just over half the time, so the second ends past it.
+  const at = reference(SPEC, 4);
+  const found = [1, 2, 3, 5, 7, 11, 13, 17, 19, 23].flatMap((seed) => [0, 1].map((side) => ({ seed, side, ...at.walk(seed, side) }))).find((draw) => draw.reads === 2);
+  assert.ok(found, 'a draw of two reads');
+  for (const [step, given] of [[FLOP_SAMPLE_MS / 2 + 1, false], [FLOP_SAMPLE_MS / 2 - 1, true]]) {
+    let clock = 0;
+    let fetched = 0;
+    const lab = await solvedTo(SPEC, 4, { now: () => clock, wrap: (made) => {
+      const { strategies } = made.kernel;
+      made.kernel.strategies = async (addresses) => { fetched += 1; clock += step; return strategies.call(made.kernel, addresses); };
+      return made;
+    } });
+    const answer = await lab.ask('deal', { seed: found.seed, side: found.side, revision: 4 });
+    assert.equal(fetched, 2);
+    if (given) assert.deepEqual(answer.result.question, at.question(found.seed, found.side));
+    else assert.deepEqual([answer.ok, answer.code], [false, 'LAB_NO_QUESTION']);
+  }
 });
 
 test('a worker lost while a question is drawn: no question, LAB_FAILED, and the solve has failed', async () => {

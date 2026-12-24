@@ -81,6 +81,7 @@ function faults(input, tune) {
     const exact = exactOf(input, i);
     const value = out.combos[i];
     if (exact === null) { if (!Number.isNaN(value)) bad.push(['none', i, value]); continue; }
+    if (typeof value !== 'number') { bad.push(['hand not a number', i, value]); continue; }
     const e = ratio(exact);
     worst = Math.max(worst, Math.abs(value - e));
     if (!(Math.abs(value - e) <= EQUITY_LIMITS.bound)) bad.push(['hand', i, value, e]);
@@ -96,7 +97,10 @@ function faults(input, tune) {
   for (const [k, sum] of classes) {
     const value = out.classes.get(k);
     const e = ratio(sum);
-    if (!(Math.abs(value - e) <= EQUITY_LIMITS.bound)) bad.push(['class', HAND_CLASSES[k], value, e]);
+    // (A number, compared as one: a class's null would otherwise pass as 0.)
+    if (typeof value !== 'number' || !(Math.abs(value - e) <= EQUITY_LIMITS.bound)) bad.push(['class', HAND_CLASSES[k], value, e]);
+    // A class all of whose hands win (or lose) against all they meet is 1 (or 0) exactly.
+    if ((sum[0] === 0n || sum[0] === sum[1]) && value !== e) bad.push(['class exact', HAND_CLASSES[k], value, e]);
   }
   // A class of the range none of whose hands meets an opponent hand has no value.
   for (const [k, value] of out.classes) if (!classes.has(k) && value !== null) bad.push(['class none', HAND_CLASSES[k], value]);
@@ -297,6 +301,20 @@ test('classMixValues: a hand of the class that plays an action the solve did not
   // A trained action the hand plays with a sliver of the opponent's reach is left out with the hand, as before.
   const trained = classMixValues({ ...numbers, supported: [true, true] }, hands);
   assert.deepEqual(trained.classes, [{ cls: HAND_CLASSES[0], value: 0 }]);
+});
+
+test('classMixValues: hands of subnormal weight are averaged as any others — a class whose hands are all worth 8.25 is worth 8.25 (r2 of #445 PR-D)', () => {
+  // Six AA hands each worth 8.25 BB with weights of Number.MIN_VALUE times 1..6 (a weight is a product of reaches: a lock
+  // with the smallest frequency makes one). weight × value rounds to a multiple of MIN_VALUE before it is divided.
+  const hands = [{ cls: [0, 0, 0, 0, 0, 0] }, { cls: [] }];
+  const weight = [1, 2, 3, 4, 5, 6].map((k) => k * Number.MIN_VALUE);
+  const numbers = { p: 0, n: 6, actions: 1, average: [1, 1, 1, 1, 1, 1], weight, possible: () => true, ev: () => 8.25 };
+  assert.deepEqual(classMixValues(numbers, hands).classes, [{ cls: HAND_CLASSES[0], value: 8.25 }]);
+  // Mixed: one normal weight beside subnormal ones counts as it is, and the subnormal ones as theirs.
+  const mixed = classMixValues({ ...numbers, weight: [1e-300, ...weight.slice(1)], ev: (a, i) => (i === 0 ? 2 : 8.25) }, hands);
+  assert.deepEqual(mixed.classes, [{ cls: HAND_CLASSES[0], value: 2 }]);
+  const halves = classMixValues({ ...numbers, weight: [3 * Number.MIN_VALUE, 3 * Number.MIN_VALUE, 0, 0, 0, 0], ev: (a, i) => (i === 0 ? 1 : 2) }, hands);
+  assert.deepEqual(halves.classes, [{ cls: HAND_CLASSES[0], value: 1.5 }]);
 });
 
 test('hand categories: a made hand in one category, draws in as many as it has, shares of the node\'s weight', () => {
