@@ -71,11 +71,18 @@ export const NAMED = {
     'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
-  // lab-solver-match (#487 PR-B1): engine matches of a bot against the hero's best answer, 1.5 / 1.1 min on Windows Node 20 / 22
-  // and 1.3 / 1.0 on Linux in its PR's first run (51247111091, in study-c). With lab-solver-policy in study-a, loop-c has the
-  // lowest max of the #514 table (28.6 / 28.6): 30.1 / 29.7 with it. On Linux it is in services with lab-solver-policy: that
-  // partition's max plus both files is 31.8 / 32.3.
-  'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js', 'lab-solver-match.test.js'],
+  'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
+    // the deep preflop solver (#498): real worker threads and whole solves, 1.2 / 0.65 min together on Windows Node 20 / 22
+    // and about 1.0 on Linux in its PR's run 51239588381 (then in study-c). #514's table sends the next heavy file to study-a,
+    // then loop-c (28.6 max on Node 20; Linux services, 26.8); #498 keeps out of study-a, so loop-c.
+    'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
+    'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
+    'preflop-solver-split.test.js', 'preflop-solver-tree.test.js',
+    // lab-solver-match (#487 PR-B1): engine matches of a bot against the hero's best answer, 1.5 / 1.1 min on Windows Node 20 / 22
+    // and 1.3 / 1.0 on Linux in its PR's first run (51247111091, in study-c). With lab-solver-policy in study-a, loop-c has the
+    // lowest max of the table over #514's runs, main's 51448573045 and #498's 51468517806 (29.7 / 29.9 with the preflop
+    // solver's files): 31.2 / 31.4 with it. On Linux it is in services with lab-solver-policy: 32.9 / 33.6 with both files.
+    'lab-solver-match.test.js'],
   // study-lock-followups (#388, #393): several study service starts.
   // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. Pinned in the same shard for the same reason.
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
