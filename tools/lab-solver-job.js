@@ -22,7 +22,7 @@ import { LOCK_LIMITS, checkBlocking, checkStrategy, lockDigest, packLocks } from
 import { CONVERGED_SHARE, createSolution, nodeAt } from '../training/solver/solution.js';
 import { xorshift32 } from '../shared/poker-eval.js';
 import {
-  EXPLOIT_FIELDS, EXPLOIT_POLICY_IDS, distinctBlocks, exploitRequestHash, exploitSummary, lockBytes, lockedCellsHash, seedPlan, sizeSummary,
+  EXPLOIT_FIELDS, EXPLOIT_POLICY_IDS, distinctBlocks, exploitRequestHash, exploitSummary, lockBytes, lockedCellsHash, policyCalls, seedPlan, sizeSummary,
 } from '../training/solver/exploit.js';
 import { conversionBytes, createConversion, locksOf, offsetsOf, readReplay } from './lab-solver-policy.js';
 import { WORKER_LIMITS, createWorkerSolver } from './solver-workers.js';
@@ -97,11 +97,14 @@ function readExploit(given, spec) {
  */
 export function admitExploit(prepared, kernelSpot, { side, plan, threads, limit }) {
   const lock = lockBytes(prepared, side, plan);
+  // What the conversion holds besides, in this thread: its workers' copy of the index and their halt flag (4 bytes each),
+  // and what each unit's walk told of its raises (an error and its node, 12 bytes a raise, at most one a call of the policy).
+  const held = 4 * (prepared.tree.decisions.length + 1) + 12 * policyCalls(prepared, side, plan.seeds);
   const solve = admitLab(kernelSpot, { threads, limit: limit - lock });
   let converters = threads;
   let convert;
   for (;; converters -= 1) {
-    convert = CHILD_BYTES + lock + conversionBytes(prepared, plan, converters);
+    convert = CHILD_BYTES + lock + held + conversionBytes(prepared, plan, converters);
     if (convert <= limit || converters <= 1) break;
   }
   return { fits: solve.fits && convert <= limit, threads: solve.threads, converters, lock,
@@ -395,14 +398,13 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     let stopped;
     try {
       // A bot's policy is converted before its equilibrium is solved (converting).
+      // (A conversion that stands has run no iteration: nothing is measured or laid after it.)
       stopped = job.bot?.phase === 'convert' ? await converting() : await advance();
-      if (job.bot?.phase !== 'convert') {
-        if (job.kernel.iteration > 0 && job.measuredAt !== job.kernel.iteration) await measure();
-        // Nothing is read at iteration 0 (ready), so a solve that ran nothing has no copy to make: it touches no thread, and
-        // one lost after the solve stood ready fails the first iteration, as in main, not this stop.
-        if (!job.laid && job.kernel.iteration > 0) { await job.settle(); job.laid = true; }
-        if (job.bot && (stopped === 'goal' || stopped === 'target')) await respond();
-      }
+      if (job.kernel.iteration > 0 && job.measuredAt !== job.kernel.iteration) await measure();
+      // Nothing is read at iteration 0 (ready), so a solve that ran nothing has no copy to make: it touches no thread, and
+      // one lost after the solve stood ready fails the first iteration, as in main, not this stop.
+      if (!job.laid && job.kernel.iteration > 0) { await job.settle(); job.laid = true; }
+      if (job.bot && (stopped === 'goal' || stopped === 'target')) await respond();
     } catch { stopped = null; }
     // A flop solve that lost its workers has no answers left, even when nothing was asked of them since (it was stopped
     // before its next iteration): it failed.
@@ -446,17 +448,21 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       if (now() - job.posted >= PROGRESS_MS) { job.posted = now(); post({ event: 'progress', status: snapshot(), notices }); }
     }
     if (outcome.error) throw outcome.error;
-    if (!outcome.finished) return held;
-    const { cells, offsets, length, sizes } = bot.conversion.result();
-    // Its threads end before the next phase's start, or the next phase does not start.
+    // A hold that came first holds it, even when the last unit ended meanwhile: what was converted is taken over when the
+    // solve is told to go on (the conversion's next run is then finished at once).
+    if (!outcome.finished || held !== null) return held;
+    // Its threads end before what it made is read (the sizes are summed in this thread then, with no worker left beside
+    // it), and before the next phase's start, or nothing more is done.
     if (!(await job.kernel.close()).confirmed) throw coded('SOLVER_INTERNAL', 'a worker of the conversion was not seen to end');
+    const { cells, offsets, length, sizes } = bot.conversion.result();
     Object.assign(bot, { conversion: null, cells, sizes });
     const made = await makeSolve(job.spec, { workers: bot.workers, active: job.active, maxBytes: bot.maxBytes - bot.lock });
     // The tree it is solved on is the tree it was converted on.
     const n = made.hands[bot.side].c1.length;
     const own = offsetsOf(made.tree, bot.side, n);
     if (own.length !== length || own.offsets.some((at, i) => at !== offsets[i])) {
-      await made.kernel.close();
+      // Its threads end as a failed solve's do (fail): the kernel is the job's from here.
+      job.kernel = made.kernel;
       throw coded('SOLVER_INTERNAL', 'the conversion is not of the tree that is solved');
     }
     Object.assign(job, { tree: made.tree, hands: made.hands, reader: made.reader, size: made.size, kernel: made.kernel, solution: made.solution, settle: made.settle, unsettle: made.unsettle });
@@ -478,7 +484,9 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     const { bot, tree, reader } = job;
     if (!(await job.kernel.close()).confirmed) throw coded('SOLVER_INTERNAL', 'a worker of the solve was not seen to end');
     const { iteration } = job.kernel;
-    job.kernel = { iteration, setActive() {}, close: async () => ({ confirmed: true }) };
+    // What solved it goes with its threads, what laid its copy too (that would keep the kernel and its own pages): the
+    // copy under the tree is what is read from here on, and nothing is laid or let go of again.
+    Object.assign(job, { kernel: { iteration, setActive() {}, close: async () => ({ confirmed: true }) }, settle: null, unsettle() {} });
     const hero = 1 - bot.side;
     const n = job.hands[bot.side].c1.length;
     const lay = (c) => { for (const [node, strategy] of locksOf(tree, bot.offsets, bot.cells[c], n)) node.lock = strategy; };
@@ -505,7 +513,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     job.final = snapshot();
     post({ event: 'failed', code: job.failed, status: snapshot() });
     const closing = job.kernel.close().catch(() => {});
-    for (const key of ['kernel', 'tree', 'solution', 'size', 'settle', 'unsettle', 'cache']) job[key] = null;
+    for (const key of ['kernel', 'tree', 'solution', 'size', 'settle', 'unsettle', 'cache', 'reader', 'hands']) job[key] = null;
     if (job.bot) Object.assign(job.bot, { conversion: null, cells: null });
     // Garbage is not looked for by itself in a process that does nothing more, so it is asked for: once the threads are
     // gone and this turn is over (asked for here, the closing kernel and the stack of the run would still hold the solve).
@@ -530,8 +538,8 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     const plan = { seeds: asked.seeds, blocks: asked.blocks };
     const admitted = admitExploit(prepared, kernelSpot, { side: asked.side, plan, threads: workers, limit: maxBytes });
     if (!admitted.fits) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
-    const conversion = convert({ spec, replay: asked.replay, policyId: asked.policyId, side: asked.side, workers: admitted.converters,
-      active: Math.min(active, admitted.converters) });
+    // (Told more at once than it has workers, a conversion takes them all.)
+    const conversion = convert({ spec, replay: asked.replay, policyId: asked.policyId, side: asked.side, workers: admitted.converters, active });
     const nodes = prepared.tree.decisions.filter((node) => node.player === asked.side).length;
     return { bytes: prepared.bytes, decisions: prepared.tree.decisions.length, size: prepared.hands.map((hand) => hand.c1.length), active,
       kernel: { iteration: 0, setActive: (count) => conversion.setActive(count), close: () => ended(conversion.close()) }, settle: async () => {}, unsettle() {},
@@ -551,11 +559,8 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     if (locking && (locks === undefined || Object.keys(body).some((field) => field !== 'locks' && !START_FIELDS.includes(field)))) {
       throw coded('LAB_SPEC_INVALID', 'a start with locks');
     }
-    const exploiting = Object.hasOwn(body, 'exploit');
-    if (exploiting && (locking || Object.keys(body).some((field) => field !== 'exploit' && !START_FIELDS.includes(field)))) {
-      throw coded('LAB_SPEC_INVALID', 'a start with a bot to exploit');
-    }
-    const asked = exploiting ? readExploit(body.exploit, spec) : null;
+    // (One with a bot and anything else is refused above: a field this job does not know, or locks beside it.)
+    const asked = Object.hasOwn(body, 'exploit') ? readExploit(body.exploit, spec) : null;
     // What the starting pot is worth to each player of a tournament spot: the units of its gap (snapshot). Known before
     // anything is made, so nothing is made for a spot this cannot be said of.
     const model = spec?.utility === undefined ? null : icmModel(spec);

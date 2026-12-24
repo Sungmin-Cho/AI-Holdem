@@ -350,8 +350,12 @@ export function createConversion({ spec, replay, policyId, side, workers = 1, ac
     resolve({ finished });
   };
   const fail = (error) => {
-    failed ??= error;
+    if (failed) return;
+    failed = error;
     if (current) { const { reject } = current; current = null; reject(failed); }
+    // Between two runs nothing waits for it: the workers left are ended here, and the next run is refused. (In a run, the
+    // caller that is told closes them.)
+    else for (const worker of pool) void worker.thread.terminate();
   };
   const give = (worker) => {
     if (worker.busy || !(worker.budget > 0) || Atomics.load(halt, 0) || pool.filter((other) => other.busy).length >= at) return;

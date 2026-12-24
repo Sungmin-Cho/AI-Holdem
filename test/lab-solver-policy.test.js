@@ -598,8 +598,16 @@ test('a failure is final: a part a worker finishes after it is no result, no wor
   assert.equal(await settled(run), failure);
   threads[0].emit('message', part(threads[0].posts[0].task));
   assert.equal(threads[0].posts.length, 1);
+  // The first failure is the one that stands: another after it changes nothing.
+  threads[0].emit('error', new Error('a later one'));
   assert.equal(caught(() => conversion.result()), failure);
+  assert.equal(await settled(conversion.run()), failure);
   await conversion.close();
+
+  // The limits each worker runs with are its thread's own.
+  const limited = start(2, (k) => Object.assign(new FakeWorker(), { resourceLimits: { maxOldGenerationSizeMb: 10 + k } }));
+  assert.deepEqual(limited.conversion.limits(), [{ maxOldGenerationSizeMb: 10 }, { maxOldGenerationSizeMb: 11 }]);
+  await limited.conversion.close();
 
   // The same ranges with no failure: every part counted, and the result is given.
   const fine = start(2);
@@ -658,6 +666,8 @@ test('a failure is final: a part a worker finishes after it is no result, no wor
   for (const thread of quiet.threads) thread.emit('message', { type: 'paused', task: thread.posts[0].task, used: 1 });
   assert.deepEqual(await first, { finished: false });
   quiet.threads[1].emit('exit', 0);
+  // Nothing waits for that failure between two runs: the worker left is ended by the conversion itself.
+  assert.deepEqual(quiet.threads.map((thread) => thread.ended), [true, true]);
   const after = await settled(quiet.conversion.run());
   assert.equal(after?.code, 'SOLVER_INTERNAL');
   assert.match(after.message, /ended before close/);
