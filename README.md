@@ -107,16 +107,16 @@ Run the app on an always-on machine such as a Mac mini and host games from any d
 2. **Review:** open completed hands from the log and inspect their replays and feedback. Card visibility follows saved showdown and replay settings; exports include only showdown cards.
 3. **Practice:** revisit supported spots in the study room and work through drills. Profiles and history belong to the store selected at startup.
 
-Open or stop the independent study service for an existing store:
+Open or stop the independent study service for an existing store (run from the repository root, with the path in quotes):
 
 ```bash
-npm run study -- /absolute/store
-npm run study:stop -- /absolute/store
+node tools/study-service.js open '/absolute/store'
+node tools/study-service.js stop '/absolute/store'
 ```
 
 The study room's **Play history** opens completed hands from managed sessions, including completed hands in an unfinished game. Replays start in **My perspective**, hiding opponents' cards, future actions and results. Use **Full review** to reveal only what the saved disclosure policy allows, or jump to your own decisions. Browsing does not pause a running game. Legacy archives are not supported yet; archived coach feedback is not shown.
 
-If an older study service is running, stop it with `npm run study:stop -- /absolute/store`, then open the study room again. Reopening alone reuses the existing service.
+If an older study service is running, stop it with `node tools/study-service.js stop '/absolute/store'`, then open the study room again. Reopening alone reuses the existing service.
 
 The study room suggests one explicit next step from your verified summary: due review, a delayed retest of a completed assessment, practice on an observed leak, or a fresh assessment. Nothing starts until you press the button, and it never replaces a run in progress. Practice is not a measured run; only assessments and retests are. When few game decisions can be compared directly with the reference, it says so and suggests more fixed-100BB cash-training games, which may add comparable preflop examples but does not guarantee coverage or improvement.
 
