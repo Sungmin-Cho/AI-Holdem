@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,7 +25,7 @@ const FAILED = { code: 1, timedOut: false };
 const CUT = { code: null, timedOut: true };
 const POSIX = { skip: process.platform === 'win32' && 'the helper runs on Linux runners' };
 const installs = (calls) => calls.filter((call) => call.command === 'npx');
-const NO_BROWSERS = path.join(os.tmpdir(), 'browser-install-none'); // never made: the fakes unpack nothing
+const NO_BROWSERS = path.join(os.tmpdir(), `browser-install-none-${randomUUID()}`); // never made: the fakes unpack nothing
 
 // Fake commands: `results` answers the installs in order, `probe` the lock probe, `others` the rest.
 function harness(results, { probe = OK, others = OK } = {}) {
@@ -176,7 +177,11 @@ async function holdLock(t, file, kind) {
   const code = `import fcntl, sys\nf = open(sys.argv[1], "a+")\nfcntl.lockf(f, fcntl.${kind})\nprint("held", flush=True)\nsys.stdin.read()`;
   const holder = spawn('python3', ['-I', '-c', code, file], { stdio: ['pipe', 'pipe', 'inherit'] });
   t.after(() => holder.kill('SIGKILL'));
-  await new Promise((resolve, reject) => { holder.stdout.once('data', resolve); holder.once('error', reject); });
+  await new Promise((resolve, reject) => {
+    holder.stdout.once('data', resolve);
+    holder.once('error', reject);
+    holder.once('exit', (code) => reject(new Error(`the lock holder ended with ${code}`))); // no effect once it holds
+  });
   return () => new Promise((resolve) => { holder.once('exit', resolve); holder.stdin.end(); });
 }
 const lockDir = (t) => {
@@ -242,6 +247,31 @@ test('a browser cache that cannot be listed fails the step before anything is in
   assert.deepEqual(calls, []);
 });
 
+// Only a cache that is not there is empty. One that may not be read could hold the first attempt's half browser.
+test('a browser cache that may not be read is not taken for an empty one', async (t) => {
+  const dir = browsersWith(t);
+  const real = fs.readdirSync;
+  let denied = true;
+  t.mock.method(fs, 'readdirSync', (target, ...rest) => {
+    if (denied && target === dir) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return real(target, ...rest);
+  });
+  const first = harness([OK]);
+  await assert.rejects(installBrowser({ ...first.deps, browsersDir: dir }), { code: 'EACCES' });
+  assert.deepEqual(first.calls, []);
+
+  denied = false;
+  const retry = harness([FAILED, OK]);
+  const run = retry.deps.run;
+  retry.deps.run = async (command, args, options) => {
+    if (command === 'npx') denied = true;
+    return run(command, args, options);
+  };
+  await assert.rejects(installBrowser({ ...retry.deps, browsersDir: dir }), /attempt 2 was not started, the browser files/);
+  assert.equal(installs(retry.calls).length, 1);
+  assert.ok(retry.logs.includes(`browser-install: ${dir} not cleared (EACCES)`), retry.logs.join('\n'));
+});
+
 test('the azure mirror is dropped only while another mirror remains', () => {
   assert.equal(withoutAzureMirror(MIRRORS), 'https://archive.ubuntu.com/ubuntu/    priority:2\nhttps://security.ubuntu.com/ubuntu/    priority:3\n');
   assert.equal(withoutAzureMirror('http://azure.archive.ubuntu.com/ubuntu/    priority:1\n'), null);
@@ -265,7 +295,11 @@ test('a command\'s processes are its group and its descendants, without zombies'
 
 // The helper's real runner against fake commands. Only the signal is replaced: the runner uses sudo.
 const ownSignal = (name, targets) => { for (const target of targets) { try { process.kill(target, `SIG${name}`); } catch { /* gone */ } } };
-const running = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// A killed process whose parent has not collected it yet still answers signal 0: it no longer runs.
+const running = (pid) => {
+  const row = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  return row.status === 0 && !row.stdout.trim().startsWith('Z');
+};
 
 test('a command that ends inside its cap reports its own code', async () => {
   const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore' };
@@ -286,6 +320,46 @@ test('a command ended by a signal inside its cap is not a success', POSIX, async
   await assert.rejects(installBrowser(deps), /failed after 2 attempts/);
 });
 
+// A launcher that ends badly while what it started is still writing: the retry must not run beside it.
+function leftBehind(t, end) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-install-left-'));
+  const file = path.join(dir, 'pid');
+  const pid = () => Number(fs.readFileSync(file, 'utf8'));
+  t.after(() => {
+    if (fs.existsSync(file)) ownSignal('KILL', [pid()].filter(running));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { pid, args: ['-c', `sleep 30 & echo $! > '${file}'; ${end}`] };
+}
+
+for (const [how, end, code] of [['exits with an error', 'exit 1', 1], ['is killed', 'kill -KILL $$', null]]) {
+  test(`what a command that ${how} left running is stopped before its result is reported`, POSIX, async (t) => {
+    const { pid, args } = leftBehind(t, end);
+    const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore', signal: ownSignal };
+    assert.deepEqual(await runCapped('sh', args, limits), { code, timedOut: false, left: [] });
+    assert.equal(running(pid()), false);
+  });
+}
+
+test('what outlives that stop is reported, so no second attempt starts beside it', POSIX, async (t) => {
+  const { pid, args } = leftBehind(t, 'exit 1');
+  const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS * SCALE * 400, stdio: 'ignore', signal: () => {} };
+  assert.deepEqual(await runCapped('sh', args, limits), { code: 1, timedOut: false, left: [pid()] });
+});
+
+test('a command that succeeds is not searched for leftovers', async () => {
+  let looked = 0;
+  const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore', table: () => { looked += 1; return ''; } };
+  assert.deepEqual(await runCapped(process.execPath, ['-e', ''], limits), { code: 0, timedOut: false, left: [] });
+  assert.equal(looked, 0);
+});
+
+test('a command over its cap has not succeeded, even if it then exits with 0', POSIX, async () => {
+  const limits = { capMs: ATTEMPTS[0].capMs * SCALE * 5, graceMs: GRACE_MS, stdio: 'ignore', signal: ownSignal };
+  const result = await runCapped('sh', ['-c', "trap 'exit 0' TERM; sleep 30 & wait"], limits);
+  assert.deepEqual(result, { code: null, timedOut: true, left: [] });
+});
+
 test('input reaches the command whole, and a command that ends without reading it is judged by its code', POSIX, async (t) => {
   const file = path.join(lockDir(t), 'input');
   const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS };
@@ -298,7 +372,8 @@ test('input reaches the command whole, and a command that ends without reading i
 // C: the stop itself. The command dies of TERM; a descendant of it in a process group of its own ignores TERM.
 // Once the command is gone only what was seen before still names that descendant.
 test('a stop sends TERM at the cap to the group and to a descendant that left it, and KILL one grace later', POSIX, async (t) => {
-  const file = path.join(lockDir(t), 'pids');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-install-stop-'));
+  const file = path.join(dir, 'pids');
   const script = `
     const { spawn } = require('node:child_process');
     const stray = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); process.send('ready'); process.disconnect()"],
@@ -308,7 +383,10 @@ test('a stop sends TERM at the cap to the group and to a descendant that left it
     setInterval(() => {}, 1000);
   `;
   const pids = () => fs.readFileSync(file, 'utf8').split(' ').map(Number);
-  t.after(() => { if (fs.existsSync(file)) ownSignal('KILL', pids().filter(running)); });
+  t.after(() => {
+    if (fs.existsSync(file)) ownSignal('KILL', pids().filter(running));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   const delays = [];
   const realSetTimeout = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (done, ms, ...rest) => { delays.push(ms); return realSetTimeout(done, ms, ...rest); });
@@ -354,7 +432,10 @@ test('a first attempt over its cap is gone, orphans included, when the second at
       spawn(process.execPath, [__filename, 'middle', file], { stdio: 'ignore' });
       setInterval(() => {}, 1000);
     } else {
-      const alive = fs.readFileSync(file, 'utf8').trim().split('\\n').map(Number).filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+      const alive = fs.readFileSync(file, 'utf8').trim().split('\\n').filter((pid) => {
+        const row = require('node:child_process').spawnSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' });
+        return row.status === 0 && !row.stdout.trim().startsWith('Z'); // a zombie no longer runs
+      });
       process.exit(alive.length ? 7 : 0);
     }
   `);

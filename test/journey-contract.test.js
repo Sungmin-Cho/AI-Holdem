@@ -64,6 +64,10 @@ test('UI browser CI executes every journey exactly once across its jobs', () => 
   }
   // A journey step runs the real checks: no self-test controls, and the presentation checks in CI mode.
   for (const line of commands.filter((line) => line.includes('test/browser/'))) assert.doesNotMatch(line, /--self-test|--omit/);
+  // Every journey but the presentation checks is told where its evidence goes; most stop without it.
+  for (const line of commands.filter((line) => line.includes('test/browser/') && !line.includes('/ui-presentation-journey.mjs '))) {
+    assert.match(line, / --out-dir output\//, line);
+  }
   assert.ok(commands.includes('node test/browser/ui-presentation-journey.mjs -- --ci'));
   // The journeys of one job share an artifact, so each writes into its own directory of the uploaded folder.
   for (const id of UI_JOBS) {

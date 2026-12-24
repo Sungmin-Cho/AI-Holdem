@@ -108,7 +108,7 @@ async function stopGroup(leader, { graceMs, signal, table }) {
   return left.map((row) => row.pid);
 }
 
-/** Runs a command in its own process group for at most capMs; over it the group is stopped. */
+/** Runs a command in its own process group for at most capMs; over it, or when it ends badly, the group is stopped. */
 export function runCapped(command, args, { capMs, graceMs, stdio = 'inherit', input, signal = sudoSignal, table = readProcessTable }) {
   return new Promise((resolve) => {
     const child = spawn(command, args, { stdio: input === undefined ? stdio : ['pipe', 'ignore', 'inherit'], detached: true });
@@ -122,10 +122,16 @@ export function runCapped(command, args, { capMs, graceMs, stdio = 'inherit', in
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (stopping === null) return resolve({ code, timedOut: false, left: [] });
+      const timedOut = stopping !== null;
+      if (!timedOut) {
+        if (code === 0) return resolve({ code, timedOut, left: [] });
+        // A launcher can be killed or crash while what it started is still writing: none of that may run on
+        // into the next attempt.
+        stopping = stopGroup(child.pid, { graceMs, signal, table });
+      }
       const left = await stopping;
       child.unref(); // a process that outlived KILL must not keep the helper, and its record, waiting
-      return resolve({ code: null, timedOut: true, left });
+      return resolve({ code: timedOut ? null : code, timedOut, left });
     };
     const timer = setTimeout(() => {
       stopping = stopGroup(child.pid, { graceMs, signal, table });
