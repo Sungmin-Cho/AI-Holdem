@@ -47,9 +47,11 @@ const CHILD = new URL('../tools/lab-solver-child.js', import.meta.url);
 // large-field ICM tab's `fieldIcm`: no solve reads them) and is left out, so a new tab needs no edit here.
 // Of the solver's keys and lists, PRESETS_ADDED names what was added on purpose since the answer was recorded:
 // nothing else of them may change. It is the flop's (#445 PR-B2): its trees, its depths, the trees of one's own,
-// and the limits of a flop solve (which are this machine's too: its memory and its threads).
+// and the limits of a flop solve (which are this machine's too: its memory and its threads). `streetDepths` and
+// `positions` are a tournament spot's (#445 PR-C): the turn's and river's starting stacks, and the seats an ICM spot
+// lists its stacks by.
 const PRESETS_ADDED = Object.freeze({
-  fields: ['streetTrees', 'flopTrees', 'flopDepths', 'custom'],
+  fields: ['streetTrees', 'flopTrees', 'flopDepths', 'custom', 'streetDepths', 'positions'],
   limits: ['streets', 'memory', 'threads', 'flopShape', 'queueMs'],
   streets: ['flop'],
 });

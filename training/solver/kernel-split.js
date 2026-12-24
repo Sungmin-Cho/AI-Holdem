@@ -16,7 +16,8 @@ import { NODE, asCoded, isObject, listOf, plainTyped, wholeTyped } from './kerne
 import { ownSpot } from './kernel-spot.js';
 import { assertBinding, createPart, runoutKey, TABLE_BYTES_PER_HAND, LANES, laneChoice } from './kernel.js';
 import { pairMass } from './cfr.js';
-import { checkUtility, chipUtility } from './kernel-utility.js';
+import { checkUtility, spotUtility, utilityOfPart } from './kernel-utility.js';
+import { spotIcm } from './icm-table.js';
 
 function coded(code, message) {
   const error = new Error(message);
@@ -208,6 +209,7 @@ async function runAsync(steps, transport, stop) {
  */
 export function createSplitSolver({ spot, plan, upper, transport, utility, intact = null }) {
   const own = ownSpot(spot);
+  utilityOfPart(own, utility);
   const { hands } = own;
   const size = [hands[0].c1.length, hands[1].c1.length];
   const { slots } = plan;
@@ -363,6 +365,8 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
   }
 
   return {
+    // The spot it solves (its description, which says the game: a tournament spot's names its ICM utility).
+    description: own.description,
     get iteration() { return iteration; },
     get broken() { return broken ? refuse() : null; },
     /** What another operation would be refused with now (the failure, or SOLVER_BUSY), or null. */
@@ -429,7 +433,7 @@ export function canonicalPageCells(plan) {
  */
 export function createLocalSolver({ spot: given, utility = null, lanes = null, binding = null, check = null, locks = null }) {
   const spot = ownSpot(given);
-  const internal = checkUtility(spot, utility ?? chipUtility(spot));
+  const internal = checkUtility(spot, utility ?? spotUtility(spot));
   const plan = planSplit(spot, { threads: 0 });
   const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding, locks });
   const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding, locks });
@@ -589,8 +593,11 @@ export function queryTableBytes(spot) {
  * Returns { total, storage, coordinator: {...}, workers: [{...}] }, each holder with its share; with `locks` also what
  * they take, `locks`, counted once in `total` and in nobody's share (one copy on shared memory, whoever reads it).
  */
-export function estimateKernelBytes(given, { threads = 0, lanes = null, general = false, locks = null } = {}) {
+export function estimateKernelBytes(given, { threads = 0, lanes = null, general = null, locks = null } = {}) {
   const spot = ownSpot(given);
+  // Unless told, the utility the spot's description says (kernel-utility.js spotUtility): every caller then estimates
+  // the solve that will run.
+  if (general === null) general = spotIcm(spot) !== null;
   const plan = planSplit(spot, { threads });
   const n = spot.layout.counts;
   const maxN = Math.max(n[0], n[1]);
