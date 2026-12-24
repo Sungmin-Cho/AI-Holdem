@@ -58,7 +58,9 @@ export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck,
   let nodes = 0;
 
   // What player p may raise the street to: commitment after the action -> kind. The rules of tree.js (presetTargets), with
-  // the pot as it would be once the player had called: the money in the middle, all three players', and the call.
+  // the pot as it would be once the player had called: twice what it takes to be in, and what the third player has put in.
+  // (Added up in this order: with nothing from a third player it is the sum tree.js makes, to the last bit, and so is the menu
+  // where a size lies exactly on one of the all-in rules' limits.)
   function targetsOf(p, commit, alive, lastRaise, raises) {
     const top = Math.max(...commit);
     const toCall = top - commit[p];
@@ -68,7 +70,8 @@ export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck,
     const { bet, raise, maxRaises } = table[playersIn(alive)];
     const facing = toCall > EPSILON;
     if (facing && raises >= maxRaises) return targets;
-    const called = pot + commit[0] + commit[1] + commit[2] + toCall;
+    const other = [1, 2].map((step) => (p + step) % 3).find((s) => commit[s] === top); // (who folded has put in less)
+    const called = pot + 2 * top + commit[3 - p - other];
     for (const fraction of facing ? raise : bet) {
       const increment = Math.max(fraction * called, facing ? lastRaise : TREE_LIMITS.minBetBb);
       let to = round4(top + increment);

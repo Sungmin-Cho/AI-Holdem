@@ -9,9 +9,10 @@ import assert from 'node:assert/strict';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { NODE } from '../training/solver/kernel-base.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { buildTree } from '../training/solver/tree.js';
 import { makeThreeway } from '../training/solver/threeway-spot.js';
 import { createLocalThreeway } from '../training/solver/threeway-split.js';
-import { THREEWAY_TREES } from '../training/solver/threeway-tree.js';
+import { THREEWAY_TREES, buildThreewayTemplates } from '../training/solver/threeway-tree.js';
 import { spec } from './helpers/solver-kernel-fixtures.mjs';
 import { EMPTY_SEAT, boardOn, decisionsOf, farthest, handsOf, ints, random, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 
@@ -42,6 +43,38 @@ function sameAnswers({ three, two, seats, ours, theirs, cards }) {
   const b = theirs.solver.strategies([...at2.values()].map(({ address }) => address));
   assert.ok(Math.max(...a.map((strategy, k) => farthest(strategy, b[k]))) <= 1e-12, 'strategies');
 }
+
+test('with an empty seat the menus are those of the heads-up tree, also where a size lies exactly on a limit', () => {
+  const menu = (actions) => actions.map(({ kind, to }) => `${kind}${to ?? ''}`).join(' ');
+  const three = (built) => {
+    const T = built.templates[built.root];
+    const out = [];
+    const visit = (node, path) => { if (T.kind[node] !== NODE.DECISION) return; const { actions } = T.meta[T.decisionIndex[node]]; out.push(`${path} ${menu(actions)}`); actions.forEach((_, a) => visit(T.kids[T.childStart[node] + a], `${path}${a}`)); };
+    visit(0, '');
+    return out;
+  };
+  const two = ({ root }) => {
+    const out = [];
+    const visit = (node, path) => { if (node.type !== 'decision') return; out.push(`${path} ${menu(node.actions)}`); node.children.forEach((child, a) => visit(child, `${path}${a}`)); };
+    visit(root, '');
+    return out;
+  };
+  const round4 = (value) => Math.round(value * 10000) / 10000;
+  const deck = Array.from({ length: 47 }, (_, k) => k);
+  for (const [name, { 2: sizes }] of Object.entries(THREEWAY_TREES)) for (const share of sizes.bet) for (let pot = 4.01; pot < 19; pot = round4(pot + 0.13)) {
+    const bet = round4(share * pot);
+    // After the bet 2.5 pots are left; the bet is 67% of the stack; and neither.
+    for (const stack of [round4(bet + 2.5 * (pot + 2 * bet)), round4(bet / 0.67), 17.5]) {
+      const config = { bet: [...sizes.bet], raise: [...sizes.raise], maxRaises: sizes.maxRaises, allInThreshold: 0.67, allInMaxSpr: 2.5 };
+      const expected = two(buildTree({ street: 'river', pot, stack, config, deck: [] }));
+      for (const alive of [3, 5, 6]) assert.deepEqual(three(buildThreewayTemplates({ street: 'river', pot, stack, sizes: { 3: sizes, 2: sizes }, deck, alive })), expected, `${name} ${pot} ${stack} ${alive}`);
+    }
+  }
+  // Three in, `large`: after a bet of 5.88 into 7.84 there are 49 left, 2.5 times 19.6; one more fold changes nothing.
+  const built = buildThreewayTemplates({ street: 'river', pot: 7.84, stack: 54.88, sizes: THREEWAY_TREES.large, deck });
+  const menus = three(built);
+  assert.ok(menus.includes('2 fold call5.88 raise17.64 allin54.88') && menus.includes('20 fold call5.88 raise17.64 allin54.88'), menus.slice(0, 12).join('; '));
+});
 
 // Left to themselves the two solves stay together on a river. On the earlier streets a cell in some millions rounds the other
 // way into its 32 bits sooner or later, so there each traversal is compared from one storage: the heads-up solver's, which has
