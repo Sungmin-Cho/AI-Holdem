@@ -1,0 +1,275 @@
+// The preflop job of the lab's solver child (#498 PR-B1, DESIGN §11.6), driven without a process: the runner it calls is
+// a stand-in the test steps by hand, on a clock of its own, except in the last test, which solves heads-up for real in
+// this thread. What it says unasked carries the phase, the iteration and the time only; a solve past its deadline, or
+// one that failed, gives no value.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+
+import { createPreflopJob, PREFLOP_JOB_LIMITS } from '../tools/lab-solver-preflop-job.js';
+import { labDescriptor, labSpecOf, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { tableModelIdentity } from '../training/preflop-solver/model.js';
+import { decodeResult, encodeResult } from '../training/preflop-solver/result.js';
+import { createPreflopSolver } from '../training/preflop-solver/solver.js';
+import { jointModel } from '../training/preflop-solver/model.js';
+import { pairSource } from '../training/pushfold/pf-source.js';
+import { openAllin2 } from '../training/pushfold/allin-tables.js';
+import { fakeWorkerFactory } from './helpers/preflop-workers.mjs';
+
+const data = (name) => new URL(`../training/data/${name}`, import.meta.url);
+const pin = (name) => fs.readFileSync(data(name), 'utf8').split(/\s+/)[0];
+const PINS = { pair: pin('allin2-v1.sha256'), triple: pin('allin3-v1.sha256') };
+const PAIR = fs.readFileSync(data('allin2-v1.bin'));
+const REQUEST = preflopLabRequest({ seats: 2, stacksBb: [15, 15] });
+const LAB = labSpecOf(REQUEST, { pins: PINS });
+// A real result to encode (a short solve of another spec: the job checks the hash of the solve it prepared, not this).
+const RESULT = (() => {
+  const model = jointModel(2, { pair: pairSource(openAllin2(PAIR, PINS.pair)) }, { pair: PINS.pair });
+  const solver = createPreflopSolver({ ...LAB.spec, maxIterations: 25 }, LAB.tables, model);
+  solver.step(25);
+  return solver.result();
+})();
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const STATUS_KEYS = ['elapsedMs', 'iteration', 'maxIterations', 'phase'];
+
+/**
+ * The job over a stand-in runner. `steps` how many steps the solve takes (25 iterations each); each waits for the test's
+ * `release()`. `onPrepare`, `onStep(n)` and `onResult` run on the clock (`clock.ms`) or throw. `hash` the prepared solve's.
+ */
+function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null } = {}) {
+  const clock = { ms: 1000 };
+  const said = [];
+  const calls = [];
+  const solver = {
+    hash, active: [], closed: 0, iteration: 0, waiting: null,
+    step(k) {
+      assert.equal(k, PREFLOP_JOB_LIMITS.stepIterations);
+      return new Promise((resolve, reject) => {
+        solver.waiting = () => {
+          solver.waiting = null;
+          try {
+            solver.iteration += k;
+            onStep(solver.iteration / k);
+            resolve({ iterations: solver.iteration, done: solver.iteration >= steps * k, converged: solver.iteration >= steps * k });
+          } catch (error) { reject(error); }
+        };
+      });
+    },
+    async result() { onResult(); return RESULT; },
+    setActive(count) { solver.active.push(count); },
+    async close() { solver.closed += 1; },
+  };
+  let prepared = null;
+  const start = (options) => {
+    calls.push(options);
+    return new Promise((resolve, reject) => {
+      prepared = () => {
+        prepared = null;
+        try {
+          if (startError) throw startError;
+          onPrepare();
+          resolve(solver);
+        } catch (error) { reject(error); }
+      };
+    });
+  };
+  // (`sent` is called as soon as a message is taken: as the outbox does once it was written)
+  const job = createPreflopJob({ post: (message, sent) => { said.push(structuredClone(message)); sent?.(); }, now: () => clock.ms, start, rss: () => 4242 });
+  const begin = (over = {}) => job.handle({
+    id: 1, type: 'preflopStart', request: { ...REQUEST, gainTarget: 0.009 }, specHash: LAB.hash,
+    tables: { pair: { bytes: PAIR, sha256: PINS.pair } }, deadlineMs: 60_000, workers: 2, active: 2, maxBytes: 123_456, ...over,
+  });
+  const until = async (seen) => {
+    for (let k = 0; k < 400 && !said.some(seen); k += 1) await sleep(1);
+    const found = said.find(seen);
+    assert.ok(found, `it says it (${JSON.stringify(said).slice(0, 400)})`);
+    return found;
+  };
+  const prepare = async () => { for (let k = 0; k < 400 && !prepared; k += 1) await sleep(1); assert.ok(prepared, 'the runner was called'); prepared(); };
+  const release = async () => { for (let k = 0; k < 400 && !solver.waiting; k += 1) await sleep(1); assert.ok(solver.waiting, 'a step was asked for'); solver.waiting(); };
+  const ended = () => said.some((message) => message.event === 'done' || message.event === 'failed');
+  /** Lets every step go until the solve says it ended. */
+  const runOut = async () => {
+    for (let k = 0; k < 4000 && !ended(); k += 1) { if (solver.waiting) solver.waiting(); else await sleep(1); }
+    return until((message) => message.event === 'done' || message.event === 'failed');
+  };
+  return { job, said, calls, solver, clock, begin, until, prepare, release, runOut, ask: (id, type, extra = {}) => job.handle({ id, type, ...extra }) };
+}
+const answerTo = (said, id) => said.find((message) => message.id === id);
+
+test('a start is answered once the solve is prepared; it runs to the end and gives its bytes when asked', async () => {
+  const h = harness();
+  h.begin();
+  await h.prepare();
+  const answer = await h.until((message) => message.id === 1);
+  assert.deepEqual(answer, { id: 1, ok: true, result: { status: { phase: 'iterating', iteration: 0, maxIterations: 3000, elapsedMs: 0 } }, notices: 0 });
+  // what the runner was given: the spec of the request with the service's target, the admission's descriptor, the bounds
+  const [call] = h.calls;
+  assert.deepEqual(call.spec, LAB.spec);
+  assert.deepEqual(call.tables, LAB.tables);
+  assert.deepEqual(call.descriptor, labDescriptor(2, { pair: PAIR.length, triple: 0 }));
+  assert.deepEqual([call.maxBytes, call.threads, call.active, call.roundTripMs], [123_456, 2, 2, 60_000]);
+  const model = await call.loadModel();
+  assert.deepEqual(model.identity, tableModelIdentity({ kind: 'joint2', classes: 169, pins: { pair: PINS.pair } }));
+  // before the end: no bytes
+  h.ask(2, 'result');
+  assert.deepEqual(answerTo(h.said, 2), { id: 2, ok: false, code: 'LAB_NOT_READY', notices: 0 });
+  h.clock.ms += 500;
+  await h.release();
+  await h.until((message) => message.event === 'progress' && message.status.iteration === 25);
+  await h.release();
+  h.clock.ms += 100; // within PROGRESS_MS of the last one: nothing said
+  await h.release();
+  const done = await h.until((message) => message.event === 'done');
+  assert.deepEqual(done, { event: 'done', status: { phase: null, iteration: 75, maxIterations: 3000, elapsedMs: 600 }, notices: 0 });
+  assert.deepEqual(h.said.filter((m) => m.event === 'progress').map((m) => [m.status.phase, m.status.iteration]), [['iterating', 25], ['encoding', 75]]);
+  assert.equal(h.solver.closed, 1, 'its solver is let go of once its bytes are made');
+  h.ask(3, 'result');
+  assert.deepEqual(answerTo(h.said, 3).result.bytes, encodeResult(RESULT));
+  // once the result's answer was written: the diagnostic, once (the service ignores it; the acceptance runs read it)
+  const at = h.said.findIndex((message) => message.id === 3);
+  assert.deepEqual(h.said[at + 1], {
+    event: 'measured', maxRssBytes: 4242, threads: 2, active: 2, prepMs: 0, iterateMs: 600, maxStepMs: 500, encodeMs: 0, notices: 0,
+  });
+  h.ask(4, 'status');
+  assert.deepEqual(answerTo(h.said, 4).result, { status: done.status, maxRssBytes: 4242 });
+  h.ask(5, 'result');
+  assert.equal(h.said.filter((message) => message.event === 'measured').length, 1);
+  // what it says carries no gain and no value; every event but the diagnostic carries a status
+  assert.deepEqual([...new Set(h.said.filter((m) => m.event && !m.status).map((m) => m.event))], ['measured']);
+  for (const message of h.said.filter((m) => m.status)) assert.deepEqual(Object.keys(message.status).sort(), STATUS_KEYS, JSON.stringify(message));
+  assert.doesNotMatch(JSON.stringify(h.said.filter((m) => m.id !== 3 && m.id !== 5)), /gains|"ev"|strategy|classValue/);
+});
+
+test('past its deadline a solve fails with LAB_TIMEOUT and gives no value: after the preparation, a step or the encoding', async () => {
+  // at the deadline itself it is still in time (the positive control of each bound below)
+  for (const [where, late] of [['preparation', 0], ['step', 0], ['encoding', 0], ['preparation', 1], ['step', 1], ['encoding', 1]]) {
+    let h = null;
+    const over = () => { h.clock.ms = 1000 + 60_000 + late; };
+    h = harness({ steps: 2, ...(where === 'preparation' ? { onPrepare: over } : where === 'step' ? { onStep: (n) => { if (n === 1) over(); } } : { onResult: over }) });
+    h.begin();
+    await h.prepare();
+    const label = `${where} ${late ? 'past' : 'at'} the deadline`;
+    if (!(where === 'preparation' && late)) assert.equal((await h.until((message) => message.id === 1)).ok, true, label);
+    const end = await h.runOut();
+    if (where === 'step') assert.equal(h.solver.iteration, late ? 25 : 50, `${label}: no step after the one past it`);
+    if (!late) { assert.equal(end.event, 'done', label); continue; }
+    assert.deepEqual([end.event, end.code, end.status.phase], ['failed', 'LAB_TIMEOUT', null], label);
+    if (where === 'preparation') assert.deepEqual(answerTo(h.said, 1), { id: 1, ok: false, code: 'LAB_TIMEOUT', notices: 0 }, label);
+    assert.equal(h.said.some((message) => message.event === 'done'), false, label);
+    assert.equal(h.solver.closed, 1, label);
+    h.ask(2, 'result');
+    assert.deepEqual(answerTo(h.said, 2), { id: 2, ok: false, code: 'LAB_FAILED', notices: 0 }, label);
+  }
+});
+
+test('a solve that fails says so once and gives nothing: too large, a step that fails, a table not the pinned one, another spec', async () => {
+  // the runner's admission refused it: nothing was built
+  let h = harness({ startError: Object.assign(new Error('the solve needs more'), { code: 'PREFLOP_TOO_LARGE' }) });
+  h.begin();
+  await h.prepare();
+  assert.deepEqual(await h.until((message) => message.id === 1), { id: 1, ok: false, code: 'LAB_TOO_LARGE', notices: 0 });
+  assert.deepEqual(h.said.filter((m) => m.event).map((m) => [m.event, m.code]), [['failed', 'LAB_TOO_LARGE']]);
+  // a step that failed (a worker lost, a refusal of the runner)
+  h = harness({ onStep: () => { throw Object.assign(new Error('a worker ended'), { code: 'PREFLOP_WORKER_LOST' }); } });
+  h.begin();
+  await h.prepare();
+  await h.until((message) => message.id === 1);
+  await h.release();
+  const failed = await h.until((message) => message.event === 'failed');
+  assert.equal(failed.code, 'LAB_FAILED');
+  assert.equal(h.solver.closed, 1);
+  h.ask(2, 'status');
+  assert.equal(answerTo(h.said, 2).ok, true, 'it still answers how it stands');
+  // a table that is not the pinned one: refused before the runner is called
+  const changed = Buffer.from(PAIR);
+  changed[changed.length - 1] ^= 1;
+  h = harness();
+  h.begin({ tables: { pair: { bytes: changed, sha256: PINS.pair } } });
+  assert.deepEqual(await h.until((message) => message.id === 1), { id: 1, ok: false, code: 'PFLAB_TABLE_MISMATCH', notices: 0 });
+  assert.equal(h.calls.length, 0);
+  // three seats read the triple table: one that was not sent is the same refusal
+  h = harness();
+  h.begin({ request: { ...preflopLabRequest({ seats: 3, stacksBb: [15, 15, 15] }), gainTarget: 0.009 } });
+  assert.equal((await h.until((message) => message.id === 1)).code, 'PFLAB_TABLE_MISMATCH');
+  assert.equal(h.calls.length, 0);
+  // a prepared solve of another spec than the one the service named
+  h = harness({ hash: 'f'.repeat(64) });
+  h.begin();
+  await h.prepare();
+  assert.deepEqual(await h.until((message) => message.id === 1), { id: 1, ok: false, code: 'LAB_FAILED', notices: 0 });
+  assert.equal(h.solver.closed, 1);
+  assert.equal(h.said.filter((m) => m.event === 'failed').length, 1);
+});
+
+test('threads notices: one heard while the solve is prepared applies once it is, each says it was heard while the solve lives', async () => {
+  const h = harness({ steps: 2 });
+  h.begin({ active: 2 });
+  h.job.handle({ type: 'threads', active: 1 });
+  assert.deepEqual(h.said, [{ event: 'heard', notices: 1 }]);
+  await h.prepare();
+  assert.deepEqual(h.solver.active, [1], 'the count heard during the preparation, at once');
+  assert.equal(h.calls[0].active, 2, 'the runner was started with the count of the start');
+  assert.equal((await h.until((message) => message.id === 1)).notices, 1);
+  h.job.handle({ type: 'threads', active: 2 });
+  h.job.handle({ type: 'threads', active: 0 }); // not a count: heard, not applied
+  assert.deepEqual(h.solver.active, [1, 2]);
+  assert.deepEqual(h.said.filter((m) => m.event === 'heard').map((m) => m.notices), [1, 2, 3]);
+  await h.release();
+  await h.release();
+  const done = await h.until((message) => message.event === 'done');
+  assert.equal(done.notices, 3);
+  h.job.handle({ type: 'threads', active: 1 });
+  assert.equal(h.said.filter((m) => m.event === 'heard').length, 3, 'not once the solve is over');
+  h.ask(5, 'status');
+  assert.equal(answerTo(h.said, 5).notices, 4);
+});
+
+test('one solve per child: a second start is LAB_BUSY; a request it does not know is LAB_SPEC_INVALID', async () => {
+  const h = harness();
+  h.ask(7, 'start', { spec: {} });
+  assert.deepEqual(answerTo(h.said, 7), { id: 7, ok: false, code: 'LAB_SPEC_INVALID', notices: 0 });
+  h.begin();
+  h.begin({ id: 2 });
+  assert.deepEqual(answerTo(h.said, 2), { id: 2, ok: false, code: 'LAB_BUSY', notices: 0 });
+  await h.prepare();
+  assert.equal((await h.until((message) => message.id === 1)).ok, true, 'the first goes on');
+  assert.equal(h.calls.length, 1);
+});
+
+test('a real two-seat solve in this thread: the bytes are the result of the spec the service named', async () => {
+  const said = [];
+  const job = createPreflopJob({ post: (message) => said.push(message) });
+  job.handle({ id: 1, type: 'preflopStart', request: { ...REQUEST, gainTarget: 0.009 }, specHash: LAB.hash,
+    tables: { pair: { bytes: PAIR, sha256: PINS.pair } }, deadlineMs: 60_000, workers: 0, maxBytes: 2 ** 31 });
+  for (let k = 0; k < 6000 && !said.some((m) => m.event === 'done' || m.event === 'failed'); k += 1) await sleep(5);
+  const end = said.find((m) => m.event === 'done' || m.event === 'failed');
+  assert.equal(end?.event, 'done', JSON.stringify(end));
+  job.handle({ id: 2, type: 'result' });
+  const result = decodeResult(said.find((m) => m.id === 2).result.bytes);
+  assert.equal(result.hashes.spec, LAB.hash);
+  assert.equal(result.converged, true);
+  assert.equal(result.iterations, end.status.iteration);
+  assert.deepEqual(result.hashes.model, tableModelIdentity({ kind: 'joint2', classes: 169, pins: { pair: PINS.pair } }));
+});
+
+test('a start with active 1 (a game was running) prepares and iterates on one worker at a time to the end (ruling msg_34d7f768ab18, iii)', async () => {
+  for (const [active, most] of [[1, 1], [3, null]]) {
+    let inFlight = 0;
+    let peak = 0;
+    const kinds = new Set();
+    const createWorker = fakeWorkerFactory({
+      onRequest: (m) => { if (m.type === 'init' || m.type === 'request') { kinds.add(m.type); inFlight += 1; peak = Math.max(peak, inFlight); } },
+      answer: (m) => { if (m.type === 'ready' || m.type === 'answer') inFlight -= 1; return m; },
+    });
+    const said = [];
+    const job = createPreflopJob({ post: (message) => said.push(message), createWorker });
+    job.handle({ id: 1, type: 'preflopStart', request: { ...REQUEST, gainTarget: 0.009 }, specHash: LAB.hash,
+      tables: { pair: { bytes: PAIR, sha256: PINS.pair } }, deadlineMs: 60_000, workers: 3, active, maxBytes: 2 ** 31 });
+    for (let k = 0; k < 6000 && !said.some((m) => m.event === 'done' || m.event === 'failed'); k += 1) await sleep(5);
+    assert.equal(said.find((m) => m.event === 'done' || m.event === 'failed')?.event, 'done', `active ${active}`);
+    assert.deepEqual([...kinds].sort(), ['init', 'request'], 'both the preparation and the iterations were watched');
+    if (most !== null) assert.equal(peak, most, 'one worker computes at a time, from the preparation to the end');
+    else assert.ok(peak > 1, `the control computes on more than one at once (${peak})`);
+  }
+});

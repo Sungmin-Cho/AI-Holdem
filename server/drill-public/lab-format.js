@@ -969,3 +969,144 @@ export function readFgsForm(values) {
   return { ok: true, body };
 }
 
+
+// ---- the preflop tab (#498) ------------------------------------------------------------------------------------
+// Words and view models for the deep preflop solve. What the service gives is the summary and the nodes of a finished result
+// (training/preflop-solver/lab-view.js); this file reads them and never computes a value of its own. Nothing here says "GTO
+// answer": the gains are best-response gains inside the simplified game the labels name.
+export const PREFLOP_HONESTY_KO = '프리플랍 풀이는 모든 좌석의 스택이 같은 판을 칩 EV로, 정해 둔 벳 크기만 있는 단순화한 게임으로 푼 근사 균형입니다. EV는 시작 스택에서의 변화(BB)이고, 이득은 그 단순화한 게임 안에서 잰 최적 대응 이득입니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않고 기준표를 쓰지도 견주지도 않습니다. 끝난 풀이의 결과는 이 컴퓨터의 사용자 캐시 폴더에 남아 같은 설정을 다시 풀 때 쓰입니다(지워도 됩니다).';
+export const PREFLOP_UNSUPPORTED_KO = '이 판은 아직 프리플랍 풀이가 받지 않습니다.';
+const PREFLOP_UNSUPPORTED_REASONS = { stacks: '좌석마다 스택이 다릅니다.', payouts: '상금 구조의 ICM 은 아직 풀지 않습니다.' };
+export const PREFLOP_GONE_KO = '결과가 더 이상 없습니다 — 다시 풀기';
+export const PREFLOP_CLAIM_KO = '이 모델에서 이득 ≤ 0.01BB';
+// A signed amount to the cent, rounded away from zero alike on both sides (two seats' EVs of a zero-sum game read as opposites).
+const evLabel = (value) => (Number.isFinite(value) ? `${value < 0 ? '-' : '+'}${(Math.round(Math.abs(value) * 100) / 100).toFixed(2)}` : '—');
+const PREFLOP_ERRORS = {
+  LAB_SPEC_INVALID: '입력을 확인해 주세요(인원 2~9, 스택 15~100BB·소수 둘째 자리까지, 앤티는 끔 또는 BB의 10~100%).',
+  LAB_TIMEOUT: '시한 안에 끝나지 않아 멈췄습니다. 값은 보이지 않습니다.',
+  LAB_FAILED: '풀이가 끝나지 못했습니다. 값은 보이지 않습니다.',
+  LAB_NOT_FOUND: '그 풀이를 찾을 수 없습니다. 다시 풀어 주세요.',
+  LAB_NOT_READY: '아직 풀고 있습니다. 풀이가 끝난 뒤에 볼 수 있습니다.',
+  LAB_TOO_LARGE: '이 판의 풀이는 쓸 수 있는 메모리를 넘어 시작하지 않았습니다.',
+};
+/** A refused preflop request in words; `answer`, when it is the one that was refused, may say why (`reason`, `needed`, `limit`). */
+export function preflopError(code, answer = null) {
+  const own = answer?.code === code ? answer : {};
+  if (code === 'PREFLOP_UNSUPPORTED') return [PREFLOP_UNSUPPORTED_KO, PREFLOP_UNSUPPORTED_REASONS[own.reason], '다음 단계에서 지원합니다.'].filter(Boolean).join(' ');
+  if (code === 'LAB_NOT_FOUND' && own.reason === 'gone') return PREFLOP_GONE_KO;
+  if (code === 'LAB_TOO_LARGE' && Number.isFinite(own.needed) && Number.isFinite(own.limit)) {
+    return `이 풀이에는 메모리 ${bytesLabel(own.needed)}가 필요한데 허용량은 ${limitLabel(own.limit)}입니다. 인원을 줄이거나 다른 프로그램을 닫은 뒤 다시 시도해 주세요.`;
+  }
+  return PREFLOP_ERRORS[code] ?? pfError(code);
+}
+
+const PREFLOP_PHASE_WORDS = { preparing: '준비하는 중', iterating: '반복하는 중', encoding: '결과를 부호화하는 중' };
+/** One line on where a preflop solve stands, from its metadata (`{ state, phase, iteration, maxIterations, elapsedMs, limitMs, code }`). */
+export function preflopStateLine(meta) {
+  if (!meta) return '';
+  const counted = Number.isSafeInteger(meta.maxIterations) ? `반복 ${meta.iteration ?? 0}/${meta.maxIterations}` : `반복 ${meta.iteration ?? 0}`;
+  const elapsed = Number.isFinite(meta.elapsedMs) ? ` · ${durationLabel(meta.elapsedMs)} 경과` : '';
+  if (meta.state === 'starting') return '프리플랍 풀이를 시작합니다. 표를 읽고 트리를 만듭니다.';
+  if (meta.state === 'running' || meta.state === 'finishing') return `${PREFLOP_PHASE_WORDS[meta.phase] ?? '진행 중'} · ${counted}${elapsed}`;
+  if (meta.state === 'done') return `풀이 완료 · 반복 ${meta.iteration ?? 0}${elapsed}`;
+  if (meta.state === 'stopped') return `중지했습니다 · 반복 ${meta.iteration ?? 0}. 중지한 풀이의 값은 보이지 않습니다.`;
+  if (meta.state === 'failed') {
+    if (meta.code === 'LAB_TIMEOUT' && Number.isFinite(meta.limitMs)) return `시한(${durationLabel(meta.limitMs)}) 안에 끝나지 않아 멈췄습니다. 값은 보이지 않습니다.`;
+    return preflopError(meta.code ?? 'LAB_FAILED');
+  }
+  return '';
+}
+
+/** What was solved, in words (from the summary, never from the form). */
+export function preflopSetupLabel(summary) {
+  const ante = summary.anteBbPercent > 0 ? `BB 앤티 ${summary.anteBbPercent}%` : '앤티 없음';
+  return `${summary.seats}인 · 스택 ${bb(summary.stacksBb[0])}BB(모든 좌석 같음) · ${ante} · 칩 EV`;
+}
+
+/** The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. */
+export function abstractionLine(label) {
+  if (label === 'tree-v1') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나, 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 뒤에는 레이즈가 없습니다. 올인을 콜한 뒤 남은 칩은 쓰지 않고 바로 쇼다운합니다.';
+  const caps = /^caps-([0-9]+)$/.exec(label);
+  if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다.`;
+  if (label === 'independent-seats') return '좌석 사이의 카드 제거를 무시한 독립 좌석 근사입니다.';
+  if (label === 'triple-table-sampled') return '3인 쇼다운 확률은 표본으로 만든 표에서 옵니다(몬테카를로 잡음 RMS 0.45%p).';
+  const rank = /^three-way-rank-([0-9]+)$/.exec(label);
+  if (rank) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.`;
+  if (label === 'three-seat-flop-pair-equity') return '3인 테이블에서 한 좌석이 접은 플랍 끝의 에퀴티는 남은 두 좌석의 2인 표 값입니다.';
+  if (label === 'eqr-three-additive') return '3인 실현 에퀴티(EQR)는 덧셈 정규화로 맞췄습니다(몫이 드물게 0보다 조금 작습니다).';
+  const eqr = /^eqr-(.+)-([a-z]+)$/.exec(label);
+  if (eqr) return `플랍까지 간 끝의 실현 에퀴티(EQR)는 표 ${eqr[1]}의 값이고, ${eqr[2] === 'uncalibrated' ? '보정 전' : eqr[2]}입니다.`;
+  if (label.startsWith('icm-outcome-')) return 'ICM 결과 분포는 근사입니다.';
+  if (label === 'no-equilibrium-guarantee') return '3인 이상의 풀이에는 균형 보장이 없습니다.';
+  return `단순화: ${label}`;
+}
+
+/**
+ * The summary card of a finished result. The claim line is there only for a solve that converged with every seat's gain inside
+ * 0.01BB (as the service says, and as the numbers say); the exploitability only for two seats.
+ */
+export function preflopSummaryView(summary) {
+  const gains = Array.isArray(summary.gains) ? summary.gains : [];
+  const claimed = summary.claim === true && summary.converged === true && gains.length === summary.seats && gains.every((gain) => Number.isFinite(gain) && gain <= 0.01);
+  const seats = (summary.positions ?? []).map((position, s) => ({ position, ev: `${evLabel(summary.ev?.[s])}BB`, gain: `${BB4(gains[s])}BB` }));
+  const exploitability = summary.seats === 2 && Number.isFinite(summary.exploitability) ? `착취 가능성 ${BB4(summary.exploitability)}BB/핸드(두 자리 최적 대응 이득의 평균)` : null;
+  const progress = `반복 ${summary.iterations} · ${summary.converged ? `목표 이득(${summary.gainTarget}BB)에 닿았습니다` : '반복 한도까지 풀었지만 목표 이득에 닿지 못했습니다'}`;
+  return { tone: claimed ? 'ok' : 'warn', claim: claimed ? PREFLOP_CLAIM_KO : null, unsolved: claimed ? null : '덜 풀림 — 이득이 0.01BB를 넘는 좌석이 있거나 목표에 닿지 못했습니다.',
+    setup: preflopSetupLabel(summary), seats, exploitability, progress, abstraction: (summary.abstraction ?? []).map(abstractionLine) };
+}
+
+/** A preflop action code in words, as the service labels it ("r250" is a raise to 2.5BB). */
+export function preflopActionLabel(code) {
+  const named = { f: '폴드', c: '콜', k: '체크', l: '림프', a: '올인' };
+  if (Object.hasOwn(named, code)) return named[code];
+  const raise = /^r([1-9][0-9]*)$/.exec(code);
+  return raise ? `레이즈 ${Number(raise[1]) / 100}BB` : code;
+}
+/** The play that led to a node ("0r250 1c" with the positions of the seats), in words: "UTG 레이즈 2.5BB → BB 콜". */
+export function preflopHistoryLine(history, positions) {
+  if (!history) return '첫 행동';
+  return history.split(' ').map((step) => {
+    const at = /^([0-9])(.+)$/.exec(step);
+    return at ? `${positions[Number(at[1])] ?? `좌석 ${Number(at[1]) + 1}`} ${preflopActionLabel(at[2])}` : step;
+  }).join(' → ');
+}
+/** A colour slot for every action of a preflop node: fold, the passive actions, the raises from small to large, the all-in. */
+export function preflopSlots(actions) {
+  let sized = 0;
+  return actions.map(({ code }) => {
+    if (code === 'f') return 'fold';
+    if (code === 'c' || code === 'k' || code === 'l') return 'passive';
+    if (code === 'a') return 'allin';
+    sized += 1;
+    return `size-${Math.min(sized, 3)}`;
+  });
+}
+/**
+ * The 13x13 view of a preflop node: each cell found by its class name, coloured by the acting seat's action shares, faint for a
+ * class that does not come here (its mass is 0), and how much of the range is here otherwise.
+ */
+export function preflopCells(node) {
+  const slots = preflopSlots(node.actions);
+  const top = Math.max(0, ...Object.values(node.classes).map((entry) => (Number.isFinite(entry.mass) ? entry.mass : 0)));
+  const cells = [];
+  for (let row = 0; row < 13; row += 1) {
+    for (let col = 0; col < 13; col += 1) {
+      const cls = chartClassAt(row, col);
+      const entry = node.classes[cls];
+      if (!entry || !(entry.mass > 0)) { cells.push({ cls, row, col, present: false, weight: 0.15, segments: [], label: `${cls}: 이 자리에 오지 않음` }); continue; }
+      const weight = top > 0 ? 0.25 + 0.75 * Math.sqrt(entry.mass / top) : 1;
+      const segments = entry.strategy.map((share, a) => ({ slot: slots[a], share })).filter((segment) => segment.share > 0.0005);
+      const parts = entry.strategy.map((share, a) => (share >= 0.005 ? `${node.actions[a].label} ${pct(share)}` : null)).filter(Boolean);
+      cells.push({ cls, row, col, present: true, weight, segments, label: `${cls}: ${parts.join(', ')}` });
+    }
+  }
+  return { cells, slots };
+}
+/** What a picked class shows: its action shares and its EV at this node (conditional on reaching it), or why there is none. */
+export function preflopDetail(node, cls) {
+  const entry = node.classes[cls];
+  if (!entry) return null;
+  const rows = node.actions.map((action, a) => ({ label: action.label, share: pct(entry.strategy[a], 1) }));
+  const value = entry.mass > 0 && Number.isFinite(entry.value) ? `이 자리에서 ${cls}의 EV ${evLabel(entry.value)}BB(시작 스택 기준, 이 자리에 왔을 때)` : `${cls}는 이 자리에 오지 않아 값이 없습니다.`;
+  return { cls, rows, value };
+}

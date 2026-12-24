@@ -1589,3 +1589,93 @@ test('the child gets none of the options of this process, and does not run in th
   assert.deepEqual(told, { coverage: '', options: undefined, cache: undefined, gc: 'function' });
   assert.deepEqual([options.detached, options.windowsHide, options.serialization, options.stdio], [undefined, true, 'advanced', ['ignore', 'ignore', 'ignore', 'pipe', 'ipc']]);
 });
+
+// #498 PR-B1 (DESIGN §11.6): the product's relay and child entry as the service starts them, not childFile(), which clears
+// the arguments and so the child's check of the protocol.
+const preflopData = (name) => new URL(`../training/data/${name}`, import.meta.url);
+const PREFLOP_PINS = Object.fromEntries(['allin2', 'allin3'].map((name) => [name === 'allin2' ? 'pair' : 'triple', fs.readFileSync(preflopData(`${name}-v1.sha256`), 'utf8').split(/\s+/)[0]]));
+async function preflopStartOf() {
+  const { labSpecOf, preflopLabRequest } = await import('../training/preflop-solver/request.js');
+  const request = preflopLabRequest({ seats: 2, stacksBb: [15, 15] });
+  const { hash } = labSpecOf(request, { pins: PREFLOP_PINS });
+  return { hash, message: { id: 1, type: 'preflopStart', request: { ...request, gainTarget: 0.009 }, specHash: hash,
+    tables: { pair: { bytes: fs.readFileSync(preflopData('allin2-v1.bin')), sha256: PREFLOP_PINS.pair } }, deadlineMs: 60_000, workers: 0, maxBytes: 2 ** 31 } };
+}
+/** The product's solver, with what it says and how it ended. */
+function productSolver(t, options) {
+  const solver = startLabSolver(options);
+  const heard = [];
+  const errors = [];
+  solver.on('message', (message) => heard.push(message));
+  solver.on('error', (error) => errors.push(error));
+  const exited = new Promise((resolve) => { solver.once('exit', resolve); });
+  t.after(() => within(solver.terminate()));
+  return { solver, heard, errors, exited };
+}
+
+test('B1: the relay tells the child the protocol the service loaded: a child of another ends at once and answers nothing; with the same one the next solve stands', async (t) => {
+  const { message, hash } = await preflopStartOf();
+  const other = productSolver(t, { protocol: `${CHILD_PROTOCOL}x` });
+  other.solver.postMessage(message);
+  assert.equal(await within(other.exited), true, 'its end is seen');
+  assert.deepEqual(other.heard, [], 'nothing was answered');
+  assert.deepEqual(other.errors.map((error) => error?.code), ['LAB_CHILD_ENDED'], 'a death, not a start that failed otherwise');
+  assert.equal(endedItself(other.solver.child.exit), true, 'it ended itself');
+  // the same protocol (the default: this process's): the start is answered and the two-seat solve runs to its end
+  const same = productSolver(t, {});
+  same.solver.postMessage(message);
+  await waitFor(() => same.heard.some((m) => m.event === 'done' || m.event === 'failed'), MORTAL_MS);
+  assert.equal(same.heard.find((m) => m.id === 1)?.ok, true);
+  assert.equal(same.heard.find((m) => m.event === 'done' || m.event === 'failed').event, 'done');
+  same.solver.postMessage({ id: 2, type: 'result' });
+  await waitFor(() => same.heard.some((m) => m.event === 'measured'));
+  const { decodeResult } = await import('../training/preflop-solver/result.js');
+  const answer = same.heard.find((m) => m.id === 2);
+  assert.equal(decodeResult(answer.result.bytes).hashes.spec, hash);
+  // the diagnostic comes after the answer it measures, from the child's own process
+  assert.ok(same.heard.indexOf(answer) < same.heard.findIndex((m) => m.event === 'measured'));
+  assert.ok(same.heard.find((m) => m.event === 'measured').maxRssBytes > 0);
+  assert.deepEqual(same.errors, []);
+});
+
+test('B1: a service started before B1 (its workerData has no protocol) still solves through the new relay and child: the protocol it speaks, 2', async (t) => {
+  const { MessageChannel: Channel } = await import('node:worker_threads');
+  const { LEGACY_PROTOCOL } = await import('../tools/lab-solver-relay.js');
+  assert.equal(LEGACY_PROTOCOL, '2');
+  // main's LabSolver, as it made its relay
+  const { port1: control, port2 } = new Channel();
+  const relayUrl = new URL('../tools/lab-solver-relay.js', import.meta.url);
+  const childUrl = new URL('../tools/lab-solver-child.js', import.meta.url);
+  const relay = new Worker(relayUrl, { execArgv: [], workerData: { labSolverRelay: true, file: String(childUrl), spawnModule: null, control: port2 }, transferList: [port2] });
+  const heard = [];
+  const notes = [];
+  relay.on('message', (message) => heard.push(message));
+  relay.on('error', () => {});
+  control.on('message', (note) => notes.push(note));
+  const gone = new Promise((resolve) => { relay.once('exit', resolve); });
+  t.after(async () => { control.postMessage({ end: true }); await within(gone); control.close(); });
+  relay.postMessage({ ...START, spec: normalizeSpec(presetSpec('river', 'light')), target: 3, workers: 1, active: 1 });
+  await waitFor(() => heard.some((m) => m.event === 'done' || m.event === 'failed'), MORTAL_MS);
+  assert.equal(heard.find((m) => m.id === 1)?.ok, true);
+  assert.equal(heard.find((m) => m.event === 'done' || m.event === 'failed').event, 'done', 'a river solve of the old service, as before');
+  assert.ok(notes.some((note) => typeof note?.pid === 'number'));
+});
+
+test('B1: the child picks its job by the first message: a preflopStart the preflop job, anything else the postflop one', async (t) => {
+  const { message } = await preflopStartOf();
+  // a postflop child takes a preflopStart that comes after its start as a request it does not know
+  const postflop = productSolver(t, {});
+  postflop.solver.postMessage({ ...START, spec: normalizeSpec(presetSpec('river', 'light')), target: 1 });
+  postflop.solver.postMessage({ ...message, id: 2 });
+  await waitFor(() => postflop.heard.some((m) => m.id === 1) && postflop.heard.some((m) => m.id === 2));
+  assert.equal(postflop.heard.find((m) => m.id === 1).ok, true);
+  assert.deepEqual(postflop.heard.find((m) => m.id === 2), { id: 2, ok: false, code: 'LAB_SPEC_INVALID', notices: 0 });
+  // a preflop child takes a postflop start as a request it does not know
+  const preflop = productSolver(t, {});
+  preflop.solver.postMessage(message);
+  preflop.solver.postMessage({ ...START, id: 2 });
+  await waitFor(() => preflop.heard.some((m) => m.id === 2));
+  assert.deepEqual(preflop.heard.find((m) => m.id === 2), { id: 2, ok: false, code: 'LAB_SPEC_INVALID', notices: 0 });
+  await waitFor(() => preflop.heard.some((m) => m.event === 'done' || m.event === 'failed'), MORTAL_MS);
+  assert.equal(preflop.heard.find((m) => m.event === 'done' || m.event === 'failed').event, 'done');
+});

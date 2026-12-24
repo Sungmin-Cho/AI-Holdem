@@ -7,8 +7,10 @@
 // chart-view records the study room's chart view already makes, and the lab's
 // own trainer record (tools/lab-trainer-log.js), a tally no score, goal, review,
 // evaluation or play report reads.
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomBytes, randomInt } from 'node:crypto';
 import { types } from 'node:util';
 import { labChart, labGate } from './drill-cli.js';
@@ -22,7 +24,7 @@ import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/sol
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { startLabSolver } from './lab-solver-process.js';
 import { createPushFoldLab } from './pushfold-lab-service.js';
-import { pushFoldTablesStatus } from './pushfold-tables.js';
+import { loadVerifiedPushFoldTables, pushFoldTablesStatus } from './pushfold-tables.js';
 import { icmCalculator } from '../training/pushfold/pf-lab-icm.js';
 import { admitLab } from './lab-solver-job.js';
 import { LAB_MEMORY_BOUNDS_MB } from '../training/pushfold/pf-lab-job.js';
@@ -32,12 +34,37 @@ import { createIcmSlot, ICM_LIMITS } from './lab-icm-slot.js';
 import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
 import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
+import { labDescriptor, labSpecOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
+import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
+import { decodeResult } from '../training/preflop-solver/result.js';
+import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
+import { readCachedResult, writeCachedResult } from './preflop-cache.js';
+
 
 // The id of a flop spot, and of its solve, says that it is one: which way a request about it goes is known from the request
 // alone, however long ago the spot was made. (A turn or river's id is what it always was.)
 const FLOP_MARK = 'flop-';
 /** Whether an id given in a request (whatever it is) is a flop spot's or a flop solve's. */
 export const namesFlop = (value) => typeof value === 'string' && value.startsWith(FLOP_MARK);
+// A preflop solve's id says so too (#498 PR-B1). It is not a flop's: the gate of a request about a flop does not see it.
+const PREFLOP_MARK = 'preflop-';
+/** Whether a value is a preflop solve's id. */
+export const isPreflopId = (value) => typeof value === 'string' && /^preflop-[0-9a-f]{24}$/.test(value);
+// The committed digests of the all-in tables a preflop solve is made of (the spec hash counts them; nothing else is read).
+const DATA_DIR = fileURLToPath(new URL('../training/data/', import.meta.url));
+let pinsRead = null;
+function committedPins() {
+  if (pinsRead === null) {
+    const digest = (file) => {
+      const value = fs.readFileSync(path.join(DATA_DIR, file), 'utf8').split(/\s+/)[0];
+      if (!/^[0-9a-f]{64}$/.test(value)) throw coded('LAB_FAILED', `${file}: not a SHA-256 digest`);
+      return value;
+    };
+    pinsRead = Object.freeze({ pair: digest('allin2-v1.sha256'), triple: digest('allin3-v1.sha256') });
+  }
+  return pinsRead;
+}
 // The questions of one solve the lab takes an answer to: the most recent ones (a page asks one at a time).
 const QUESTIONS_PER_SOLVE = 64;
 // A grade as it leaves the service: without the unrounded share the trainer record keeps.
@@ -95,7 +122,12 @@ export const LAB_LIMITS = Object.freeze({
   flop: Object.freeze({ deadlineMs: 30 * 60_000, defaultIterations: 300, maxIterations: 1000, replyMs: 600_000, runGraceMs: 300_000 }),
   // How long a request to solve waits for the ones before it: as long as one of those may take to be answered.
   queueMs: 600_000,
+  // A preflop solve (#498 PR-B1, DESIGN §11.5): its deadline (twice what one thread is to take, §8: a game makes it one thread at
+  // any time), the grace for encoding and sending its result, the records of the last solves and the results kept in memory.
+  preflop: Object.freeze({ deadlineMs: Object.freeze({ headsUp: 60_000, more: 480_000 }), graceMs: 60_000, records: 8, kept: 2, keptIdleMs: 15 * 60_000 }),
 });
+/** The memory a preflop solve is let have: twice what is estimated (DESIGN §11.9; PR-A B10 measured up to 1.8 times). */
+export const PREFLOP_ALLOWANCE = 2;
 // Solver errors as the lab's client errors.
 // What the lab's solves may take of this machine at most, in bytes, beside a large-field computation (design 15.4): the larger of
 // the CFR solve's budget (the lab's own, `memory()`, which a start passes unless a flop solve is asked to take a larger share of
@@ -203,7 +235,9 @@ function sameRange(a, b) {
  * asked once as the service is made and aborted as it closes), `memory(total, share)` and `playing()` are what a solve may
  * take of the machine, tools/solver-resources.js; `maxThreads` is the most threads a request may name, `totalMemory()` the
  * machine's memory). `icmSlot` is the large-field slot (a double), `icmMachine` the machine it is told of (`physical()`,
- * `constrained()` in bytes).
+ * `constrained()` in bytes). `gainTarget` is the gain a preflop solve stops at (not taken over HTTP; a measurement gives
+ * another), `preflopCacheDir` the folder of the preflop result cache (tools/preflop-cache.js; tests give their own) and
+ * `monotonic()` the clock a preflop solve's deadline is counted on.
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
@@ -216,7 +250,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
   maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined, icmSlot = null, icmMachine = {},
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
-  yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS } = {}) {
+  yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS,
+  gainTarget = DEFAULT_GAIN_TARGET, preflopCacheDir = undefined, monotonic = () => performance.now() } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -230,6 +265,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   let queued = 0;
   let closing = null;
   let lastWasFlop = false;      // whether the last postflop solve that lived was a flop's (a push/fold solve is none)
+  // The preflop solve (#498 PR-B1) has a place of its own: the live one (starting, running or finishing), never one that is over.
+  // What is over is a record (the last few, by id) and, when it was done, a result kept by its spec hash (and in the cache).
+  let pre = null;
+  const preRecords = new Map();
+  const preKept = new Map();
+  const preLimits = limits.preflop ?? LAB_LIMITS.preflop;
   const pause = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 
   const chartOf = (spotKey) => chart(spotKey);
@@ -650,9 +691,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   function occupied(replace) {
     const live = alive();
     const pushing = pf.live();
-    const holder = live ? live.solveId : pushing ? pushing.id : null;
+    // (A live preflop solve is the third kind: of it, which it is and how far it got, no value.)
+    const holder = live ? live.solveId : pushing ? pushing.id : pre ? pre.solveId : null;
     if (holder === null || replace === holder) return null;
-    return Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve: live ? occupantOf(live) : { solveId: pushing.id } });
+    const solve = live ? occupantOf(live) : pushing ? { solveId: pushing.id } : { solveId: pre.solveId, kind: 'preflop', state: pre.state };
+    return Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve });
   }
   /**
    * A start that names no flop is told of a live flop solve as it comes (LAB_OCCUPIED, of the flop only which it is): it takes
@@ -666,6 +709,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   }
   // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
   async function vacate() {
+    // A live preflop solve is ended as replaced: it leaves no record. Its child is one of those waited for below.
+    if (pre) void endPreflop(pre, 'replaced');
     solve = null;
     await clearWorkers('replaced');
     await pf.clear('replaced');
@@ -825,7 +870,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (!fits) throw reasoned('LAB_TOO_LARGE', 'memory', { needed: bytes, limit });
         // (Whether it may start at all is asked again as it is admitted. Nothing in its place, not even one that failed and
         // is still told of: nothing to ask now.)
-        await clearPlace(replace, send, solve !== null || pf.live() !== null);
+        await clearPlace(replace, send, solve !== null || pf.live() !== null || pre !== null);
         return startFlop({ spotId, entry, settings, target, kernelSpot }, send);
       });
     } catch (error) {
@@ -878,6 +923,193 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     return payload.solve;
   }
 
+  // ---- the preflop solve (#498 PR-B1, DESIGN §11.4–§11.9) ------------------------------------------------------
+  // A solve of the preflop solver (training/preflop-solver/) in a solver child of its own. It meets the other kinds in three places
+  // only: what holds the place (`occupied`), what clears it (`vacate`) and the end of the lab (`dispose`); and a flop start asks
+  // the gate before it ends one. What it shows comes from a finished result, which is checked once, kept by its spec hash and never
+  // changes: a live solve shows no value.
+  const PREFLOP_PHASES = new Set(['preparing', 'iterating', 'encoding']);
+  // What a child says of its solve, field by field: nothing else it says reaches what the service tells.
+  function childStatus(status) {
+    if (status === null || typeof status !== 'object') return null;
+    const whole = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
+    const elapsed = typeof status.elapsedMs === 'number' && Number.isFinite(status.elapsedMs) && status.elapsedMs >= 0 ? status.elapsedMs : null;
+    return { phase: PREFLOP_PHASES.has(status.phase) ? status.phase : null, iteration: whole(status.iteration), maxIterations: whole(status.maxIterations), elapsedMs: elapsed };
+  }
+  // The failures of a child that keep their code (DESIGN §11.5); any other is LAB_FAILED.
+  const PREFLOP_FAILURES = new Set(['LAB_TIMEOUT', 'LAB_TOO_LARGE', 'PFLAB_TABLE_MISMATCH']);
+  const deadlineOf = (seats) => (seats === 2 ? preLimits.deadlineMs.headsUp : preLimits.deadlineMs.more);
+  const cacheOptions = () => (preflopCacheDir === undefined ? {} : { dir: preflopCacheDir });
+  const tablesOptions = () => (pushFoldTablesDir === undefined ? {} : { dir: pushFoldTablesDir });
+  /** What anyone may be told of a preflop solve, live or over (a record): no gain, no value, no strategy. */
+  function preflopMeta(entry) {
+    const status = entry.status ?? {};
+    return { solveId: entry.solveId, specHash: entry.specHash, state: entry.state, phase: status.phase ?? null, iteration: status.iteration ?? 0,
+      maxIterations: status.maxIterations ?? null, elapsedMs: status.elapsedMs ?? null, limitMs: entry.limitMs ?? null, code: entry.code ?? null };
+  }
+  // The record of a solve that is over (the last few): the request it was solved for, read (a result does not carry the stacks
+  // and the ante, DESIGN §11.5), and what became of it. A record does not change.
+  function keepRecord(entry, state, code) {
+    const status = entry.status ?? {};
+    preRecords.set(entry.solveId, Object.freeze({ solveId: entry.solveId, specHash: entry.specHash, request: entry.request, identity: entry.identity, state, code,
+      limitMs: entry.limitMs, status: Object.freeze({ phase: null, iteration: status.iteration ?? 0, maxIterations: status.maxIterations ?? null, elapsedMs: status.elapsedMs ?? null }) }));
+    while (preRecords.size > preLimits.records) preRecords.delete(preRecords.keys().next().value);
+  }
+  /**
+   * Ends the live preflop solve. Only while `entry` is the one in the place, and then all in this step: its deadline is let go of,
+   * its record is kept (not when it was replaced: like a replaced postflop or push/fold solve, its id is then unknown), the place
+   * is free and its child is retired (one that cannot be confirmed gone stays owned, and the next start is LAB_STUCK).
+   */
+  function endPreflop(entry, state, code = null) {
+    if (entry !== pre) return entry.gone ?? Promise.resolve();
+    clearTimeout(entry.watchdog);
+    if (state !== 'replaced') keepRecord(entry, state, code);
+    pre = null;
+    return retire(entry, state);
+  }
+  // The results this service holds, by spec hash (the most recent few; one not read for a while is let go of).
+  function keepResult(hash, result) {
+    const held = preKept.get(hash);
+    if (held) clearTimeout(held.timer);
+    preKept.delete(hash);
+    const timer = setTimeout(() => { if (preKept.get(hash)?.timer === timer) preKept.delete(hash); }, preLimits.keptIdleMs);
+    timer.unref?.();
+    preKept.set(hash, { result, timer });
+    while (preKept.size > preLimits.kept) {
+      const [oldest, { timer: old }] = preKept.entries().next().value;
+      clearTimeout(old);
+      preKept.delete(oldest);
+    }
+  }
+  /** The finished result of a spec hash: one held, or one of the cache (then held), or null. It is the one asked for (checkResult). */
+  function finishedResult(hash, identity, seats) {
+    const held = preKept.get(hash);
+    if (held) { keepResult(hash, held.result); return held.result; }
+    const read = readCachedResult(hash, { expect: { identity, seats }, ...cacheOptions() });
+    if (read !== null) keepResult(hash, read);
+    return read;
+  }
+  // A request read (DESIGN §11.1): its refusals are the lab's (an invalid one LAB_SPEC_INVALID; one not taken yet keeps its reason).
+  function preflopParsed(body) {
+    try {
+      const request = preflopLabRequest(body);
+      const { spec, tables, hash, identity } = labSpecOf(request, { pins: committedPins(), gainTarget });
+      return { request: Object.freeze({ ...request, stacks: Object.freeze([...request.stacks]), stacksBb: Object.freeze([...request.stacksBb]) }), spec, tables, hash, identity };
+    } catch (error) {
+      if (error?.code === 'PREFLOP_SPEC_INVALID') throw coded('LAB_SPEC_INVALID', error.message);
+      if (error?.code === 'PREFLOP_UNSUPPORTED') throw reasoned('PREFLOP_UNSUPPORTED', error.reason);
+      throw error;
+    }
+  }
+  // A finished result of the request, as a record of a new id (nothing is solved, nothing live is looked at), or null.
+  function finishedRecord(parsed) {
+    const result = finishedResult(parsed.hash, parsed.identity, parsed.request.seats);
+    if (result === null) return null;
+    const solveId = `${PREFLOP_MARK}${id()}`;
+    keepRecord({ solveId, specHash: parsed.hash, request: parsed.request, identity: parsed.identity, limitMs: null,
+      status: { iteration: result.iterations, maxIterations: parsed.spec.maxIterations, elapsedMs: null } }, 'done', null);
+    return solveId;
+  }
+  const preflopMetaOf = (solveId) => {
+    if (pre?.solveId === solveId) return preflopMeta(pre);
+    const record = preRecords.get(solveId);
+    if (!record) throw coded('LAB_NOT_FOUND', 'unknown solve');
+    return preflopMeta(record);
+  };
+  // The tables a solve needs, by their size alone (nothing is read): the three-seat table is the user's to build.
+  function preflopTablesThere(seats) {
+    if (seats < 3) return;
+    const { triple } = pushFoldTablesStatus(tablesOptions());
+    if (triple === 'missing') throw Object.assign(coded('PFLAB_TABLE_MISSING', 'the three-seat all-in table is not there'), { table: 'triple' });
+    if (triple !== 'present') throw Object.assign(coded('PFLAB_TABLE_MISMATCH', 'the three-seat all-in table is not the committed one'), { table: 'triple' });
+  }
+  const tableFileBytes = (table) => HEADER_BYTES + tableSpec(table).cells * tableSpec(table).recordBytes;
+  // What the solve is let have (twice its estimate), on the most threads it fits on: from those there are, one at a time down to one.
+  function preflopAdmit(parsed) {
+    const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) });
+    const limit = memory();
+    let needed = null;
+    for (let count = Math.max(1, threadsNow()); count >= 1; count -= 1) {
+      const allowance = Math.ceil(PREFLOP_ALLOWANCE * estimatePreflopBytes(parsed.spec, parsed.tables, descriptor, { threads: count }).total);
+      if (allowance <= limit) return { threads: count, allowance };
+      needed = allowance;
+    }
+    throw reasoned('LAB_TOO_LARGE', 'memory', { needed, limit });
+  }
+  // What the child says. (A solve that is over was retired in the step that ended it: nothing it says after that is heard. A game is
+  // looked for on the timer `follow` sets, as for a flop solve.)
+  function attachPreflop(entry) {
+    entry.worker.on('message', (message) => {
+      if (entry.retired || !message || typeof message !== 'object') return;
+      if (Number.isSafeInteger(message.notices) && message.notices > entry.heard && message.notices <= entry.notices) entry.heard = message.notices;
+      if (message.event) {
+        const status = childStatus(message.status);
+        if (status) entry.status = status;
+        if (message.event === 'done') collect(entry);
+        else if (message.event === 'failed') void endPreflop(entry, 'failed', PREFLOP_FAILURES.has(message.code) ? message.code : 'LAB_FAILED');
+        return;
+      }
+      const waiter = entry.pending.get(message.id);
+      if (!waiter) return;
+      entry.pending.delete(message.id);
+      clearTimeout(waiter.timer);
+      if (message.ok) {
+        const status = childStatus(message.result?.status);
+        if (status) entry.status = status;
+        waiter.resolve(message.result);
+      } else waiter.reject(coded('LAB_FAILED', 'the solver refused'));
+    });
+    const lost = () => { void endPreflop(entry, 'failed', 'LAB_FAILED'); };
+    entry.worker.on('error', lost);
+    entry.worker.on('exit', () => { entry.exited = true; entry.left?.(); lost(); });
+    // Last: a listener added after unref() would hold the event loop again, and with it the study service.
+    entry.worker.unref?.();
+  }
+  // Owns a solver child for the solve and starts it. Nothing waits for the child: what becomes of the solve is told by its state.
+  function startPreflop(parsed, admitted, tables) {
+    const deadlineMs = deadlineOf(parsed.request.seats);
+    const entry = { solveId: `${PREFLOP_MARK}${id()}`, specHash: parsed.hash, request: parsed.request, identity: parsed.identity, worker: createWorker(),
+      pending: new Map(), next: 0, state: 'starting', status: null, failed: null, retired: false, gone: null, exited: false, flop: false,
+      // (No question to it waits longer than the solve may take: its own deadline comes first.)
+      bounds: { replyMs: deadlineMs + preLimits.graceMs }, limitMs: deadlineMs, graceMs: preLimits.graceMs, startedAt: monotonic(),
+      workers: admitted.threads, active: playing() ? 1 : admitted.threads, notices: 0, heard: 0, lookedAt: performance.now() };
+    owned.add(entry);
+    attachPreflop(entry);
+    pre = entry;
+    // One deadline for the whole solve, from now, whatever it says meanwhile.
+    entry.watchdog = setTimeout(() => { void endPreflop(entry, 'failed', 'LAB_TIMEOUT'); }, deadlineMs + preLimits.graceMs);
+    entry.watchdog.unref?.();
+    // The start goes first: the child picks its job by its first message (tools/lab-solver-child.js).
+    const { seats, stacks, ante } = parsed.request;
+    ask(entry, 'preflopStart', { request: { seats, stacks: [...stacks], ante, gainTarget }, specHash: parsed.hash, tables, deadlineMs,
+      workers: admitted.threads, active: entry.active, maxBytes: admitted.allowance })
+      .then(() => { if (pre === entry && entry.state === 'starting') entry.state = 'running'; }, () => { void endPreflop(entry, 'failed', 'LAB_FAILED'); });
+    // A game of this store is looked for from now on, as for a flop solve: from the request after it is noticed, one thread.
+    follow(entry);
+    return entry;
+  }
+  // A solve that is done is asked for its result; what comes back is committed, or nothing is.
+  function collect(entry) {
+    entry.state = 'finishing';
+    ask(entry, 'result').then((answer) => { commit(entry, answer?.bytes); }, () => { void endPreflop(entry, 'failed', 'LAB_FAILED'); });
+  }
+  /**
+   * The commit of a solve's result, in one synchronous step, only while it is the solve in the place and within its absolute
+   * deadline (start, deadline and grace, on the monotonic clock: a deadline whose timer has not run yet counts all the same). The
+   * result is checked (checkResult), written to the cache (a write that fails is let be), held, and the solve is done. A result
+   * that fails a check is nowhere and the solve failed; one that comes after the solve was replaced, stopped or ended is nowhere.
+   */
+  function commit(entry, bytes) {
+    if (entry !== pre) return;
+    if (monotonic() - entry.startedAt > entry.limitMs + entry.graceMs) { void endPreflop(entry, 'failed', 'LAB_TIMEOUT'); return; }
+    let result = null;
+    try { result = decodeResult(bytes); } catch { result = null; }
+    if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, seats: entry.request.seats })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }
+    writeCachedResult(entry.specHash, bytes, cacheOptions());
+    keepResult(entry.specHash, result);
+    void endPreflop(entry, 'done');
+  }
+
   // ---- the surface ------------------------------------------------------------------------------------------
   return {
     /** What the page needs to offer choices and to word its notices; no chart content. */
@@ -900,7 +1132,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // The push/fold and ICM tabs: which all-in tables there are (a size check; nothing is read). No chart content.
         pushFold: { tables: pushFoldTablesStatus({ ...(pushFoldTablesDir === undefined ? {} : { dir: pushFoldTablesDir }) }) },
         // The large-field ICM tab: the deadlines the page waits for (no chart content).
-        fieldIcm: { fieldMs: ICM_LIMITS.fieldMs, fgsMs: ICM_LIMITS.fgsMs } };
+        fieldIcm: { fieldMs: ICM_LIMITS.fieldMs, fgsMs: ICM_LIMITS.fgsMs },
+        // The preflop tab (#498 PR-B1): what a request may name and how long a solve may take. A service without it has no tab.
+        preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: LAB_STACK_BB.min, max: LAB_STACK_BB.max }, ante: { min: LAB_ANTE_PERCENT.min, max: LAB_ANTE_PERCENT.max },
+          deadlines: { headsUp: preLimits.deadlineMs.headsUp, more: preLimits.deadlineMs.more, graceMs: preLimits.graceMs } } };
     },
 
     /** Whether lab content may be shown right now. Writes nothing. */
@@ -1342,6 +1577,87 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       open();
       return { pushfold: pf.stop(solveId) };
     },
+    // ---- The preflop solve (#498 PR-B1) -------------------------------------------------------------------------
+    // Chip EV, every seat the same stack. A start, a stop and the state of a live, stopped or failed solve are metadata, said outside
+    // the gate (a start that takes a flop's place says it inside, as everything of a flop is said). The summary and the nodes of a
+    // finished result leave through the gate with no spot keys: a measurement run that is open locks them (GRID_LOCKED).
+
+    /**
+     * Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts, replace }` (DESIGN §11.4). A request whose result is held
+     * or in the cache is answered with a record of it, done, and nothing live is looked at; a live solve of the same spec is that
+     * solve. Otherwise its tables are checked, then what it is let have, then the tables are read, and only then is the place cleared
+     * (when `replace` names what holds it). Nothing waits for the child.
+     */
+    async preflopSolve({ replace = null, ...body }, send) {
+      open();
+      const parsed = preflopParsed(body);
+      const forFlop = namesFlop(replace);
+      if (!forFlop) {
+        const done = finishedRecord(parsed);
+        if (done !== null) return { preflop: preflopMetaOf(done) };
+        flopInTheWay(replace);
+      }
+      const turn = () => turnOf(forFlop, send, async () => {
+        open();
+        if (forFlop) {
+          const done = finishedRecord(parsed);
+          if (done !== null) return done;
+        }
+        if (pre && pre.specHash === parsed.hash) return pre.solveId;
+        preflopTablesThere(parsed.request.seats);
+        const admitted = preflopAdmit(parsed);
+        const tables = loadVerifiedPushFoldTables({ seats: parsed.request.seats, ...tablesOptions() });
+        await clearPlace(replace, send);
+        // (The flop's solver took its time to be gone.)
+        if (forFlop) await passes(send, () => {});
+        open();
+        return startPreflop(parsed, admitted, tables).solveId;
+      });
+      if (!forFlop) return { preflop: preflopMetaOf(await turn()) };
+      // It took a flop's place, or asked for it: that is said as everything of a flop is.
+      const solveId = await turn();
+      return say([], send, () => ({ preflop: preflopMetaOf(solveId) }));
+    },
+
+    /** The state of a preflop solve; once it is done, the summary of its result too (content: through the gate). */
+    async preflopStatus(solveId, send) {
+      open();
+      const record = pre?.solveId === solveId ? null : preRecords.get(solveId);
+      if (record === undefined) throw coded('LAB_NOT_FOUND', 'unknown solve');
+      if (record === null || record.state !== 'done') { const payload = { preflop: preflopMetaOf(solveId) }; send(payload); return payload; }
+      const result = finishedResult(record.specHash, record.identity, record.request.seats);
+      if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
+      const payload = { preflop: preflopMeta(record), summary: summaryOf(result, record.request) };
+      await release([], handing(send, () => send(payload)));
+      return payload;
+    },
+
+    /** One decision node of a finished preflop result (content: through the gate). */
+    async preflopNode({ id: solveId, node }, send) {
+      open();
+      const record = preRecords.get(solveId);
+      if (!record) throw coded(pre?.solveId === solveId ? 'LAB_NOT_READY' : 'LAB_NOT_FOUND', 'no finished solve of that id');
+      // (A stopped solve has no result; a failed one is told as it failed.)
+      if (record.state !== 'done') throw coded(record.state === 'failed' ? record.code ?? 'LAB_FAILED' : 'LAB_NOT_FOUND', 'the solve has no result');
+      const result = finishedResult(record.specHash, record.identity, record.request.seats);
+      if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
+      let view;
+      try { view = nodeOf(result, node, record.request.seats); } catch (error) {
+        if (error instanceof RangeError) throw coded('LAB_SPEC_INVALID', 'no such node');
+        throw error;
+      }
+      const payload = { node: view };
+      await release([], handing(send, () => send(payload)));
+      return payload;
+    },
+
+    /** Stops a preflop solve: its child is ended, and it is over with no value. One that is over is told as it is. */
+    preflopStop(solveId) {
+      open();
+      if (pre?.solveId === solveId) void endPreflop(pre, 'stopped');
+      return { preflop: preflopMetaOf(solveId) };
+    },
+
 
     // ---- Large-field ICM and the game simulation (#472 PR-C) -----------------------------------------------
     // Computed in a child process of their own, one at a time (LAB_BUSY), whatever solve is live: none is replaced, none is
@@ -1376,6 +1692,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (idle) clearTimeout(idle);
         solve = null;
         spots.clear();
+        // A live preflop solve ends as replaced (its child is retired below with the others); what is kept of the past ones goes.
+        if (pre) void endPreflop(pre, 'replaced');
+        preRecords.clear();
+        for (const { timer } of preKept.values()) clearTimeout(timer);
+        preKept.clear();
         // Every worker this lab ever spawned and has not seen exit, one that is still starting included. None is added
         // once the lab is closed, and each is waited for once: the study service's end waits for this.
         const retired = await Promise.allSettled([...owned].map((entry) => retire(entry, 'closed')));

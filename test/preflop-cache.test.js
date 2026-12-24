@@ -1,0 +1,231 @@
+// The preflop result cache (#498 PR-B1, DESIGN §11.7): a file per spec hash in the user's solver cache folder, read
+// back only when every check holds. A file of this format and version that fails one is removed and is a miss; a file of
+// another format or version, one too large to be one, and a read that fails are misses that remove nothing. A write that
+// fails throws nothing. Past 24 files the oldest go.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import {
+  PREFLOP_CACHE, cacheFileOf, readCachedResult, writeCachedResult,
+} from '../tools/preflop-cache.js';
+import { decodeResult, encodeResult } from '../training/preflop-solver/result.js';
+import { createPreflopSolver } from '../training/preflop-solver/solver.js';
+import { jointModel, tableModelIdentity } from '../training/preflop-solver/model.js';
+import { labSpecOf, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { pairSource } from '../training/pushfold/pf-source.js';
+import { openAllin2 } from '../training/pushfold/allin-tables.js';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+
+const root = createOwnedTempDir('preflop-cache');
+let made = 0;
+const freshDir = () => { made += 1; const dir = path.join(root, `c${made}`); fs.mkdirSync(dir); return dir; };
+const pin = (name) => fs.readFileSync(new URL(`../training/data/${name}`, import.meta.url), 'utf8').split(/\s+/)[0];
+const PINS = { pair: pin('allin2-v1.sha256'), triple: pin('allin3-v1.sha256') };
+
+// A real result: a heads-up solve of the committed pair table, 15 big blinds, a few iterations.
+const pairBytes = fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url));
+const model = jointModel(2, { pair: pairSource(openAllin2(pairBytes, PINS.pair)) }, { pair: PINS.pair });
+function solved(stackBb) {
+  const { spec, tables, hash } = labSpecOf(preflopLabRequest({ seats: 2, stacksBb: [stackBb, stackBb], anteBbPercent: 0, payouts: null }), { pins: PINS });
+  const solver = createPreflopSolver({ ...spec, maxIterations: 25 }, tables, model);
+  solver.step(25);
+  const result = solver.result();
+  return { hash: result.hashes.spec, labHash: hash, bytes: encodeResult(result) };
+}
+// What the service expects of a two-seat result of the committed pair table.
+const EXPECT = { identity: tableModelIdentity({ kind: 'joint2', classes: 169, pins: { pair: PINS.pair } }), seats: 2 };
+const A = solved(15);
+const B = solved(16);
+// (the spec of 25 iterations is another spec than the lab's own: the cache is keyed by the hash the result carries)
+assert.notEqual(A.hash, A.labHash);
+
+const HEADER = 80;
+const sha = (bytes) => crypto.createHash('sha256').update(bytes).digest();
+/** A file of this format around `content`, its envelope consistent with it: only the checks inside can refuse it. */
+function envelopeOf(hash, content, { magic = 'PF5C', version = 1 } = {}) {
+  const out = Buffer.alloc(HEADER + content.length);
+  out.write(magic, 0, 'latin1');
+  out.writeUInt32LE(version, 4);
+  Buffer.from(hash, 'hex').copy(out, 8);
+  sha(content).copy(out, 40);
+  out.writeUInt32LE(content.length % 2 ** 32, 72);
+  out.writeUInt32LE(Math.floor(content.length / 2 ** 32), 76);
+  Buffer.from(content).copy(out, HEADER);
+  return out;
+}
+function place(dir, hash, bytes) {
+  const file = cacheFileOf(hash, { dir });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, bytes);
+  return file;
+}
+/** The bytes of a result whose header says its first block holds a billion numbers: nothing is allocated for them. */
+function largeBlocks(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const length = view.getUint32(8, true);
+  const header = JSON.parse(Buffer.from(bytes.subarray(12, 12 + length)).toString('utf8'));
+  header.blocks[0][1] = 1e9;
+  const json = Buffer.from(JSON.stringify(header), 'utf8');
+  const out = Buffer.alloc(12 + json.length + (bytes.length - 12 - length));
+  Buffer.from(bytes.subarray(0, 8)).copy(out, 0);
+  out.writeUInt32LE(json.length, 8);
+  json.copy(out, 12);
+  Buffer.from(bytes.subarray(12 + length)).copy(out, 12 + json.length);
+  return out;
+}
+/** The result `A` with its header changed by `change` and encoded again (blocks kept). */
+function reencoded(change) {
+  const result = decodeResult(A.bytes);
+  change(result);
+  return encodeResult(result);
+}
+
+test('the address: preflop/v1, the first two characters of the hash, the hash; a hash that is not 64 hex characters has none', () => {
+  const dir = freshDir();
+  assert.equal(cacheFileOf(A.hash, { dir }), path.join(dir, 'preflop', 'v1', A.hash.slice(0, 2), `${A.hash}.bin`));
+  for (const bad of ['../allin3-v1', A.hash.toUpperCase(), A.hash.slice(1), `${A.hash}0`, '', null, 7]) {
+    assert.throws(() => cacheFileOf(bad, { dir }), { code: 'PREFLOP_CACHE_HASH' }, String(bad));
+    assert.equal(readCachedResult(bad, { dir, expect: EXPECT }), null, String(bad));
+    assert.equal(writeCachedResult(bad, A.bytes, { dir }), false, String(bad));
+  }
+  assert.deepEqual(PREFLOP_CACHE, { version: 1, maxFiles: 24, maxContentBytes: 128 * 1024 ** 2 });
+});
+
+test('a result written is read back whole; another hash is a miss', () => {
+  const dir = freshDir();
+  assert.equal(writeCachedResult(A.hash, A.bytes, { dir }), true);
+  const file = cacheFileOf(A.hash, { dir });
+  assert.equal(fs.statSync(file).size, HEADER + A.bytes.length);
+  const hit = readCachedResult(A.hash, { dir, expect: EXPECT });
+  assert.deepEqual(hit, decodeResult(A.bytes));
+  assert.equal(readCachedResult(B.hash, { dir, expect: EXPECT }), null);
+  // nothing else is left in its folder (the temporary file was renamed)
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [`${A.hash}.bin`]);
+});
+
+test('a file of this format that fails a check is removed and is a miss: each check on its own', () => {
+  const cases = {
+    'truncated': (() => { const good = envelopeOf(A.hash, A.bytes); return good.subarray(0, good.length - 8); })(),
+    'trailing bytes': Buffer.concat([envelopeOf(A.hash, A.bytes), Buffer.alloc(8)]),
+    'another hash in the header': envelopeOf(B.hash, A.bytes),
+    'content not its checksum': (() => { const bytes = envelopeOf(A.hash, A.bytes); bytes[bytes.length - 1] ^= 1; return bytes; })(),
+    'content that does not decode': envelopeOf(A.hash, Buffer.from('not a result at all')),
+    'the result of another spec': envelopeOf(A.hash, B.bytes),
+    'a result whose header names another spec': envelopeOf(A.hash, reencoded((r) => { r.hashes.spec = B.hash; })),
+    'a result of a synthetic model': envelopeOf(A.hash, reencoded((r) => { r.hashes.model = { ...r.hashes.model, kind: 'content' }; })),
+    'blocks shorter than its nodes': envelopeOf(A.hash, reencoded((r) => { r.nodes = [...r.nodes, { seat: 0, history: 'x', actions: ['f', 'c'] }]; })),
+    'a strategy shorter than its actions': envelopeOf(A.hash, reencoded((r) => { r.nodes = r.nodes.map((node, i) => (i === 0 ? { ...node, actions: [...node.actions, 'z'] } : node)); })),
+    'a missing block': envelopeOf(A.hash, reencoded((r) => { r.cfMass = new Float64Array(0); })),
+    'a value that is not finite': envelopeOf(A.hash, reencoded((r) => { r.classValue[7] = Number.NaN; })),
+    'a model of another pair table': envelopeOf(A.hash, reencoded((r) => { r.hashes.model = { ...r.hashes.model, pair: 'f'.repeat(64) }; })),
+    'gains of another table size': envelopeOf(A.hash, reencoded((r) => { r.gains = [...r.gains, 0]; })),
+    'a small file whose header names large blocks': envelopeOf(A.hash, largeBlocks(A.bytes)),
+  };
+  for (const [name, bytes] of Object.entries(cases)) {
+    const dir = freshDir();
+    const file = place(dir, A.hash, bytes);
+    assert.equal(readCachedResult(A.hash, { dir, expect: EXPECT }), null, name);
+    assert.equal(fs.existsSync(file), false, `${name}: removed`);
+  }
+  // the control: the same envelope around the right content is a hit; a reader that expects another model, or another
+  // table size, misses it (and removes it)
+  const dir = freshDir();
+  place(dir, A.hash, envelopeOf(A.hash, A.bytes));
+  assert.notEqual(readCachedResult(A.hash, { dir, expect: EXPECT }), null);
+  assert.equal(readCachedResult(A.hash, { dir, expect: { ...EXPECT, seats: 3 } }), null);
+  place(dir, A.hash, envelopeOf(A.hash, A.bytes));
+  assert.equal(readCachedResult(A.hash, { dir }), null, 'nothing expected: nothing is a hit');
+});
+
+test('a file of another format or version, one too large to be one, a directory, and a read that fails are misses that remove nothing', () => {
+  for (const [name, bytes] of Object.entries({
+    'another magic': envelopeOf(A.hash, A.bytes, { magic: 'PF5X' }),
+    'another version': envelopeOf(A.hash, A.bytes, { version: 2 }),
+    'shorter than a header': Buffer.from('PF5C'),
+  })) {
+    const dir = freshDir();
+    const file = place(dir, A.hash, bytes);
+    assert.equal(readCachedResult(A.hash, { dir, expect: EXPECT }), null, name);
+    assert.equal(fs.existsSync(file), true, `${name}: kept`);
+  }
+  // too large: not read at all
+  const dir = freshDir();
+  const file = place(dir, A.hash, envelopeOf(A.hash, A.bytes));
+  let read = 0;
+  const big = { ...fs, lstatSync: (p) => Object.assign(Object.create(Object.getPrototypeOf(fs.lstatSync(p))), fs.lstatSync(p), { size: HEADER + PREFLOP_CACHE.maxContentBytes + 1 }), readFileSync: (...args) => { read += 1; return fs.readFileSync(...args); } };
+  assert.equal(readCachedResult(A.hash, { dir, fsApi: big, expect: EXPECT }), null);
+  assert.equal(read, 0);
+  assert.equal(fs.existsSync(file), true);
+  // a read that fails
+  const failing = { ...fs, readFileSync: () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); } };
+  assert.equal(readCachedResult(A.hash, { dir, fsApi: failing, expect: EXPECT }), null);
+  assert.equal(fs.existsSync(file), true);
+  // a directory where the file would be
+  const other = freshDir();
+  fs.mkdirSync(cacheFileOf(A.hash, { dir: other }), { recursive: true });
+  assert.equal(readCachedResult(A.hash, { dir: other, expect: EXPECT }), null);
+  assert.equal(fs.statSync(cacheFileOf(A.hash, { dir: other })).isDirectory(), true);
+});
+
+test('a file of another format or version at the address is not replaced by a write, nor counted or removed by the pruning', () => {
+  const dir = freshDir();
+  const foreign = envelopeOf(A.hash, A.bytes, { version: 2 });
+  const file = place(dir, A.hash, foreign);
+  // the miss, the solve again, the write: the file stays as it was
+  assert.equal(readCachedResult(A.hash, { dir, expect: EXPECT }), null);
+  assert.equal(writeCachedResult(A.hash, A.bytes, { dir }), false);
+  assert.deepEqual(fs.readFileSync(file), foreign);
+  // past 24 files of this format: the foreign one, the oldest of all, is neither removed nor counted; nor is a temporary
+  // file of another service
+  fs.utimesSync(file, 1, 1);
+  const temporary = path.join(path.dirname(file), `${A.hash}.0011223344556677.tmp`);
+  fs.writeFileSync(temporary, 'x');
+  fs.utimesSync(temporary, 1, 1);
+  const hashes = Array.from({ length: PREFLOP_CACHE.maxFiles + 1 }, (_, i) => crypto.createHash('sha256').update(`f${i}`).digest('hex'));
+  const t0 = Date.now() / 1000 - 10_000;
+  hashes.slice(0, -1).forEach((hash, i) => fs.utimesSync(place(dir, hash, envelopeOf(hash, Buffer.from('x'))), t0 + i, t0 + i));
+  assert.equal(writeCachedResult(hashes.at(-1), B.bytes, { dir }), true);
+  assert.deepEqual(hashes.filter((hash) => fs.existsSync(cacheFileOf(hash, { dir }))), hashes.slice(1));
+  assert.deepEqual(fs.readFileSync(file), foreign);
+  assert.equal(fs.existsSync(temporary), true);
+  // the control: a file of this format at the address is replaced
+  const mine = freshDir();
+  place(mine, A.hash, envelopeOf(A.hash, B.bytes));
+  assert.equal(writeCachedResult(A.hash, A.bytes, { dir: mine }), true);
+  assert.deepEqual(readCachedResult(A.hash, { dir: mine, expect: EXPECT }), decodeResult(A.bytes));
+});
+
+test('a write that fails throws nothing, leaves no temporary file and no result', () => {
+  for (const step of ['openSync', 'writeSync', 'renameSync']) {
+    const dir = freshDir();
+    const injected = () => { throw Object.assign(new Error(`injected ${step}`), { code: 'EIO' }); };
+    // (the open of the temporary file only: the look at what is at the address opens too)
+    const failing = { ...fs, [step]: step === 'openSync' ? (file, flags, ...rest) => (flags === 'wx' ? injected() : fs.openSync(file, flags, ...rest)) : injected };
+    assert.equal(writeCachedResult(A.hash, A.bytes, { dir, fsApi: failing }), false, step);
+    const folder = path.dirname(cacheFileOf(A.hash, { dir }));
+    assert.deepEqual(fs.existsSync(folder) ? fs.readdirSync(folder) : [], [], step);
+  }
+});
+
+test('past 24 files the ones written longest ago go, whatever folder of the cache they are in', () => {
+  const dir = freshDir();
+  const hashes = [];
+  for (let i = 0; hashes.length < PREFLOP_CACHE.maxFiles + 2; i += 1) {
+    const hash = crypto.createHash('sha256').update(`h${i}`).digest('hex');
+    hashes.push(hash);
+  }
+  const t0 = Date.now() / 1000 - 10_000;
+  hashes.forEach((hash, i) => {
+    const file = place(dir, hash, envelopeOf(hash, Buffer.from('x')));
+    fs.utimesSync(file, t0 + i, t0 + i);
+  });
+  // the write of one more makes the count 27: the three oldest go
+  assert.equal(writeCachedResult(A.hash, A.bytes, { dir }), true);
+  const left = hashes.filter((hash) => fs.existsSync(cacheFileOf(hash, { dir })));
+  assert.deepEqual(left, hashes.slice(3));
+  assert.equal(fs.existsSync(cacheFileOf(A.hash, { dir })), true);
+  assert.ok(new Set(hashes.map((hash) => hash.slice(0, 2))).size > 1, 'the files are in more than one folder');
+});

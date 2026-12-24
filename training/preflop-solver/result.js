@@ -68,11 +68,16 @@ export function decodeResult(bytes) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (String.fromCharCode(...bytes.subarray(0, 4)) !== MAGIC || view.getUint32(4, true) !== ENCODING_VERSION) throw internal('not a preflop result');
   const length = view.getUint32(8, true);
+  if (12 + length > bytes.length) throw internal('a preflop result shorter than its header');
   const header = JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + length)));
   let at = 12 + length;
+  // The blocks the header names fill the rest exactly: checked before anything is allocated (a header may say anything).
+  const blocks = header?.blocks;
+  if (!Array.isArray(blocks) || !blocks.every((entry) => Array.isArray(entry) && entry.length === 2 && BLOCKS.includes(entry[0]) && Number.isSafeInteger(entry[1]) && entry[1] >= 0)
+    || blocks.reduce((sum, [, count]) => sum + count * 8, 0) !== bytes.length - at) throw internal('a preflop result whose blocks are not its bytes');
   const result = { ...header };
   delete result.blocks;
-  for (const [name, count] of header.blocks) {
+  for (const [name, count] of blocks) {
     const block = new Float64Array(count);
     for (let i = 0; i < count; i += 1) {
       block[i] = view.getFloat64(at, true);

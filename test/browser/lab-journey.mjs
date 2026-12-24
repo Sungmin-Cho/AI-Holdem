@@ -1,6 +1,8 @@
 // Solver lab journey: a turn spot is made and solved by the real study server and its real worker thread, solved
 // further, and walked through down to a river decision in a real browser; then a flop of the smallest tree, started once
-// what it takes was shown, and read down to a turn decision.
+// what it takes was shown, and read down to a turn decision; then the preflop tab (#498): the two refusals of what it does
+// not take yet in their own words, a heads-up solve of the real service and child from an empty result cache, read down an
+// action, and the same request to a new service, answered from the cache on disk.
 import { finishJourney, selfTestJourney, cleanupJourney } from './journey-exit.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -8,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startDrillServer } from '../../tools/drill-server.js';
+import { createLabService } from '../../tools/lab-service.js';
 import { createBrowserWorkspace, runOwnedCommand } from '../helpers/learning-browser-fixture.mjs';
 
 export const requiredJourneyChecks = Object.freeze([
@@ -22,6 +25,12 @@ export const requiredJourneyChecks = Object.freeze([
   'flop-estimate-shown',
   'flop-solve-finishes',
   'flop-turn-decision-shown',
+  'preflop-stacks-refused-in-its-words',
+  'preflop-payouts-refused-in-its-words',
+  'preflop-solve-finishes',
+  'preflop-node-after-an-action',
+  'preflop-result-cached',
+  'preflop-cache-hit-from-disk',
   'no-uncaught-errors',
   'owned-cleanup',
 ]);
@@ -42,6 +51,24 @@ const UI_EXPRESSION = `JSON.stringify((() => {
     cards: document.querySelectorAll('#lab-view .lab-picker button').length, cells: document.querySelectorAll('#lab-view .lab-node [data-lab-cell]').length,
     estimate: q('#flop-panel')?.hidden === false ? text('#flop-estimate') : '', mayStart: q('#flop-solve')?.hidden === false && !q('#flop-solve').disabled };
 })())`;
+// One read of what the page shows of the preflop tab.
+const PRE_EXPRESSION = `JSON.stringify((() => {
+  const q = (selector) => document.querySelector(selector);
+  const text = (selector) => q(selector)?.textContent ?? '';
+  return { form: q('#pre-form')?.hidden === false && q('#pre-seats').options.length > 0, line: text('#pre-line'), error: text('#pre-error'), view: text('#lab-view'),
+    claim: text('#lab-view .lab-pf-claim strong'), seats: [...document.querySelectorAll('#lab-view .lab-pre-seats tr')].map((row) => row.textContent),
+    abstraction: [...document.querySelectorAll('#lab-view .lab-pre-abstraction li')].map((node) => node.textContent), head: text('#lab-view .lab-pre-where .lab-node-head'),
+    back: document.querySelectorAll('#lab-view .lab-pre-where button').length, cells: document.querySelectorAll('#lab-view [data-lab-cell^="pre:"]').length,
+    actions: [...document.querySelectorAll('#lab-view .lab-actions .lab-action')].map((node) => [node.querySelector('.lab-action-label').textContent, node.querySelector('button') ? 'down' : 'ends']) };
+})())`;
+// Sets the preflop form: the seat count (its stack fields made anew), the stacks, the value basis; then submits it.
+const PRE_SUBMIT = (seats, stacks, payouts) => `(() => { const seatsNode = document.querySelector('#pre-seats'); seatsNode.value = ${JSON.stringify(String(seats))}; seatsNode.dispatchEvent(new Event('change'));
+  const inputs = [...document.querySelectorAll('#pre-stacks input')]; ${JSON.stringify(stacks)}.forEach((value, i) => { inputs[i].value = String(value); });
+  const basis = document.querySelector('#pre-payouts'); basis.value = ${JSON.stringify(payouts)}; basis.dispatchEvent(new Event('change'));
+  document.querySelector('#pre-submit').click(); return inputs.length; })()`;
+// The files of the result cache, under any subfolder.
+const cacheFiles = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
+  .map((entry) => path.join(entry.parentPath ?? entry.path, entry.name));
 const total = (actions) => actions.reduce((sum, [, share]) => sum + Number.parseFloat(share), 0);
 const isStrategy = (ui) => ui.actions.length > 1 && ui.cells > 0 && Math.abs(total(ui.actions) - 100) < 0.5;
 
@@ -53,7 +80,7 @@ export async function runLabJourney(outDir) {
   const session = `solver-lab-${randomUUID()}`;
   const token = randomBytes(16).toString('hex');
   const redact = (text) => String(text ?? '').replaceAll(token, '[redacted]');
-  let workspace; let server; let browserStarted = false; let failure;
+  let workspace; let cacheSpace; let server; let browserStarted = false; let failure;
   async function browser(args) {
     const receipt = await runOwnedCommand('npx', ['--yes', 'agent-browser@0.36.0', '--session', session, '--json', ...args], { timeoutMs: 45_000 });
     assert.equal(receipt.exitCode, 0, `agent-browser ${args[0]} failed (timeout=${receipt.timedOut}): ${redact(receipt.stdout).slice(0, 2000)}`);
@@ -64,11 +91,11 @@ export async function runLabJourney(outDir) {
   const evaluate = async (expression) => { const data = await browser(['eval', expression]); return data?.result ?? data; };
   const ui = async () => JSON.parse(await evaluate(UI_EXPRESSION));
   // The page waits 40 seconds for an answer, and a question can stand behind another: longer than both.
-  async function waitUi(accept, label, timeoutMs = 90_000) {
+  async function waitUi(accept, label, timeoutMs = 90_000, read = ui) {
     const deadline = Date.now() + timeoutMs;
     let value;
     for (;;) {
-      value = await ui();
+      value = await read();
       if (accept(value)) return value;
       if (Date.now() >= deadline) throw new Error(`${label} timed out: ${JSON.stringify(value).slice(0, 800)}`);
       await new Promise((resolve) => setTimeout(resolve, 150));
@@ -84,9 +111,13 @@ export async function runLabJourney(outDir) {
     if (!${pattern}.test(item.querySelector('.lab-action-label').textContent)) continue; item.querySelector('button').click(); return true; } return false; })()`);
   // A solve may take its own time limit (two minutes) on a slow host, and the page asks once a second.
   const SOLVE_MS = 180_000;
+  const waitPre = async (accept, label, timeoutMs) => waitUi(accept, label, timeoutMs, async () => JSON.parse(await evaluate(PRE_EXPRESSION)));
+  // A study server whose lab keeps its preflop results in this run's own cache folder (empty when the run starts).
+  const labServer = () => startDrillServer({ storeDir: workspace.root, token, labService: createLabService({ storeDir: workspace.root, preflopCacheDir: cacheSpace.root }) });
   try {
     workspace = createBrowserWorkspace();
-    server = await startDrillServer({ storeDir: workspace.root, token });
+    cacheSpace = createBrowserWorkspace();
+    server = await labServer();
     browserStarted = true;
     await browser(['set', 'viewport', '1280', '900']);
     await browser(['open', `http://127.0.0.1:${server.port}/lab.html#token=${token}`]);
@@ -140,6 +171,55 @@ export async function runLabJourney(outDir) {
     check('flop-turn-decision-shown', { head: turn.head, crumbs: turn.crumbs, actions: turn.actions });
     await browser(['screenshot', path.join(outDir, 'flop-turn-decision.png')]);
 
+    // The preflop tab: what it does not take yet is said in its own words, through the real form and the real service.
+    await browser(['click', '#tab-preflop']);
+    await waitPre((value) => value.form, 'the preflop form');
+    await evaluate(PRE_SUBMIT(2, [15, 20], 'chips'));
+    const stacks = await waitPre((value) => value.view.includes('이 판은 아직 프리플랍 풀이가 받지 않습니다.'), 'the refusal of stacks that differ');
+    assert.match(stacks.view, /좌석마다 스택이 다릅니다\. 다음 단계에서 지원합니다\./);
+    check('preflop-stacks-refused-in-its-words', { view: stacks.view });
+    await evaluate(PRE_SUBMIT(3, [15, 15, 15], 'sng-50-30-20'));
+    const payouts = await waitPre((value) => value.view.includes('상금 구조의 ICM 은 아직 풀지 않습니다.'), 'the refusal of a prize structure');
+    assert.match(payouts.view, /이 판은 아직 프리플랍 풀이가 받지 않습니다\. 상금 구조의 ICM 은 아직 풀지 않습니다\. 다음 단계에서 지원합니다\./);
+    assert.doesNotMatch(payouts.view, /좌석마다/);
+    check('preflop-payouts-refused-in-its-words', { view: payouts.view });
+    // A heads-up solve from an empty cache: its summary, its simplifications and the first decision's grid; down an action.
+    assert.deepEqual(cacheFiles(cacheSpace.root), [], 'the cache folder is empty');
+    await evaluate(PRE_SUBMIT(2, [15, 15], 'chips'));
+    const preSolved = await waitPre((value) => value.cells === 169 && value.actions.length > 1 && value.seats.length === 3, 'the preflop solve and its first decision', SOLVE_MS);
+    assert.match(preSolved.line, /^풀이 완료 · 반복 \d+ · [^·]+ 경과$/, 'solved here, not read');
+    assert.match(preSolved.view, /2인 · 스택 15BB\(모든 좌석 같음\) · 앤티 없음 · 칩 EV/);
+    assert.ok(preSolved.abstraction.length > 0 && preSolved.abstraction.every((line) => !line.startsWith('단순화: ')), 'every simplification is said in words');
+    assert.match(preSolved.head, /^첫 행동 · SB의 결정$/);
+    check('preflop-solve-finishes', { line: preSolved.line, claim: preSolved.claim, seats: preSolved.seats, abstraction: preSolved.abstraction, actions: preSolved.actions });
+    const down = preSolved.actions.findIndex(([, way]) => way === 'down');
+    assert.ok(down >= 0 && preSolved.actions.some(([, way]) => way === 'ends'), 'an action with a decision after it and one that ends the hand');
+    assert.equal(await evaluate(`(() => { const item = document.querySelectorAll('#lab-view .lab-actions .lab-action')[${down}]; item?.querySelector('button')?.click(); return Boolean(item); })()`), true);
+    const after = await waitPre((value) => value.back === 2 && value.cells === 169 && value.head !== preSolved.head, 'the decision after an action');
+    assert.match(after.head, /^SB .+ · BB의 결정$/);
+    check('preflop-node-after-an-action', { head: after.head, actions: after.actions });
+    await browser(['screenshot', path.join(outDir, 'preflop-decision.png')]);
+    const [cached] = cacheFiles(cacheSpace.root);
+    assert.equal(cacheFiles(cacheSpace.root).length, 1, 'one result in the cache');
+    const written = { bytes: fs.readFileSync(cached), mtimeMs: fs.statSync(cached).mtimeMs };
+    check('preflop-result-cached', { bytes: written.bytes.length });
+    // A new service on the same cache folder answers the same request from the disk: nothing is solved, the file stays as it was.
+    await server.close();
+    server = null;
+    server = await labServer();
+    await browser(['open', `http://127.0.0.1:${server.port}/lab.html#token=${token}`]);
+    await waitUi((value) => value.form, 'the form of the new service');
+    await browser(['click', '#tab-preflop']);
+    await waitPre((value) => value.form, 'the preflop form of the new service');
+    await evaluate(PRE_SUBMIT(2, [15, 15], 'chips'));
+    const hit = await waitPre((value) => value.cells === 169 && value.seats.length === 3, 'the cached result', 60_000);
+    assert.match(hit.line, /^풀이 완료 · 반복 \d+$/, 'read, not solved: no time was spent');
+    assert.equal(hit.line, preSolved.line.replace(/ · [^·]+ 경과$/, ''), 'the same iterations');
+    assert.deepEqual([hit.seats, hit.abstraction, hit.head], [preSolved.seats, preSolved.abstraction, preSolved.head]);
+    assert.deepEqual(cacheFiles(cacheSpace.root), [cached]);
+    assert.ok(fs.readFileSync(cached).equals(written.bytes) && fs.statSync(cached).mtimeMs === written.mtimeMs, 'the cached file was not written again');
+    check('preflop-cache-hit-from-disk', { line: hit.line });
+
     const errors = await browser(['errors']);
     assert.deepEqual(errors?.errors, []);
     check('no-uncaught-errors', {});
@@ -149,6 +229,7 @@ export async function runLabJourney(outDir) {
       async () => { if (browserStarted) await browser(['close']); },
       async () => { if (server) await server.close(); },
       () => { workspace?.close(); },
+      () => { cacheSpace?.close(); },
     ] });
     failure = cleanup.failure;
     if (!cleanup.errors.length) checks.push('owned-cleanup');
