@@ -140,6 +140,9 @@ test('a file of this format that fails a check is removed and is a miss: each ch
   assert.equal(readCachedResult(A.hash, { dir }), null, 'nothing expected: nothing is a hit');
 });
 
+/** A stat as the file system gave it, of another size. */
+const sized = (stat, size) => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { size });
+
 test('a file of another format or version, one too large to be one, a directory, and a read that fails are misses that remove nothing', () => {
   for (const [name, bytes] of Object.entries({
     'another magic': envelopeOf(A.hash, A.bytes, { magic: 'PF5X' }),
@@ -154,20 +157,43 @@ test('a file of another format or version, one too large to be one, a directory,
   // too large: not read at all
   const dir = freshDir();
   const file = place(dir, A.hash, envelopeOf(A.hash, A.bytes));
-  let read = 0;
-  const big = { ...fs, lstatSync: (p) => Object.assign(Object.create(Object.getPrototypeOf(fs.lstatSync(p))), fs.lstatSync(p), { size: HEADER + PREFLOP_CACHE.maxContentBytes + 1 }), readFileSync: (...args) => { read += 1; return fs.readFileSync(...args); } };
+  let opened = 0;
+  const big = { ...fs, lstatSync: (p) => sized(fs.lstatSync(p), HEADER + PREFLOP_CACHE.maxContentBytes + 1), openSync: (...args) => { opened += 1; return fs.openSync(...args); } };
   assert.equal(readCachedResult(A.hash, { dir, fsApi: big, expect: EXPECT }), null);
-  assert.equal(read, 0);
+  assert.equal(opened, 0);
   assert.equal(fs.existsSync(file), true);
   // a read that fails
-  const failing = { ...fs, readFileSync: () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); } };
+  const failing = { ...fs, readSync: () => { throw Object.assign(new Error('denied'), { code: 'EACCES' }); } };
   assert.equal(readCachedResult(A.hash, { dir, fsApi: failing, expect: EXPECT }), null);
   assert.equal(fs.existsSync(file), true);
+  // the control of both: the same file through the same reader, nothing changed, is a hit
+  assert.notEqual(readCachedResult(A.hash, { dir, fsApi: { ...fs }, expect: EXPECT }), null);
   // a directory where the file would be
   const other = freshDir();
   fs.mkdirSync(cacheFileOf(A.hash, { dir: other }), { recursive: true });
   assert.equal(readCachedResult(A.hash, { dir: other, expect: EXPECT }), null);
   assert.equal(fs.statSync(cacheFileOf(A.hash, { dir: other })).isDirectory(), true);
+});
+
+test('a file that changes once it was looked at is read by its open descriptor and no further: grown past the limit, grown, or shrunk, it is a miss that removes nothing', () => {
+  const content = envelopeOf(A.hash, A.bytes);
+  const most = HEADER + PREFLOP_CACHE.maxContentBytes;
+  // (`said` is the size the open descriptor says: what the file is by the time it is opened)
+  for (const [name, said] of [['grown past the limit', most + 1], ['grown after the descriptor was read', content.length - 10], ['shrunk after the descriptor was read', content.length + 5]]) {
+    const dir = freshDir();
+    const file = place(dir, A.hash, content);
+    let asked = 0;
+    let reads = 0;
+    const changed = {
+      ...fs,
+      fstatSync: (fd) => sized(fs.fstatSync(fd), said),
+      readSync: (fd, buffer, offset, length, position) => { reads += 1; asked = Math.max(asked, offset + length); return fs.readSync(fd, buffer, offset, length, position); },
+    };
+    assert.equal(readCachedResult(A.hash, { dir, fsApi: changed, expect: EXPECT }), null, name);
+    if (said > most) assert.equal(reads, 0, `${name}: not read`);
+    else assert.ok(asked <= said + 1, `${name}: read no further than a byte past what the descriptor said (${asked})`);
+    assert.deepEqual(fs.readFileSync(file), content, `${name}: kept`);
+  }
 });
 
 test('a file of another format or version at the address is not replaced by a write, nor counted or removed by the pruning', () => {

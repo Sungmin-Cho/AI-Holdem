@@ -13,9 +13,11 @@
 // the check a solve's result passes before it is kept (checkResult: that spec hash, the expected model identity — of the
 // committed tables — and seats, blocks as long as its nodes and actions say, every number finite).
 // A file of this format and version that fails one is removed (a failed removal is ignored) and is a miss. A file of
-// another magic or version, one too large, and a read that fails are misses that remove nothing. A write does not replace
-// a file of another magic or version or one it cannot read, and the pruning of the oldest neither counts nor removes one;
-// a file too large that begins as one of this format and version is treated as one by both (replaced, or pruned in turn).
+// another magic or version, one too large, one that changed while it was read (the read goes by the size its open
+// descriptor gives, and one byte past it, never further), and a read that fails are misses that remove nothing. A write
+// does not replace a file of another magic or version or one it cannot read, and the pruning of the oldest neither counts
+// nor removes one; a file too large that begins as one of this format and version is treated as one by both (replaced,
+// or pruned in turn).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -50,6 +52,27 @@ function envelope(hash, content) {
 }
 
 /**
+ * The bytes of the file, read by what its open descriptor says and no further: a regular file of at most `most` bytes, read to
+ * the size the descriptor gave and one byte past it. A file replaced or grown after it was looked at is so read at most one byte
+ * past that size, and is null (a miss), as one that shrank meanwhile is. Throws what the file system throws.
+ */
+function readBounded(file, most, fsApi) {
+  const fd = fsApi.openSync(file, 'r');
+  try {
+    const stat = fsApi.fstatSync(fd);
+    if (!stat.isFile() || stat.size > most) return null;
+    const bytes = Buffer.alloc(stat.size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const read = fsApi.readSync(fd, bytes, length, bytes.length - length, length);
+      if (read === 0) break;
+      length += read;
+    }
+    return length === stat.size ? bytes.subarray(0, length) : null;
+  } finally { try { fsApi.closeSync(fd); } catch { /* nothing more to do */ } }
+}
+
+/**
  * The decoded result of that spec hash, or null (a miss). Never throws. `expect`: { identity, seats }, the model and the
  * table the hash was made for: the result must be that one (training/preflop-solver/lab-view.js checkResult), as a solve's
  * result must be before it is kept.
@@ -61,8 +84,9 @@ export function readCachedResult(hash, { expect, dir = solverCacheDir(), fsApi =
   try {
     const stat = fsApi.lstatSync(file);
     if (!stat.isFile() || stat.size > HEADER + PREFLOP_CACHE.maxContentBytes) return null;
-    bytes = fsApi.readFileSync(file);
+    bytes = readBounded(file, HEADER + PREFLOP_CACHE.maxContentBytes, fsApi);
   } catch { return null; }
+  if (bytes === null) return null;
   if (bytes.length < 8 || bytes.toString('latin1', 0, 4) !== MAGIC || bytes.readUInt32LE(4) !== PREFLOP_CACHE.version) return null;
   const drop = () => { try { fsApi.unlinkSync(file); } catch { /* another service, or nothing to remove */ } return null; };
   if (bytes.length < HEADER || bytes.toString('hex', 8, 40) !== hash) return drop();

@@ -148,7 +148,9 @@ export function createPreflopJob({
       state.phase = null;
       say('done');
     } catch (error) {
-      const code = fail(error);
+      // A failure seen past the deadline is the deadline's (DESIGN §11.5): the workers' round trip is the deadline itself,
+      // counted from each request, so a worker that stopped answering is heard of only after it. One seen in time keeps its code.
+      const code = fail(now() > deadlineAt ? coded('LAB_TIMEOUT', `the solve ran out of time (${error?.message ?? 'failed'})`) : error);
       if (!answered) refuse(coded(code, error?.message ?? 'failed'));
     }
   }

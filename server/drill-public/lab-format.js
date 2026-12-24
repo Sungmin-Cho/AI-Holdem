@@ -507,6 +507,11 @@ export const pfError = (code) => PF_ERRORS[code] ?? labError(code);
 const PF_NAMES = { 2: ['SB', 'BB'], 3: ['BTN', 'SB', 'BB'], 4: ['UTG', 'BTN', 'SB', 'BB'], 5: ['UTG', 'CO', 'BTN', 'SB', 'BB'], 6: ['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
   7: ['UTG', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'], 8: ['UTG', 'UTG+1', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'], 9: ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'] };
 export const pfPositions = (seats) => (PF_NAMES[seats] ? [...PF_NAMES[seats]] : []);
+/** The position names of the preflop solver (shared/preflop-key.js PREFLOP_ORDERS_V3, which the result's positions are; copied here:
+ * the page loads no module of shared/), for the stacks of its form. */
+const PRE_NAMES = { 2: ['SB', 'BB'], 3: ['BTN', 'SB', 'BB'], 4: ['CO', 'BTN', 'SB', 'BB'], 5: ['HJ', 'CO', 'BTN', 'SB', 'BB'], 6: ['UTG', 'HJ', 'CO', 'BTN', 'SB', 'BB'],
+  7: ['UTG', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'], 8: ['UTG', 'UTG1', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'], 9: ['UTG', 'UTG1', 'UTG2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'] };
+export const preflopPositions = (seats) => (PRE_NAMES[seats] ? [...PRE_NAMES[seats]] : []);
 
 /** What was solved, in words: seats, stacks, ante and the value basis (from `result.request`, never from the form). */
 export function pfRequestLabel(request) {
@@ -1025,15 +1030,18 @@ export function preflopSetupLabel(summary) {
 
 /** The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. */
 export function abstractionLine(label) {
-  if (label === 'tree-v1') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나, 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 뒤에는 레이즈가 없습니다. 올인을 콜한 뒤 남은 칩은 쓰지 않고 바로 쇼다운합니다.';
+  if (label === 'tree-v1') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나(크기 표 v1), 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 뒤에는 레이즈가 없습니다. 올인을 콜한 뒤 남은 칩은 쓰지 않고 바로 쇼다운합니다.';
   const caps = /^caps-([0-9]+)$/.exec(label);
-  if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다.`;
+  // (DESIGN §7, J4: what the caps change, as the prototype before the design measured it, and what it did not measure)
+  if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다. 설계 전 시제품에서 3벳부터 2명으로 줄이면 상한 3과 견줘 블라인드 밖 좌석의 EV가 6인 100BB에서 최대 0.018BB, 9인 100BB에서 최대 0.032BB 달라졌습니다(블라인드의 차이와 상한 3 자체의 효과는 재지 않았습니다).`;
   if (label === 'independent-seats') return '좌석 사이의 카드 제거를 무시한 독립 좌석 근사입니다.';
   if (label === 'triple-table-sampled') return '3인 쇼다운 확률은 표본으로 만든 표에서 옵니다(몬테카를로 잡음 RMS 0.45%p). 3인 테이블에서는 한 좌석이 접은 뒤 두 좌석의 올인도 이 표에서 옵니다. 4인 이상에서 두 좌석만 남은 올인은 정확한 2인 표의 값입니다.';
   const rank = /^three-way-rank-([0-9]+)$/.exec(label);
-  if (rank) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.`;
+  // (DESIGN §7: the errors of the 16-term decomposition as #498 PR-A's B9 measured them on the product model and the committed
+  // tables, so said of 16 terms only)
+  if (rank) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.${rank[1] === '16' ? ' 그 오차(PR-A 실측): 3인 주 팟 몫은 무게 RMS 0.67%p, 클래스별 RMS 최악 0.76%p(22), 딜할 수 있는 칸 하나에서 최대 15.44%p, 사이드 팟 몫은 무게 RMS 0.40%p, 클래스별 RMS 최악 0.42%p(22), 칸 하나에서 최대 2.61%p입니다. 분해한 몫의 최소는 주 팟 0.0088, 사이드 팟 0.029로 0보다 작지 않습니다.' : ''}`;
   if (label === 'three-seat-flop-pair-equity') return '3인 테이블에서 한 좌석이 접은 플랍 끝의 에퀴티는 남은 두 좌석의 2인 표 값입니다.';
-  if (label === 'eqr-three-additive') return '3인 실현 에퀴티(EQR)는 덧셈 정규화로 맞췄습니다(몫이 드물게 0보다 조금 작습니다).';
+  if (label === 'eqr-three-additive') return '3인 실현 에퀴티(EQR)는 덧셈 정규화로 맞췄습니다(몫이 드물게 0보다 조금 작습니다. 정확한 에퀴티에서 표 v1의 최소는 −0.057, PR-A가 잰 6인 15BB 앤티 100% 풀이의 3인 플랍 끝에서 분해한 몫의 최소는 −0.0084입니다).';
   const eqr = /^eqr-(.+)-([a-z]+)$/.exec(label);
   if (eqr) return `플랍까지 간 끝의 실현 에퀴티(EQR)는 표 ${eqr[1]}의 값이고, ${eqr[2] === 'uncalibrated' ? '보정 전' : eqr[2]}입니다.`;
   if (label.startsWith('icm-outcome-')) return 'ICM 결과 분포는 근사입니다.';

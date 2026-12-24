@@ -275,6 +275,16 @@ test('a result that is gone: said so, with a way to solve it again as it was ask
   assert.deepEqual(page.posts('/api/lab/preflop-solve')[1].body, page.posts('/api/lab/preflop-solve')[0].body);
 });
 
+test('the form names its seats as the result does: at four seats the first stack is the cutoff\'s, where the push/fold form has UTG', async (t) => {
+  const page = await open(t, { script: {} });
+  page.$('tab-preflop').click();
+  page.$('pre-seats').value = '4'; page.$('pre-seats').dispatch('change');
+  assert.match(page.$('pre-stacks').textContent, /^CO 스택\(BB\)BTN 스택\(BB\)SB 스택\(BB\)BB 스택\(BB\)$/);
+  page.$('tab-pushfold').click();
+  page.$('pf-seats').value = '4'; page.$('pf-seats').dispatch('change');
+  assert.match(page.$('pf-stacks').textContent, /^UTG 스택\(BB\)/, 'the push/fold form as it was');
+});
+
 test('the form: two to nine seats, a stack field per seat in BB from 15 to 100, chip EV first; the ante and a custom prize list are read only when chosen', async (t) => {
   const page = await open(t, { script: { '/api/lab/preflop-solve': { ok: false, code: 'LAB_BUSY' } } });
   page.$('tab-preflop').click();

@@ -249,6 +249,31 @@ test('a postflop start names a live preflop solve, and lets it go once accepted'
   assert.equal(h.state.pre.solve, null);
 });
 
+test('a preflop start queued behind a postflop start that lets the held preflop solve go keeps its turn: sent naming the solve it meant to replace, the service\'s LAB_OCCUPIED said', async () => {
+  const river = deferred();
+  let starts = 0;
+  const h = harness({ 'POST /api/lab/preflop-solve': () => ((starts += 1) === 1 ? { ok: true, preflop: META('starting') } : { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'p'.repeat(24) } }),
+    'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') },
+    'POST /api/lab/spot': { ok: true, spotId: 's'.repeat(24), spec: { street: 'river' }, context: { origin: 'preset', positions: ['BB', 'BTN'] } },
+    'POST /api/lab/solve': () => river.promise, '/api/lab/gate': GATE_OPEN });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.controller.setMode('spot');
+  const building = h.controller.build({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' });
+  await sentBy(() => h.sent('POST', '/api/lab/solve').length === 1, 'the postflop start');
+  const back = h.controller.setMode('preflop');
+  const starting = h.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  river.resolve({ ok: true, solve: { solveId: 'p'.repeat(24), state: 'running', revision: 1, iterations: 1 } });
+  await Promise.all([building, back, starting]);
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/solve')[0].body.replace, ID);
+  assert.deepEqual(h.sent('POST', '/api/lab/preflop-solve').map((r) => r.body.replace), [undefined, ID], 'sent, naming the solve it meant to replace');
+  assert.deepEqual([h.state.pre.solve, h.state.pre.starting, h.state.pre.error], [null, false, 'LAB_OCCUPIED']);
+  assert.deepEqual(h.state.pre.occupied, { id: 'p'.repeat(24), input: { ...INPUT, stacksBb: [50, 50] } });
+  assert.equal(h.state.solve.solveId, 'p'.repeat(24), 'the postflop solve stands');
+});
+
 test('the refusals of a start: in the tab\'s own notice with what the service said; LAB_OCCUPIED offers to replace by name; a result that is gone is solved again as it was asked', async () => {
   let answer;
   const h = harness({ 'POST /api/lab/preflop-solve': () => answer, '/api/lab/gate': GATE_OPEN,
@@ -555,10 +580,11 @@ test('a start waits for its answer as long as a river request and the queue allo
   assert.deepEqual(h.state.presets.pushFold.tables, TABLES);
 });
 
-test('a preflop start queued behind a push/fold start that lets the held preflop solve go is not sent: what it would replace is no longer the page\'s', async () => {
+test('a preflop start queued behind a push/fold start that lets the held preflop solve go keeps its turn: sent naming the solve it meant to replace, the service\'s LAB_OCCUPIED said with the solve to replace by name', async () => {
   const pf = deferred();
-  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') },
-    'POST /api/lab/pushfold-solve': () => pf.promise, 'GET /api/lab/pushfold-solve': PF_RUNNING });
+  let starts = 0;
+  const h = harness({ 'POST /api/lab/preflop-solve': () => ((starts += 1) === 1 ? { ok: true, preflop: META('starting') } : { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'pf-held' } }),
+    'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') }, 'POST /api/lab/pushfold-solve': () => pf.promise, 'GET /api/lab/pushfold-solve': PF_RUNNING });
   await h.controller.setMode('preflop');
   await h.controller.preStart(INPUT);
   await h.controller.settled();
@@ -569,8 +595,90 @@ test('a preflop start queued behind a push/fold start that lets the held preflop
   pf.resolve(PF_RUNNING);
   await Promise.all([pushing, back, starting]);
   await h.controller.settled();
-  assert.equal(h.sent('POST', '/api/lab/preflop-solve').length, 1);
-  assert.deepEqual([h.state.pre.solve, h.state.pre.starting], [null, false]);
+  assert.deepEqual(h.sent('POST', '/api/lab/preflop-solve').map((r) => r.body.replace), [undefined, ID], 'sent, naming the solve it meant to replace');
+  assert.equal(h.state.pf.solve.id, 'pf-held', 'the push/fold solve stands');
+  assert.deepEqual([h.state.pre.solve, h.state.pre.starting, h.state.pre.error], [null, false, 'LAB_OCCUPIED']);
+  assert.deepEqual(h.state.pre.occupied, { id: 'pf-held', input: { ...INPUT, stacksBb: [50, 50] } });
+  // the preflop solve that was replaced is no longer the page's: the next start names the push/fold solve the page holds
+  await h.controller.preStart({ ...INPUT, stacksBb: [60, 60] });
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve')[2].body.replace, 'pf-held');
+});
+
+test('a calculation submitted while a preflop start that replaces the page\'s push/fold solve is on its way is sent and answered; the push/fold solve goes', async () => {
+  const pre = deferred();
+  const h = harness({ 'POST /api/lab/preflop-solve': () => pre.promise, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') },
+    'POST /api/lab/pushfold-solve': PF_RUNNING, 'GET /api/lab/pushfold-solve': PF_RUNNING, '/api/lab/icm': { ok: true, icm: { equities: [0.6, 0.4] } } });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(PF_INPUT);
+  await h.controller.settled();
+  const due = h.set();
+  await h.controller.setMode('preflop');
+  const starting = h.controller.preStart(INPUT);
+  await sentBy(() => h.sent('POST', '/api/lab/preflop-solve').length === 1, 'the preflop start');
+  const away = h.controller.setMode('icm');
+  const calc = h.controller.pfIcm({ stacks: [70, 30], payouts: [6500, 3500] });
+  pre.resolve({ ok: true, preflop: META('starting') });
+  await Promise.all([starting, away, calc]);
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve')[0].body.replace, 'pf-held');
+  assert.equal(h.sent('POST', '/api/lab/icm').length, 1, 'the calculation was sent');
+  assert.deepEqual([h.state.pf.icm, h.state.pf.error, h.state.pf.busy], [{ equities: [0.6, 0.4] }, null, false]);
+  assert.deepEqual([h.state.pf.solve, h.state.pf.solveError], [null, null], 'the push/fold solve went, with no notice');
+  assert.ok(h.cleared.includes(due), 'its look went with it');
+  assert.equal(h.state.pre.solve.solveId, ID);
+});
+
+test('a push/fold start queued behind a preflop start that replaces the page\'s push/fold solve keeps its turn: sent naming that solve, the service\'s LAB_OCCUPIED said with the preflop solve by name', async () => {
+  const pre = deferred();
+  let pfStarts = 0;
+  const h = harness({ 'POST /api/lab/preflop-solve': () => pre.promise, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') },
+    'POST /api/lab/pushfold-solve': () => ((pfStarts += 1) === 1 ? PF_RUNNING : { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: ID, kind: 'preflop', state: 'running' } }),
+    'GET /api/lab/pushfold-solve': PF_RUNNING });
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(PF_INPUT);
+  await h.controller.settled();
+  await h.controller.setMode('preflop');
+  const starting = h.controller.preStart(INPUT);
+  await sentBy(() => h.sent('POST', '/api/lab/preflop-solve').length === 1, 'the preflop start');
+  const away = h.controller.setMode('pushfold');
+  const pushing = h.controller.pfStart({ ...PF_INPUT, stacksBb: [20, 20] });
+  pre.resolve({ ok: true, preflop: META('starting') });
+  await Promise.all([starting, away, pushing]);
+  await h.controller.settled();
+  assert.deepEqual(h.sent('POST', '/api/lab/pushfold-solve').map((r) => r.body.replace), [undefined, 'pf-held'], 'sent, naming the solve it meant to replace');
+  assert.deepEqual([h.state.pf.solve, h.state.pf.starting, h.state.pf.busy, h.state.pf.error], [null, false, false, 'LAB_OCCUPIED']);
+  assert.deepEqual(h.state.pf.occupied, { id: ID, input: { ...PF_INPUT, stacksBb: [20, 20] } });
+  assert.equal(h.state.pre.solve.solveId, ID, 'the preflop solve stands');
+  // the push/fold solve that was replaced is no longer the page's: the next start names the preflop solve the page holds
+  await h.controller.pfStart({ ...PF_INPUT, stacksBb: [12, 12] });
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/pushfold-solve')[2].body.replace, ID);
+});
+
+test('a postflop solve that finishes while the preflop tab shows a hit\'s node: its show asks nothing of the preflop result again, and the minute is the one the node armed', async () => {
+  const RIVER_ID = 'c'.repeat(24);
+  const h = harness({ '/api/lab/spot': { ok: true, spotId: 'spot1', spec: {}, context: {} },
+    'POST /api/lab/solve': { ok: true, solve: { solveId: RIVER_ID, state: 'running', revision: 1, iterations: 5 } },
+    'GET /api/lab/solve': { ok: true, solve: { solveId: RIVER_ID, state: 'done', revision: 1, iterations: 100 } },
+    'POST /api/lab/preflop-solve': { ok: true, preflop: META('done') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('done'), summary: SUMMARY },
+    '/api/lab/preflop-node': nodeAnswer, '/api/lab/gate': GATE_OPEN });
+  await h.controller.build({ seated: 6 });
+  await h.controller.settled();
+  assert.equal(h.state.solve.state, 'running');
+  assert.equal(h.timers.length, 1, 'the postflop solve is watched');
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  assert.equal(h.state.pre.node.index, 0, 'the hit\'s first node is on screen');
+  assert.equal(h.state.solve.solveId, RIVER_ID, 'a hit replaces nothing');
+  const armed = [...h.deadlines];
+  // the postflop solve's look finds it done: it stands, and the tab on screen is shown
+  await h.tick();
+  assert.equal(h.sent('GET', '/api/lab/solve').length, 1, 'the postflop solve was looked at');
+  assert.equal(h.state.solve.state, 'done');
+  assert.equal(h.sent('POST', '/api/lab/preflop-node').length, 1, 'the node on screen is not asked for again');
+  assert.deepEqual([...h.deadlines], armed, 'the minute the node armed, and no other');
 });
 
 test('a preflop start in the place of the page\'s postflop solve lets it go once accepted: the next postflop start names the preflop solve', async () => {

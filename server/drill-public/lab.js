@@ -10,7 +10,7 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView,
-  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
+  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, preflopPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
   FGS_NOTE_KO, FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView } from './lab-format.js';
 
@@ -658,7 +658,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (pfHeld !== null || state.pf.solve) clearPf();
     pfHeld = null;
     // (and a preflop one likewise)
-    if (preHeld !== null || state.pre.solve) clearPre();
+    if (preHeld !== null || state.pre.solve) preReplaced();
     Object.assign(state, { solve: started.solve, stopping: null, occupied: null });
     // (It left the screen while it was asked for: nothing of it is shown until it is asked about again.)
     if (!current) { unseeSolve(); return; }
@@ -1528,6 +1528,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state.pf, { solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, stalled: false, starting: false,
       solveError: code });
   }
+  // The push/fold solve this page held was replaced by a preflop start: its poll, its content and its id go, as when the service let
+  // it go (`pfDropSolve`, with no notice). What the user asked of the tab since is not the solve's and keeps its turn: a calculation
+  // (its ticket, `pfGen`, does not move) and a push/fold start on its way behind that one, which names the solve it meant to replace
+  // and is answered by the service (the place is the preflop solve's now: LAB_OCCUPIED, said with the solve to replace by name).
+  function pfReplaced() {
+    pfHeld = null;
+    if (!state.pf.starting) pfDropSolve(null);
+  }
   const pfUsable = () => !state.veiled && !state.locked && !disposed && !authLost();
   /** The calculator: stacks (whole chips) and a payout preset id or share list. */
   function pfIcm(input) {
@@ -1586,7 +1594,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (watching !== pfWatch) return;
         state.pf.solve = answer.pushfold;
         pfHeld = answer.pushfold.id;
-        if (preHeld !== null || state.pre.solve) clearPre();
+        if (preHeld !== null || state.pre.solve) preReplaced();
         // (a postflop solve this page held was replaced by this start: its poll, its content and its id go with it; a flop's
         // takes the flop's place back to where a spot is made)
         if (isFlop() && state.solve) flopLost(null);
@@ -1768,6 +1776,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (prePoller) { clearTimer(prePoller); prePoller = null; }
     Object.assign(state.pre, { solve: null, stalled: false, starting: false, solveError: null, solveAnswer: null, occupied: null });
   }
+  // The preflop solve this page held was replaced by a start of another kind: its poll, its content and its id go. A preflop start
+  // the user sent since, on its way behind that one, keeps its turn: it names the solve it meant to replace and is answered by the
+  // service (LAB_OCCUPIED when the place is another's, said with the solve to replace by name), as the push/fold tab's is.
+  function preReplaced() {
+    preHeld = null;
+    if (!state.pre.starting) clearPre();
+  }
   // A failure of one of the tab's requests: about the whole page (a measurement run, a refused authorization) whoever asked and
   // however late; the rest is the tab's own notice (`answer` says why, when the service did).
   function preFail(code, gen, answer = null, current = true, scope = 'tab') {
@@ -1817,7 +1832,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (PRE_LIVE.has(answer.preflop.state)) {
           // A solve was started (or the same live one found): whatever solve of another kind this page held was replaced by it.
           preHeld = answer.preflop.solveId;
-          if (pfHeld !== null || state.pf.solve) clearPf();
+          if (pfHeld !== null || state.pf.solve) pfReplaced();
           if (isFlop() && state.solve) flopLost(null);
           else if (ownSolveId !== null || state.solve) { unwatch(); staleRuns = 0; state.stalled = false; clearContent(); Object.assign(state, { solve: null, occupied: null, progressError: null }); }
           ownSolveId = null;
@@ -2339,7 +2354,8 @@ export function mountLab({ doc = document, location = window.location, history =
   // One input per seat, keeping what was typed when the number of seats changes.
   function stackRows(box, count, kind) {
     const old = [...box.querySelectorAll('input')].map((input) => input.value);
-    const names = pfPositions(count);
+    // (the preflop form names its seats as the preflop result does)
+    const names = kind === 'pre' ? preflopPositions(count) : pfPositions(count);
     const rows = [];
     for (let seat = 0; seat < count; seat += 1) {
       const row = el('div', null, 'lab-stack-row');

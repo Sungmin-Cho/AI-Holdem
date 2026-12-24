@@ -188,6 +188,25 @@ test('past its deadline a solve fails with LAB_TIMEOUT and gives no value: after
   }
 });
 
+test('a worker failure heard past the deadline is the deadline\'s, LAB_TIMEOUT; one heard at it keeps its own code: in the preparation, a step or the result', async () => {
+  // (The workers' round trip is the deadline, counted from each request: a worker that stopped answering is heard of only past it.)
+  const lost = () => Object.assign(new Error('a worker did not answer in time'), { code: 'PREFLOP_WORKER_FAILED' });
+  for (const [where, late] of [['preparation', 0], ['preparation', 1], ['step', 0], ['step', 1], ['result', 0], ['result', 1]]) {
+    let h = null;
+    const failAt = () => { h.clock.ms = 1000 + 60_000 + late; throw lost(); };
+    h = harness({ steps: 2, ...(where === 'preparation' ? { onPrepare: failAt } : where === 'step' ? { onStep: failAt } : { onResult: failAt }) });
+    h.begin();
+    await h.prepare();
+    const code = late ? 'LAB_TIMEOUT' : 'LAB_FAILED';
+    const label = `${where}, ${late ? 'past' : 'at'} the deadline`;
+    if (where === 'preparation') assert.deepEqual(await h.until((message) => message.id === 1), { id: 1, ok: false, code, notices: 0 }, label);
+    const end = await h.runOut();
+    assert.deepEqual([end.event, end.code, end.status.phase], ['failed', code, null], label);
+    assert.equal(h.said.filter((message) => message.event === 'failed').length, 1, label);
+    assert.equal(h.said.some((message) => message.event === 'done'), false, label);
+  }
+});
+
 test('a result the runner cannot give after its last step fails the solve: no done, no bytes, no diagnostic, its solver let go of', async () => {
   const h = harness({ steps: 2, onResult: () => { throw Object.assign(new Error('a worker ended'), { code: 'PREFLOP_WORKER_LOST' }); } });
   h.begin();

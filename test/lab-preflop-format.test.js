@@ -5,7 +5,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PREFLOP_CLAIM_KO, PREFLOP_GONE_KO, PREFLOP_UNSUPPORTED_KO, abstractionLine, preflopActionLabel, preflopCells, preflopDetail, preflopError, preflopHistoryLine,
-  preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView } from '../server/drill-public/lab-format.js';
+  preflopPositions, preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView } from '../server/drill-public/lab-format.js';
+import { PREFLOP_ORDERS_V3 } from '../shared/preflop-key.js';
 
 const SUMMARY = { specHash: 'f'.repeat(64), seats: 2, stacksBb: [37.5, 37.5], anteBbPercent: 50, iterations: 150, converged: true, stopReason: 'converged', gainTarget: 0.009,
   gains: [0.004, 0.0031], exploitability: 0.00355, ev: [-0.125, 0.125], claim: true, abstraction: ['tree-v1'], positions: ['SB', 'BB'], root: 0 };
@@ -64,6 +65,11 @@ test('the summary: the claim only for a converged solve with every gain inside 0
   assert.equal(preflopSetupLabel({ ...SUMMARY, anteBbPercent: 0 }), '2인 · 스택 37.5BB(모든 좌석 같음) · 앤티 없음 · 칩 EV');
 });
 
+test('the form names its seats as the result does: the preflop solver\'s positions, for every number of seats', () => {
+  for (let seats = 2; seats <= 9; seats += 1) assert.deepEqual(preflopPositions(seats), [...PREFLOP_ORDERS_V3[seats]], `${seats} seats`);
+  assert.deepEqual(preflopPositions(1), []);
+});
+
 test('every simplification label has its own sentence, and one the page does not know is still said', () => {
   const labels = ['tree-v1', 'caps-3322', 'independent-seats', 'triple-table-sampled', 'three-way-rank-16', 'three-seat-flop-pair-equity', 'eqr-v1-uncalibrated', 'eqr-v2-calibrated',
     'eqr-three-additive', 'icm-outcome-v1', 'no-equilibrium-guarantee'];
@@ -71,7 +77,15 @@ test('every simplification label has its own sentence, and one the page does not
   assert.equal(new Set(lines).size, labels.length, 'one sentence each');
   for (const line of lines) assert.doesNotMatch(line, /^단순화: /);
   assert.match(abstractionLine('caps-3322'), /3\/3\/2\/2명/);
-  assert.match(abstractionLine('three-way-rank-16'), /16항/);
+  assert.match(abstractionLine('tree-v1'), /크기 표 v1/);
+  // (J4) what the caps change, with what was not measured
+  assert.match(abstractionLine('caps-3322'), /6인 100BB에서 최대 0\.018BB, 9인 100BB에서 최대 0\.032BB.+재지 않았습니다/);
+  // (B9 of PR-A, the product model on the committed tables: both families' errors and the least decomposed shares)
+  assert.match(abstractionLine('three-way-rank-16'), /16항.+주 팟 몫은 무게 RMS 0\.67%p, 클래스별 RMS 최악 0\.76%p\(22\), 딜할 수 있는 칸 하나에서 최대 15\.44%p/);
+  assert.match(abstractionLine('three-way-rank-16'), /사이드 팟 몫은 무게 RMS 0\.40%p, 클래스별 RMS 최악 0\.42%p\(22\), 칸 하나에서 최대 2\.61%p/);
+  assert.match(abstractionLine('three-way-rank-16'), /분해한 몫의 최소는 주 팟 0\.0088, 사이드 팟 0\.029/);
+  assert.doesNotMatch(abstractionLine('three-way-rank-8'), /RMS/, 'the error measured for 16 terms is not said of another count');
+  assert.match(abstractionLine('eqr-three-additive'), /최소는 −0\.057, .+분해한 몫의 최소는 −0\.0084/);
   assert.match(abstractionLine('eqr-v1-uncalibrated'), /표 v1.+보정 전/);
   assert.doesNotMatch(abstractionLine('eqr-v2-calibrated'), /보정 전/, 'a calibrated table is not said to be uncalibrated');
   assert.match(abstractionLine('eqr-three-additive'), /덧셈 정규화/);

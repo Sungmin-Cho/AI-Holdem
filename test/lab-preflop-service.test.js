@@ -125,13 +125,15 @@ const stalled = (post) => {
     else post({ id: message.id, ok: false, code: 'LAB_NOT_READY', notices });
   } };
 };
-// The postflop solves and the push/fold solve, stood in for (no thread): a push/fold solve that runs until it is replaced.
-function stillPushFold() {
+// The postflop solves and the push/fold solve, stood in for (no thread): a push/fold solve that runs until it is replaced. A thread
+// that is `unconfirmed` is never confirmed gone by its termination; `confirm()` has it exit.
+function stillPushFold(limits = PUSHFOLD_LIMITS) {
   const threads = [];
-  const pushFold = createPushFoldLab({ limits: PUSHFOLD_LIMITS, statusOf: () => ({ pair: 'present', triple: 'missing', tripleFile: '', build: [] }), load: () => undefined, makeThread: () => {
-    const thread = Object.assign(new EventEmitter(), { posted: [], ended: 0, unref() {},
+  const pushFold = createPushFoldLab({ limits, statusOf: () => ({ pair: 'present', triple: 'missing', tripleFile: '', build: [] }), load: () => undefined, makeThread: () => {
+    const thread = Object.assign(new EventEmitter(), { posted: [], ended: 0, unconfirmed: false, unref() {},
       postMessage(message) { thread.posted.push(message.type); if (message.type === 'start') setImmediate(() => thread.emit('message', { id: message.id, ok: true, result: { progress: { state: 'running', iteration: 1 } } })); },
-      async terminate() { thread.ended += 1; setImmediate(() => thread.emit('exit', 1)); return 1; } });
+      async terminate() { thread.ended += 1; if (thread.unconfirmed) return new Promise(() => {}); setImmediate(() => thread.emit('exit', 1)); return 1; },
+      confirm() { thread.unconfirmed = false; thread.emit('exit', 1); } });
     threads.push(thread);
     return thread;
   } });
@@ -142,12 +144,12 @@ function stillPushFold() {
  * A lab on a store of its own with a cache folder of its own. `gate.closed` says that a measurement run is open; `gate.busy` how many
  * tries more find the drill lock held (LOCKED), `gate.whileBusy()` what happens as one does.
  */
-function lab(t, { solver = {}, ...options } = {}) {
+function lab(t, { solver = {}, pushFoldLimits = PUSHFOLD_LIMITS, ...options } = {}) {
   const store = options.store ?? fresh('store');
   const cache = options.preflopCacheDir ?? fresh('cache');
   const kids = children(solver);
   const gate = { closed: false, passed: 0, closeAfter: null, busy: 0, whileBusy: null };
-  const { pushFold, threads: pfThreads } = stillPushFold();
+  const { pushFold, threads: pfThreads } = stillPushFold(pushFoldLimits);
   const service = createLabService({ storeDir: store, createWorker: kids.createWorker, threads: () => 2, playing: () => false, maxThreads: 8, pushFold, preflopCacheDir: cache,
     gate: async (dir, hooks) => {
       if (gate.busy > 0) { gate.busy -= 1; gate.whileBusy?.(); throw Object.assign(new Error('the drill lock is held'), { code: 'LOCKED' }); }
@@ -399,9 +401,14 @@ test('with a preflop solve in the place: a push/fold start without its table and
   // turn and river: the place is cleared first, what the new solve may take after (its child is made and refuses it): so the
   // preflop solve is gone, and so is the start
   const river = (await it.service.spot(RIVER, () => {})).spotId;
-  const refused = await errorOf(it.service.solve({ spotId: river, iterations: 10, replace: preId }));
+  it.made[0].unconfirmed = true;
+  const refusing = errorOf(it.service.solve({ spotId: river, iterations: 10, replace: preId }));
+  await until(() => it.made[0].terminateCalls === 1, 'the preflop child is asked to end');
+  await ticks(8);
+  assert.equal(it.made.length, 1, 'no river child while the preflop one is not confirmed gone');
+  it.made[0].lose();
+  const refused = await refusing;
   assert.equal(refused.code, 'LAB_TOO_LARGE');
-  assert.equal(it.made[0].terminated, true);
   assert.deepEqual([it.made.length, it.made[1].types()[0]], [2, 'start'], 'the river solve\'s child, made after the preflop one ended');
   // (a solve that was replaced is not kept, as before: unknown)
   assert.equal(await codeOf(it.service.preflopStatus(preId, () => {})), 'LAB_NOT_FOUND');
@@ -428,6 +435,21 @@ test('a child not confirmed gone keeps every start from making another, a preflo
   assert.equal(await codeOf(other.service.preflopSolve(HU, () => {})), 'LAB_STUCK');
   assert.equal(other.made.length, 1);
   other.made[0].unconfirmed = false;
+});
+
+test('a push/fold thread not confirmed gone keeps a preflop start, named or not, from making a child (LAB_STUCK); once it has gone, the same start makes one', async (t) => {
+  const it = lab(t, { solver: { preflopJob: stalled }, pushFoldLimits: { ...PUSHFOLD_LIMITS, terminateMs: 15 } });
+  const { pushfold } = await it.service.pushfoldSolve(PUSH_FOLD);
+  it.pfThreads[0].unconfirmed = true;
+  assert.equal(await codeOf(it.service.preflopSolve({ ...HU, replace: pushfold.id }, () => {})), 'LAB_STUCK');
+  assert.equal(await codeOf(it.service.preflopSolve(HU, () => {})), 'LAB_STUCK');
+  assert.equal(it.made.length, 0);
+  assert.ok(it.pfThreads[0].ended >= 1, 'it was asked to end');
+  // the control: once the thread has gone, the same start makes its child
+  it.pfThreads[0].confirm();
+  const started = await it.service.preflopSolve({ ...HU, replace: pushfold.id }, () => {});
+  assert.equal(started.preflop.state, 'starting');
+  assert.equal(it.made.length, 1);
 });
 
 test('a child whose end was not confirmed and then exits is gone as it exits: the next start does not wait for the termination\'s limit', async (t) => {

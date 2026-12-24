@@ -1733,16 +1733,27 @@ test('B1: in one service, a solve whose child speaks another protocol fails with
 
 test('B1: a preflop solve\'s deadline counts from when the child received its start, the wait for its watching thread included', async (t) => {
   const { message } = await preflopStartOf();
-  // A watching thread that is at its read two seconds late: the start waits for it in the child.
-  const late = script("import { parentPort } from 'node:worker_threads'; setTimeout(() => parentPort.postMessage('reading'), 2000); setInterval(() => {}, 60_000);");
-  const slow = await solverHere(t, { file: childFile(`serve({ watch: new URL(${JSON.stringify(late.href)}) });`) });
+  // A watching thread that is at its read two seconds after the child received its first message (a mark the child makes as it
+  // receives it): the start waits that long in the child, however late after the child's start the parent sent it.
+  let marks = 0;
+  const lateChild = () => {
+    marks += 1;
+    const mark = path.join(folder, `received-${marks}`);
+    const late = script(`import { parentPort } from 'node:worker_threads'; import fs from 'node:fs';
+      const look = setInterval(() => { if (fs.existsSync(${JSON.stringify(mark)})) { clearInterval(look); setTimeout(() => parentPort.postMessage('reading'), 2000); } }, 5);
+      setInterval(() => {}, 60_000);`);
+    return childFile(`const { writeFileSync } = await import('node:fs');
+      process.once('message', () => { writeFileSync(${JSON.stringify(mark)}, ''); });
+      serve({ watch: new URL(${JSON.stringify(late.href)}) });`);
+  };
+  const slow = await solverHere(t, { file: lateChild() });
   // a second's deadline: past by the time the job has the start
   slow.solver.postMessage({ ...message, deadlineMs: 1000 });
   const refused = await slow.until((m) => m.id === 1);
   assert.deepEqual([refused.ok, refused.code], [false, 'LAB_TIMEOUT']);
   assert.equal((await slow.until((m) => m.event === 'failed')).code, 'LAB_TIMEOUT');
   // the control: the same wait, a deadline that covers it
-  const roomy = await solverHere(t, { file: childFile(`serve({ watch: new URL(${JSON.stringify(late.href)}) });`) });
+  const roomy = await solverHere(t, { file: lateChild() });
   roomy.solver.postMessage({ ...message, deadlineMs: 60_000 });
   const started = await roomy.until((m) => m.id === 1);
   assert.equal(started.ok, true);
