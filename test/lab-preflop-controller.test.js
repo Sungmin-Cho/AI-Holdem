@@ -30,23 +30,25 @@ function harness(script = {}) {
   const deadlines = new Set();
   const clock = { now: 1_000_000 };
   const api = async (path, options = {}) => {
-    requests.push({ path, method: options.method ?? 'GET', body: options.body });
+    requests.push({ path, method: options.method ?? 'GET', body: options.body, waitMs: options.waitMs });
     const route = `${options.method ?? 'GET'} ${path.split('?')[0]}`;
     const reply = script[route] ?? script[path.split('?')[0]];
     const answer = typeof reply === 'function' ? await reply(path, options) : reply;
     return answer ?? { ok: false, code: 'NOT_FOUND' };
   };
   const withdrawn = [];
+  const cleared = [];   // the handles of the polls the controller called off (a handle is the count of polls set by then)
+  let set = 0;
   const controller = createLabController({
     api, now: () => clock.now, onWithdraw: (kind) => withdrawn.push(kind),
-    setTimer: (fn) => { timers.push(fn); return timers.length; }, clearTimer: () => {},
+    setTimer: (fn) => { timers.push(fn); set += 1; return set; }, clearTimer: (handle) => { cleared.push(handle); },
     setDeadline: (fn, ms) => { const handle = { at: clock.now + ms, fn }; deadlines.add(handle); return handle; }, clearDeadline: (handle) => { deadlines.delete(handle); },
   });
   // (A poll that is due: the latest one set, as the controller sets one at a time.)
   const tick = async () => { const next = timers.pop(); timers.length = 0; if (next) await next(); await controller.settled(); };
   const elapse = (ms) => { clock.now += ms; for (const handle of [...deadlines]) if (clock.now >= handle.at) { deadlines.delete(handle); handle.fn(); } };
   const sent = (method, route) => requests.filter((r) => r.method === method && r.path.split('?')[0] === route);
-  return { controller, state: controller.state, requests, timers, tick, elapse, clock, deadlines, sent, withdrawn };
+  return { controller, state: controller.state, requests, timers, tick, elapse, clock, deadlines, sent, withdrawn, cleared, set: () => set };
 }
 const nodeAnswer = (path, options) => (NODES[options.body.node] ? { ok: true, node: NODES[options.body.node] } : { ok: false, code: 'LAB_SPEC_INVALID' });
 /** A page on the preflop tab whose solve was started and is done: its summary and its first node are on screen. */
@@ -287,4 +289,570 @@ test('a poll that hears a measurement run locks the page and stops; the stop of 
   assert.equal(h2.timers.length, 0);
   await h2.controller.preStop();
   assert.equal(h2.sent('POST', '/api/lab/preflop-stop').length, 0);
+});
+
+// ---- each way the lane holds (one or more per line of it) -----------------------------------------------------------------
+const settle = () => new Promise((resolve) => { setImmediate(resolve); });
+const PF_RUNNING = { ok: true, pushfold: { id: 'pf-held', phase: 'running', iterations: 1, maxIterations: 500, converged: false, done: false } };
+const PF_INPUT = { seats: 2, stacksBb: [10, 10], ante: false, payouts: null };
+
+test('a solve told as finishing is still live: polled on until it is done, and it can be stopped meanwhile', async () => {
+  let polls = 0;
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') },
+    'GET /api/lab/preflop-solve': () => ((polls += 1) === 1 ? { ok: true, preflop: META('finishing') } : { ok: true, preflop: META('done'), summary: SUMMARY }),
+    '/api/lab/preflop-node': nodeAnswer, 'POST /api/lab/preflop-stop': { ok: true, preflop: META('done') } });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.tick();
+  assert.equal(h.state.pre.solve.state, 'finishing');
+  assert.equal(h.timers.length, 1, 'a finishing solve is polled on');
+  assert.equal(h.state.pre.summary, null, 'with no content yet');
+  await h.controller.preStop();
+  await h.controller.settled();
+  assert.deepEqual(h.sent('POST', '/api/lab/preflop-stop').map((r) => r.body), [{ id: ID }]);
+});
+
+test('leaving the preflop tab, or coming to it, takes what a tab showed off the screen at once, a live solve\'s line too', async () => {
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') } });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  h.withdrawn.length = 0;
+  void h.controller.setMode('spot');
+  assert.deepEqual(h.withdrawn, ['tab'], 'left, with no content on screen: its line still comes off');
+  h.withdrawn.length = 0;
+  void h.controller.setMode('preflop');
+  assert.deepEqual(h.withdrawn, ['tab'], 'come to');
+  await h.controller.settled();
+});
+
+test('another start takes the content of the solve on screen off at once, before its answer', async () => {
+  const hold = deferred();
+  let starts = 0;
+  const h = await solved({ 'POST /api/lab/preflop-solve': () => ((starts += 1) === 1 ? { ok: true, preflop: META('starting') } : hold.promise) });
+  assert.ok(h.state.pre.summary);
+  h.withdrawn.length = 0;
+  const starting = h.controller.preStart({ ...INPUT, stacksBb: [40, 40] });
+  assert.deepEqual(h.withdrawn, ['tab']);
+  assert.deepEqual([h.state.pre.summary, h.state.pre.node], [null, null]);
+  hold.resolve({ ok: true, preflop: META('starting', { solveId: OTHER }) });
+  await starting;
+  await h.controller.settled();
+});
+
+test('what was asked for before the content came off is not put on screen nor told: a node, its refusal, a summary, a summary a look brought', async () => {
+  // A node, and its refusal, asked for before a cover.
+  const hold = deferred();
+  const h = await solved({ '/api/lab/preflop-node': (path, options) => (options.body.node === 2 ? hold.promise : nodeAnswer(path, options)) });
+  const asking = h.controller.preDescend(2);
+  await settle();
+  assert.equal(h.sent('POST', '/api/lab/preflop-node').length, 2, 'the node was asked for before the cover');
+  h.elapse(60_000);
+  assert.equal(h.state.veiled, true);
+  hold.resolve({ ok: false, code: 'LAB_SPEC_INVALID' });
+  await asking;
+  await h.controller.settled();
+  assert.equal(h.state.pre.error, null);
+  // A node asked for before the tab was left and come back to: not shown; the tab reads it again.
+  const node = deferred();
+  const g = await solved({ '/api/lab/preflop-node': (path, options) => (options.body.node === 2 ? node.promise : nodeAnswer(path, options)) });
+  const down = g.controller.preDescend(2);
+  await settle();
+  void g.controller.setMode('spot');
+  const back = g.controller.setMode('preflop');
+  node.resolve({ ok: true, node: NODES[2] });
+  await Promise.all([down, back]);
+  await g.controller.settled();
+  assert.equal(g.sent('GET', '/api/lab/preflop-solve').length, 3, 'the summary is asked for again');
+  assert.deepEqual([g.state.pre.node.index, g.state.pre.trail], [0, [0]], 'from the first decision, as the tab is read anew');
+  // A summary asked for before the tab was left and come back to: asked for again.
+  const summary = deferred();
+  let polls = 0;
+  const k = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('done') },
+    'GET /api/lab/preflop-solve': () => ((polls += 1) === 1 ? summary.promise : { ok: true, preflop: META('done'), summary: SUMMARY }), '/api/lab/preflop-node': nodeAnswer });
+  await k.controller.setMode('preflop');
+  const hit = k.controller.preStart(INPUT);
+  await settle(); await settle();
+  assert.equal(k.sent('GET', '/api/lab/preflop-solve').length, 1);
+  void k.controller.setMode('spot');
+  const again = k.controller.setMode('preflop');
+  summary.resolve({ ok: true, preflop: META('done'), summary: SUMMARY });
+  await Promise.all([hit, again]);
+  await k.controller.settled();
+  assert.equal(k.sent('GET', '/api/lab/preflop-solve').length, 2, 'asked for again');
+  assert.deepEqual(k.state.pre.summary, SUMMARY);
+  // A summary a look brought, the tab left and come back to while it was on its way: asked for again.
+  const look = deferred();
+  let looks = 0;
+  const m = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') },
+    'GET /api/lab/preflop-solve': () => ((looks += 1) === 1 ? look.promise : { ok: true, preflop: META('done'), summary: SUMMARY }), '/api/lab/preflop-node': nodeAnswer });
+  await m.controller.setMode('preflop');
+  await m.controller.preStart(INPUT);
+  await m.controller.settled();
+  const due = m.timers.pop();
+  due();
+  await settle();
+  assert.equal(m.sent('GET', '/api/lab/preflop-solve').length, 1);
+  void m.controller.setMode('spot');
+  const returning = m.controller.setMode('preflop');
+  look.resolve({ ok: true, preflop: META('done'), summary: SUMMARY });
+  await returning;
+  await m.controller.settled();
+  assert.equal(m.sent('GET', '/api/lab/preflop-solve').length, 2, 'the summary of the look is not the one shown: it is asked for again');
+  assert.deepEqual(m.state.pre.summary, SUMMARY);
+});
+
+test('a poll that cannot reach the service: the solve\'s own notice (not the tab\'s), the page told it is lost, no more polls; looking again asks once more', async () => {
+  let reply = { ok: false, code: 'CONNECTION' };
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': () => reply });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.tick();
+  assert.deepEqual([h.state.pre.solveError, h.state.pre.error, h.state.pre.stalled, h.state.lost], ['CONNECTION', null, true, true]);
+  assert.equal(h.timers.length, 0, 'no poll is set');
+  reply = { ok: true, preflop: META('running') };
+  await h.controller.preRecheck();
+  assert.equal(h.state.pre.stalled, false);
+  assert.equal(h.timers.length, 1, 'a look is set');
+  await h.tick();
+  assert.deepEqual([h.state.pre.solveError, h.state.pre.solveAnswer, h.state.pre.solve.state], [null, null, 'running']);
+  assert.equal(h.timers.length, 1, 'polled on');
+});
+
+test('a poll the service refuses for a while: the solve\'s notice, polled on; the next answer takes the notice back', async () => {
+  let reply = { ok: false, code: 'LAB_BUSY' };
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': () => reply });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.tick();
+  assert.deepEqual([h.state.pre.solveError, h.state.pre.error, h.state.pre.stalled, h.timers.length], ['LAB_BUSY', null, false, 1]);
+  reply = { ok: true, preflop: META('running') };
+  await h.tick();
+  assert.deepEqual([h.state.pre.solveError, h.state.pre.solveAnswer], [null, null]);
+});
+
+test('a node the service cannot be reached for: the tab says so, and the page is told the service is lost', async () => {
+  const h = await solved({ '/api/lab/preflop-node': (path, options) => (options.body.node === 2 ? { ok: false, code: 'CONNECTION' } : nodeAnswer(path, options)) });
+  await h.controller.preDescend(2);
+  await h.controller.settled();
+  assert.deepEqual([h.state.pre.error, h.state.lost], ['CONNECTION', true]);
+});
+
+test('a solve the service no longer has goes from the page, why stays said, and it is not named by the next start', async () => {
+  let polls = 0;
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') },
+    'GET /api/lab/preflop-solve': () => ((polls += 1) === 1 ? { ok: false, code: 'LAB_NOT_FOUND' } : { ok: true, preflop: META('running') }) });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.tick();
+  assert.deepEqual([h.state.pre.solve, h.state.pre.solveError, h.state.pre.error, h.timers.length], [null, 'LAB_NOT_FOUND', null, 0]);
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve')[1].body.replace, undefined);
+});
+
+test('a preflop solve a push/fold start replaced is not named by the next preflop start: the push/fold solve is; its due look went with it', async () => {
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') },
+    'POST /api/lab/pushfold-solve': PF_RUNNING, 'GET /api/lab/pushfold-solve': PF_RUNNING });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  const due = h.set();
+  await h.controller.setMode('pushfold');
+  await h.controller.pfStart(PF_INPUT);
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/pushfold-solve')[0].body.replace, ID);
+  assert.equal(h.state.pre.solve, null);
+  assert.ok(h.cleared.includes(due), 'the preflop look went with the solve');
+  await h.controller.setMode('preflop');
+  await h.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve')[1].body.replace, 'pf-held');
+});
+
+test('a start is sent only from the preflop tab, while content may be shown, and one at a time', async () => {
+  const hold = deferred();
+  const h = harness({ 'POST /api/lab/preflop-solve': () => hold.promise, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') } });
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve').length, 0, 'not from another tab');
+  await h.controller.setMode('preflop');
+  const first = h.controller.preStart(INPUT);
+  assert.equal(h.state.pre.starting, true);
+  await h.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  hold.resolve({ ok: true, preflop: META('starting') });
+  await first;
+  await h.controller.settled();
+  assert.deepEqual(h.sent('POST', '/api/lab/preflop-solve').map((r) => r.body), [INPUT], 'a second start while one is on its way is not sent');
+  assert.equal(h.state.pre.solve.solveId, ID);
+  // A lock (a poll that hears a measurement run): no start is sent until it is over.
+  const locked = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: false, code: 'GRID_LOCKED' } });
+  await locked.controller.setMode('preflop');
+  await locked.controller.preStart(INPUT);
+  await locked.controller.settled();
+  await locked.tick();
+  assert.equal(locked.state.locked, true);
+  await locked.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  await locked.controller.settled();
+  assert.equal(locked.sent('POST', '/api/lab/preflop-solve').length, 1);
+});
+
+test('a start that is refused leaves the solve the page held as it was: the next start names it', async () => {
+  let answer = { ok: true, preflop: META('starting') };
+  const h = harness({ 'POST /api/lab/preflop-solve': () => answer, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') } });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  answer = { ok: false, code: 'LAB_TOO_LARGE', reason: 'memory', needed: 5e9, limit: 1e9 };
+  await h.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve')[1].body.replace, ID, 'the live one, named');
+  answer = { ok: true, preflop: META('starting', { solveId: OTHER }) };
+  await h.controller.preStart({ ...INPUT, stacksBb: [60, 60] });
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve')[2].body.replace, ID, 'still held after the refusal');
+});
+
+test('a finished solve the page started is still the one a start names', async () => {
+  let starts = 0;
+  const h = await solved({ 'POST /api/lab/preflop-solve': () => ({ ok: true, preflop: (starts += 1) === 1 ? META('starting') : META('starting', { solveId: OTHER }) }) });
+  assert.equal(h.state.pre.solve.state, 'done');
+  await h.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve')[1].body.replace, ID);
+});
+
+test('a start waits for its answer as long as a river request and the queue allow; a table it lacks is told to the push/fold tab\'s guidance', async () => {
+  let answer = { ok: false, code: 'PFLAB_TABLE_MISSING', table: 'triple' };
+  const h = harness({ 'POST /api/lab/preflop-solve': () => answer });
+  h.state.presets = { limits: { streets: { river: { replyMs: 30_000 } }, queueMs: 600_000 }, pushFold: { tables: { pair: 'present', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] } } };
+  await h.controller.setMode('preflop');
+  await h.controller.preStart({ ...INPUT, seats: 3, stacksBb: [40, 40, 40] });
+  await h.controller.settled();
+  assert.equal(h.requests.at(-1).waitMs, 30_000 + 10_000 + 600_000, 'the river\'s reply time, the margin and the queue\'s allowance');
+  assert.deepEqual([h.state.presets.pushFold.tables.triple, h.state.pre.error], ['missing', 'PFLAB_TABLE_MISSING']);
+  // (A table named; and none: the one the seat count needs.)
+  answer = { ok: false, code: 'PFLAB_TABLE_MISMATCH', table: 'pair' };
+  await h.controller.preStart({ ...INPUT, seats: 3, stacksBb: [40, 40, 40] });
+  await h.controller.settled();
+  assert.deepEqual([h.state.presets.pushFold.tables.pair, h.state.presets.pushFold.tables.triple], ['mismatch', 'missing']);
+  answer = { ok: false, code: 'PFLAB_TABLE_MISMATCH' };
+  await h.controller.preStart({ ...INPUT, seats: 3, stacksBb: [40, 40, 40] });
+  await h.controller.settled();
+  assert.equal(h.state.presets.pushFold.tables.triple, 'mismatch');
+  h.state.presets.pushFold.tables.pair = 'present';
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  assert.equal(h.state.presets.pushFold.tables.pair, 'mismatch');
+});
+
+test('a preflop start queued behind a push/fold start that lets the held preflop solve go is not sent: what it would replace is no longer the page\'s', async () => {
+  const pf = deferred();
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') },
+    'POST /api/lab/pushfold-solve': () => pf.promise, 'GET /api/lab/pushfold-solve': PF_RUNNING });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.controller.setMode('pushfold');
+  const pushing = h.controller.pfStart(PF_INPUT);
+  const back = h.controller.setMode('preflop');      // (its read waits behind the push/fold start)
+  const starting = h.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  pf.resolve(PF_RUNNING);
+  await Promise.all([pushing, back, starting]);
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve').length, 1);
+  assert.deepEqual([h.state.pre.solve, h.state.pre.starting], [null, false]);
+});
+
+test('a preflop start in the place of the page\'s postflop solve lets it go once accepted: the next postflop start names the preflop solve', async () => {
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') },
+    '/api/lab/spot': { ok: true, spotId: 'spot1', spec: {}, context: {} }, '/api/lab/solve': { ok: true, solve: { solveId: 'c'.repeat(24), state: 'running', revision: 1, iterations: 5 } } });
+  await h.controller.build({ seated: 6 });
+  await h.controller.settled();
+  assert.ok(h.state.solve);
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve')[0].body.replace, 'c'.repeat(24));
+  assert.equal(h.state.solve, null, 'the postflop solve is gone from the page with its replacement');
+  await h.controller.setMode('spot');
+  await h.controller.build({ seated: 6 });
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/solve').at(-1).body.replace, ID);
+});
+
+test('a look that was due and waited its turn behind a stop is not sent once another start let the solve go; one on its way does not bring it back', async () => {
+  const stop = deferred();
+  let starts = 0;
+  const h = harness({ 'POST /api/lab/preflop-solve': () => ({ ok: true, preflop: (starts += 1) === 1 ? META('starting') : META('starting', { solveId: OTHER }) }),
+    'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') }, 'POST /api/lab/preflop-stop': () => stop.promise });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  const due = h.timers.pop();
+  const stopping = h.controller.preStop();
+  due();
+  const starting = h.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  stop.resolve({ ok: true, preflop: META('stopped', { code: 'LAB_STOPPED' }) });
+  await Promise.all([stopping, starting]);
+  await h.controller.settled();
+  assert.equal(h.sent('GET', '/api/lab/preflop-solve').length, 0, 'the look at the solve let go of is not sent');
+  assert.equal(h.state.pre.solve.solveId, OTHER);
+  // A look on its way as another start is pressed.
+  const look = deferred();
+  const start = deferred();
+  let made = 0;
+  const g = harness({ 'POST /api/lab/preflop-solve': () => ((made += 1) === 1 ? { ok: true, preflop: META('starting') } : start.promise), 'GET /api/lab/preflop-solve': () => look.promise });
+  await g.controller.setMode('preflop');
+  await g.controller.preStart(INPUT);
+  await g.controller.settled();
+  g.timers.pop()();
+  await settle();
+  assert.equal(g.sent('GET', '/api/lab/preflop-solve').length, 1);
+  const restarting = g.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  look.resolve({ ok: true, preflop: META('running') });
+  await settle();
+  assert.equal(g.state.pre.solve, null, 'the answer of the look at the solve let go of is not taken');
+  start.resolve({ ok: true, preflop: META('starting', { solveId: OTHER }) });
+  await restarting;
+  await g.controller.settled();
+  assert.equal(g.state.pre.solve.solveId, OTHER);
+  assert.equal(g.timers.length, 1, 'one look, at the new solve');
+});
+
+test('looking again twice sets one look: the first is called off', async () => {
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: false, code: 'CONNECTION' } });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.tick();
+  assert.equal(h.state.pre.stalled, true);
+  await h.controller.preRecheck();
+  const first = h.set();
+  await h.controller.preRecheck();
+  assert.deepEqual(h.cleared, [first]);
+});
+
+test('a stop: the look that was due goes, the solve is no longer the one a start names; one that turned out done shows its result on the tab, and nothing of it is read on another tab or through a lock', async () => {
+  let stopAnswer = { ok: true, preflop: META('stopped', { code: 'LAB_STOPPED' }) };
+  let starts = 0;
+  const h = harness({ 'POST /api/lab/preflop-solve': () => ({ ok: true, preflop: (starts += 1) === 1 ? META('starting') : META('starting', { solveId: OTHER }) }),
+    'GET /api/lab/preflop-solve': { ok: true, preflop: META('done'), summary: SUMMARY }, 'POST /api/lab/preflop-stop': () => stopAnswer, '/api/lab/preflop-node': nodeAnswer });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  const due = h.set();
+  await h.controller.preStop();
+  await h.controller.settled();
+  assert.deepEqual([h.state.pre.solve.state, h.cleared.includes(due)], ['stopped', true]);
+  await h.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-solve')[1].body.replace, undefined, 'a stopped solve is not named');
+  // It was over before the stop came: what it came to is shown.
+  stopAnswer = { ok: true, preflop: META('done', { solveId: OTHER }) };
+  await h.controller.preStop();
+  await h.controller.settled();
+  assert.deepEqual([h.state.pre.summary, h.state.pre.node.index], [SUMMARY, 0]);
+  // On another tab: nothing of it is read.
+  const g = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('done'), summary: SUMMARY },
+    'POST /api/lab/preflop-stop': { ok: true, preflop: META('done') }, '/api/lab/preflop-node': nodeAnswer });
+  await g.controller.setMode('preflop');
+  await g.controller.preStart(INPUT);
+  await g.controller.settled();
+  await g.controller.setMode('spot');
+  await g.controller.preStop();
+  await g.controller.settled();
+  assert.deepEqual([g.sent('GET', '/api/lab/preflop-solve').length, g.state.pre.summary], [0, null]);
+  // Through a lock: nothing either.
+  let looks = 0;
+  const k = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': () => ((looks += 1) === 1 ? { ok: false, code: 'GRID_LOCKED' } : { ok: true, preflop: META('done'), summary: SUMMARY }),
+    'POST /api/lab/preflop-stop': { ok: true, preflop: META('done') } });
+  await k.controller.setMode('preflop');
+  await k.controller.preStart(INPUT);
+  await k.controller.settled();
+  await k.tick();
+  assert.equal(k.state.locked, true);
+  await k.controller.preStop();
+  await k.controller.settled();
+  assert.deepEqual([k.sent('GET', '/api/lab/preflop-solve').length, k.state.pre.summary], [1, null]);
+});
+
+test('a stop that finds the solve gone, and a node that finds its result gone: the solve goes from the page, why stays said', async () => {
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') },
+    'POST /api/lab/preflop-stop': { ok: false, code: 'LAB_NOT_FOUND' } });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.controller.preStop();
+  await h.controller.settled();
+  assert.deepEqual([h.state.pre.solve, h.state.pre.solveError], [null, 'LAB_NOT_FOUND']);
+  const g = await solved({ '/api/lab/preflop-node': (path, options) => (options.body.node === 2 ? { ok: false, code: 'LAB_NOT_FOUND', reason: 'gone' } : nodeAnswer(path, options)) });
+  await g.controller.preDescend(2);
+  await g.controller.settled();
+  assert.deepEqual([g.state.pre.solve, g.state.pre.summary, g.state.pre.error, g.state.pre.solveError, g.state.pre.solveAnswer.reason], [null, null, null, 'LAB_NOT_FOUND', 'gone']);
+});
+
+test('a live solve whose poll a lock stopped is looked at again when its tab is read again; a done one\'s summary is taken from the look that brought it, not asked for twice', async () => {
+  let looks = 0;
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') },
+    'GET /api/lab/preflop-solve': () => ((looks += 1) === 1 ? { ok: false, code: 'GRID_LOCKED' } : looks === 2 ? { ok: true, preflop: META('running') } : { ok: true, preflop: META('done'), summary: SUMMARY }),
+    '/api/lab/preflop-node': nodeAnswer, '/api/lab/gate': GATE_OPEN });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.tick();
+  assert.deepEqual([h.state.locked, h.timers.length], [true, 0]);
+  await h.controller.checkGate();
+  await h.controller.settled();
+  assert.equal(h.state.locked, false);
+  await h.controller.setMode('spot');
+  await h.controller.setMode('preflop');
+  await h.controller.settled();
+  assert.equal(h.timers.length, 1, 'looked at again');
+  await h.tick();
+  await h.tick();
+  assert.deepEqual(h.state.pre.summary, SUMMARY);
+  assert.equal(h.sent('GET', '/api/lab/preflop-solve').length, 3, 'the summary came with the look');
+});
+
+test('a hit heard on another tab reads nothing of the result until the tab is come back to', async () => {
+  const hold = deferred();
+  const h = harness({ 'POST /api/lab/preflop-solve': () => hold.promise, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('done'), summary: SUMMARY }, '/api/lab/preflop-node': nodeAnswer });
+  await h.controller.setMode('preflop');
+  const hit = h.controller.preStart(INPUT);
+  const away = h.controller.setMode('spot');         // (its read waits behind the start)
+  hold.resolve({ ok: true, preflop: META('done') });
+  await Promise.all([hit, away]);
+  await h.controller.settled();
+  assert.deepEqual([h.sent('GET', '/api/lab/preflop-solve').length, h.state.pre.solve.state], [0, 'done']);
+  await h.controller.setMode('preflop');
+  await h.controller.settled();
+  assert.deepEqual(h.state.pre.summary, SUMMARY);
+});
+
+test('a done answer that brings no summary puts nothing on screen and asks for no node', async () => {
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('done') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('done') }, '/api/lab/preflop-node': nodeAnswer });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  assert.deepEqual([h.state.pre.summary, h.sent('POST', '/api/lab/preflop-node').length, h.deadlines.size], [null, 0, 0]);
+});
+
+test('the minute is armed by the summary even when its first node is refused, and again by each node read', async () => {
+  let first = true;
+  const h = await solved({ '/api/lab/preflop-node': (path, options) => (first ? ((first = false), { ok: false, code: 'LAB_BUSY' }) : nodeAnswer(path, options)) });
+  assert.ok(h.state.pre.summary);
+  assert.equal(h.state.pre.node, null);
+  assert.equal(h.deadlines.size, 1, 'the summary armed it');
+  const g = await solved();
+  g.elapse(50_000);
+  await g.controller.preDescend(2);
+  await g.controller.settled();
+  g.elapse(50_000);
+  assert.equal(g.state.veiled, false, 'the node read armed it again');
+  g.elapse(10_000);
+  assert.equal(g.state.veiled, true);
+});
+
+test('a node asked for in place of another: an answer or a refusal of the one left is not shown; a node not the one asked for is not shown; a pick the new node lacks goes', async () => {
+  const held = {};
+  const h = await solved({ '/api/lab/preflop-node': (path, options) => (held[options.body.node] ? held[options.body.node].promise : nodeAnswer(path, options)) });
+  held[2] = deferred();
+  held[0] = deferred();
+  const first = h.controller.preDescend(2);
+  await settle();
+  const second = h.controller.preBack(0);
+  held[2].resolve({ ok: false, code: 'LAB_SPEC_INVALID' });
+  await settle();
+  assert.equal(h.state.pre.error, null, 'the refusal of the node left is not told');
+  held[0].resolve({ ok: true, node: NODES[0] });
+  await Promise.all([first, second]);
+  await h.controller.settled();
+  assert.equal(h.state.pre.node.index, 0);
+  held[2] = deferred();
+  held[0] = deferred();
+  const third = h.controller.preDescend(2);
+  await settle();
+  const fourth = h.controller.preBack(0);
+  held[2].resolve({ ok: true, node: NODES[2] });
+  await settle();
+  assert.equal(h.state.pre.node, null, 'the answer of the node left is not shown');
+  held[0].resolve({ ok: true, node: NODES[0] });
+  await Promise.all([third, fourth]);
+  await h.controller.settled();
+  assert.equal(h.state.pre.node.index, 0);
+  // A node that is not the one asked for.
+  const g = await solved({ '/api/lab/preflop-node': (path, options) => (options.body.node === 2 ? { ok: true, node: NODES[1] } : nodeAnswer(path, options)) });
+  await g.controller.preDescend(2);
+  await g.controller.settled();
+  assert.equal(g.state.pre.node, null);
+  // A pick the new node does not hold goes; one it holds stays.
+  const k = await solved({ '/api/lab/preflop-node': (path, options) => (options.body.node === 2 ? { ok: true, node: { ...NODES[2], classes: { AA: NODES[2].classes.AA } } } : nodeAnswer(path, options)) });
+  k.controller.prePick('72o');
+  assert.equal(k.state.pre.picked, '72o');
+  await k.controller.preDescend(2);
+  await k.controller.settled();
+  assert.equal(k.state.pre.picked, null);
+  k.controller.prePick('AA');
+  await k.controller.preBack(0);
+  await k.controller.settled();
+  assert.equal(k.state.pre.picked, 'AA', 'one the node holds stays');
+});
+
+test('two moves made at once ask only for the last; going back to where one is asks nothing', async () => {
+  const h = await solved();
+  void h.controller.preDescend(2);
+  void h.controller.preBack(0);
+  await h.controller.settled();
+  assert.deepEqual(h.sent('POST', '/api/lab/preflop-node').map((r) => r.body.node), [0, 0]);
+  await h.controller.preDescend(2);
+  await h.controller.settled();
+  const asked = h.requests.length;
+  await h.controller.preBack(1);
+  await h.controller.preBack(2);
+  await h.controller.preBack(-1);
+  assert.equal(h.requests.length, asked);
+  assert.equal(h.state.pre.node.index, 2);
+});
+
+test('a page that is left lets its preflop solve go: its look is called off and nothing of it stays', async () => {
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, 'GET /api/lab/preflop-solve': { ok: true, preflop: META('running') } });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  const due = h.set();
+  h.controller.dispose();
+  assert.deepEqual([h.state.pre.solve, h.cleared.includes(due)], [null, true]);
+});
+
+test('a node that says its result is gone after another start let the solve go is not told: the new solve stands with no notice', async () => {
+  const node = deferred();
+  let starts = 0;
+  const h = await solved({ '/api/lab/preflop-node': (path, options) => (options.body.node === 2 ? node.promise : nodeAnswer(path, options)),
+    'POST /api/lab/preflop-solve': () => ({ ok: true, preflop: (starts += 1) === 1 ? META('starting') : META('starting', { solveId: OTHER }) }) });
+  const down = h.controller.preDescend(2);
+  await settle();
+  const starting = h.controller.preStart({ ...INPUT, stacksBb: [50, 50] });
+  node.resolve({ ok: false, code: 'LAB_NOT_FOUND', reason: 'gone' });
+  await Promise.all([down, starting]);
+  await h.controller.settled();
+  assert.deepEqual([h.state.pre.solve.solveId, h.state.pre.solveError, h.state.pre.error], [OTHER, null, null]);
+});
+
+test('a solve whose result is gone takes the looks waiting behind it with it: none is sent, nothing of it comes back', async () => {
+  const gone = deferred();
+  const h = await solved({ '/api/lab/preflop-node': (path, options) => (options.body.node === 2 ? gone.promise : nodeAnswer(path, options)) });
+  const asked = h.sent('POST', '/api/lab/preflop-node').length;
+  const down = h.controller.preDescend(2);
+  await settle();
+  const back = h.controller.preBack(0);
+  gone.resolve({ ok: false, code: 'LAB_NOT_FOUND', reason: 'gone' });
+  await Promise.all([down, back]);
+  await h.controller.settled();
+  assert.equal(h.sent('POST', '/api/lab/preflop-node').length, asked + 1, 'the look behind it is not sent');
+  assert.deepEqual([h.state.pre.solve, h.state.pre.summary, h.state.pre.node, h.state.pre.solveError], [null, null, null, 'LAB_NOT_FOUND']);
 });

@@ -965,6 +965,15 @@ test('a flop solve or its spot heard to be gone takes the flop\'s place back to 
       await page.controller.setMode('spot');
       await page.settled();
     }, { notice: false, pushFold: true }],
+    // (#498: a preflop solve takes the place as a push/fold one does.)
+    'a preflop solve of this page in its place': [stoppedFlop, async (page) => {
+      page.svc.refusals['/api/lab/preflop-solve'] = { ok: true, preflop: { solveId: `preflop-${'a'.repeat(24)}`, specHash: 'f'.repeat(64), state: 'starting', phase: null, iteration: 0, maxIterations: null, elapsedMs: 0, limitMs: 60_000, code: null } };
+      await page.controller.setMode('preflop');
+      await page.controller.preStart({ seats: 2, stacksBb: [100, 100], anteBbPercent: 0, payouts: null });
+      await page.settled();
+      await page.controller.setMode('spot');
+      await page.settled();
+    }, { notice: false, pushFold: true }],
   };
   for (const [what, [from, heard, options = {}]] of Object.entries(ways)) await t.test(what, async (tt) => {
     const page = await open(tt);
@@ -1948,6 +1957,17 @@ test('the large-field tab shows nothing of a flop solve and asks nothing of it; 
   assert.ok(page.svc.requests.slice(asked).some(({ route, body }) => statusRead(route, body)), 'asked about again on its own tab');
   assert.match(page.line(), /중지함 · 반복 40/);
   assert.equal(page.$('solve-panel').hidden, false);
+});
+
+test('#498 the preflop tab shows nothing of a flop solve and asks nothing of it', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  const asked = page.svc.requests.length;
+  await page.controller.setMode('preflop');
+  await page.settled();
+  assert.deepEqual([page.$('solve-panel').hidden, page.$('flop-panel').hidden], [true, true], 'nothing of it on the preflop tab');
+  assert.doesNotMatch(page.view(), NODE);
+  assert.deepEqual(page.svc.requests.slice(asked).map(({ route }) => route).filter((route) => route !== '/api/lab/gate'), [], 'nothing asked of it');
 });
 
 test('a service of before the flop: no flop is offered, and its spots are made and solved as they were', async (t) => {

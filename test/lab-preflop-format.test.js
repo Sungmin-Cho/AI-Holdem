@@ -99,6 +99,9 @@ test('the grid: a class name finds its cell, a class that does not come here is 
   assert.deepEqual(detail.rows.map((row) => `${row.label} ${row.share}`), ['폴드 25.0%', '콜 75.0%', '레이즈 3BB 0.0%', '레이즈 9BB 0.0%', '올인 0.0%']);
   assert.equal(detail.value, '이 자리에서 AKo의 EV +0.40BB(시작 스택 기준, 이 자리에 왔을 때)');
   assert.equal(preflopDetail(node, '72o').value, '72o는 이 자리에 오지 않아 값이 없습니다.');
+  // (A class that does not come here has no value, whatever an answer carries for it.)
+  const stray = { ...node, classes: { ...node.classes, '72o': { mass: 0, strategy: [0, 0, 0, 0, 0], value: 0.5 } } };
+  assert.equal(preflopDetail(stray, '72o').value, '72o는 이 자리에 오지 않아 값이 없습니다.');
   assert.equal(preflopDetail(node, 'KK'), null);
 });
 

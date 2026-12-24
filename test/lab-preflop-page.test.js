@@ -274,3 +274,159 @@ test('a result that is gone: said so, with a way to solve it again as it was ask
   await until(() => starts === 2, 'asked again');
   assert.deepEqual(page.posts('/api/lab/preflop-solve')[1].body, page.posts('/api/lab/preflop-solve')[0].body);
 });
+
+test('the form: two to nine seats, a stack field per seat in BB from 15 to 100, chip EV first; the ante and a custom prize list are read only when chosen', async (t) => {
+  const page = await open(t, { script: { '/api/lab/preflop-solve': { ok: false, code: 'LAB_BUSY' } } });
+  page.$('tab-preflop').click();
+  assert.deepEqual([...page.$('pre-seats').children].map((o) => o.value), ['2', '3', '4', '5', '6', '7', '8', '9']);
+  assert.equal(page.$('pre-payouts').value, 'chips');
+  const inputs = () => [...page.$('pre-stacks').querySelectorAll('input')];
+  assert.deepEqual(inputs().map((input) => [input.min, input.max, input.step, input.value]), [['15', '100', '0.01', '100'], ['15', '100', '0.01', '100']]);
+  assert.match(page.$('pre-stacks').textContent, /SB 스택\(BB\)/);
+  // The ante: a value left in its field counts only while the box is checked.
+  page.$('pre-ante').checked = true; page.$('pre-ante').dispatch('change');
+  page.$('pre-ante-pct').value = '50';
+  page.$('pre-ante').checked = false; page.$('pre-ante').dispatch('change');
+  assert.equal(page.$('pre-ante-field').hidden, true);
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.posts('/api/lab/preflop-solve').length === 1, 'sent');
+  assert.equal(page.posts('/api/lab/preflop-solve')[0].body.anteBbPercent, 0);
+  // A custom prize list: its field shows, it is read, and one that cannot be read is not sent (and its notice goes with the next good read).
+  page.$('pre-payouts').value = 'custom'; page.$('pre-payouts').dispatch('change');
+  assert.equal(page.$('pre-custom-field').hidden, false);
+  page.$('pre-custom').value = 'not a list';
+  page.$('pre-form').dispatch('submit');
+  assert.notEqual(page.$('pre-error').textContent, '');
+  assert.equal(page.posts('/api/lab/preflop-solve').length, 1);
+  page.$('pre-custom').value = '6000, 4000';
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.posts('/api/lab/preflop-solve').length === 2, 'sent again');
+  assert.deepEqual(page.posts('/api/lab/preflop-solve')[1].body.payouts, [6000, 4000]);
+  assert.equal(page.$('pre-error').textContent, '');
+  page.$('pre-payouts').value = 'chips'; page.$('pre-payouts').dispatch('change');
+  assert.equal(page.$('pre-custom-field').hidden, true);
+});
+
+test('a table the start needed: the push/fold tab\'s guidance for that table, the build command for the three-way one', async (t) => {
+  let answer = { ok: false, code: 'PFLAB_TABLE_MISSING', table: 'triple' };
+  const page = await open(t, { script: { '/api/lab/preflop-solve': () => answer } });
+  page.$('tab-preflop').click();
+  page.$('pre-seats').value = '3'; page.$('pre-seats').dispatch('change');
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.view().includes('3인 이상 풀이에는'), 'the three-way guidance');
+  assert.match(page.view(), /올인 에퀴티 표\(allin3-v1\.bin\)가 필요한데 없습니다/);
+  assert.match(page.view(), /node tools\/build-allin-tables\.js --table 3 --part 1\/8/);
+  answer = { ok: false, code: 'PFLAB_TABLE_MISMATCH', table: 'pair' };
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.view().includes('allin2-v1.bin'), 'the heads-up guidance');
+  assert.match(page.view(), /2인 올인 에퀴티 표\(allin2-v1\.bin\)가 저장소에 고정된 값과 다릅니다/);
+  assert.doesNotMatch(page.view(), /3인 이상 풀이에는/);
+});
+
+test('a place taken by another solve: a button closes it and solves the form as it is now', async (t) => {
+  let starts = 0;
+  const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST'
+    ? ((starts += 1) === 1 ? { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'r'.repeat(24), kind: 'river', state: 'running' } } : { ok: true, preflop: META('starting') })
+    : { ok: true, preflop: META('running') }) } });
+  page.$('tab-preflop').click();
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.buttons().includes('그 풀이를 닫고 풀기'), 'the way to replace');
+  page.$('pre-stacks').querySelectorAll('input').forEach((input) => { input.value = '40'; });
+  page.press('그 풀이를 닫고 풀기');
+  await until(() => starts === 2, 'asked again');
+  assert.deepEqual(page.posts('/api/lab/preflop-solve')[1].body, { seats: 2, stacksBb: [40, 40], anteBbPercent: 0, payouts: null, replace: 'r'.repeat(24) });
+  await until(() => page.view().includes('풀고 있습니다'), 'the solving line');
+});
+
+test('a look at the solve that cannot reach the service: said so, with a way to look again', async (t) => {
+  let reachable = false;
+  const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('starting') }
+    : reachable ? { ok: true, preflop: META('running') } : { ok: false, code: 'CONNECTION' }) } });
+  page.$('tab-preflop').click();
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.buttons().includes('진행 상태 다시 보기'), 'the way to look again');
+  assert.match(page.view(), /읽기를 멈췄습니다/);
+  reachable = true;
+  page.press('진행 상태 다시 보기');
+  await until(() => page.$('pre-line').textContent.includes('반복하는 중'), 'looked again');
+  assert.doesNotMatch(page.view(), /읽기를 멈췄습니다/);
+});
+
+test('a picked class is marked; two decisions down, one step back is the decision before, and the first decision is the first', async (t) => {
+  const page = await open(t, { script: {
+    '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('done') } : { ok: true, preflop: META('done'), summary: SUMMARY() }),
+    '/api/lab/preflop-node': (path, init) => (JSON.parse(init.body).node === 7
+      ? { ok: true, node: node(7, 'SB', '0r250a', [{ code: 'f', label: '폴드', child: null }, { code: 'c', label: '콜', child: null }], () => [0.4, 0.6]) } : nodeAnswer(path, init)) } });
+  page.$('tab-preflop').click();
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.cells().length === 169, 'the grid');
+  page.cells()[0].click();
+  assert.match(page.cells()[0].className, /is-picked/);
+  assert.doesNotMatch(page.cells()[1].className, /is-picked/);
+  const down = (label) => { const item = [...page.$('lab-view').querySelectorAll('.lab-action')].find((n) => n.textContent.startsWith(label)); item.querySelector('button').click(); };
+  down('레이즈 2.5BB');
+  await until(() => page.cells()[0]?.dataset.labCell === 'pre:2:AA', 'the decision after the raise');
+  down('올인');
+  await until(() => page.cells()[0]?.dataset.labCell === 'pre:7:AA', 'the decision after the all-in');
+  page.press('한 단계 뒤로');
+  await until(() => page.cells()[0]?.dataset.labCell === 'pre:2:AA', 'one step back');
+  page.press('처음 결정으로');
+  await until(() => page.cells()[0]?.dataset.labCell === 'pre:0:AA', 'the first decision');
+  assert.deepEqual(page.posts('/api/lab/preflop-node').map((r) => r.body.node), [0, 2, 7, 2, 0]);
+});
+
+test('a refused authorization takes the progress line and the stop off the screen even when the paints after it fail', async (t) => {
+  let refuse = false;
+  const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('starting') }
+    : refuse ? { ok: false, code: 'UNAUTHORIZED' } : { ok: true, preflop: META('running') }) } });
+  page.$('tab-preflop').click();
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.$('pre-line').textContent.includes('반복하는 중'), 'the progress line');
+  // (Every paint fails at its first step from here: what comes off, the scrub takes off.)
+  const tab = page.$('tab-spot');
+  tab.setAttribute = () => { throw new Error('a paint that fails'); };
+  refuse = true;
+  await until(() => page.controller.authLost(), 'the refusal');
+  assert.deepEqual([page.$('pre-line').textContent, page.$('pre-stop').hidden], ['', true]);
+  delete tab.setAttribute;
+  assert.ok(page.paintErrors.length >= 1, 'the paint did fail');
+  page.paintErrors.splice(0);
+});
+
+test('the tab is marked as the one pressed; a live solve says it is solving; the progress line is the tab\'s own; a lock with no solve running keeps "풀기" from being pressed', async (t) => {
+  let looks = 0;
+  const page = await open(t, { script: {
+    '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('starting') } : (looks += 1) < 2 ? { ok: true, preflop: META('running') } : { ok: true, preflop: META('done'), summary: SUMMARY() }),
+    '/api/lab/preflop-node': (path, init) => (JSON.parse(init.body).node === 2 ? { ok: false, code: 'GRID_LOCKED' } : nodeAnswer(path, init)),
+  } });
+  page.$('tab-preflop').click();
+  assert.deepEqual([page.$('tab-preflop').getAttribute('aria-pressed'), page.$('tab-spot').getAttribute('aria-pressed')], ['true', 'false']);
+  page.$('pre-form').dispatch('submit');
+  assert.equal(page.$('pre-submit').disabled, true, 'not while the start is on its way');
+  await until(() => page.$('pre-line').textContent.includes('반복하는 중'), 'the progress line');
+  assert.match(page.view(), /풀고 있습니다\. 끝나면 여기에 결과가 나옵니다/);
+  page.$('tab-spot').click();
+  assert.equal(page.$('pre-line').textContent, '', 'not on another tab');
+  page.$('tab-preflop').click();
+  await until(() => page.cells().length === 169, 'the grid');
+  assert.equal(page.$('pre-submit').disabled, false);
+  [...page.$('lab-view').querySelectorAll('.lab-action')].find((n) => n.textContent.startsWith('레이즈 2.5BB')).querySelector('button').click();
+  await until(() => page.controller.state.locked, 'the lock');
+  assert.equal(page.$('pre-submit').disabled, true);
+});
+
+test('leaving the tab takes the result off the screen even when the paints after it fail', async (t) => {
+  const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('done') } : { ok: true, preflop: META('done'), summary: SUMMARY() }),
+    '/api/lab/preflop-node': nodeAnswer } });
+  page.$('tab-preflop').click();
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.cells().length === 169, 'the grid');
+  const tab = page.$('tab-spot');
+  tab.setAttribute = () => { throw new Error('a paint that fails'); };
+  tab.click();
+  assert.deepEqual([page.cells().length, /착취 가능성|EV/.test(page.view())], [0, false]);
+  delete tab.setAttribute;
+  await page.controller.settled();
+  assert.ok(page.paintErrors.length >= 1, 'the paint did fail');
+  page.paintErrors.splice(0);
+});

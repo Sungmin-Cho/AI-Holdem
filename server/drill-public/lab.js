@@ -68,7 +68,7 @@ const VIEW_LIMIT_MS = 2 * GATE_MS;
 // screen with it); `solve` is the metadata of the solve shown (no value: its state, phase, iteration and time), which stays through a
 // cover, a lock and a tab change, like its stop button.
 function newPre() {
-  return { solve: null, summary: null, node: null, trail: [], picked: null, error: null, errorAnswer: null, solveError: null, solveAnswer: null, busy: false, starting: false,
+  return { solve: null, summary: null, node: null, trail: [], picked: null, error: null, errorAnswer: null, solveError: null, solveAnswer: null, starting: false,
     stalled: false, occupied: null };
 }
 // The items of the help that are about postflop solves (their values count a fold as 0, their distance is a share of the pot): not
@@ -1747,9 +1747,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // with `opened()`), and a cover, a lock, leaving the tab and a lost authorization take it off (`preGen` voids what was on its
   // way). The solve's metadata is not content: the poll of it does not arm the minute; it stays through a cover, a lock and a tab
   // change with its stop button, and goes with a lost authorization. A live solve shows no value at all.
-  const preHas = () => Boolean(state.pre.summary || state.pre.node);
-  let preAsks = 0;
-  const preAsking = (delta) => { preAsks = Math.max(0, preAsks + delta); state.pre.busy = preAsks > 0; };
+  // Every way the content comes off (a cover, a lock, a tab change, a lost authorization, leaving the page, another start, the
+  // solve gone) goes through clearPreContent or preDropSolve and so moves `preGen`, and every change of the solve is one of them:
+  // an answer about the content checks `preGen` and nothing else of the page.
+  const preHas = () => Boolean(state.pre.summary);    // (a node is read only under a summary)
   let preGen = 0;       // moves whenever the content comes off: an answer asked for before is dropped
   let prePickSeq = 0;   // moves with every look at a node: only the latest one's answer is put on screen
   let preWatch = 0;     // moves whenever the poll of the solve is cancelled
@@ -1758,8 +1759,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function clearPreContent() {
     if (preHas()) offScreen('tab');
     preGen += 1;
-    prePickSeq += 1;
-    Object.assign(state.pre, { summary: null, node: null, trail: [], picked: null, error: null, errorAnswer: null, busy: false });
+    Object.assign(state.pre, { summary: null, node: null, trail: [], picked: null, error: null, errorAnswer: null });
   }
   function clearPre(keepHeld = false) {
     if (!keepHeld) preHeld = null;
@@ -1778,25 +1778,23 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (gen === preGen && current) { state.pre.error = code; state.pre.errorAnswer = answer; }
   }
   // The service no longer has the solve, or its result (LAB_NOT_FOUND, `gone`): what belongs to it goes; why stays said.
+  // (Nothing is waiting to go on with it: a start pending lets the solve go first, and a look or a stop of it checks the solve.)
   function preDropSolve(answer) {
-    preWatch += 1;
     if (state.pre.solve?.solveId === preHeld) preHeld = null;
     if (prePoller) { clearTimer(prePoller); prePoller = null; }
     if (preHas()) offScreen('tab');
     preGen += 1;
-    prePickSeq += 1;
     Object.assign(state.pre, { solve: null, summary: null, node: null, trail: [], picked: null, stalled: false, starting: false, solveError: answer.code, solveAnswer: answer });
   }
   const preUsable = () => pfUsable();
   /** Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts }`. A solve this page holds, of any kind, is named as the one it replaces. */
   function preStart(input, replace = null) {
     if (!preUsable() || state.mode !== 'preflop' || state.pre.starting) return Promise.resolve();
-    const live = PRE_LIVE.has(state.pre.solve?.state) ? state.pre.solve.solveId : null;
-    const old = replace ?? live ?? preHeld ?? pfHeld ?? ownSolveId;
+    // (A live preflop solve is the one held: `preHeld` is set as it starts and let go only once it is not live.)
+    const old = replace ?? preHeld ?? pfHeld ?? ownSolveId;
     clearPre(true);
     const gen = preGen;
     const watching = preWatch;
-    preAsking(1);
     state.pre.starting = true;
     emit();
     return enqueue(async () => {
@@ -1816,7 +1814,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
           preFail(answer.code, gen, answer);
           return;
         }
-        if (watching !== preWatch) return;
+        // (Nothing lets the solve go while its start is on its way: a second start waits for this one, `starting`; a lost
+        // authorization or leaving the page answers this one with a refusal; anything else waits its turn behind it.)
         state.pre.solve = answer.preflop;
         preInput = input;
         if (PRE_LIVE.has(answer.preflop.state)) {
@@ -1831,13 +1830,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         }
         // A hit: the result is there already (the solve that is live, of whatever kind, goes on). Its content is read through the gate.
         if (answer.preflop.state === 'done') await preShow();
-      } finally { preAsking(-1); if (watching === preWatch) state.pre.starting = false; }
+      } finally { if (watching === preWatch) state.pre.starting = false; }
     });
   }
   function preSchedule(id) {
     if (prePoller) clearTimer(prePoller);
     const watching = preWatch;
-    prePoller = setTimer(() => { prePoller = null; if (watching === preWatch) void enqueue(() => prePoll(id, watching)); }, POLL_MS);
+    prePoller = setTimer(() => { prePoller = null; void enqueue(() => prePoll(id, watching)); }, POLL_MS);
   }
   // One look at the solve: its metadata; once it is done, its summary (that answer came through the gate).
   async function prePoll(id, watching) {
@@ -1855,7 +1854,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       preSchedule(id);
       return;
     }
-    state.pre.stalled = false;
+    // (A poll is made only while the page is not stalled: nothing to take back of that.)
     state.pre.solveError = null;
     state.pre.solveAnswer = null;
     state.pre.solve = answer.preflop;
@@ -1879,39 +1878,40 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         preFail(answer.code, gen, answer);
         return;
       }
-      if (gen !== preGen || !preUsable() || state.mode !== 'preflop' || state.pre.solve?.solveId !== solve.solveId || !answer.summary) return;
+      if (gen !== preGen || !answer.summary) return;
       state.pre.summary = answer.summary;
       state.pre.trail = [answer.summary.root];
       opened();
     }
-    if (!state.pre.node && pick === prePickSeq) await preRead(state.pre.trail.at(-1) ?? state.pre.summary.root, gen, pick);
+    // (Nothing else looks at a node while this one waited for the summary: there was no node to go down from.)
+    if (!state.pre.node) await preRead(solve.solveId, state.pre.trail.at(-1), gen, pick);
   }
-  async function preRead(index, gen, pick) {
-    const id = state.pre.solve?.solveId;
-    if (!id || !preUsable()) return;
+  // One look at a node of the solve on screen: put on screen only if the content did not come off meanwhile (`gen`) and it is
+  // still the latest look (`pick`).
+  async function preRead(id, index, gen, pick) {
     const answer = usable(await ask('/api/lab/preflop-node', { method: 'POST', body: { id, node: index } }));
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok) {
-      if (!pfPageWide(answer.code) && answer.code === 'LAB_NOT_FOUND' && state.pre.solve?.solveId === id) { preDropSolve(answer); return; }
+      if (!pfPageWide(answer.code) && answer.code === 'LAB_NOT_FOUND' && gen === preGen) { preDropSolve(answer); return; }
       preFail(answer.code, gen, answer, pick === prePickSeq);
       return;
     }
-    if (gen !== preGen || pick !== prePickSeq || state.mode !== 'preflop' || !preUsable() || state.pre.solve?.solveId !== id || answer.node?.index !== index) return;
+    if (gen !== preGen || pick !== prePickSeq || answer.node?.index !== index) return;
     state.pre.node = answer.node;
     state.pre.error = null;
     state.pre.errorAnswer = null;
     if (state.pre.picked !== null && !answer.node.classes?.[state.pre.picked]) state.pre.picked = null;
     opened();
   }
-  // Looks at the node at `depth` of the trail after `trail` is set.
+  // Looks at the last node of `trail` after `trail` is set. (Called only with a node or a trail on screen, and so with its solve.)
   function preGoTo(trail) {
-    if (!preUsable() || state.mode !== 'preflop' || !state.pre.summary || !trail.length) return Promise.resolve();
+    const id = state.pre.solve.solveId;
     const gen = preGen;
     const pick = (prePickSeq += 1);
     state.pre.trail = trail;
     state.pre.node = null;
     emit();
-    return enqueue(async () => { if (gen === preGen && pick === prePickSeq) await preRead(trail.at(-1), gen, pick); });
+    return enqueue(async () => { if (gen === preGen && pick === prePickSeq) await preRead(id, trail.at(-1), gen, pick); });
   }
   /** Goes down an action of the node on screen; an action that ends the hand has no node after it. */
   function preDescend(actionIndex) {
@@ -1933,7 +1933,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Stops the solve: it ends with no value. Works through a cover and a lock, as its metadata stays. */
   function preStop() {
     const id = state.pre.solve?.solveId;
-    if (!id || !PRE_LIVE.has(state.pre.solve.state) || disposed || authLost()) return Promise.resolve();
+    // (A refused authorization and leaving the page let the solve go: there is none to stop.)
+    if (!id || !PRE_LIVE.has(state.pre.solve.state)) return Promise.resolve();
     const watching = preWatch;
     return enqueue(async () => {
       if (watching !== preWatch || state.pre.solve?.solveId !== id) return;
@@ -3207,7 +3208,6 @@ export function mountLab({ doc = document, location = window.location, history =
       item.append(swatch, el('span', action.label, 'lab-action-label'));
       if (Number.isInteger(action.child)) {
         const down = button('이 행동 뒤', () => controller.preDescend(a), 'ui-btn ui-btn--quiet');
-        down.disabled = !asking || pre.busy;
         item.append(down);
       } else item.append(el('span', '여기서 끝', 'ui-caption'));
       list.append(item);
@@ -3263,7 +3263,8 @@ export function mountLab({ doc = document, location = window.location, history =
     $('fi-submit').disabled = state.icmUi.busy || controller.authLost() || state.veiled || state.locked;
     const pfOffered = Boolean(state.presets?.pushFold);
     $('spot-form').hidden = pfMode || fiMode || preMode || state.mode === 'mine' || !state.presets;
-    $('pre-form').hidden = !preMode || !state.presets?.preflop;
+    // (The tab is offered only by a service that has it: linkReplayOnce.)
+    $('pre-form').hidden = !preMode;
     $('help-pre').hidden = !preMode;
     // (What the help says of postflop solves is not said of the preflop tab: its values are counted from the starting stack.)
     for (const id of POSTFLOP_HELP) $(id).hidden = preMode;
@@ -3291,8 +3292,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const preSolve = state.pre.solve;
     $('pre-line').textContent = preMode && preSolve ? preflopStateLine(preSolve) : '';
     $('pre-stop').hidden = !(preMode && PRE_LIVE.has(preSolve?.state));
-    $('pre-stop').disabled = !asking;
-    $('pre-submit').disabled = state.pre.busy || state.pre.starting || !asking || state.locked || state.veiled || PRE_LIVE.has(preSolve?.state);
+    $('pre-submit').disabled = state.pre.starting || !asking || state.locked || state.veiled || PRE_LIVE.has(preSolve?.state);
     const flop = state.spot?.spec?.street === 'flop';
     // (Of a flop solve nothing is known while it starts, after it failed, and until its status comes again.)
     const measured = !flop || solve?.state === 'running' || solve?.state === 'done';
