@@ -473,3 +473,12 @@ test('the fitted tree is the design\'s, a setting of the harness alone', () => {
   const own = normalizeSpec({ ...spec, tree: { ...spec.tree, allInThreshold: 0.5, allInMaxSpr: 4 } });
   assert.deepEqual(fittedSpec(own).tree, { bet: [0.66], raise: [0.57], maxRaises: 2, allInThreshold: 0.5, allInMaxSpr: 4 });
 });
+
+test('a tournament spot is not matched: its values are ICM, not the chips the engine pays', () => {
+  const made = presetSpot({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: RIVER, tree: 'light',
+    icm: { stacks: [120, 150, 130, 100, 80, 150], payouts: [5000, 3000, 2000] } }, chartOf);
+  assert.equal(made.spec.utility.kind, 'icm');
+  for (const kind of ['check', 'real', 'paired']) {
+    assert.equal(codeOf(() => runMatch({ spec: made.spec, replay: replayOf(made.context), policyId: 'tag-v3', side: 1, strategy: null, kind, seed: 'icm', hands: 32 })), 'SOLVER_SPEC_INVALID', kind);
+  }
+});

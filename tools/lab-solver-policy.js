@@ -78,10 +78,12 @@ function tableFor({ seated, opener, defender }) {
  * [out of position, in position] their cards and `upcoming` the board cards after the spot's (both optional; the others
  * are any cards left). The hand's number is `handNo`. Returns { state, pids } (pids[side]: OOP 0, IP 1), or
  * SOLVER_INTERNAL when the engine's root is not the spot's: street, board, pot, both stacks and OOP to act. The spot is
- * read in its normal form (normalizeSpec), as the solver reads it.
+ * read in its normal form (normalizeSpec), as the solver reads it. A tournament spot is SOLVER_SPEC_INVALID: its values
+ * are ICM, not the chips this cash table plays for (a spot of another depth or with an ante is not this table's root).
  */
 export function replaySpot(given, replay, { handNo = 1, holes = null, upcoming = [] } = {}) {
   const spec = normalizeSpec(given);
+  if (spec.utility) throw coded('SOLVER_SPEC_INVALID', 'a chip EV spot: a tournament spot is not replayed');
   const { seated, potType, opener, defender, lines } = readReplay(replay);
   if (lines.length !== BOARD_CARDS[spec.street] - 3) throw coded('SOLVER_SPEC_INVALID', 'the replay of a spot');
   const order = postflopOrder(seated);

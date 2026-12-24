@@ -512,6 +512,20 @@ test('what is not a conversion is refused before any worker starts', async () =>
     // The lab's flop presets are solved, not converted: a flop spot is refused as it is, and with its replay.
     const flop = presetSpot({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'flop', board: RIVER.slice(0, 3) }, chartOf);
     assert.equal(start({ spec: flop.spec, replay: replayOf(flop.context) })?.code, 'SOLVER_SPEC_INVALID');
+    // A tournament spot is worth ICM, not chips: refused, though its pot and both stacks are the replay's (its chip twin
+    // replays). Another depth, or an ante, is not the replay's table: its root is refused.
+    const river = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: RIVER, tree: 'light' };
+    const tournament = presetSpot({ ...river, icm: { stacks: [120, 150, 130, 100, 80, 150], payouts: [5000, 3000, 2000] } }, chartOf);
+    assert.equal(tournament.spec.utility.kind, 'icm');
+    const chipTwin = { ...tournament.spec };
+    delete chipTwin.utility;
+    assert.equal(replaySpot(chipTwin, replayOf(tournament.context)).state.hand.street, 'river');
+    assert.equal(start({ spec: tournament.spec, replay: replayOf(tournament.context) })?.code, 'SOLVER_SPEC_INVALID');
+    assert.equal(codeOf(() => replaySpot(tournament.spec, replayOf(tournament.context))), 'SOLVER_SPEC_INVALID');
+    for (const other of [{ depth: 40 }, { ante: 'bb' }]) {
+      const made = presetSpot({ ...river, ...other }, chartOf);
+      assert.equal(start({ spec: made.spec, replay: replayOf(made.context) })?.code, 'SOLVER_INTERNAL', JSON.stringify(other));
+    }
     // A whole turn of the standard tree asks the policy more often than the limit allows.
     const big = preset({ street: 'turn', tree: 'standard' });
     const prepared = prepareSpot(big.spec);
