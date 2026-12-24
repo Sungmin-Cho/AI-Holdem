@@ -199,7 +199,8 @@ function sameRange(a, b) {
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
- * `yieldTurn()` resolves once the listener has had its turn; `threads({ signal })` (a number, or a promise of one,
+ * `digestOf(spec)` is a spot's digest, training/solver/spot.js specDigest, made before the gate; `yieldTurn()`
+ * resolves once the listener has had its turn; `threads({ signal })` (a number, or a promise of one,
  * asked once as the service is made and aborted as it closes), `memory(total, share)` and `playing()` are what a solve may
  * take of the machine, tools/solver-resources.js; `maxThreads` is the most threads a request may name, `totalMemory()` the
  * machine's memory). `icmSlot` is the large-field slot (a double), `icmMachine` the machine it is told of (`physical()`,
@@ -215,7 +216,7 @@ function sameRange(a, b) {
 export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
   maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined, icmSlot = null, icmMachine = {},
-  now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot,
+  now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot, digestOf = specDigest,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
@@ -440,10 +441,18 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const { actions, maxActions } = flop ? flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth: context.depth }) : { actions: null, maxActions: null };
     const { cells } = kernelSpot.layout;
     const { fits, threads: count, bytes, limit } = flop ? admit(kernelSpot, settings) : admitLab(kernelSpot, { threads: threadsNow(), limit: memory() });
-    return { street: spec.street, actions, maxActions, cells, bytes, limit, threads: count, fits, perIterationMs: flop ? perIterationMs(cells, count) : null };
+    // (How long an iteration lasts was measured in chips: a tournament spot's has its own terminals and no lanes, and no
+    // number is said of it until it is measured.)
+    return { street: spec.street, actions, maxActions, cells, bytes, limit, threads: count, fits,
+      perIterationMs: flop && spec.utility === undefined ? perIterationMs(cells, count) : null };
   }
 
   const editable = (entry) => entry.hero === null && entry.context?.origin === 'preset' && entry.defaults !== null;
+  // Whether the trainer record can say what a question was about: a spot of no played hand, of 100 big blinds, with no
+  // ante and in chips. A row has no field for the rest (tools/lab-trainer-log.js trainerRow), so another spot's questions
+  // are graded (`grade`) and not recorded: they carry no id (#445; the record of them is the page's next step).
+  const recordable = (entry) => entry.hero === null && entry.spec.utility === undefined && entry.context?.ante === undefined
+    && entry.context?.depth === undefined;
 
   function randomBoard(count) {
     const cards = [];
@@ -924,10 +933,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       const flop = input.street === 'flop';
       let made;
       let spec;
+      let digest;
       let kernelSpot;
       try {
         made = preset({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf);
         spec = normalizeSpec(made.spec);
+        // Before the gate: a spot whose digest cannot be made is refused before any chart view is recorded for it.
+        digest = digestOf(spec);
         if (flop) {
           const { depth } = made.context;
           const { actions, maxActions, taken } = flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth });
@@ -938,13 +950,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (flop) {
         return say(made.spotKeys, send, () => {
           const estimate = estimateOf({ spec, context: made.context }, kernelSpot, settingsOf('flop', {}));
-          return { spotId: keep({ spec, digest: specDigest(spec), context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
+          return { spotId: keep({ spec, digest, context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
             spec: handed(spec), context: handed(made.context), estimate };
         });
       }
       let payload;
       await release(made.spotKeys, handing(send, () => {
-        payload = { spotId: keep({ spec, digest: specDigest(spec), context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
+        payload = { spotId: keep({ spec, digest, context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
           spec: handed(spec), context: handed(made.context) };
         send(payload);
       }));
@@ -962,12 +974,14 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       const flop = namesFlop(spotId);
       let base;
       let spec;
+      let digest;
       let kernelSpot;
       try {
         const copies = editedRanges(ranges);
         base = spotFor(spotId);
         if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
         spec = normalizeSpec({ ...base.spec, ranges: copies });
+        digest = digestOf(spec);
         // Refused here, before anything is kept or written: ranges that cannot be dealt together on the board, or a
         // spot past the memory limit. The tree is built again when the solve starts. (A flop's tree is the one its spot
         // was made with, so its shape is taken already; whether its solve fits in memory, the solve says.)
@@ -977,13 +991,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (flop) {
         return say(base.spotKeys, send, () => {
           const estimate = estimateOf({ spec, context }, kernelSpot, settingsOf('flop', {}));
-          return { spotId: keep({ spec, digest: specDigest(spec), context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
+          return { spotId: keep({ spec, digest, context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
             spec: handed(spec), context: handed(context), defaults: handed(base.defaults), estimate };
         });
       }
       let payload;
       await release(base.spotKeys, handing(send, () => {
-        payload = { spotId: keep({ spec, digest: specDigest(spec), context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
+        payload = { spotId: keep({ spec, digest, context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
           spec: handed(spec), context: handed(context), defaults: handed(base.defaults) };
         send(payload);
       }));
@@ -1078,9 +1092,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         return refusal;
       }
       const context = { ...made.context, gameId };
+      // Before the gate, as for a preset spot.
+      let digest;
+      try { digest = digestOf(made.spec); } catch (error) { throw translate(error); }
       let payload;
       await release(made.spotKeys, handing(send, () => {
-        payload = { eligible: true, spotId: keep({ spec: made.spec, digest: specDigest(made.spec), context, hero: made.hero, spotKeys: made.spotKeys }),
+        payload = { eligible: true, spotId: keep({ spec: made.spec, digest, context, hero: made.hero, spotKeys: made.spotKeys }),
           spec: handed(made.spec), context: handed(context), hero: handed(made.hero) };
         send(payload);
       }));
@@ -1181,7 +1198,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
 
     /**
      * A training question from the solution: a hand, the play so far and the actions on offer. A question of a preset
-     * spot's solve carries a `questionId`, issued as it leaves: the one the lab takes an answer to (`answer`).
+     * spot's solve the record can describe (`recordable`) carries a `questionId`, issued as it leaves: the one the lab
+     * takes an answer to (`answer`).
      */
     async deal({ solveId, side = null, revision = null }, send) {
       open();
@@ -1193,7 +1211,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       let payload;
       await release(entry.entry.spotKeys, handing(send, () => {
         const question = handed(result.question);
-        if (entry.entry.hero === null) question.questionId = issue(entry, result.question, asked);
+        if (recordable(entry.entry)) question.questionId = issue(entry, result.question, asked);
         payload = { question, solve: progress(entry) };
         send(payload);
       }), unchanged(entry, asked));

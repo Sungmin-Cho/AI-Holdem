@@ -6,8 +6,13 @@
 // A value here is a comparison inside one solve: both players follow the
 // solve's average strategies from the node on. It carries no error bound; the
 // solve's exploitability is a range-wide number and is reported separately.
+//
+// A tournament spot (icm-table.js) is valued in prize-equivalent big blinds: an action's value is what it is worth to
+// the player against folding now, and a gap is a share of what the pot is worth to the player now (icmModel potValue),
+// where chip EV has the pot itself.
 import { HAND_CLASSES, cardInt, cardStr, scoreCards } from '../../shared/poker-eval.js';
 import { handCards, handIndex } from './ranges.js';
+import { icmKey } from './icm-table.js';
 
 export const SOLUTION_LIMITS = Object.freeze({
   maxPath: 24,
@@ -67,7 +72,12 @@ export function nodeAt(tree, path) {
  *           reached node of theirs has its value, however seldom it is taken (the opponent's reply does not depend on it)
  *   asked   the players a question may be about when none is named (those with a decision of their own left)
  */
-export function createSolution({ spec, tree, solver, hands, structure = null, exact = null, asked = [0, 1] }) {
+export function createSolution({ spec, tree, solver, hands, structure = null, exact = null, asked = [0, 1], utility = null }) {
+  // A tournament spot is answered with its own model and no other (the values below would be chip EV, or another game's,
+  // otherwise): the model's key is the spec's game.
+  if (spec.utility === undefined ? utility !== null : utility?.key !== icmKey(spec)) throw coded('SOLVER_INTERNAL', 'a tournament spot is answered with its ICM model');
+  // ... from a solver that values the same game: the values it reads (valuesAt) are the solver's, the rest the model's.
+  if ((solver.utility ?? null) !== utility) throw coded('SOLVER_INTERNAL', 'the solver values another game');
   const size = solver.size;
   const rootBoard = spec.board.map((card) => cardInt(card));
   const opponentActs = new Map();
@@ -157,8 +167,9 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     const supported = node.children.map((child, a) => reached && (p === exact || overall[a] >= SOLUTION_LIMITS.supportShare || !opponentDecides(child, p)));
     const values = node.children.map((child, a) => (supported[a] ? solver.valuesAt(child, p, reach[1 - p], dealt) : null));
     // Chips expected from here on: the zero-sum value is centred on half the starting pot and counts what the player
-    // already put in as lost, so both are added back. Folding is exactly 0 at every node.
-    const offset = spec.pot / 2 + node.commit[p];
+    // already put in as lost, so both are added back. Folding is exactly 0 at every node. With ICM, what folding now is
+    // worth is taken away instead (it is what chip EV adds back, with the sign turned).
+    const offset = utility === null ? spec.pot / 2 + node.commit[p] : -utility.foldValue(p, node.commit);
     const folds = node.children.map((child) => child.type === 'fold' && child.folder === p);
     const ev = (a, i) => (!values[a] || !possible(i) ? null : folds[a] ? 0 : values[a][i] / facing[i] + offset);
     return { p, n, actions, average, facing, weight, total, lineShare, reached, overall, supported, possible, ev, offset, locked: Boolean(node.lock) };
@@ -207,12 +218,18 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
       if (node.type === 'fold') {
         let total = 0;
         for (let j = 0; j < m; j += 1) if (opp[j] > 0 && meets(j)) total += opp[j];
+        if (utility !== null) return utility.terminal('fold', node.folder, node.amount).u[p] * total;
         return (node.folder === p ? -node.amount : node.amount) * total;
       }
       if (node.type === 'showdown') {
         const scores = theirs(dealt);
         const mine = scoreCards([a1, a2, ...rootBoard, ...dealt]);
         let total = 0;
+        if (utility !== null) {
+          const { win, lose, tie } = utility.terminal('showdown', null, node.amount);
+          for (let j = 0; j < m; j += 1) if (opp[j] > 0 && meets(j)) total += opp[j] * (mine > scores[j] ? win[p] : mine < scores[j] ? lose[p] : tie[p]);
+          return total;
+        }
         for (let j = 0; j < m; j += 1) if (opp[j] > 0 && meets(j)) total += opp[j] * Math.sign(mine - scores[j]);
         return node.amount * total;
       }
@@ -367,7 +384,8 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     let alternatives = 0;
     raw.forEach((value, a) => { if (value === null) return; alternatives += 1; if (value > best) { best = value; bestAction = a; } });
     const gap = Math.max(0, best - raw[action]);
-    const share = gap / view.pot;
+    // Of what the pot is worth to this player here: the pot itself in chips, its value in prize-equivalent chips with ICM.
+    const share = gap / (utility === null ? view.pot : utility.potValue(side, at.node.commit));
     // No band for a hypothetical hand, an unfinished solve, or a node where nothing else can be compared.
     const banded = converged && !row.outside && alternatives >= 2;
     // `exact` is the service's own (the trainer record keeps the unrounded share, banded as here): it never leaves the

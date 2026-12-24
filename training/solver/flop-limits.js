@@ -5,6 +5,7 @@
 // so a refusal says nothing a chart holds. The memory rule decides which solves start: what it says comes from the
 // ranges (how many hands there are), so the lab says it inside its gate only (tools/lab-service.js).
 import { NODE } from './kernel-base.js';
+import { spotIcm } from './icm-table.js';
 import { buildTemplates, layoutOf } from './kernel-spot.js';
 import { estimateKernelBytes, queryArenaVectors, queryTableBytes } from './kernel-split.js';
 import { laneChoice } from './kernel.js';
@@ -72,7 +73,8 @@ export function flopQueryBytes(kernelSpot, threads) {
   for (const T of templateSet.templates) for (let node = 0; node < T.size; node += 1) if (T.kind[node] === NODE.DECISION && T.childCount[node] > actions) actions = T.childCount[node];
   const reach = 8 * hands;
   const answer = actions * reach;
-  const choice = laneChoice(templateSet.templates, null, false);
+  // The lanes the solve runs with: none for a tournament spot's utility (kernel-split.js estimateKernelBytes).
+  const choice = laneChoice(templateSet.templates, null, spotIcm(kernelSpot) !== null);
   const part = (shard) => queryArenaVectors(kernelSpot, choice, shard) * reach + queryTableBytes(kernelSpot);
   const main = 2 * (VIEW_LIMITS.strategies + VIEW_LIMITS.valueDecisions) * answer + 3 * reach;
   // One worker has both parts; of more, each has a shard and the main thread the upper part.
