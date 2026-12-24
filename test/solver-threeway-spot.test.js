@@ -168,6 +168,12 @@ test('ranges that cannot be dealt together are refused', () => {
   const shareAt = (w) => refused({ ranges: [{ AA: 1 }, { AA: 1 }, { AA: 1, KK: w }] });
   assert.deepEqual(shareAt(0.0011), ['SOLVER_RANGE_EMPTY', 'threeway-ranges'], 'a share of 0.000092');
   assert.equal(shareAt(0.0013), null, 'a share of 0.00011');
+  // Exactly the least share, 3 deals of 0.9 x 0.0001 out of 2.7: taken in all suits, or a spot would be refused under other names.
+  const least = { street: 'river', ranges: [{ KK: 1 }, { AA: 0.9 }, { AKs: 0.9997, KQs: 0.0001 }] };
+  const names = ['s', 'h', 'd', 'c'];
+  const orders = names.flatMap((a) => names.flatMap((b) => names.flatMap((c) => names.map((d) => [a, b, c, d])))).filter((order) => new Set(order).size === 4);
+  assert.equal(orders.length, 24);
+  for (const order of orders) assert.equal(refused({ ...least, board: ['Ac', 'Ad', '9h', '3s', 'Ks'].map((card) => card[0] + order[names.indexOf(card[1])]) }), null, order.join(''));
 });
 
 test('a tournament spot says where everyone sits, and its chips add up', () => {

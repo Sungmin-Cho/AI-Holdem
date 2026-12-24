@@ -31,7 +31,8 @@ const total = (vector, from = 0, to = vector.length) => { let sum = 0; for (let 
 /**
  * { gains, values } of the three players as a new object, or SOLVER_INTERNAL: three finite numbers each, a gain not negative
  * (a best response is no worse than the strategy it responds to; what rounding leaves below 0 is 0), no value and no best
- * response beyond `utility.bound`, and in chips values that add up to 0.
+ * response beyond `utility.bound`, and values that add up to 0 where the three share all there is: in chips, and in a
+ * tournament of three.
  */
 export function checkedGains(spot, utility, answer) {
   const gains = isObject(answer) ? listOf(answer.gains, 3) : null;
@@ -42,7 +43,7 @@ export function checkedGains(spot, utility, answer) {
     if (gain < -1e-9 * (1 + Math.abs(values[p]) + Math.abs(values[p] + gain))) throw defect('a best response that is worse than the strategy');
     if (Math.abs(values[p]) > limit || Math.abs(values[p] + gain) > limit) throw defect('a value is out of range');
   });
-  if (spot.utility === null && Math.abs(values[0] + values[1] + values[2]) > 1e-6 * spot.pot) throw defect('chips that do not add up to 0');
+  if ((spot.utility === null || spot.utility.stacks.length === 3) && Math.abs(values[0] + values[1] + values[2]) > 1e-6 * spot.pot) throw defect('values that do not add up to 0');
   return { gains: gains.map((gain) => Math.max(0, gain)), values };
 }
 
@@ -182,8 +183,11 @@ export function createThreewaySolver({ spot, plan, upper, transport, utility }) 
   });
   let iteration = 0;
 
+  // What a player's reaches at an exit (from `from` on) add up to once a card is dealt, card by card.
+  const leftOf = (p, vector, from, all) => holding[p].map((list) => { let gone = 0; for (const i of list) gone += vector[from + i]; return Math.max(0, all - gone); });
   // The entries' vectors of one evaluation, all of them read and then each checked: a value is at most the bound times the
-  // pairs of hands its exit's reaches allow, and 0 for a hand that holds the card. What is checked here is what is added up.
+  // pairs of hands the reaches of its exit allow after its card (and what rounding leaves of all the pairs), and 0 for a hand
+  // that holds the card. What is checked here is what is added up. A wrong number within that is not recognised.
   function checkedEntries(outs, pl) {
     const list = listOf(outs, plan.entries.length);
     if (list === null) throw defect('child vectors');
@@ -191,12 +195,14 @@ export function createThreewaySolver({ spot, plan, upper, transport, utility }) 
     const [nq, nr] = others[pl];
     const limits = Array.from({ length: slots }, (_, s) => {
       const from = s * (nq + nr);
-      return utility.bound * total(reach[pl], from, from + nq) * total(reach[pl], from + nq, from + nq + nr) * ROUNDING;
+      const [allQ, allR] = [total(reach[pl], from, from + nq), total(reach[pl], from + nq, from + nq + nr)];
+      const [leftQ, leftR] = [leftOf((pl + 1) % 3, reach[pl], from, allQ), leftOf((pl + 2) % 3, reach[pl], from + nq, allR)];
+      return leftQ.map((left, card) => utility.bound * (left * leftR[card] * ROUNDING + 1e-12 * allQ * allR));
     });
     plan.entries.forEach((entries, h) => {
       if (plainTyped(list[h], 'Float64Array')?.length !== entries.length * n) throw defect('child vectors');
       entries.forEach(({ slot, card }, e) => {
-        for (let x = e * n; x < (e + 1) * n; x += 1) if (!(Math.abs(list[h][x]) <= limits[slot])) throw defect('a child value is out of range');
+        for (let x = e * n; x < (e + 1) * n; x += 1) if (!(Math.abs(list[h][x]) <= limits[slot][card])) throw defect('a child value is out of range');
         for (const i of holding[pl][card]) if (list[h][e * n + i] !== 0) throw defect('a value for a hand that holds the dealt card');
       });
     });
@@ -340,7 +346,8 @@ function runoutsBelow(spot, entries) {
 /**
  * Bytes of the whole process that solves `spot` on `threads` worker threads: { total, storage, coordinator, workers }. The
  * storage, the strength tables and the working arrays are what the parts make, to the byte; templates and messages are counted
- * roughly, the fixed size of a process and a worker as the heads-up solver counts them. Reading a node adds a few vectors.
+ * roughly, the fixed size of a process and a worker as the heads-up solver counts them. Reading a node adds the strategies of the
+ * decisions on its path and the values below it.
  */
 export function estimateThreewayBytes(spot, { threads }) {
   const plan = planSplit(spot, { threads });
@@ -354,7 +361,7 @@ export function estimateThreewayBytes(spot, { threads }) {
   const ownShowdown = templates[root].kind.includes(NODE.SHOWDOWN) ? table : 0;
   const upper = partScratchBytes(spot, 'upper', general) + ownShowdown + 8 * plan.pageCells.upper
     // Reaches at the exits and their sums, for each player; a query's reaches and answers.
-    + 8 * plan.slots * 3 * hands + 8 * 16 * Math.max(...size);
+    + 8 * plan.slots * 3 * hands + 8 * 32 * Math.max(...size);
   const parts = plan.entries.map((entries) => partScratchBytes(spot, 'shard', general) + table * runoutsBelow(spot, entries)
     + entries.reduce((sum, { slot }) => sum + 8 * plan.pageCells.slot[slot], 0)
     // Its answers, a vector per player that goes back and forth.

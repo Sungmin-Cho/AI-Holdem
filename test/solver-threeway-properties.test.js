@@ -49,6 +49,18 @@ test('in chips the three values add up to 0, nobody gains less than nothing, and
   }
 });
 
+test('what a card leaves of a range may be next to nothing: the answer is right, and is taken', () => {
+  // After the ace of spades the second player has the twos alone, which take the line with 1e-17 of their reach.
+  const hands = [handsOf(['KsKh', 'KdKc']), handsOf(['AsAh', '2s2h']), handsOf(['JsJh', 'JdJc'])];
+  const spot = makeThreeway({ street: 'turn', board: ints(['Ac', 'Ad', '9h', '3s']), pot: 8, stack: 5, hands, sizes: THREEWAY_TREES.small });
+  const { solver, pages } = solved(spot, 1);
+  for (const { address, player, actions } of [...decisionsOf(spot, { cards: [] }).values()].filter((at) => at.player === 1)) {
+    writeStrategy(spot, pages(), address, Float64Array.from({ length: 2 * actions.length }, (_, x) => (x % 2 === 0 ? 1 / actions.length : x === 1 ? 1 : 1e-17)));
+  }
+  const { gains, values } = solver.gains();
+  assert.ok(gains.every(Number.isFinite) && Math.abs(sum(values)) <= 1e-9);
+});
+
 test('in a large pot the three values add up to 0 but for a rounding that goes with the money', () => {
   for (const [pot, stack] of [[600, 200], [1500, 1500]]) {
     const { solver } = solved(prepareThreewaySpot({ schemaVersion: 1, kind: 'threeway', street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot, stacks: [stack, stack, stack], tree: 'medium', line: null, observed: null,
@@ -78,7 +90,13 @@ const NO_TIE = { board: ['Ac', 'Qd', 'Kh', '3s', '5c'], pot: 7.93, stack: 13.37,
   ranges: [{ KQs: 0.91, T9s: 0.53, 99: 0.27, A5s: 0.71, JTs: 0.33 }, { QQ: 0.87, AJs: 0.93, 55: 0.61, JTs: 0.77 }, { KJs: 0.81, 88: 0.49, AQs: 0.37, 33: 0.59 }] };
 const TURN = { street: 'turn', board: ['Ac', 'Qd', 'Kh', '3s'], pot: 7.5, stack: 2.5, tree: 'small', ranges: [{ KQs: 0.1, JTs: 0.2 }, { JJ: 0.3, QQ: 0.75 }, { TT: 0.3, 33: 0.75 }] };
 
-for (const [name, fixture, perms, iterations] of [['with price ties', TIE, PERMUTATIONS, 20], ['without', NO_TIE, PERMUTATIONS, 20], ['on the turn', TURN, [[1, 0, 2, 3], [0, 3, 1, 2], [3, 2, 1, 0]], 5]]) {
+// Three ranges of which hardly any three hands can be dealt together, where rounding shows most: as deep as the lab solves
+// (200 big blinds), and in a pot far beyond that, where it goes with the money.
+const HARDLY = { board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'medium', ranges: [{ AA: 1 }, { AA: 1 }, { AA: 1, KK: 0.0013 }] };
+const [DEEP, HUGE] = [{ ...HARDLY, pot: 100, stack: 170 }, { ...HARDLY, pot: 1500, stack: 1500 }];
+
+for (const [name, fixture, perms, iterations, within = 1e-9] of [['with price ties', TIE, PERMUTATIONS, 20], ['without', NO_TIE, PERMUTATIONS, 20], ['on the turn', TURN, [[1, 0, 2, 3], [0, 3, 1, 2], [3, 2, 1, 0]], 5],
+  ['two hundred big blinds deep', DEEP, PERMUTATIONS, 20], ['in a huge pot', HUGE, PERMUTATIONS, 20, 1e-11 * (HUGE.pot + 3 * HUGE.stack)]]) {
   test(`the same strategies are worth the same and could gain the same under any names of the suits, ${name}`, () => {
     assert.equal(PERMUTATIONS.length, 24);
     const base = spotOf(fixture, [0, 1, 2, 3]);
@@ -105,7 +123,7 @@ for (const [name, fixture, perms, iterations] of [['with price ties', TIE, PERMU
           }
         }
         const { gains, values } = other.solver.gains();
-        assert.ok(farthest(values, expected.values) <= 1e-9 && farthest(gains, expected.gains) <= 1e-9, `${perm}: ${values} ${gains} for ${expected.values} ${expected.gains}`);
+        assert.ok(farthest(values, expected.values) <= within && farthest(gains, expected.gains) <= within, `${perm}: ${values} ${gains} for ${expected.values} ${expected.gains}`);
       }
     }
   });
@@ -214,8 +232,11 @@ test('the parts a solve is split into, and which of them answers first, do not c
     // Of the smallest game every decision there is, of the others those after three of the cards.
     const decisions = [...decisionsOf(spot, { cards: utility === null ? ['As', 'Td', '2h'] : null }).values()];
     const addresses = decisions.map(({ address }) => address);
-    // One decision of each street, asked for the values below it.
-    const asked = [decisions[0], decisions.find(({ address }) => address.slot !== -1), decisions.findLast(({ address }) => address.slot !== -1)];
+    const dealtAt = ({ cards }, { deal, next }) => (deal === -1 ? [] : next === -1 ? [cards[deal]] : [cards[deal], cards.filter((_, k) => k !== deal)[next]]);
+    // One decision of each street, asked for the values below it, the later ones by a player who has a hand with a dealt card.
+    const blocked = ({ address, player }) => { const dealt = dealtAt(planSplit(spot, { threads: 0 }), address); return [...spot.hands[player].c1, ...spot.hands[player].c2].some((card) => dealt.includes(card)); };
+    const asked = [decisions[0], decisions.find((at) => at.address.deal !== -1 && at.address.next === -1 && blocked(at)), decisions.find((at) => at.address.next !== -1 && blocked(at))].slice(0, street === 'flop' ? 3 : 2);
+    assert.ok(asked.every(Boolean));
     const answers = async (solver) => {
       for (let it = 0; it < 3; it += 1) assert.equal(await solver.iterate(), it + 1);
       const out = [JSON.stringify(await solver.gains()), ...bytes(await solver.strategies(addresses))];
@@ -226,7 +247,6 @@ test('the parts a solve is split into, and which of them answers first, do not c
       }
       return out;
     };
-    const dealtAt = ({ cards }, { deal, next }) => (deal === -1 ? [] : next === -1 ? [cards[deal]] : [cards[deal], cards.filter((_, k) => k !== deal)[next]]);
     const alone = await answers(createLocalThreeway({ spot }).solver);
     assert.deepEqual(await answers(createLocalThreeway({ spot }).solver), alone, 'the same again');
     const rnd = random(17);
@@ -326,7 +346,7 @@ test('a solve takes the memory that was said', async () => {
       const made = (part) => part.storageBytes + part.tableBytes + part.scratchBytes;
       return {
         // The reaches of two players at every exit for each traversal and what comes back there for the third; a question.
-        coordinator: made(upper) + 8 * plan.slots * 3 * hands + 8 * 16 * Math.max(...spot.hands.map((h) => h.c1.length)),
+        coordinator: made(upper) + 8 * plan.slots * 3 * hands + 8 * 32 * Math.max(...spot.hands.map((h) => h.c1.length)),
         // And the vectors a worker answers with: one for each player, of all its entries.
         workers: sum(parts.map((part, h) => made(part) + 8 * plan.entries[h].length * hands)),
       };

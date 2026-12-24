@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import { readFileSync, readdirSync } from 'node:fs';
 import { cardInt } from '../shared/poker-eval.js';
 import { planSplit } from '../training/solver/kernel-split.js';
-import { createLocalThreeway } from '../training/solver/threeway-split.js';
+import { createLocalThreeway, estimateThreewayBytes } from '../training/solver/threeway-split.js';
 import { createThreewaySolution } from '../training/solver/threeway-solution.js';
 import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { createThreewayWorkers, startThreewaySolve, threewayRoundTripMs } from '../tools/lab-solver-threeway.js';
@@ -45,6 +45,17 @@ test('any number of threads, any of them at work, gives the bytes of one', async
         assert.equal(solver.state, 'closed');
       }
     }
+  }
+});
+
+test('where the memory is for fewer workers than were asked for, so many are started', async () => {
+  const spot = prepareThreewaySpot(TURN);
+  for (const count of [1, 3]) {
+    const { made, createWorker } = fakes([]);
+    const maxBytes = estimateThreewayBytes(spot, { threads: count }).total;
+    const solver = await startThreewaySolve({ spec: TURN, threads: 5, maxBytes, createWorker });
+    assert.deepEqual([made.length, solver.threads, solver.bytes], [count, count, maxBytes]);
+    await solver.close();
   }
 });
 
@@ -100,6 +111,7 @@ function fakeWorker({ change = () => undefined, act = () => false, before = () =
 const fakes = (faults) => { const made = []; return { made, createWorker: () => { const worker = fakeWorker(faults[made.length] ?? {}); made.push(worker); return worker; } }; };
 const spotTurn = prepareThreewaySpot(TURN);
 const spotRiver = prepareThreewaySpot(RIVER);
+const spotLast = prepareThreewaySpot({ ...RIVER, pot: 7.5, stacks: [2.5, 2.5, 2.5], utility: { kind: 'icm', stacks: [2.5, 2.5, 2.5], starts: [5, 5, 5], payouts: [6000, 4000], seats: [0, 1, 2] } });
 
 /** Runs `use(solver)` until the fault: the solve must refuse with `code`, stay at `iteration`, say so, and end its workers. */
 async function breaks({ spot = spotTurn, threads = 2, faults, use, iteration = 0, code = 'SOLVER_WORKER_FAILED', options = {} }, what) {
@@ -146,6 +158,17 @@ test('a worker that fails, dies, leaves or answers wrongly breaks the solve', as
   for (const cards of [c1, c2]) {
     const [entry, hand] = planSplit(spotTurn, { threads: 2 }).entries[0].flatMap(({ card }, e) => (cards.includes(card) ? [[e, cards.indexOf(card)]] : []))[0];
     await breaks({ faults: [on('eval', 5, (answer) => { const outs = answer.outs.slice(); outs[entry * c1.length + hand] = 1e-9; return { ...answer, outs }; })], use: iterate(3), iteration: 1, code: 'SOLVER_INTERNAL' }, 'a hand and the card it holds');
+  }
+  // One of the others has the two aces that are left, or nothing: after the ace of spades nobody can be dealt in. (The first
+  // evaluation, when everyone still takes every line.)
+  for (const others of [[{ AA: 1 }, { JJ: 0.5 }], [{ JJ: 0.5 }, { AA: 1 }]]) {
+    const gone = prepareThreewaySpot({ ...TURN, board: ['Ac', 'Ad', '9h', '3s'], ranges: [{ KK: 1 }, ...others] });
+    const at = planSplit(gone, { threads: 2 }).entries[0].findIndex(({ card }) => card === cardInt('As')) * gone.hands[0].c1.length;
+    assert.ok(at >= 0);
+    for (const value of [1e-6, -5]) {
+      const lie = on('eval', 1, (answer) => { const outs = answer.outs.slice(); assert.equal(outs[at], 0); outs[at] = value; return { ...answer, outs }; });
+      await breaks({ spot: gone, faults: [lie], use: iterate(1), code: 'SOLVER_INTERNAL' }, `${value} where nobody can be dealt in`);
+    }
   }
   await breaks({ faults: [on('eval', 5, ({ seq }) => ({ protocol: PROTOCOL, seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no memory' }))], use: iterate(3), iteration: 1, code: 'SOLVER_TOO_LARGE' }, 'its own code');
 });
@@ -194,9 +217,13 @@ test('one worker that has it all is checked as well', async () => {
     'a gain that is no number': [on('gains', 1, changed(({ gains }) => ({ gains: [gains[0], NaN, gains[2]] })))],
     'chips from nowhere': [on('gains', 1, changed(({ values }) => ({ values: [values[0] + 0.001, values[1], values[2]] })))],
     'more than there is': [on('gains', 1, changed(({ gains }) => ({ gains: [1e6, gains[1], gains[2]] })))],
+    // The pot and three stacks are 26.23: the values add up, and the best responses are in range.
+    'less than there is': [on('gains', 1, changed(() => ({ values: [-30, 15, 15], gains: [10, 0, 0] })))],
+    // Three are left in the tournament: they share all the prizes, whoever wins.
+    'prizes from nowhere': [on('gains', 1, changed(({ values }) => ({ values: [values[0], values[1] + 0.001, values[2]] }))), undefined, 'SOLVER_INTERNAL', spotLast],
   };
-  for (const [name, [fault, use, code = 'SOLVER_INTERNAL']] of Object.entries(cases)) {
-    await breaks({ spot: spotRiver, threads: 4, faults: [fault], use: use ?? (async (solver) => { await solver.iterate(); await solver.gains(); }), iteration: 1, code }, name);
+  for (const [name, [fault, use, code = 'SOLVER_INTERNAL', spot = spotRiver]] of Object.entries(cases)) {
+    await breaks({ spot, threads: 4, faults: [fault], use: use ?? (async (solver) => { await solver.iterate(); await solver.gains(); }), iteration: 1, code }, name);
   }
 });
 
@@ -264,14 +291,14 @@ test('hands of hardly any weight are answered like any other', async (t) => {
 });
 
 test('nothing is read from a solve that broke or was closed after its last answer', async () => {
-  for (const [what, end, code] of [['the thread left', (_, worker) => worker.emit('exit', 1), 'SOLVER_WORKER_FAILED'], ['closed', (solver) => void solver.close(), 'SOLVER_CLOSED']]) {
+  for (const read of ['node', 'numbers']) for (const [what, end, code] of [['the thread left', (_, worker) => worker.emit('exit', 1), 'SOLVER_WORKER_FAILED'], ['closed', (solver) => void solver.close(), 'SOLVER_CLOSED']]) {
     const worker = fakeWorker();
     const solver = await createThreewayWorkers(spotRiver, { threads: 1, createWorker: () => worker });
     await solver.iterate();
     solver.check();
     // It answered; before the view is put together the solve ends.
     const reader = Object.create(solver, { valuesBelow: { value: async (...query) => { const values = await solver.valuesBelow(...query); end(solver, worker); return values; } } });
-    await assert.rejects(createThreewaySolution({ spot: spotRiver, solver: reader }).node([]), { code }, what);
+    await assert.rejects(createThreewaySolution({ spot: spotRiver, solver: reader })[read]([]), { code }, `${read}: ${what}`);
     assert.throws(() => solver.check(), { code }, what);
     await solver.close();
   }

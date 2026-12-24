@@ -239,11 +239,14 @@ test('hands that meet hardly anything count, and are valued only where the value
     const aces = Array.from(large.hands[0].cls, (cls, i) => i).filter((i) => HAND_CLASSES[large.hands[0].cls[i]] === 'AA');
     assert.ok(aces.length === 3 && aces.every((i) => held[i] && valued[i] === shown), `${KK}`);
   }
-  // One hand of a class meets 0.9e-8 of the others' reaches and has no value, the other 2.4e-8: the class is worth what that is.
-  const suited = [handsOf(['QsJs', 'QhJh', 'AhAd'], [1, 1, 0.5]), handsOf(['QsQh', '8d8h', 'QsTs'], [1, 0.9e-8, 1.5e-8]), handsOf(['KdKh', '7d7c'], [1, 0.4])];
+  // One hand of a class meets 0.9e-7 of the others' reaches and has no value, the other 2.4e-7: the class is worth what that is.
+  const suited = [handsOf(['QsJs', 'QhJh', 'AhAd'], [1, 1, 0.5]), handsOf(['QsQh', '8d8h', 'QsTs'], [1, 0.9e-7, 1.5e-7]), handsOf(['KdKh', '7d7c'], [1, 0.4])];
   suited.forEach((h, p) => { h.cls = Uint8Array.from(h.c1, (_, i) => [[40, 40, 0], [2, 5, 41], [1, 6]][p][i]); });
   const mixed = makeThreeway({ street: 'river', board: ints(['Ks', '9d', '4c', '7h', '2s']), pot: 8, stack: 17.5, hands: suited, sizes: THREEWAY_TREES.small });
-  assert.ok((await hold(mixed, randomly(mixed, 4).solver)).hidden > 0);
+  const either = randomly(mixed, 4).solver;
+  assert.ok((await hold(mixed, either)).hidden > 0);
+  const { valued: which } = await createThreewaySolution({ spot: mixed, solver: either }).numbers([]);
+  assert.deepEqual(Array.from(mixed.hands[0].cls, (cls, i) => [cls, which[i]]), [[40, false], [40, true], [0, true]]);
   // Everyone has aces, kings or both: with the first player checking the twos alone the line is played as often as can be.
   const whole = ranged({ board: ['Ks', '9d', '4c', '7h', '3s'], pot: 8, stack: 17.5, ranges: [{ AA: 1, 22: 0.01 }, { AA: 1 }, { KK: 1 }] });
   const first = createLocalThreeway({ spot: whole });
@@ -276,6 +279,20 @@ test('a hand is asked for by its two cards', async () => {
   assert.deepEqual([root.hand.reached, root.hand.reach], [true, 1]);
   root.hand.ev.forEach((value, a) => near(value, numbers.ev[a][at], 5.1e-4, 'the hand has its own value'));
   assert.equal(root.detail.length, 6);
+  // Every hand of the class, asked for alone or with the others, has the strategy of its own two cards.
+  const [{ address }] = decisionsOf(spot).values();
+  const [strategy] = solver.strategies([address]);
+  const twos = Array.from(spot.hands[0].c1, (_, i) => i).filter((i) => HAND_CLASSES[spot.hands[0].cls[i]] === '22');
+  const texts = (i) => [spot.hands[0].c1[i], spot.hands[0].c2[i]].map((card) => cardStr(card)).sort().join();
+  const mixes = new Set();
+  for (const i of [at, ...twos]) {
+    const cards = [spot.hands[0].c1[i], spot.hands[0].c2[i]].map((card) => cardStr(card));
+    const { hand } = await solution.node([], { side: 0, hand: cards });
+    const row = i === at ? hand : root.detail.find((other) => [...other.cards].sort().join() === texts(i));
+    for (const shown of [hand, row]) shown.freq.forEach((x, a) => near(x, strategy[a * spot.hands[0].c1.length + i], 5.1e-5, `${cards} ${a}`));
+    mixes.add(hand.freq.join());
+  }
+  assert.ok(mixes.size > 1, 'the hands are not all played alike');
   // Dealt away, outside the range, and no hand at all.
   const path = [0, 0, 0, 'Ks'];
   assert.deepEqual((await solution.node(path, { side: 0, hand: ['Ks', 'Kh'] })).hand, { cards: ['Kh', 'Ks'], reached: false });
@@ -298,9 +315,11 @@ test('an answer is of one state of the solve', async () => {
     const moving = Object.create(solver, { [during]: { value: async (...args) => { const answer = await solver[during](...args); solver.iterate(); return answer; } } });
     await assert.rejects(createThreewaySolution({ spot, solver: moving }).node([]), { code: 'SOLVER_INTERNAL' }, during);
     // Nor of a solve that broke.
-    const { solver: other } = solveOf(spot, 3);
-    const breaking = Object.create(other, { [during]: { value: async (...args) => { const answer = await other[during](...args); other.breakWith(Object.assign(new Error('gone'), { code: 'SOLVER_WORKER_FAILED' })); return answer; } } });
-    await assert.rejects(createThreewaySolution({ spot, solver: breaking }).node([]), { code: 'SOLVER_WORKER_FAILED' }, during);
+    for (const read of ['node', 'numbers']) {
+      const { solver: other } = solveOf(spot, 3);
+      const breaking = Object.create(other, { [during]: { value: async (...args) => { const answer = await other[during](...args); other.breakWith(Object.assign(new Error('gone'), { code: 'SOLVER_WORKER_FAILED' })); return answer; } } });
+      await assert.rejects(createThreewaySolution({ spot, solver: breaking })[read]([]), { code: 'SOLVER_WORKER_FAILED' }, `${read} ${during}`);
+    }
   }
 });
 

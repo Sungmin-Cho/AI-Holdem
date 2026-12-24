@@ -148,7 +148,8 @@ export function threewaySpotOf(description) {
   const spot = makeThreeway({ street: normalized.street, board, pot: normalized.pot, stack: Math.min(...normalized.stacks), hands,
     sizes: THREEWAY_TREES[normalized.tree], utility: normalized.utility ?? null, description });
   const products = hands.reduce((product, h) => product * h.weight.reduce((sum, w) => sum + w, 0), 1);
-  if (!(spot.triples / products >= THREEWAY_LIMITS.minDealShare)) {
+  // (A share that is exactly the least comes out a few 1e-14 of itself above or below it, by the order of the cards.)
+  if (!(spot.triples / products >= THREEWAY_LIMITS.minDealShare * (1 - 1e-9))) {
     throw coded('SOLVER_RANGE_EMPTY', 'the three ranges can hardly be dealt together on this board', 'threeway-ranges');
   }
   return { ...spot, tree: normalized.tree, approximate: Object.freeze({ sidePot: sidePot(normalized.stacks) > 0 }) };

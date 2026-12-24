@@ -215,7 +215,9 @@ export function createThreewaySolution({ spot, solver }) {
     async numbers(path) {
       const at = follow(path);
       if (at.kind !== 'decision') throw invalid('not a decision');
-      return decisionNumbers(at);
+      const numbers = await decisionNumbers(at);
+      solver.check(); // (as below)
+      return numbers;
     },
     async node(path, options = {}) {
       const at = follow(path);
