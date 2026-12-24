@@ -172,7 +172,8 @@ test('error codes keep their HTTP statuses, and another tab\'s solve is named in
     // The form of a bot to solve against: a name and a side, nothing else; it is the solve's, not the spot's.
     ['solve', { spotId: first.spotId, exploit: { policyId: 'tag-v3', side: 2 } }], ['solve', { spotId: first.spotId, exploit: { policyId: 'tag-v3' } }],
     ['solve', { spotId: first.spotId, exploit: { policyId: 'tag-v3', side: 0, seeds: 32 } }], ['solve', { spotId: first.spotId, exploit: 'tag-v3' }],
-    ['solve', { spotId: first.spotId, exploit: { policyId: 7, side: 0 } }], ['spot', { ...RIVER, exploit: { policyId: 'tag-v3', side: 0 } }]]) {
+    ['solve', { spotId: first.spotId, exploit: { policyId: 7, side: 0 } }], ['solve', { spotId: first.spotId, exploit: null }],
+    ['spot', { ...RIVER, exploit: { policyId: 'tag-v3', side: 0 } }]]) {
     const answer = await call('POST', `/api/lab/${route}`, body);
     assert.deepEqual([answer.status, answer.code], [400, 'USAGE'], `${route} ${JSON.stringify(body)}`);
   }
