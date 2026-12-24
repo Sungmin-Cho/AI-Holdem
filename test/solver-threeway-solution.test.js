@@ -1,0 +1,296 @@
+// What a node of a three-player solve is reported to be (threeway-solution.js), against every deal counted one by one under
+// the same strategies (issue 521).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { HAND_CLASSES, cardStr } from '../shared/poker-eval.js';
+import { NODE } from '../training/solver/kernel-base.js';
+import { rangeHands } from '../training/solver/ranges.js';
+import { SOLUTION_LIMITS } from '../training/solver/solution.js';
+import { THREEWAY_VIEW, createThreewaySolution } from '../training/solver/threeway-solution.js';
+import { createLocalThreeway } from '../training/solver/threeway-split.js';
+import { makeThreeway } from '../training/solver/threeway-spot.js';
+import { THREEWAY_TREES } from '../training/solver/threeway-tree.js';
+import { decisionsOf, handsOf, ints, random, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { playOut } from './helpers/solver-threeway-reference.mjs';
+
+const ICM = { kind: 'icm', stacks: [6.1, 6.1, 6.1, 14, 3], starts: [8.6, 8.8, 8.33, 14.5, 3], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
+const near = (a, b, tolerance, what) => assert.ok(Math.abs(a - b) <= tolerance, `${what}: ${a} for ${b}`);
+const sum = (list) => list.reduce((a, b) => a + b, 0);
+
+/** The path of every decision (action indexes and card texts), with the players' steps on it; `cards` limits the cards dealt. */
+function pathsOf(spot, cards) {
+  const { templates, root, deck } = spot.templateSet;
+  const out = [];
+  const visit = (t, node, where, path, dealt) => {
+    const T = templates[t];
+    if (T.kind[node] === NODE.DECISION) {
+      out.push({ t, node, where, path, dealt });
+      for (let a = 0; a < T.childCount[node]; a += 1) visit(t, T.kids[T.childStart[node] + a], where, [...path, a], dealt);
+    } else if (T.kind[node] === NODE.EXIT) {
+      const e = T.exitIndex[node];
+      Array.from(deck).filter((card) => !dealt.includes(card)).forEach((card, k) => {
+        if (!cards.includes(cardStr(card))) return;
+        visit(T.exitTemplate[e], 0, where.slot === -1 ? { slot: e, deal: k, exit: -1, next: -1 } : { ...where, exit: e, next: k }, [...path, cardStr(card)], [...dealt, card]);
+      });
+    }
+  };
+  visit(root, 0, { slot: -1, deal: -1, exit: -1, next: -1 }, [], []);
+  return out;
+}
+
+/** Everything numbers(path) says, by going through every deal of three hands. */
+function counter(spot, solver) {
+  const { templates } = spot.templateSet;
+  const { hands } = spot;
+  const cache = new Map();
+  const strategyAt = ({ slot, deal, exit, next, node }) => {
+    const key = `${slot} ${deal} ${exit} ${next} ${node}`;
+    if (!cache.has(key)) cache.set(key, solver.strategies([{ slot, deal, exit, next, node }])[0]);
+    return cache.get(key);
+  };
+  const played = playOut(spot, strategyAt);
+  const cardsOf = (p, i) => [hands[p].c1[i], hands[p].c2[i]];
+  return function count({ t, node, where, path, dealt }, passed) {
+    const T = templates[t];
+    const p = T.player[node];
+    const n = hands[p].c1.length;
+    const actions = T.childCount[node];
+    // What each player's own play brings here.
+    const reach = hands.map((h, x) => Array.from(h.weight, (w, i) => passed.reduce((so, step) => (step.player !== x ? so : so * strategyAt(step.address)[step.action * h.c1.length + i]), w)));
+    const facing = new Array(n).fill(0);
+    const joint = hands.map((h) => new Array(h.c1.length).fill(0));
+    const values = Array.from({ length: actions }, () => new Array(n).fill(0));
+    let allowed = 0;
+    let deals = 0;
+    for (let i = 0; i < hands[0].c1.length; i += 1) for (let j = 0; j < hands[1].c1.length; j += 1) for (let k = 0; k < hands[2].c1.length; k += 1) {
+      const hand = [i, j, k];
+      const held = hand.flatMap((x, seat) => cardsOf(seat, x));
+      if (new Set([...held, ...dealt]).size !== 6 + dealt.length) continue;
+      deals += 1;
+      allowed += hands[0].weight[i] * hands[1].weight[j] * hands[2].weight[k];
+      const others = [0, 1, 2].filter((x) => x !== p).reduce((product, x) => product * reach[x][hand[x]], 1);
+      facing[hand[p]] += others;
+      hand.forEach((x, seat) => { joint[seat][x] += others * reach[p][hand[p]]; });
+      if (others > 0) for (let a = 0; a < actions; a += 1) values[a][hand[p]] += others * played(t, T.kids[T.childStart[node] + a], where, dealt, hand)[p];
+    }
+    const total = sum(joint[p]);
+    const average = strategyAt({ ...where, node });
+    const meta = T.meta[T.decisionIndex[node]];
+    const offset = spot.utility === null ? spot.pot / 3 + meta.commit[p] : 0;
+    return { p, n, actions, meta, deals, reach, facing, joint, total, allowed, average, overall: Array.from({ length: actions }, (_, a) => (total > 0 ? sum(joint[p].map((w, i) => w * average[a * n + i])) / total : 0)),
+      opposing: [0, 1, 2].filter((x) => x !== p).reduce((product, x) => product * sum(reach[x].filter((_, i) => !cardsOf(x, i).some((card) => dealt.includes(card)))), 1),
+      ev: values.map((row) => row.map((value, i) => value / facing[i] + offset)) };
+  };
+}
+/** The decisions a path passes: { address, player, action }. */
+function stepsOf(paths, { path }) {
+  const byPath = new Map(paths.map((entry) => [JSON.stringify(entry.path), entry]));
+  return path.flatMap((action, k) => { if (typeof action === 'string') return []; const at = byPath.get(JSON.stringify(path.slice(0, k))); return [{ address: { ...at.where, node: at.node }, action, at }]; });
+}
+
+/** Holds every number of a decision against the count; the tolerance of a value is `loose`. */
+async function hold(spot, solver, wanted = () => true, { cards = [], loose = 1e-6 } = {}) {
+  const paths = pathsOf(spot, cards);
+  const solution = createThreewaySolution({ spot, solver });
+  const count = counter(spot, solver);
+  const seen = { decisions: 0, values: 0, unsupported: 0, hidden: 0, unreached: 0, folded: 0 };
+  for (const entry of paths.filter(({ path }) => wanted(path))) {
+    const T = spot.templateSet.templates[entry.t];
+    const passed = stepsOf(paths, entry).map((step) => ({ ...step, player: spot.templateSet.templates[step.at.t].player[step.at.node] }));
+    const expected = count(entry, passed);
+    const { p, n, actions } = expected;
+    const got = await solution.numbers(entry.path);
+    const what = `[${entry.path}]`;
+    seen.decisions += 1;
+    assert.equal(got.player, p);
+    near(got.allowed, expected.allowed, 1e-9 * (expected.allowed + 1e-300), `${what} allowed`);
+    near(got.total, expected.total, 1e-9 * (expected.total + 1e-300), `${what} total`);
+    const share = expected.allowed > 0 ? expected.total / expected.allowed : 0;
+    near(got.lineShare, share, 1e-9, `${what} lineShare`);
+    assert.ok(got.lineShare >= 0 && got.lineShare <= 1, `${got.lineShare}`);
+    assert.equal(got.reached, share >= SOLUTION_LIMITS.reachShare, `${what} reached ${share}`);
+    if (!got.reached) seen.unreached += 1;
+    for (let a = 0; a < actions; a += 1) near(got.overall[a], expected.overall[a], 1e-9, `${what} overall ${a}`);
+    // Seen from every seat it is the same deals.
+    for (const { player, folded, joint } of got.others) {
+      assert.equal(folded, ((T.aliveAt[entry.node] >> player) & 1) === 0);
+      if (folded) seen.folded += 1;
+      if (!got.reached) continue;
+      joint.forEach((mass, j) => near(mass / got.total, expected.joint[player][j] / expected.total, 1e-9, `${what} seat ${player} hand ${j}`));
+      near(sum([...joint]), got.total, 1e-9 * got.total, `${what} seat ${player}`);
+    }
+    for (let i = 0; i < n; i += 1) {
+      const holds = entry.dealt.includes(spot.hands[p].c1[i]) || entry.dealt.includes(spot.hands[p].c2[i]);
+      assert.equal(got.held[i], expected.facing[i] > 0, `${what} hand ${i} held`);
+      if (!holds) near(got.facing[i], expected.facing[i], 1e-9 * expected.opposing, `${what} mass ${i}`);
+      near(got.weight[i], expected.joint[p][i], 1e-9 * expected.total + 1e-300, `${what} weight ${i}`);
+      const valued = expected.facing[i] > THREEWAY_VIEW.facingShare * expected.opposing;
+      assert.equal(got.valued[i], valued, `${what} hand ${i} valued`);
+      if (got.held[i] && !valued) seen.hidden += 1;
+      for (let a = 0; a < actions; a += 1) {
+        if (got.ev[a] === null) continue;
+        if (!valued) { assert.ok(Number.isNaN(got.ev[a][i])); continue; }
+        near(got.ev[a][i], expected.ev[a][i], loose, `${what} hand ${i} action ${a}`);
+        if (spot.utility === null && expected.meta.actions[a].kind === 'fold') assert.equal(got.ev[a][i], 0);
+        seen.values += 1;
+      }
+    }
+    // An action has a value when it is taken, or when nobody else decides after it.
+    expected.meta.actions.forEach(({ kind }, a) => {
+      const child = T.kids[T.childStart[entry.node] + a];
+      const others = paths.some((other) => other.path.length > entry.path.length && JSON.stringify(other.path.slice(0, entry.path.length + 1)) === JSON.stringify([...entry.path, a])
+        && spot.templateSet.templates[other.t].player[other.node] !== p) || (T.kind[child] === NODE.EXIT && spot.templateSet.templates[T.exitTemplate[T.exitIndex[child]]].decisions > 0);
+      const supported = got.reached && ((kind === 'fold' && spot.utility === null) || expected.overall[a] >= SOLUTION_LIMITS.supportShare || !others);
+      assert.equal(got.supported[a], supported, `${what} action ${a} supported`);
+      assert.equal(got.ev[a] === null, !supported);
+      if (got.reached && !supported) seen.unsupported += 1;
+    });
+    // The node as it is shown is these numbers, rounded.
+    const view = await solution.node(entry.path);
+    assert.deepEqual([view.kind, view.player, view.pot, view.toCall, view.commit, view.base, view.reached], ['decision', p, expected.meta.pot, expected.meta.toCall, [...expected.meta.commit], expected.meta.base, got.reached]);
+    assert.deepEqual(view.alive, [0, 1, 2].map((x) => ((T.aliveAt[entry.node] >> x) & 1) === 1));
+    assert.equal(view.evZero, spot.utility === null ? 'fold' : 'start');
+    if (!got.reached) { assert.deepEqual([view.overall, view.classes], [null, []]); continue; }
+    near(sum(view.classes.map(({ share: x }) => x)), 1, 1e-5, `${what} classes`);
+    for (const row of view.classes) {
+      const cls = HAND_CLASSES.indexOf(row.cls);
+      const mine = [...got.weight].map((w, i) => (spot.hands[p].cls[i] === cls ? w : 0));
+      near(row.share, sum(mine) / expected.total, 1e-6, `${what} ${row.cls}`);
+      near(row.combos, sum(mine.map((w, i) => (w > 0 ? expected.reach[p][i] : 0))), 5.1e-4, `${what} ${row.cls} combos`);
+      row.freq.forEach((x, a) => near(x, sum(mine.map((w, i) => w * expected.average[a * n + i])) / sum(mine), 5.1e-5, `${what} ${row.cls} freq`));
+      const withValue = mine.map((w, i) => (got.valued[i] ? w : 0));
+      row.ev.forEach((x, a) => { if (got.ev[a] === null || sum(withValue) === 0) assert.equal(x, null); else near(x, sum(withValue.map((w, i) => (w > 0 ? w * expected.ev[a][i] : 0))) / sum(withValue), 5.1e-4 + loose, `${what} ${row.cls} ev`); });
+    }
+  }
+  return seen;
+}
+
+const LOW = ['8s', '3d', '4c', '7h', '2s'];
+const HANDS = [handsOf(['AsAd', 'KhQh', '8h7d', '6c5c', 'JcTc'], [1, 0.8, 0.45, 1, 0.33]), handsOf(['KsKd', 'AhQh', '8d7s', '6c5d'], [1, 0.7, 1, 0.21]), handsOf(['QsQd', 'JhTh', '9h9d', 'AsKh'], [0.9, 1, 0.35, 1])];
+HANDS.forEach((h, p) => { h.cls = Uint8Array.from(h.c1, (_, i) => [[0, 40, 80, 100, 70], [1, 41, 81, 101], [2, 71, 5, 60]][p][i]); });
+const solveOf = (spot, iterations) => { const solve = createLocalThreeway({ spot }); for (let it = 0; it < iterations; it += 1) solve.solver.iterate(); return solve; };
+const randomly = (spot, seed) => { const solve = createLocalThreeway({ spot }); const rnd = random(seed); for (const page of solve.pages().sums) for (let x = 0; x < page.length; x += 1) page[x] = 0.02 + rnd(); return solve; };
+
+for (const [name, utility] of [['chips', null], ['prizes', ICM]]) {
+  test(`every decision of a river says what counting the deals says: ${name}`, async () => {
+    const spot = makeThreeway({ street: 'river', board: ints(LOW), pot: 7.93, stack: 6.1, hands: HANDS, sizes: THREEWAY_TREES.medium, utility });
+    const seen = await hold(spot, solveOf(spot, 60).solver);
+    assert.ok(seen.decisions > 20 && seen.values > 100 && seen.unsupported > 0 && seen.unreached > 0 && seen.folded > 0, JSON.stringify(seen));
+    // Under strategies that go everywhere every decision is reached.
+    const all = await hold(spot, randomly(spot, 5).solver);
+    assert.ok(all.unsupported === 0 && all.values > seen.values, JSON.stringify(all));
+  });
+  test(`and of a turn, before and after a card: ${name}`, async () => {
+    const spot = makeThreeway({ street: 'turn', board: ints(LOW.slice(0, 4)), pot: 7.93, stack: 6.1, hands: HANDS, sizes: THREEWAY_TREES.small, utility });
+    // As and Qh: cards that players hold, and one that nobody does.
+    for (const solve of [solveOf(spot, 12), randomly(spot, 9)]) {
+      const seen = await hold(spot, solve.solver, (path) => path.length < 6 || path.length > 7, { cards: ['As', 'Qh', '2d'] });
+      assert.ok(seen.decisions > 40 && seen.values > 150 && seen.folded > 10, JSON.stringify(seen));
+    }
+  });
+}
+
+test('and of a flop, after two cards in either order', async () => {
+  // (Two hands a player: every deal of them is played out over every turn and river.)
+  const two = HANDS.map((h) => ({ c1: h.c1.slice(0, 2), c2: h.c2.slice(0, 2), weight: h.weight.slice(0, 2), cls: h.cls.slice(0, 2) }));
+  const spot = makeThreeway({ street: 'flop', board: ints(LOW.slice(0, 3)), pot: 7.93, stack: 6.1, hands: two, sizes: THREEWAY_TREES.small });
+  // (The first card of a rank: taken for the one before it in the deck, the river would be of another rank.)
+  const cards = ['7s', 'As'];
+  const isDealt = (path) => path.filter((step) => typeof step === 'string').length === 2;
+  const solve = randomly(spot, 3);
+  // Mostly checked down until then, so that what follows is reached.
+  for (const { t, node, where, path } of pathsOf(spot, cards).filter((entry) => !isDealt(entry.path))) {
+    const T = spot.templateSet.templates[t];
+    const n = spot.hands[T.player[node]].c1.length;
+    writeStrategy(spot, solve.pages(), { ...where, node }, Float64Array.from({ length: n * T.childCount[node] }, (_, x) => (x < n ? 1 : 0.05)));
+  }
+  const seen = await hold(spot, solve.solver, isDealt, { cards });
+  assert.ok(seen.decisions > 40 && seen.values > 150 && seen.folded > 10, JSON.stringify(seen));
+});
+
+// ------------------------------------------------------------ ranges that can hardly be dealt together
+const ranged = ({ street = 'river', board, ranges, pot, stack, tree = 'small' }) => makeThreeway({ street, board: ints(board), pot, stack, hands: ranges.map((range) => rangeHands(range, ints(board))), sizes: THREEWAY_TREES[tree] });
+test('hands that meet hardly anything count, and are valued only where the value has its digits', async () => {
+  const PAIRED = ['Qc', 'Qd', '9h', '3s', 'As'];
+  // 270 deals in all, and the aces of the first player are 0.62 % of them: with a rule per hand they would vanish.
+  const few = ranged({ board: PAIRED, pot: 8, stack: 17.5, ranges: [{ AA: 1, 22: 0.0133 }, { AA: 1, KK: 0.001 }, { AA: 1, KK: 0.001 }] });
+  const solve = solveOf(few, 1);
+  await hold(few, solve.solver);
+  const { classes } = await createThreewaySolution({ spot: few, solver: solve.solver }).node([]);
+  assert.equal(classes.find(({ cls }) => cls === 'AA').share, 0.006226);
+  // Here what they meet is 6.7e-9 of the others' reaches: no value, and still counted.
+  const hidden = ranged({ board: PAIRED, pot: 8, stack: 17.5, ranges: [{ AA: 1, 22: 0.2 }, { AA: 1, KK: 0.0001 }, { AA: 1, KK: 0.0001 }] });
+  const seen = await hold(hidden, solveOf(hidden, 5).solver);
+  assert.ok(seen.hidden > 0, JSON.stringify(seen));
+  // On either side of the least share, at a large pot (1.04e-8 and 1.07e-7 of the others' reaches): the value that is shown is
+  // good to 1e-6.
+  for (const [KK, shown] of [[0.0001, false], [0.00032, true]]) {
+    const large = ranged({ board: PAIRED, pot: 84.5, stack: 172, ranges: [{ AA: 1, 22: 0.2 }, { AA: 0.8, KK }, { AA: 0.8, KK }] });
+    const { solver } = solveOf(large, 20);
+    await hold(large, solver);
+    const { valued, held } = await createThreewaySolution({ spot: large, solver }).numbers([]);
+    const aces = Array.from(large.hands[0].cls, (cls, i) => i).filter((i) => HAND_CLASSES[large.hands[0].cls[i]] === 'AA');
+    assert.ok(aces.length === 3 && aces.every((i) => held[i] && valued[i] === shown), `${KK}`);
+  }
+  // One hand of a class meets 0.9e-8 of the others' reaches and has no value, the other 2.4e-8: the class is worth what that is.
+  const suited = [handsOf(['QsJs', 'QhJh', 'AhAd'], [1, 1, 0.5]), handsOf(['QsQh', '8d8h', 'QsTs'], [1, 0.9e-8, 1.5e-8]), handsOf(['KdKh', '7d7c'], [1, 0.4])];
+  suited.forEach((h, p) => { h.cls = Uint8Array.from(h.c1, (_, i) => [[40, 40, 0], [2, 5, 41], [1, 6]][p][i]); });
+  const mixed = makeThreeway({ street: 'river', board: ints(['Ks', '9d', '4c', '7h', '2s']), pot: 8, stack: 17.5, hands: suited, sizes: THREEWAY_TREES.small });
+  assert.ok((await hold(mixed, randomly(mixed, 4).solver)).hidden > 0);
+  // Everyone has aces, kings or both: with the first player checking the twos alone the line is played as often as can be.
+  const whole = ranged({ board: ['Ks', '9d', '4c', '7h', '3s'], pot: 8, stack: 17.5, ranges: [{ AA: 1, 22: 0.01 }, { AA: 1 }, { KK: 1 }] });
+  const first = createLocalThreeway({ spot: whole });
+  const { address, actions } = [...decisionsOf(whole).values()][0];
+  const n = whole.hands[0].c1.length;
+  writeStrategy(whole, first.pages(), address, Float64Array.from({ length: n * actions.length }, (_, x) => ((x < n) === (cardStr(whole.hands[0].c1[x % n])[0] === '2') ? 1 : 0)));
+  await hold(whole, first.solver);
+});
+
+test('a board that takes a range away says that it is not reached', async () => {
+  // On the turn the second player has aces only; the river brings the third ace of the four, then nothing can be dealt.
+  const spot = ranged({ street: 'turn', board: ['Ac', 'Qd', '9h', '3s'], pot: 8, stack: 5, ranges: [{ KK: 1, 22: 1 }, { AA: 1 }, { AKs: 1, JJ: 0.5 }] });
+  const { solver } = solveOf(spot, 4);
+  const seen = await hold(spot, solver, () => true, { cards: ['As', 'Kh', '2c'] });
+  assert.ok(seen.decisions > 10, JSON.stringify(seen));
+  const gone = ranged({ street: 'turn', board: ['Ac', 'Ad', '9h', '3s'], pot: 8, stack: 5, ranges: [{ KK: 1 }, { AA: 1 }, { JJ: 0.5 }] });
+  const solution = createThreewaySolution({ spot: gone, solver: solveOf(gone, 1).solver });
+  const node = await solution.node([0, 0, 0, 'As']);
+  assert.deepEqual([node.reached, node.lineShare, node.overall, node.classes, node.opponents.map(({ classes }) => classes)], [false, 0, null, [], [[], []]]);
+});
+
+test('a hand is asked for by its two cards', async () => {
+  const spot = ranged({ street: 'turn', board: ['Ac', 'Qd', '9h', '3s'], pot: 8, stack: 5, ranges: [{ KK: 1, 22: 1 }, { AA: 1, 99: 1 }, { AKs: 1, JJ: 0.5 }] });
+  const { solver } = solveOf(spot, 8);
+  const solution = createThreewaySolution({ spot, solver });
+  const root = await solution.node([], { side: 0, hand: ['Ks', 'Kh'], detail: '22' });
+  const numbers = await solution.numbers([]);
+  const kings = ints(['Ks', 'Kh']);
+  const at = Array.from(spot.hands[0].c1, (c1, i) => [c1, spot.hands[0].c2[i]]).findIndex((cards) => kings.every((card) => cards.includes(card)));
+  assert.deepEqual([root.hand.reached, root.hand.reach], [true, 1]);
+  root.hand.ev.forEach((value, a) => near(value, numbers.ev[a][at], 5.1e-4, 'the hand has its own value'));
+  assert.equal(root.detail.length, 6);
+  // Dealt away, outside the range, and no hand at all.
+  const path = [0, 0, 0, 'Ks'];
+  assert.deepEqual((await solution.node(path, { side: 0, hand: ['Ks', 'Kh'] })).hand, { cards: ['Kh', 'Ks'], reached: false });
+  assert.deepEqual((await solution.node(path, { side: 0, hand: ['7s', '7h'] })).hand, { cards: ['7s', '7h'], outside: true, reached: false });
+  for (const [bad, options] of [[[], { side: 1, hand: ['Ks', 'Kh'] }], [[], { side: 0, hand: ['Ks', 'Ks'] }], [[], { side: 0, hand: ['Ks'] }], [[], { side: 0, hand: 'KsKh' }], [[], { detail: 'ZZ' }],
+    [[9], {}], [[-1], {}], [['Ks'], {}], [[0, 0, 0, 'Ac'], {}], [[0, 0, 0, 0], {}], [[0, 0, 0, 'Ks', 0, 0, 0, 0], {}], [Array(25).fill(0), {}], ['', {}], [[0.5], {}]]) {
+    await assert.rejects(solution.node(bad, options), { code: 'SOLVER_PATH_INVALID' }, JSON.stringify([bad, options]));
+  }
+  // The other kinds of node.
+  assert.deepEqual(await solution.node([0, 0, 0, '2d', 0, 0, 0]), { board: ['Ac', 'Qd', '9h', '3s', '2d'], kind: 'showdown' });
+  const card = await solution.node([0, 0, 0]);
+  assert.deepEqual([card.kind, card.street, card.cards.length, card.board.length], ['chance', 'river', 48, 4]);
+  await assert.rejects(solution.numbers([0, 0, 0]), { code: 'SOLVER_PATH_INVALID' });
+});
+
+test('an answer is of one state of the solve', async () => {
+  const spot = ranged({ board: LOW, pot: 8, stack: 5, ranges: [{ KK: 1, 22: 1 }, { AA: 1, 99: 1 }, { AKs: 1, JJ: 0.5 }] });
+  const { solver } = solveOf(spot, 3);
+  for (const during of ['strategies', 'valuesBelow']) {
+    const moving = { get iteration() { return solver.iteration; }, strategies: (list) => solver.strategies(list), valuesBelow: (...query) => solver.valuesBelow(...query) };
+    const plain = moving[during];
+    moving[during] = async (...args) => { const answer = await plain(...args); solver.iterate(); return answer; };
+    await assert.rejects(createThreewaySolution({ spot, solver: moving }).node([]), { code: 'SOLVER_INTERNAL' }, during);
+  }
+});
