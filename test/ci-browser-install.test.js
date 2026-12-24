@@ -3,7 +3,7 @@
 // signalled. Time limits are the helper's own, shortened by its `scale`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,6 +22,7 @@ const SCALE = 1 / 1000;
 const OK = { code: 0, timedOut: false };
 const FAILED = { code: 1, timedOut: false };
 const CUT = { code: null, timedOut: true };
+const POSIX = { skip: process.platform === 'win32' && 'the helper runs on Linux runners' };
 const installs = (calls) => calls.filter((call) => call.command === 'npx');
 const NO_BROWSERS = path.join(os.tmpdir(), 'browser-install-none'); // never made: the fakes unpack nothing
 
@@ -63,6 +64,12 @@ test('the step budget holds both attempts, their stops and the recovery, inside 
   assert.ok(STEP_BUDGET_MS <= 11 * 60_000, `${STEP_BUDGET_MS}`);
 });
 
+test('the limits of the commands around the installs and the files they touch are fixed', () => {
+  assert.deepEqual([GRACE_MS, MIRROR_CAP_MS, LOCK_WAIT_MS, CONFIGURE_CAP_MS], [2_500, 5_000, 10_000, 30_000]);
+  assert.equal(MIRROR_LIST, '/etc/apt/apt-mirrors.txt');
+  assert.deepEqual(APT_LOCKS, ['/var/lib/dpkg/lock-frontend', '/var/lib/dpkg/lock', '/var/lib/apt/lists/lock', '/var/cache/apt/archives/lock']);
+});
+
 test('a first attempt that succeeds runs nothing else and leaves one record', async () => {
   const { calls, deps, logs } = harness([OK]);
   assert.equal(await installBrowser(deps), 1);
@@ -77,16 +84,14 @@ for (const [label, first, record] of [['fails', FAILED, 'result=error code=1'], 
     const { calls, deps, logs } = harness([first, OK]);
     assert.equal(await installBrowser(deps), 2);
     assert.equal(installs(calls).length, 2);
-    const between = calls.slice(1, -1);
-    assert.deepEqual(between.map((call) => [call.command, call.args[0], call.args.at(-1)]), [
-      ['sudo', 'tee', MIRROR_LIST],
-      ['sudo', 'python3', APT_LOCKS.at(-1)],
-      ['sudo', 'dpkg', '-a'],
+    const limits = (capMs) => ({ capMs: capMs * SCALE, graceMs: GRACE_MS * SCALE });
+    assert.deepEqual(calls.map((call) => [call.command, call.args, call.options]), [
+      ['npx', INSTALL_ARGS, limits(210_000)],
+      ['sudo', ['tee', MIRROR_LIST], { ...limits(MIRROR_CAP_MS), input: withoutAzureMirror(MIRRORS) }],
+      ['sudo', ['python3', '-I', '-c', LOCK_PROBE, String((LOCK_WAIT_MS * SCALE) / 2_000), ...APT_LOCKS], limits(LOCK_WAIT_MS)],
+      ['sudo', ['dpkg', '--configure', '-a'], limits(CONFIGURE_CAP_MS)],
+      ['npx', INSTALL_ARGS, limits(360_000)],
     ]);
-    assert.equal(between[0].options.input, withoutAzureMirror(MIRRORS));
-    assert.deepEqual(between[1].args.slice(-APT_LOCKS.length), APT_LOCKS);
-    assert.ok(calls.every((call) => call.options.capMs > 0 && call.options.graceMs === GRACE_MS * SCALE), 'every command is capped');
-    assert.equal(calls.at(-1).options.capMs, ATTEMPTS[1].capMs * SCALE);
     assert.deepEqual(logs.filter((line) => line.startsWith('browser-install:')), [
       `browser-install: attempt=1/2 ${record} seconds=1.5`,
       `browser-install: mirror: removed azure.archive.ubuntu.com from ${MIRROR_LIST}; apt now uses https://archive.ubuntu.com/ubuntu/ https://security.ubuntu.com/ubuntu/`,
@@ -165,19 +170,42 @@ test('there is no second attempt while the browser files of the first cannot be 
   assert.ok(logs.includes(`browser-install: ${dir} not cleared (EBUSY)`), logs.join('\n'));
 });
 
-// The probe as the runner runs it, against a lock file of this test held by another process.
-test('the lock probe waits for an fcntl lock and tells a free one from a held one', { skip: process.platform === 'win32' && 'fcntl' }, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-install-lock-'));
-  const lock = path.join(dir, 'lock');
-  const holder = spawn('python3', ['-I', '-c', 'import fcntl, sys\nf = open(sys.argv[1], "a")\nfcntl.lockf(f, fcntl.LOCK_EX)\nprint("held", flush=True)\nsys.stdin.read()', lock], { stdio: ['pipe', 'pipe', 'inherit'] });
-  t.after(() => { holder.kill('SIGKILL'); fs.rmSync(dir, { recursive: true, force: true }); });
+// The probe as the runner runs it, against lock files of this test held by another process.
+const FCNTL = { skip: process.platform === 'win32' && 'fcntl' };
+async function holdLock(t, file, kind) {
+  const code = `import fcntl, sys\nf = open(sys.argv[1], "a+")\nfcntl.lockf(f, fcntl.${kind})\nprint("held", flush=True)\nsys.stdin.read()`;
+  const holder = spawn('python3', ['-I', '-c', code, file], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => holder.kill('SIGKILL'));
   await new Promise((resolve, reject) => { holder.stdout.once('data', resolve); holder.once('error', reject); });
-  const probe = () => spawnSync('python3', ['-I', '-c', LOCK_PROBE, String((LOCK_WAIT_MS * SCALE * 100) / 2_000), path.join(dir, 'other'), lock], { timeout: LOCK_WAIT_MS * 3 });
-  assert.equal(probe().status, 1);
-  const exited = new Promise((resolve) => { holder.once('exit', resolve); });
-  holder.stdin.end();
-  await exited;
-  assert.equal(probe().status, 0);
+  return () => new Promise((resolve) => { holder.once('exit', resolve); holder.stdin.end(); });
+}
+const lockDir = (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'browser-install-lock-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+for (const kind of ['LOCK_EX', 'LOCK_SH']) {
+  test(`the lock probe tells a free fcntl lock from one held with ${kind}, at any position`, FCNTL, async (t) => {
+    const dir = lockDir(t);
+    const lock = path.join(dir, 'lock');
+    const release = await holdLock(t, lock, kind);
+    const probe = (...files) => spawnSync('python3', ['-I', '-c', LOCK_PROBE, String((LOCK_WAIT_MS * SCALE * 100) / 2_000), ...files], { timeout: LOCK_WAIT_MS * 3 });
+    assert.equal(probe(path.join(dir, 'other'), lock).status, 1);
+    assert.equal(probe(lock, path.join(dir, 'other')).status, 1);
+    await release();
+    assert.equal(probe(path.join(dir, 'other'), lock).status, 0);
+  });
+}
+
+test('the lock probe waits for a lock that is about to be released', FCNTL, async (t) => {
+  const lock = path.join(lockDir(t), 'lock');
+  const release = await holdLock(t, lock, 'LOCK_EX');
+  const probe = spawn('python3', ['-I', '-c', LOCK_PROBE, String((LOCK_WAIT_MS * 2) / 1_000), lock], { stdio: 'ignore' });
+  const status = new Promise((resolve) => { probe.once('exit', resolve); });
+  await new Promise((resolve) => { setTimeout(resolve, LOCK_WAIT_MS / 10); });
+  await release();
+  assert.equal(await status, 0);
 });
 
 test('a mirror edit that fails is reported and does not stop the second attempt', async () => {
@@ -198,6 +226,20 @@ test('an unreadable mirror list skips the mirror edit only', async () => {
   assert.equal(await installBrowser(deps), 2);
   assert.deepEqual(calls.filter((call) => call.command === 'sudo').map((call) => call.args[0]), ['python3', 'dpkg']);
   assert.ok(logs.includes(`browser-install: mirror: unchanged, ${MIRROR_LIST} not read (ENOENT)`));
+});
+
+test('a mirror list with nothing to drop is left alone and reported', async () => {
+  const { calls, deps, logs } = harness([FAILED, OK]);
+  deps.readFile = () => 'https://archive.ubuntu.com/ubuntu/\n';
+  assert.equal(await installBrowser(deps), 2);
+  assert.ok(!calls.some((call) => call.args[0] === 'tee'));
+  assert.ok(logs.includes(`browser-install: mirror: unchanged, no other mirror in ${MIRROR_LIST} to fall back to`));
+});
+
+test('a browser cache that cannot be listed fails the step before anything is installed', POSIX, async () => {
+  const { calls, deps } = harness([OK]);
+  await assert.rejects(installBrowser({ ...deps, browsersDir: path.resolve('package.json') }), { code: 'ENOTDIR' });
+  assert.deepEqual(calls, []);
 });
 
 test('the azure mirror is dropped only while another mirror remains', () => {
@@ -224,7 +266,6 @@ test('a command\'s processes are its group and its descendants, without zombies'
 // The helper's real runner against fake commands. Only the signal is replaced: the runner uses sudo.
 const ownSignal = (name, targets) => { for (const target of targets) { try { process.kill(target, `SIG${name}`); } catch { /* gone */ } } };
 const running = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const POSIX = { skip: process.platform === 'win32' && 'the helper runs on Linux runners' };
 
 test('a command that ends inside its cap reports its own code', async () => {
   const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore' };
@@ -235,6 +276,61 @@ test('a command that cannot start is a failure, not a hang', async () => {
   const result = await runCapped('holdem-no-such-command', [], { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore' });
   assert.equal(result.timedOut, false);
   assert.notEqual(result.code, 0);
+});
+
+test('a command ended by a signal inside its cap is not a success', POSIX, async () => {
+  const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS, stdio: 'ignore' };
+  const result = await runCapped(process.execPath, ['-e', "process.kill(process.pid, 'SIGKILL')"], limits);
+  assert.deepEqual(result, { code: null, timedOut: false, left: [] });
+  const { deps } = harness([result, result]);
+  await assert.rejects(installBrowser(deps), /failed after 2 attempts/);
+});
+
+test('input reaches the command whole, and a command that ends without reading it is judged by its code', POSIX, async (t) => {
+  const file = path.join(lockDir(t), 'input');
+  const limits = { capMs: ATTEMPTS[0].capMs, graceMs: GRACE_MS };
+  const input = 'line\n'.repeat(200_000);
+  assert.equal((await runCapped('sh', ['-c', `cat > '${file}'`], { ...limits, input })).code, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), input);
+  assert.equal((await runCapped('sh', ['-c', 'exit 4'], { ...limits, input })).code, 4);
+});
+
+// C: the stop itself. The command dies of TERM; a descendant of it in a process group of its own ignores TERM.
+// Once the command is gone only what was seen before still names that descendant.
+test('a stop sends TERM at the cap to the group and to a descendant that left it, and KILL one grace later', POSIX, async (t) => {
+  const file = path.join(lockDir(t), 'pids');
+  const script = `
+    const { spawn } = require('node:child_process');
+    const stray = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); process.send('ready'); process.disconnect()"],
+      { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    stray.on('message', () => require('node:fs').writeFileSync(process.argv[1], process.pid + ' ' + stray.pid));
+    stray.unref();
+    setInterval(() => {}, 1000);
+  `;
+  const pids = () => fs.readFileSync(file, 'utf8').split(' ').map(Number);
+  t.after(() => { if (fs.existsSync(file)) ownSignal('KILL', pids().filter(running)); });
+  const delays = [];
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (done, ms, ...rest) => { delays.push(ms); return realSetTimeout(done, ms, ...rest); });
+  const signals = [];
+  const tableTimeouts = [];
+  const limits = {
+    capMs: ATTEMPTS[0].capMs * SCALE * 20, graceMs: GRACE_MS * SCALE * 400, stdio: 'ignore',
+    signal: (name, targets, timeout) => { signals.push({ name, targets, timeout, at: Date.now() }); ownSignal(name, targets); },
+    table: (timeout) => { tableTimeouts.push(timeout); return execFileSync('ps', ['-e', '-o', 'pid=,ppid=,pgid=,stat='], { encoding: 'utf8' }); },
+  };
+  const result = await runCapped(process.execPath, ['-e', script, file], limits);
+  const [leader, stray] = pids();
+  assert.deepEqual(result, { code: null, timedOut: true, left: [] });
+  assert.deepEqual(signals.map((sent) => [sent.name, sent.targets, sent.timeout]), [
+    ['TERM', [-leader, stray], limits.graceMs / 4],
+    ['KILL', [stray], limits.graceMs / 4],
+  ]);
+  const between = signals[1].at - signals[0].at;
+  assert.ok(between > 0.9 * limits.graceMs && between < 2 * limits.graceMs, `${between}`);
+  assert.deepEqual([...new Set(tableTimeouts)], [limits.graceMs / 4]);
+  assert.equal(delays[0], limits.capMs, 'the cap is the cap that was given');
+  assert.deepEqual([...new Set(delays.slice(1))], [limits.graceMs / 10]);
 });
 
 test('a first attempt over its cap is gone, orphans included, when the second attempt starts', POSIX, async (t) => {
@@ -267,6 +363,7 @@ test('a first attempt over its cap is gone, orphans included, when the second at
   const logs = [];
   const attempt = await installBrowser({
     scale: 1 / 20,
+    browsersDir: NO_BROWSERS,
     // Only the caps are shortened here. The grace keeps its real length: it also limits each `ps`, which on
     // a busy machine takes longer than a twentieth of that.
     run: (command, args, options) => (command === 'npx'
@@ -297,12 +394,15 @@ function fakeCommands(t, npx) {
 const HELPER = 'test/helpers/ci-browser-install.mjs';
 
 test('the step exits 1 when both installs fail', POSIX, (t) => {
-  const { env, calls } = fakeCommands(t, 'exit 1');
+  const { env, calls } = fakeCommands(t, 'sleep 0.3; exit 1');
   const result = spawnSync(process.execPath, [HELPER], { env, encoding: 'utf8', timeout: LOCK_WAIT_MS * 3 });
   assert.equal(result.status, 1, result.stdout + result.stderr);
   assert.match(result.stderr, /failed after 2 attempts/);
   assert.equal(calls().filter((line) => line.startsWith('npx --yes agent-browser@0.36.0 install --with-deps')).length, 2);
   assert.ok(calls().some((line) => line.startsWith('sudo dpkg --configure -a')));
+  // The limits and the clock of a real run: unscaled (the probe waits 5 s), and each attempt is timed.
+  assert.ok(calls().some((line) => line.endsWith(` 5 ${APT_LOCKS.join(' ')}`)), calls().join('\n'));
+  assert.match(result.stdout, /attempt=1\/2 result=error code=1 seconds=(?!0\.0\b)\d+\.\d/);
 });
 
 test('the step exits 0 when an install succeeds', POSIX, (t) => {
@@ -336,6 +436,28 @@ test('a command over its cap gets TERM then KILL through sudo, as a process grou
   assert.equal(kill, term.replace('-TERM', '-KILL'));
 });
 
+test('a ps and a sudo that hang are killed, and the helper still ends within the stop it budgets', POSIX, (t) => {
+  const { dir, env, calls } = fakeCommands(t, 'exit 1');
+  for (const name of ['ps', 'sudo']) {
+    fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho "${name} $*" >> '${path.join(dir, 'calls')}'\ntrap '' TERM\nexec sleep 20\n`, { mode: 0o755 });
+  }
+  // The command is not ended by signals that never arrive: it is reported as left, and must not be waited for.
+  const script = `import('./${HELPER}').then(async (m) => {
+    const limits = { capMs: m.ATTEMPTS[0].capMs * ${SCALE}, graceMs: m.GRACE_MS * ${SCALE * 400}, stdio: 'ignore' };
+    console.log(JSON.stringify(await m.runCapped('sleep', ['20'], limits)));
+  })`;
+  const started = Date.now();
+  const result = spawnSync(process.execPath, ['-e', script], { env, encoding: 'utf8', timeout: LOCK_WAIT_MS * 3 });
+  const took = Date.now() - started;
+  const { left } = JSON.parse(result.stdout);
+  t.after(() => ownSignal('KILL', left.filter(running)));
+  assert.equal(left.length, 1, result.stderr);
+  assert.ok(calls().includes('ps -e -o pid=,ppid=,pgid=,stat='), calls().join('\n'));
+  assert.ok(calls().some((line) => line.startsWith('sudo kill -KILL -- -')), calls().join('\n'));
+  // Three graces of 1 s and the start of Node; a helper that waits for any of the hung commands takes 20 s.
+  assert.ok(took < 8 * GRACE_MS * SCALE * 400, `${took}`);
+});
+
 test('a stop that cannot read the process table still ends inside three graces, and counts the command as running', POSIX, async (t) => {
   const limits = {
     capMs: ATTEMPTS[0].capMs * SCALE, graceMs: GRACE_MS * SCALE * 400, stdio: 'ignore',
@@ -346,7 +468,7 @@ test('a stop that cannot read the process table still ends inside three graces, 
   const stopMs = Date.now() - started - limits.capMs;
   t.after(() => ownSignal('KILL', result.left.filter(running)));
   // The step budget counts three graces for a stop: TERM for one, KILL for one more.
-  assert.ok(stopMs < 3 * limits.graceMs, `${stopMs}`);
+  assert.ok(stopMs > 1.9 * limits.graceMs && stopMs < 3 * limits.graceMs, `${stopMs}`);
   assert.equal(result.timedOut, true);
   assert.equal(result.left.length, 1);
   assert.ok(running(result.left[0]));

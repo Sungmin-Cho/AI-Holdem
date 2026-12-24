@@ -21,8 +21,9 @@ export const GRACE_MS = 2_500; // TERM to KILL, and again from KILL to giving up
 export const MIRROR_CAP_MS = 5_000;
 export const LOCK_WAIT_MS = 10_000;
 export const CONFIGURE_CAP_MS = 30_000;
-// The longest the step can take (each command: its cap, then a stop of at most three graces); the workflow's
-// timeout-minutes is at or above it, so the step is not cut before the helper has written its record.
+// The longest the step's commands can take (each: its cap, then a stop of at most three graces); removing the
+// browser files is not counted (milliseconds). The workflow's timeout-minutes is at or above it, so the step is
+// not cut before the helper has written its record.
 export const STEP_BUDGET_MS = [...ATTEMPTS.map((attempt) => attempt.capMs), MIRROR_CAP_MS, LOCK_WAIT_MS, CONFIGURE_CAP_MS]
   .reduce((sum, capMs) => sum + capMs + 3 * GRACE_MS, 0);
 export const MIRROR_LIST = '/etc/apt/apt-mirrors.txt';
