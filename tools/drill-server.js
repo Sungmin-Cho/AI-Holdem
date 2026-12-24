@@ -124,6 +124,8 @@ function readRawBody(req, res) {
 const LAB_REASONS = Object.freeze({
   LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'] }),
   LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [],
+    // An equity that would take longer than its limit (#445 PR-D): about how long, and the limit, in ms.
+    'equity-cost': ['needed', 'limit'],
     // A tournament spot's inputs (training/solver/presets.js, spot.js).
     depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [] }),
 });
@@ -254,26 +256,31 @@ const LAB_FIELDS = {
     // A tournament spot (#445): a big-blind ante, and every seat's stack with the payouts. Shapes only, as the calculator's.
     ante: (value) => value === 'bb', icm: labSpotIcm },
   ['seated', 'potType', 'opener', 'defender', 'street']],
-  'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16) },
-    ['gameId', 'handNo', 'decisionId']],
+  // (`street: 'flop'`: a flop decision's spot, made inside the gate; without it, what it always was.)
+  'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16),
+    street: (value) => value === 'flop' }, ['gameId', 'handNo', 'decisionId']],
   'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
   // (`solveId`: a flop solve to go on, by its id and its new target alone.)
   solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labId, solveId: labId, ...LAB_SETTINGS }, ['spotId']],
   estimate: [{ spotId: labId, ...LAB_SETTINGS }, ['spotId']],
   stop: [{ solveId: labId }, ['solveId']],
-  node: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision }, ['solveId', 'path']],
+  // (`extra`, `equity`: what the lab's views read besides the node, asked for by name; with either, `revision` is required.)
+  node: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision,
+    extra: (value) => value === true, equity: (value) => value === true }, ['solveId', 'path']],
   deal: [{ solveId: labId, side, revision }, ['solveId']],
   grade: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), action: (value) => Number.isInteger(value) && value >= 0 && value < 16, revision },
     // An answer is graded against the strategy its question came from: the revision is not optional here.
     ['solveId', 'path', 'side', 'hand', 'action', 'revision']],
   // A trainer answer names the question the lab issued and the action, nothing else: what the question was is the lab's.
-  answer: [{ questionId: labToken, action: (value) => Number.isInteger(value) && value >= 0 && value < 16 }, ['questionId', 'action']],
+  // (A flop solve's question has a flop's id.)
+  answer: [{ questionId: labId, action: (value) => Number.isInteger(value) && value >= 0 && value < 16 }, ['questionId', 'action']],
   // The periods of the trainer record's trends (tools/lab-trainer-log.js TRAINER_PERIODS; a test holds the two equal).
   'trainer-history': [{ period: (value) => ['7d', '30d', 'all'].includes(value) }, ['period']],
 };
-// Where a request may name a flop: the spot or solve it is about, the solve whose place it asks for, the street of a spot to make.
-const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street']);
+// Where a request may name a flop: the spot or solve it is about, the solve whose place it asks for, the street of a spot to make
+// (or of a played decision's), the question an answer is to.
+const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street', 'questionId']);
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
   sessionId: string(128), questionId: string(256),
@@ -335,8 +342,10 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       }
       if (req.method === 'GET' && url.pathname === '/api/health') {
         // The lab is advertised by this handler alone, together with its routes and assets: a value passed in is dropped.
-        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, ...inherited } = health.capabilities ?? {};
-        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1 } : {}) } }); return;
+        // (`labViews`: the lab's views of #445 PR-D — what a node says besides, the flop's trainer and played hands, tournament
+        // spots from the form. `solverLab` stays 1: pages of the drill and the replay compare it with 1.)
+        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, ...inherited } = health.capabilities ?? {};
+        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
         if (!labOffered) fail('NOT_FOUND');
@@ -366,7 +375,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         try {
           if (req.method === 'GET') {
             await enter();
-            nowhereElse(route === 'solve' ? query.filter(([key]) => key !== 'id') : query);
+            // (A played hand's flop decisions are asked for by `street=flop`, and by nothing else.)
+            nowhereElse(route === 'solve' ? query.filter(([key]) => key !== 'id')
+              : route === 'hand' ? query.filter(([key, value]) => !(key === 'street' && value === 'flop')) : query);
             const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
             if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
             if (route === 'gate') { sendJson(res, 200, { ok: true, ...await labOf().gate() }); return; }
@@ -381,8 +392,12 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
               await labOf().pushfoldStatus(id, send); return;
             }
             if (route === 'hand') {
+              const flop = url.searchParams.has('street');
+              if (flop && one('street') !== 'flop') fail('USAGE');
               const handNo = one('hand');
               if (!/^[1-9][0-9]{0,8}$/.test(handNo)) fail('USAGE');
+              // A hand's flop decisions are said inside the gate (named: it was passed as the request came in).
+              if (flop) { await labOf().handFlop({ gameId: one('game'), handNo: Number(handNo) }, send); return; }
               sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
             }
             fail('NOT_FOUND');
@@ -405,6 +420,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           typedBody(body, ...LAB_FIELDS[route]);
           // A hand is always some side's hand.
           if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
+          // What the views read is of the revision the caller saw, and so is a flop solve's question (#445 PR-D design 2a).
+          if (route === 'node' && (body.extra !== undefined || body.equity !== undefined) && body.revision === undefined) fail('USAGE');
+          if (route === 'deal' && namesFlop(body.solveId) && body.revision === undefined) fail('USAGE');
           // Three cards are a flop's board, and a flop has no line before it.
           if (route === 'spot' && body.street !== 'flop' && (body.flopLine === undefined || body.board?.length === 3)) fail('USAGE');
           const service = labOf();

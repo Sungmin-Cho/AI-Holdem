@@ -13,10 +13,10 @@ import { randomBytes, randomInt } from 'node:crypto';
 import { types } from 'node:util';
 import { labChart, labGate } from './drill-cli.js';
 import { normalizeSpec, prepareSpot, SOLVED_STREETS, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
-import { presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/presets.js';
-import { replayDecisionRows, replaySpot } from '../training/solver/from-replay.js';
+import { FLOP_TREE_PRESETS, presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/presets.js';
+import { FLOP_STREETS, replayDecisionRows, replaySpot } from '../training/solver/from-replay.js';
 import { BOARD_CARDS } from '../training/solver/tree.js';
-import { admitFlop, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopShape, perIterationMs } from '../training/solver/flop-limits.js';
+import { admitFlop, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopShape, kernelShape, perIterationMs } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
@@ -31,7 +31,7 @@ import { PUSHFOLD_LIMITS } from './pushfold-lab-service.js';
 import { createIcmSlot, ICM_LIMITS } from './lab-icm-slot.js';
 import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
-import { appendTrainerRow, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
+import { APART_KIND, apartRow, appendTrainerRow, countApart, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 
 // The id of a flop spot, and of its solve, says that it is one: which way a request about it goes is known from the request
 // alone, however long ago the spot was made. (A turn or river's id is what it always was.)
@@ -375,8 +375,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     let written = false;
     const refuseIt = (error) => { refusal = error; send?.refuse?.(error); written = true; };
     try {
-      await gated(spotKeys, Object.assign(() => {
-        try { payload = make(); } catch (error) { refuseIt(translate(error)); return; }
+      await gated(spotKeys, Object.assign((at) => {
+        try { payload = make(at); } catch (error) { refuseIt(translate(error)); return; }
         if (speak) { send?.(payload); written = true; }
       }, { gone: send?.gone, refuse: refuseIt }), still);
     } catch (error) { throw written ? isSaid(error) : error; }
@@ -438,13 +438,16 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   /** What a solve of a spot takes and may take, and about how long one iteration of a flop's lasts. */
   function estimateOf({ spec, context }, kernelSpot, settings) {
     const flop = spec.street === 'flop';
-    const { actions, maxActions } = flop ? flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth: context.depth }) : { actions: null, maxActions: null };
+    // (A played flop decision's spot has its line: what it is, its own templates say, by the depth the hand started with.)
+    const { actions, maxActions } = !flop ? { actions: null, maxActions: null }
+      : context.origin === 'replay' ? kernelShape(kernelSpot, context.ranges.depthBb)
+        : flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth: context.depth });
     const { cells } = kernelSpot.layout;
     const { fits, threads: count, bytes, limit } = flop ? admit(kernelSpot, settings) : admitLab(kernelSpot, { threads: threadsNow(), limit: memory() });
-    // (How long an iteration lasts was measured in chips: a tournament spot's has its own terminals and no lanes, and no
-    // number is said of it until it is measured.)
+    // (How long an iteration lasts was measured in chips: a tournament spot's has its own terminals and no lanes, and is
+    // said as a multiple of it, a rougher number: perIterationMs.)
     return { street: spec.street, actions, maxActions, cells, bytes, limit, threads: count, fits,
-      perIterationMs: flop && spec.utility === undefined ? perIterationMs(cells, count) : null };
+      perIterationMs: flop ? perIterationMs(cells, count, spec.utility === undefined ? 'chip' : 'icm') : null };
   }
 
   const editable = (entry) => entry.hero === null && entry.context?.origin === 'preset' && entry.defaults !== null;
@@ -453,6 +456,10 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   // are graded (`grade`) and not recorded: they carry no id (#445; the record of them is the page's next step).
   const recordable = (entry) => entry.hero === null && entry.spec.utility === undefined && entry.context?.ante === undefined
     && entry.context?.depth === undefined;
+  // The answers kept apart (tools/lab-trainer-log.js APART_KIND, #445 PR-D): those to a question of a flop spot or of a
+  // tournament spot, of no played hand. (A turn or river spot in chips of another depth or with an ante is graded and not
+  // recorded, as before.)
+  const recordableApart = (entry) => entry.hero === null && (entry.spec.street === 'flop' || entry.spec.utility !== undefined);
 
   function randomBoard(count) {
     const cards = [];
@@ -610,7 +617,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (message.ok) {
         if (message.result?.status) entry.status = message.result.status;
         waiter.resolve(message.result);
-      } else waiter.reject(coded(SOLVER_CODES[message.code] ?? (typeof message.code === 'string' && message.code.startsWith('LAB_') ? message.code : 'LAB_FAILED')));
+      } else waiter.reject(refusalOf(message));
       dismiss(entry);
     });
     const lost = () => { if (!entry.retired) { entry.failed = 'LAB_FAILED'; void retire(entry, 'the solver stopped'); } };
@@ -618,6 +625,25 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     entry.worker.on('exit', () => { entry.exited = true; owned.delete(entry); entry.left?.(); lost(); });
     // Last: a listener added after unref() would hold the event loop again, and with it the study service.
     entry.worker.unref?.();
+  }
+  // What a refusal of the solver says: its code, and of an equity that would take too long how long and its limit, of a hand
+  // a flop solve does not grade that it is that (tools/lab-solver-job.js).
+  function refusalOf(message) {
+    const code = SOLVER_CODES[message.code] ?? (typeof message.code === 'string' && message.code.startsWith('LAB_') ? message.code : 'LAB_FAILED');
+    if (code === 'LAB_SPEC_INVALID' && message.reason === 'equity-cost' && Number.isSafeInteger(message.needed) && Number.isSafeInteger(message.limit)) {
+      return reasoned(code, 'equity-cost', { needed: message.needed, limit: message.limit });
+    }
+    if (code === 'LAB_SPEC_INVALID' && message.reason === 'flop-hand') return reasoned(code, 'flop-hand');
+    return coded(code);
+  }
+  // One long read of a solve (an equity, a flop solve's question) is out at a time: the next waits here, not in the solver's
+  // line, where what comes after it (a stop, a request to go on) would wait behind it as well (#445 PR-D design 2a).
+  function longRead(entry, run) {
+    if (entry.longWaiting >= limits.pending) return Promise.reject(coded('LAB_BUSY', 'too many questions are waiting for this solve'));
+    entry.longWaiting += 1;
+    const turn = entry.long.then(() => { entry.longWaiting -= 1; return run(); });
+    entry.long = turn.catch(() => {});
+    return turn;
   }
   function touch() {
     if (idle) clearTimeout(idle);
@@ -716,7 +742,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const solveId = idOn(entry.spec.street);
     const worker = createWorker();
     const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state, status: null, failed: null, retired: false, gone: null,
-      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0, stoodMs: 0 };
+      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0, stoodMs: 0,
+      long: Promise.resolve(), longWaiting: 0 };
     owned.add(fresh);
     attach(fresh);
     return fresh;
@@ -747,8 +774,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     if (entry.moving || entry.status?.revision !== revision || entry.state !== 'done') throw coded('LAB_STALE', 'the solve has moved on');
   };
   // A question this lab takes an answer to: what it was (its own copies), kept on the solve it came from.
+  // (A flop solve's question has a flop's id, whatever street it is on: an answer to it is told apart by its id alone.)
   function issue(entry, question, revision) {
-    const questionId = id();
+    const questionId = idOn(entry.entry.spec.street);
     entry.questions.set(questionId, { revision, path: structuredClone(question.path), side: question.side, hand: [...question.hand],
       street: question.node.street, depth: depthOf(question.history), outcome: null });
     while (entry.questions.size > QUESTIONS_PER_SOLVE) entry.questions.delete(entry.questions.keys().next().value);
@@ -760,40 +788,127 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   function record(at, entry, asked, result, timing) {
     try {
       if (typeof result.status?.exploitabilityShare !== 'number') throw coded('TRAINER_UNMEASURED', 'the solve has not been measured');
-      const row = trainerRow({ at, entry: entry.entry, question: asked, grade: result.grade, status: result.status, chartOf });
-      appendTrainerRow(trainerRoot, row, { at, limits: trainerLimits, timing });
+      if (recordable(entry.entry)) {
+        const row = trainerRow({ at, entry: entry.entry, question: asked, grade: result.grade, status: result.status, chartOf });
+        appendTrainerRow(trainerRoot, row, { at, limits: trainerLimits, timing });
+      } else {
+        const row = apartRow({ at, entry: entry.entry, question: asked, grade: result.grade, status: result.status, chartOf });
+        appendTrainerRow(trainerRoot, row, { at, limits: trainerLimits, timing, kind: APART_KIND });
+      }
       return true;
     } catch (error) {
       recordDiagnosticEvent('lab-trainer-failed', { code: typeof error?.code === 'string' ? error.code : 'FAILED' });
       return false;
     }
   }
-  // One node of a flop solve; a trainer question or its grade is not made of one yet (`send` takes what is said, `say`).
-  async function flopContent(solveId, type, { hand = null, ...body }, send) {
+  // What a flop solve is asked (a node, a grade, a question; `send` takes what is said, `say`). `shape(result, entry)` is
+  // what is said of the answer, made inside the gate. `long`: a long read (longRead). `revision`: the one asked for, which
+  // the answer is told only while the solve stands at (an answer is computed at it: tools/lab-solver-job.js ready).
+  async function flopContent(solveId, type, { hand = null, ...body }, send, shape, { long = false, revision = null } = {}) {
     const judge = () => { standing(solveId); };
     let entry;
     let result;
     try {
       entry = liveSolve(solveId);
-      if (type !== 'node') throw reasoned('LAB_SPEC_INVALID', 'flop-trainer');
-      // (the value a hand outside the range would have reads the whole tree below the node)
-      if (hand !== null) throw reasoned('LAB_SPEC_INVALID', 'flop-hand');
       if (entry.state === 'starting') throw coded('LAB_NOT_READY', 'the solve is still starting');
-      // The workers answer: on one thread while a game is played, as they solve.
+      // The workers answer: on one thread while a game is played, as they solve. (A hand outside the ranges, whose value would
+      // read the whole tree below the node, the solver refuses: flop-hand.)
       if (entry.pending.size < limits.pending) share(entry);
-      result = await ask(entry, type, body);
+      const asking = () => ask(entry, type, type === 'deal' ? body : { ...body, hand });
+      result = await (long ? longRead(entry, asking) : asking());
     } catch (error) { return refuse(send, error, judge); }
-    return say(entry.entry.spotKeys, send, () => ({ node: result.node, solve: progress(entry) }), () => { judge(); unchanged(entry, result.status.revision)(); });
+    return say(entry.entry.spotKeys, send, () => ({ ...shape(result, entry), solve: progress(entry) }),
+      () => { judge(); unchanged(entry, revision ?? result.status.revision)(); });
   }
-  async function content(solveId, type, body, shape, send) {
+  /**
+   * The answer to a question a flop solve issued (its id is a flop's): everything said of it is said inside the gate, from
+   * the solve and the question as they stand then. Its lifetime is a turn or river question's: graded and recorded only
+   * while the solve stands at the revision the question was drawn at; once the solve went past it, or was replaced, the
+   * question is gone. The first answer is recorded as it leaves (in the record kept apart); the same answer again gets the
+   * same reply and no other row, another action LAB_ANSWERED.
+   */
+  async function flopAnswer(questionId, action, send) {
+    const find = () => {
+      const live = alive();
+      if (!live) throw coded('LAB_NOT_FOUND', 'no live solve');
+      const found = live.flop ? live.questions.get(questionId) : undefined;
+      if (!found) throw coded('LAB_QUESTION_GONE', 'that question can no longer be answered');
+      return { live, found };
+    };
+    // Past the revision it was drawn at, the question can never be answered (a revision only grows).
+    const stands = (entry, asked) => {
+      const now = find();
+      if (now.live !== entry || now.found !== asked) throw coded('LAB_QUESTION_GONE', 'that question can no longer be answered');
+      if (entry.status?.revision > asked.revision) throw coded('LAB_QUESTION_GONE', 'that question can no longer be answered');
+      unchanged(entry, asked.revision)();
+    };
+    let entry;
+    let asked;
+    let result = null;
+    try {
+      ({ live: entry, found: asked } = find());
+      touch();
+      stands(entry, asked);
+      if (asked.outcome && asked.outcome.action !== action) throw coded('LAB_ANSWERED', 'that question has been answered');
+      if (!asked.outcome) {
+        if (entry.pending.size < limits.pending) share(entry);
+        result = await ask(entry, 'grade', { path: asked.path, side: asked.side, hand: asked.hand, action, revision: asked.revision });
+      }
+    } catch (error) { return refuse(send, error, () => { if (entry && asked) stands(entry, asked); }); }
+    // Inside the lock, before anything is written: the solve has not moved, the question is still on the table, and an
+    // answer that got there first decides (the same action is sent its reply, another refused).
+    const still = () => {
+      stands(entry, asked);
+      if (asked.outcome && asked.outcome.action !== action) throw coded('LAB_ANSWERED', 'that question has been answered');
+    };
+    return say(entry.entry.spotKeys, send, (at) => {
+      if (asked.outcome) return handed(asked.outcome.reply);
+      const recorded = record(at, entry, asked, result, {});
+      const reply = { grade: publicGrade(result.grade), recorded, solve: progress(entry) };
+      asked.outcome = { action, reply: handed(reply) };
+      return reply;
+    }, still);
+  }
+  async function content(solveId, type, body, shape, send, how = {}) {
     open();
-    if (namesFlop(solveId)) return flopContent(solveId, type, body, send);
+    if (namesFlop(solveId)) return flopContent(solveId, type, body, send, shape, how);
     const entry = liveSolve(solveId);
     let result;
-    try { result = await ask(entry, type, body); } catch (error) { throw translate(error); }
-    const payload = { ...shape(result), solve: progress(entry) };
-    await release(entry.entry.spotKeys, handing(send, () => send(payload)), unchanged(entry, result.status.revision));
+    try { result = await (how.long ? longRead(entry, () => ask(entry, type, body)) : ask(entry, type, body)); } catch (error) { throw translate(error); }
+    const payload = { ...shape(result, entry), solve: progress(entry) };
+    await release(entry.entry.spotKeys, handing(send, () => send(payload)), unchanged(entry, how.revision ?? result.status.revision));
     return payload;
+  }
+
+  // A played flop decision's spot (handSpot). It is made like a preset flop spot: refused when its tree is larger than a flop
+  // spot of its pot, stack and starting depth may be (its own templates counted, with its line and the size taken), and
+  // said with its estimate; whether it fits in memory, the estimate says and its solve decides.
+  async function handSpotFlop({ gameId, handNo, decisionId, tree }, send) {
+    let made;
+    let digest;
+    let kernelSpot;
+    let context;
+    try {
+      if (!readHand) throw coded('NOT_FOUND');
+      if (!Object.hasOwn(FLOP_TREE_PRESETS, tree)) throw coded('LAB_SPEC_INVALID', 'tree preset');
+      const dto = await readHand(gameId, handNo);
+      open();
+      try { made = replaySpot(dto.replay, decisionId, chartOf, { tree, streets: FLOP_STREETS }); } catch (error) { throw translate(error); }
+      if (made.eligible) {
+        context = { ...made.context, gameId };
+        try { digest = digestOf(made.spec); } catch (error) { throw translate(error); }
+        kernelSpot = kernelSpotOf(made.spec);
+        const { actions, maxActions, taken } = kernelShape(kernelSpot, made.depthBb);
+        if (!taken) throw reasoned('LAB_TOO_LARGE', 'shape', { actions, maxActions, depth: made.depthBb });
+      }
+    } catch (error) { return refuse(send, error); }
+    // Why a decision cannot be solved says nothing a chart holds.
+    if (!made.eligible) return say([], send, () => ({ eligible: false, reason: made.reason }));
+    return say(made.spotKeys, send, () => {
+      const estimate = estimateOf({ spec: made.spec, context }, kernelSpot, settingsOf('flop', {}));
+      return { eligible: true, spotId: keep({ spec: made.spec, digest, context, hero: made.hero, spotKeys: made.spotKeys }),
+        spec: handed(made.spec), context: handed(context), hero: handed(made.hero), estimate };
+    });
   }
 
   // The solve method, for a flop spot.
@@ -892,7 +1007,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     /** What the page needs to offer choices and to word its notices; no chart content. */
     presets() {
       open();
-      return { ...presetOptions(), boardCards: { ...BOARD_CARDS }, edit: true, trainerLog: true,
+      // (`labViews`: this service answers the lab's views, the flop's trainer and played flop decisions, and tournament spots from
+      // the form — #445 PR-D. A page asks for none of it of a service that does not say so.)
+      return { ...presetOptions(), boardCards: { ...BOARD_CARDS }, edit: true, trainerLog: true, labViews: 1,
         limits: { maxIterations: limits.maxIterations, defaultIterations: { ...limits.defaultIterations }, goalShare: limits.goalShare,
           convergedShare: CONVERGED_SHARE, supportShare: SOLUTION_LIMITS.supportShare, reachShare: SOLUTION_LIMITS.reachShare, bands: { ...DISPLAY_BANDS },
           maxPotBb: SPOT_LIMITS.maxPotBb, deadlineMs: limits.deadlineMs,
@@ -1076,9 +1193,38 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return { gameId, handNo, bigBlind: Number.isInteger(dto.replay?.blinds?.[1]) ? dto.replay.blinds[1] : null, decisions };
     },
 
-    /** The spot of one played decision, or why there is none. */
-    async handSpot({ gameId, handNo, decisionId, tree = 'standard' }, send) {
+    /**
+     * A played hand's flop decisions, each with whether the lab can solve it (`street=flop`, #445 PR-D): said inside the gate,
+     * which was passed as the request came in, with what the hand's replay could not be read for. (The list of its turn and
+     * river decisions is what it always was: `hand`.)
+     */
+    async handFlop({ gameId, handNo }, send) {
       open();
+      let list;
+      try {
+        if (!readHand) throw coded('NOT_FOUND');
+        const dto = await readHand(gameId, handNo);
+        open();
+        const decisions = [];
+        for (const row of replayDecisionRows(dto.replay, chartOf, { streets: FLOP_STREETS })) {
+          if (row.street === 'flop') decisions.push(row);
+          await yieldTurn();
+          open();
+        }
+        // (Whether the hand is of a tournament: its decisions are solved in chips all the same, and the page says so — design 8.4.)
+        list = { gameId, handNo, bigBlind: Number.isInteger(dto.replay?.blinds?.[1]) ? dto.replay.blinds[1] : null, decisions, tournament: dto.game?.mode === 'tournament' };
+      } catch (error) { return refuse(send, error); }
+      return say([], send, () => list);
+    },
+
+    /**
+     * The spot of one played decision, or why there is none. `street: 'flop'` asks for a flop decision's (#445 PR-D): said
+     * inside the gate, which was passed as the request came in, in the same order (the tree, the replay, the decision), the
+     * hand's replay read in there too. Without it, what it always was: a turn or river decision's, whatever the id says.
+     */
+    async handSpot({ gameId, handNo, decisionId, tree = 'standard', street = null }, send) {
+      open();
+      if (street === 'flop') return handSpotFlop({ gameId, handNo, decisionId, tree }, send);
       if (!readHand) throw coded('NOT_FOUND');
       if (!Object.hasOwn(TREE_PRESETS, tree)) throw coded('LAB_SPEC_INVALID', 'tree preset');
       const dto = await readHand(gameId, handNo);
@@ -1186,14 +1332,22 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return progress(entry);
     },
 
-    /** One node of the solution. */
-    node({ solveId, path, side = null, hand = null, detail = null, revision = null }, send) {
-      return content(solveId, 'node', { path, side, hand, detail, revision }, (result) => ({ node: result.node }), send);
+    /**
+     * One node of the solution. `extra` and `equity` (each true when asked for; with them `revision` is required by the
+     * route) add what the lab's views read besides (training/solver/views.js): computed afresh, never kept, and said
+     * beside the node, which is the same node.
+     */
+    node({ solveId, path, side = null, hand = null, detail = null, revision = null, extra = false, equity = false }, send) {
+      const more = extra === true || equity === true;
+      const body = { path, side, hand, detail, revision, ...(more ? { extra: extra === true, equity: equity === true } : {}) };
+      return content(solveId, 'node', body, (result) => ({ node: result.node, ...(extra === true ? { extra: result.extra } : {}),
+        ...(equity === true ? { equity: result.equity } : {}) }), send, { long: equity === true, revision: more ? revision : null });
     },
 
     /** One action of one hand against the solution, with the node it was taken at. Nothing is recorded. */
     grade({ solveId, path, side, hand, action, revision = null }, send) {
-      return content(solveId, 'grade', { path, side, hand, action, revision }, (result) => ({ grade: publicGrade(result.grade) }), send);
+      return content(solveId, 'grade', { path, side, hand, action, revision }, (result) => ({ grade: publicGrade(result.grade) }), send,
+        { revision: namesFlop(solveId) ? revision : null });
     },
 
     /**
@@ -1203,7 +1357,14 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      */
     async deal({ solveId, side = null, revision = null }, send) {
       open();
-      if (namesFlop(solveId)) return flopContent(solveId, 'deal', {}, send);
+      // A flop solve's question is drawn one strategy at a time (a long read), at the revision asked for.
+      if (namesFlop(solveId)) {
+        return flopContent(solveId, 'deal', { side, seed: dealSeed(), revision }, send, (result, entry) => {
+          const question = handed(result.question);
+          if (recordableApart(entry.entry)) question.questionId = issue(entry, result.question, revision);
+          return { question };
+        }, { long: true, revision });
+      }
       const entry = liveSolve(solveId);
       let result;
       try { result = await ask(entry, 'deal', { side, seed: dealSeed(), revision }); } catch (error) { throw translate(error); }
@@ -1211,7 +1372,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       let payload;
       await release(entry.entry.spotKeys, handing(send, () => {
         const question = handed(result.question);
-        if (recordable(entry.entry)) question.questionId = issue(entry, result.question, asked);
+        if (recordable(entry.entry) || recordableApart(entry.entry)) question.questionId = issue(entry, result.question, asked);
         payload = { question, solve: progress(entry) };
         send(payload);
       }), unchanged(entry, asked));
@@ -1225,7 +1386,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
      */
     async answer({ questionId, action } = {}, send) {
       open();
-      // A flop solve asks no question, so none of them is on its table; which of the two refusals it is, the gate decides.
+      if (namesFlop(questionId)) return flopAnswer(questionId, action, send);
+      // A flop solve's questions have flop ids: a bare one is none of them; which of the two refusals it is, the gate decides.
       if (lastWasFlop) {
         return say([], send, () => {
           if (!alive()) throw coded('LAB_NOT_FOUND', 'no live solve');
@@ -1291,6 +1453,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       let summary;
       await release([], handing(send, () => {
         summary = summarizeTrainer(readTrainerLog(trainerRoot, { limits: trainerLimits }), { now: now(), period, current: { chart: chartOf } });
+        // The answers kept apart are not compared with these: how many there are is said, only when there are any.
+        const apart = countApart(readTrainerLog(trainerRoot, { limits: trainerLimits, kind: APART_KIND }));
+        if (apart > 0) summary = { ...summary, flopIcm: { answers: apart } };
         send(summary);
       }));
       return summary;

@@ -56,6 +56,23 @@
           <div class="ui-field"><label class="ui-label" for="f-raises">한 스트리트의 레이즈 횟수</label><span class="ui-select-wrap"><select id="f-raises" class="ui-select"></select></span></div>
           <p id="f-custom-error" class="ui-error" role="alert"></p>
         </div>
+        <div class="ui-field" id="f-utility-field" hidden><label class="ui-label" for="f-utility">효용</label><span class="ui-select-wrap"><select id="f-utility" class="ui-select">
+          <option value="chip">칩 EV</option>
+          <option value="icm">토너먼트($EV)</option>
+        </select></span></div>
+        <div id="f-icm" class="lab-custom" hidden>
+          <div class="ui-field" id="f-street-depth-field"><label class="ui-label" for="f-street-depth">시작 스택(두 사람 가운데 작은 쪽)</label><span class="ui-select-wrap"><select id="f-street-depth" class="ui-select"></select></span></div>
+          <div id="f-icm-stacks" class="lab-stacks"></div>
+          <button id="f-icm-equal" class="ui-btn ui-btn--quiet" type="button">모두 시작 스택으로</button>
+          <div class="ui-field"><label class="ui-label" for="f-icm-payouts">상금 구조</label><span class="ui-select-wrap"><select id="f-icm-payouts" class="ui-select"></select></span></div>
+          <div class="ui-field" id="f-icm-custom-field" hidden>
+            <label class="ui-label" for="f-icm-custom">상금 지분(만분율, 쉼표로)</label>
+            <input id="f-icm-custom" class="ui-input" type="text" autocomplete="off" spellcheck="false" placeholder="5000, 3000, 2000" aria-describedby="f-icm-error">
+          </div>
+          <div class="ui-field"><label class="ui-check"><input type="checkbox" id="f-ante"> 빅블라인드 앤티(1BB)</label></div>
+          <p id="f-icm-note" class="ui-caption"></p>
+          <p id="f-icm-error" class="ui-error" role="alert"></p>
+        </div>
         <div class="ui-field" id="f-side-field" hidden><label class="ui-label" for="f-side">연습할 자리</label><span class="ui-select-wrap"><select id="f-side" class="ui-select"><option value="">무작위</option><option value="0">먼저 행동하는 쪽</option><option value="1">나중에 행동하는 쪽</option></select></span></div>
         <button id="spot-submit" class="ui-btn ui-btn--primary ui-btn--lg" type="submit">스팟 만들어 풀기</button>
       </form>
@@ -131,6 +148,7 @@
         <button id="fi-submit" class="ui-btn ui-btn--primary ui-btn--lg" type="submit">계산</button>
       </form>
       <section id="hand-panel" class="lab-hand" aria-label="플레이한 핸드의 내 결정" hidden></section>
+      <section id="flop-hand-panel" class="lab-hand" aria-label="플레이한 핸드의 플랍 결정" hidden></section>
       <section id="flop-panel" class="lab-solve ui-card" aria-label="플랍 풀이 시작" hidden>
         <div id="flop-estimate" class="lab-estimate" role="status" aria-live="polite"></div>
         <button id="flop-estimate-again" class="ui-btn ui-btn--ghost" type="button" hidden>다시 계산</button>

@@ -66,6 +66,15 @@
 .lab-cell.is-absent::before { content: none; }
 .lab-cell.is-picked { outline: 2px solid var(--c-focus); outline-offset: 1px; }
 .lab-cell[aria-disabled="true"] { cursor: default; }
+/* The value views (#445 PR-D): a class's value as a heat between the lowest and highest shown (an equity as itself); a filter dims
+   the classes it does not keep. */
+.lab-cell.is-valued:not(.is-plain) {
+  background: color-mix(in srgb, color-mix(in srgb, var(--c-pos) calc(var(--lab-heat, 0.5) * 100%), var(--c-neg)) 45%, var(--c-surface-2));
+}
+.lab-cell.is-filtered { opacity: 0.25; }
+.lab-filters { display: flex; flex-wrap: wrap; gap: var(--sp-1); max-width: 640px; }
+.lab-filter.is-on { border-color: var(--c-focus); font-weight: 700; }
+.lab-chip-only { background: var(--c-info-soft); color: var(--c-info-text); }
 .lab-detail { border-collapse: collapse; font-size: var(--fs-13); }
 .lab-detail caption { caption-side: top; text-align: left; padding-bottom: var(--sp-1); color: var(--c-text-2); }
 .lab-detail th, .lab-detail td { padding: var(--sp-1) var(--sp-2); border-bottom: 1px solid var(--c-line); text-align: left; white-space: nowrap; }

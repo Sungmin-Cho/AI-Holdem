@@ -1,0 +1,255 @@
+// The lab's views of a node (#445 PR-D, training/solver/views.js): the equity of the acting range against the opponent's
+// reach, each value within 1e-6 of the exact rational value of the reaches given (design 3.2), checked against an exact
+// enumeration in BigInt; what a class's mix is worth; the hand categories. The cases are the counterexamples the design
+// reviews found (named by where they came from), and the mutations the guarantee rests on are shown to be caught here:
+// the second sweep off (`direct: false`) and the class weights unscaled (`scale: false`). A slack of 1 for 4 is shown to
+// keep the guarantee (the estimate bounds the error: the slack is margin, not correctness).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  EQUITY_LIMITS, DRAW_CATEGORIES, MADE_CATEGORIES, classMixValues, computeEquity, drawCategories, equitySteps, equityView, equityWork,
+  madeCategory, rangeCategories,
+} from '../training/solver/views.js';
+import { rangeHands } from '../training/solver/ranges.js';
+import { HAND_CLASSES, cardInt, scoreCards } from '../shared/poker-eval.js';
+
+// A double as an exact rational: its numerator over 2^1100 (every finite double, subnormals too, is a whole multiple of 2^-1074).
+function big(x) {
+  if (x === 0) return 0n;
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  const hi = view.getUint32(0);
+  const lo = view.getUint32(4);
+  const exp = (hi >>> 20) & 0x7ff;
+  const mant = (BigInt(hi & 0xfffff) << 32n) | BigInt(lo);
+  const m = exp === 0 ? mant : mant | (1n << 52n);
+  const e = exp === 0 ? -1074 : exp - 1075;
+  return m << BigInt(e + 1100);
+}
+const run = (steps) => { for (;;) { const step = steps.next(); if (step.done) return step.value; } };
+// The exact value of hand i of the acting player: twice the reach it beats plus the reach it ties, over twice the reach it meets,
+// over every runout (null when it meets none).
+function exactOf({ hands, p, reach, board }, i) {
+  const mine = hands[p];
+  const them = hands[1 - p];
+  const deck = [];
+  for (let card = 0; card < 52; card += 1) if (!board.includes(card)) deck.push(card);
+  const missing = 5 - board.length;
+  const runouts = [];
+  if (missing === 0) runouts.push([]);
+  else if (missing === 1) for (const card of deck) runouts.push([card]);
+  else for (let x = 0; x < deck.length; x += 1) for (let y = x + 1; y < deck.length; y += 1) runouts.push([deck[x], deck[y]]);
+  let num = 0n;
+  let den = 0n;
+  const a = mine.c1[i];
+  const b = mine.c2[i];
+  for (const runout of runouts) {
+    if (runout.includes(a) || runout.includes(b)) continue;
+    const full = [...board, ...runout];
+    const s = scoreCards([a, b, ...full]);
+    for (let j = 0; j < them.c1.length; j += 1) {
+      if (!(reach[1 - p][j] > 0)) continue;
+      const c = them.c1[j];
+      const d = them.c2[j];
+      if ([a, b, ...runout].includes(c) || [a, b, ...runout].includes(d)) continue;
+      const w = big(reach[1 - p][j]);
+      const t = scoreCards([c, d, ...full]);
+      den += 2n * w;
+      if (t < s) num += 2n * w; else if (t === s) num += w;
+    }
+  }
+  return den === 0n ? null : [num, den];
+}
+const ratio = ([num, den]) => Number((num * 10n ** 18n) / den) / 1e18;
+
+function spot(boardText, range0, range1, adjust) {
+  const board = boardText.split(' ').map(cardInt);
+  const hands = [rangeHands(range0, board), rangeHands(range1, board)];
+  const reach = [Float64Array.from(hands[0].weight), Float64Array.from(hands[1].weight)];
+  if (adjust) adjust(hands, reach);
+  return { hands, p: 0, reach, board };
+}
+/** What is wrong of the equity of `input` (with `tune`), against the exact values: hands and classes past the bound, and exact ones not exact. */
+function faults(input, tune) {
+  const out = run(equitySteps(input, tune));
+  const { hands, reach } = input;
+  const bad = [];
+  let worst = 0;
+  const classes = new Map();
+  for (let i = 0; i < hands[0].c1.length; i += 1) {
+    if (!(reach[0][i] > 0)) continue;
+    const exact = exactOf(input, i);
+    const value = out.combos[i];
+    if (exact === null) { if (!Number.isNaN(value)) bad.push(['none', i, value]); continue; }
+    const e = ratio(exact);
+    worst = Math.max(worst, Math.abs(value - e));
+    if (!(Math.abs(value - e) <= EQUITY_LIMITS.bound)) bad.push(['hand', i, value, e]);
+    // A value that is 0 or 1 exactly is that, exactly. (½ is exact when the hand only ties: the case of the same class both ways.)
+    if ((exact[0] === 0n || exact[0] === exact[1]) && value !== e) bad.push(['exact', i, value, e]);
+    const k = hands[0].cls[i];
+    const sum = classes.get(k) ?? [0n, 0n];
+    const r = big(reach[0][i]);
+    sum[0] += r * exact[0];
+    sum[1] += r * exact[1];
+    classes.set(k, sum);
+  }
+  for (const [k, sum] of classes) {
+    const value = out.classes.get(k);
+    const e = ratio(sum);
+    if (!(Math.abs(value - e) <= EQUITY_LIMITS.bound)) bad.push(['class', HAND_CLASSES[k], value, e]);
+  }
+  // A class of the range none of whose hands meets an opponent hand has no value.
+  for (const [k, value] of out.classes) if (!classes.has(k) && value !== null) bad.push(['class none', HAND_CLASSES[k], value]);
+  return { bad, worst };
+}
+
+const ALL = Object.fromEntries(HAND_CLASSES.map((cls) => [cls, 0.1]));
+const EVERY = Object.fromEntries(HAND_CLASSES.map((cls) => [cls, 1]));
+// A class held at the least weight there is (Number.MIN_VALUE): its weights underflow unless they are scaled (dc5).
+const subnormal = (name) => (hands, reach) => { for (let i = 0; i < hands[0].c1.length; i += 1) if (HAND_CLASSES[hands[0].cls[i]] === name) reach[0][i] = Number.MIN_VALUE; };
+// Heavy cancellation: the opponent reach is almost all in the hands the acting hand blocks (the second sweep's case).
+const blockedMass = (hands, reach) => {
+  const held = [cardInt('As'), cardInt('Ks')];
+  for (let j = 0; j < hands[1].c1.length; j += 1) {
+    const blocked = held.includes(hands[1].c1[j]) || held.includes(hands[1].c2[j]);
+    reach[1][j] = blocked ? 1 : 1e-12 * (1 + (j % 7));
+  }
+};
+const CASES = [
+  ['the same class both ways (ties)', ['2s 3h 4d 8c 9s', { AA: 1 }, { AA: 1 }]],
+  ['every hand blocked (no value)', ['As Ah Ad Ks Kh', { AKs: 1, QQ: 1 }, { AKs: 0.1, AKo: 0.2, KK: 0.3 }]],
+  ['dd2 (sol): one opponent class blocked', ['Ad Kh Kd Kc 2c', { AA: 1 }, { AKs: 0.1, A2s: 0.1 }]],
+  ['a class split by suits', ['As Ks 8s 2h Jd', { QJs: 1 }, { AJs: 1 }]],
+  ['dd3 (sol): cancellation in the prefix sums', ['Ah Qd Js 8s 3h', { AA: 1 }, { AA: 0.3, KTs: 0.37 }]],
+  ['dd3 (astra) 1', ['As Ah Ad Ks Kh', { KK: 1 }, { KQo: 0.1, AQs: 0.0001 }]],
+  ['dd3 (astra) 2', ['As Ah Ad Ks Kh', { KK: 1 }, { KQo: 0.1, QQ: 0.0001, AQs: 0.1194 }]],
+  ['dd4 (sol)', ['As Ad Kc 7d 2h', { AQo: 1 }, { AA: 1, KK: 0.0341, AJs: 0.0001 }]],
+  ['dd4 (astra) 2', ['Ks Qc Qh 2s 2d', { KJs: 1 }, { TT: 0.0099, KK: 0.1454 }]],
+  ['dc5 (astra): a subnormal class', ['2c 7d 9h 3s 4c', { KK: 1, JJ: 1 }, { AA: 0.125, QQ: 0.0625 }, subnormal('KK')]],
+  ['dc5 (sol): a subnormal class against two', ['As Ah Kd Kc 2s', { KK: 1, 33: 1 }, { AA: 1, AQs: 0.25 }, subnormal('KK')]],
+  ['dc5 (sol): a subnormal class against every class', ['As Ah Kd Kc 2s', { KK: 1, 33: 1 }, ALL, subnormal('KK')]],
+  ['a turn', ['As Ah Kd 7c', { KK: 1, QQ: 0.5, AKs: 0.3 }, { AA: 0.2, KQs: 0.7, JTs: 1, '72o': 0.4 }]],
+  ['cancellation by a heavy blocked class', ['9s 9d Tc Js 2h', { K9s: 0.0001, J9s: 1, 22: 0.01 }, { 99: 1, A9s: 0.0001, '98s': 0.0004, '97s': 0.0002, '96s': 0.0001 }]],
+  ['a small flop', ['As 7d 2c', { AKs: 1, 77: 0.5, QJs: 1 }, { KK: 0.5, AQo: 0.3, 22: 1, T9s: 1 }]],
+  ['the blocked mass (river)', ['Qh Jd 7c 4s 2h', { AKs: 1 }, EVERY, blockedMass]],
+  ['the blocked mass (turn)', ['Qh Jd 7c 4s', { AKs: 1 }, EVERY, blockedMass]],
+];
+
+for (const [name, args] of CASES) {
+  test(`equity within ${EQUITY_LIMITS.bound} of the exact value, 0, 1 and none exactly: ${name}`, () => {
+    const { bad } = faults(spot(...args));
+    assert.deepEqual(bad, []);
+  });
+}
+
+test('mutations: the second sweep off and the class weights unscaled are caught; a slack of 1 keeps the guarantee', () => {
+  const heavyRiver = spot('Qh Jd 7c 4s 2h', { AKs: 1 }, EVERY, blockedMass);
+  const heavyTurn = spot('Qh Jd 7c 4s', { AKs: 1 }, EVERY, blockedMass);
+  assert.ok(faults(heavyRiver, { direct: false }).bad.some(([kind]) => kind === 'hand'), 'no second sweep: a hand is off by more than the bound');
+  assert.ok(faults(heavyTurn, { direct: false }).bad.some(([kind]) => kind === 'hand'));
+  const tiny = spot('2c 7d 9h 3s 4c', { KK: 1, JJ: 1 }, { AA: 0.125, QQ: 0.0625 }, subnormal('KK'));
+  assert.ok(faults(tiny, { scale: false }).bad.some(([kind, cls]) => kind === 'class' && cls === 'KK'), 'unscaled: the subnormal class loses its value');
+  for (const input of [heavyRiver, heavyTurn, tiny]) assert.deepEqual(faults(input, { slack: 1 }).bad, []);
+});
+
+test('the threshold between the sweep and the second sweep: a hand just past it is summed again, one at it is not, both within the bound', () => {
+  const input = spot('Qh Jd 7c 4s 2h', { AKs: 1, QJs: 1, 77: 0.5 }, { AA: 0.3, KQs: 1, JTs: 0.7, 44: 1, '72o': 0.2 });
+  let heard = null;
+  run(equitySteps(input, { report: (seen) => { heard = seen; } }));
+  // The hand with the largest estimate, and a threshold right at it and right under it.
+  const [hand, estimate] = [...heard.estimates.entries()].filter(([, value]) => Number.isFinite(value)).reduce((most, entry) => (entry[1] > most[1] ? entry : most));
+  assert.ok(estimate > 0);
+  let at = null;
+  let under = null;
+  const fast = faults(input, { threshold: estimate, report: (seen) => { at = seen; } });
+  const direct = faults(input, { threshold: estimate * (1 - 1e-9), report: (seen) => { under = seen; } });
+  assert.equal(at.again.includes(hand), false);
+  assert.equal(under.again.includes(hand), true);
+  assert.deepEqual(fast.bad, []);
+  assert.deepEqual(direct.bad, []);
+});
+
+test('computeEquity: refused for what it would take before any is done, refused past the limit with nothing of it given, and a stop gives nothing', async () => {
+  const input = spot('As 7d 2c', { AKs: 1, 77: 0.5, QJs: 1 }, { KK: 0.5, AQo: 0.3, 22: 1, T9s: 1 });
+  const { ms, evaluations } = equityWork(input);
+  assert.ok(evaluations > 0 && ms >= 1);
+  // Before: the estimate is past the limit.
+  await assert.rejects(computeEquity(input, { now: () => 0, pause: async () => {}, limitMs: ms - 1 }),
+    (error) => error.code === 'LAB_SPEC_INVALID' && error.reason === 'equity-cost' && error.needed === ms && error.limit === ms - 1);
+  // While: the clock goes past the limit between two runouts.
+  let clock = 0;
+  await assert.rejects(computeEquity(input, { now: () => (clock += 400), pause: async () => {}, limitMs: 2000 }),
+    (error) => error.code === 'LAB_SPEC_INVALID' && error.reason === 'equity-cost' && error.needed > 2000 && error.limit === 2000);
+  // Stopped (the solve failed): the check throws at a pause, and nothing is returned.
+  let paused = 0;
+  let time = 0;
+  const stopped = Object.assign(new Error('gone'), { code: 'LAB_FAILED' });
+  await assert.rejects(computeEquity(input, { now: () => (time += EQUITY_LIMITS.sliceMs), pause: async () => { paused += 1; }, check: () => { if (paused > 0) throw stopped; }, limitMs: 1e9 }),
+    (error) => error === stopped);
+  // Given time, the values are the generator's.
+  const done = await computeEquity(input, { now: () => 0, pause: async () => {} });
+  const direct = run(equitySteps(input));
+  assert.deepEqual([...done.combos].map(String), [...direct.combos].map(String));
+  assert.deepEqual([...done.classes], [...direct.classes]);
+  // The view rounds to 6 places and names the classes in HAND_CLASSES order; a hand without a value is null.
+  const view = equityView(done, { indexes: new Set([0, 1]) });
+  assert.deepEqual(view.classes.map((row) => row.cls), [...done.classes.keys()].sort((x, y) => x - y).map((k) => HAND_CLASSES[k]));
+  for (const row of view.classes) {
+    const value = done.classes.get(HAND_CLASSES.indexOf(row.cls));
+    assert.equal(row.value, value === null ? null : Math.round(value * 1e6) / 1e6);
+  }
+});
+
+test('classMixValues: a class is its hands\' Σ freq × value weighted by reach; one using an action without a value has none', () => {
+  const hands = [{ cls: [0, 0, 1, 1, 2] }, { cls: [] }];
+  // Two actions; hand 4 uses action 1, which has no value for it.
+  const average = [0.25, 1, 0.5, 0, 0, /* action 1 */ 0.75, 0, 0.5, 1, 1];
+  const values = [[1, 2, -1, 3, 0], [-2, 0, 1, 0.5, null]];
+  const numbers = { p: 0, n: 5, actions: 2, average, weight: [1, 3, 0.5, 0.5, 2], possible: () => true, ev: (a, i) => values[a][i] };
+  const { classes, combos } = classMixValues(numbers, hands, { indexes: new Set([0, 4]) });
+  const mix = (i) => average[i] * values[0][i] + average[5 + i] * values[1][i];
+  assert.deepEqual(classes, [
+    { cls: HAND_CLASSES[0], value: Math.round(((1 * mix(0) + 3 * mix(1)) / 4) * 1000) / 1000 },
+    { cls: HAND_CLASSES[1], value: Math.round(((0.5 * mix(2) + 0.5 * mix(3)) / 1) * 1000) / 1000 },
+    { cls: HAND_CLASSES[2], value: null },
+  ]);
+  assert.equal(combos.get(0), Math.round(mix(0) * 1000) / 1000);
+  assert.equal(combos.get(4), null);
+  // A hand without reach is not a part of its class.
+  const unreached = classMixValues({ ...numbers, weight: [1, 0, 0.5, 0.5, 2] }, hands);
+  assert.equal(unreached.classes[0].value, Math.round(mix(0) * 1000) / 1000);
+});
+
+test('hand categories: a made hand in one category, draws in as many as it has, shares of the node\'s weight', () => {
+  const board = ['Ah', '7d', '2c'].map(cardInt);
+  const of = (text) => text.split(' ').map(cardInt);
+  assert.equal(madeCategory(of('As Ks'), board), 'top-pair');
+  assert.equal(madeCategory(of('7s 7h'), board), 'set');
+  assert.equal(madeCategory(of('Kd Kc'), board), 'middle-pair');
+  assert.equal(madeCategory(of('3s 3h'), ['Ah', '7d', '5c'].map(cardInt)), 'underpair');
+  assert.equal(madeCategory(of('Kh Qh'), board), 'high-card');
+  assert.deepEqual(drawCategories(of('Kh Qh'), ['Ah', '7h', '2c'].map(cardInt)), ['flush-draw']);
+  assert.deepEqual(drawCategories(of('6s 5s'), ['4h', '3d', 'Kc'].map(cardInt)), ['open-ended']);
+  assert.deepEqual(drawCategories(of('Ks Qs'), ['Ah', '7d', '2c', '9s', '4h'].map(cardInt)), [], 'no draws on the river');
+  assert.equal(madeCategory(of('2s 3s'), ['As', 'Ah', 'Kd', 'Kh', 'Qc'].map(cardInt)), 'plays-board');
+  // A range: every made category is one of the list, the made shares are a partition, the draws overlap.
+  const hands = [rangeHands({ AKs: 1, 77: 1, KQs: 0.5, '65s': 1, '22': 0.25 }, ['Ah', '7h', '2c'].map(cardInt))];
+  const weight = hands[0].weight;
+  const total = weight.reduce((sum, w) => sum + w, 0);
+  const { made, draws, combos } = rangeCategories({ p: 0, n: weight.length, weight, total }, hands, ['Ah', '7h', '2c'].map(cardInt), { indexes: new Set([0]) });
+  for (const row of made) assert.ok(MADE_CATEGORIES.includes(row.id));
+  for (const row of draws) assert.ok(DRAW_CATEGORIES.includes(row.id));
+  assert.equal(made.reduce((sum, row) => sum + row.combos, 0), weight.length);
+  assert.ok(Math.abs(made.reduce((sum, row) => sum + row.share, 0) - 1) <= 1e-5);
+  assert.ok(draws.some((row) => row.id === 'flush-draw'));
+  assert.deepEqual(Object.keys(combos.get(0)), ['made', 'draws']);
+  // Classes are named, in order, and none twice.
+  for (const row of [...made, ...draws]) assert.deepEqual(row.classes, [...new Set(row.classes)].sort((x, y) => HAND_CLASSES.indexOf(x) - HAND_CLASSES.indexOf(y)));
+});
+
+test('a hand that only ties is ½ exactly', () => {
+  const input = spot('2s 3h 4d 8c 9s', { AA: 1 }, { AA: 1 });
+  const out = run(equitySteps(input));
+  for (let i = 0; i < input.hands[0].c1.length; i += 1) if (!Number.isNaN(out.combos[i])) assert.equal(out.combos[i], 0.5);
+  assert.equal(out.classes.get(HAND_CLASSES.indexOf('AA')), 0.5);
+});

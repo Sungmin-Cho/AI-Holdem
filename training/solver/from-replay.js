@@ -22,13 +22,16 @@ import { V3_BANDS } from '../../shared/reference-coverage-v3.js';
 import { cardInt, classOfCards } from '../../shared/poker-eval.js';
 import { COACH_RANGE_METHOD, reweightRange } from '../ranges/coach-estimate.js';
 import { BOARD_CARDS, actionIndex } from './tree.js';
-import { SPOT_LIMITS, SPOT_SCHEMA_VERSION, normalizeSpec, prepareSpot } from './spot.js';
+import { SOLVED_STREETS, SPOT_LIMITS, SPOT_SCHEMA_VERSION, normalizeSpec, normalizeSpotFields, prepareSpot } from './spot.js';
 import { treePreset } from './presets.js';
+import { lazyTree, prepareKernelSpot } from './kernel-tree.js';
 import { preflopSituation, situationKeys } from './preflop.js';
 
 export const HOST_ID = 'user';
-// The streets whose decisions become spots. (The lab solves preset flops too, spot.js SOLVED_STREETS.)
+// The streets whose decisions become spots. (The lab solves preset flops too, spot.js SOLVED_STREETS.) A caller may name
+// others: a played hand's flop decisions are the lab's own list and spot, said inside its gate (#445 PR-D, FLOP_STREETS).
 export const REPLAY_STREETS = Object.freeze(['turn', 'river']);
+export const FLOP_STREETS = Object.freeze(['flop']);
 // Why a decision cannot be solved.
 //   street            not a turn or river decision
 //   forced            the engine acted for a player at or before the decision
@@ -313,10 +316,10 @@ function preflopLine(prefix, seated, bb) {
 }
 
 // `memo` (one per hand) keeps the ranges at the start of a street: every decision of that street shares them.
-function analyze(prefix, chartOf, tree, memo = null, trace = null) {
+function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS) {
   // An ante hand is refused whatever the street: the whole hand is outside the model.
   if (prefix.rulesVersion === 3) return refuse('ante');
-  if (!REPLAY_STREETS.includes(prefix.street)) return refuse('street');
+  if (!streets.includes(prefix.street)) return refuse('street');
   // An action the engine took for a player (a timed-out turn) says nothing about a range, on this street or before.
   if (prefix.actions.some((action) => action.forced === true)) return refuse('forced');
   if (!prefix.startStacks || !prefix.blinds || !prefix.hole) return refuse('evidence');
@@ -407,34 +410,48 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null) {
   const positions = ids.map((pid) => (pid === situation.openerId ? situation.opener : situation.defender));
   const strip = ({ player, kind, to }) => (to === undefined ? { player, kind } : { player, kind, to });
   const sized = ['bet', 'raise', 'allin'].includes(chosen.kind);
+  const flop = street === 'flop';
   const spec = { schemaVersion: SPOT_SCHEMA_VERSION, street, board: [...prefix.board], pot: round4(pot), stack: round4(stack), ranges,
-    tree: treePreset(tree), line: line.map(strip), observed: sized ? strip(chosen) : null };
+    tree: treePreset(tree, flop ? 'flop' : null), line: line.map(strip), observed: sized ? strip(chosen) : null };
   // The decision must be a decision of the tree, and what was done one of its actions.
   let normal;
-  let prepared;
+  let focus;
+  let root;
+  // A flop decision's spot has its line and the action taken: no lab spot of a preset has those, and its whole tree is not
+  // built. It is prepared as the kernel prepares it (its templates, the tree made as it is read); how large it is, the
+  // actions of those templates say (flop-limits.js kernelShape, the lab's).
   try {
-    normal = normalizeSpec(spec);
-    prepared = prepareSpot(normal);
+    if (flop) {
+      normal = normalizeSpotFields(spec, SOLVED_STREETS);
+      const kernelSpot = prepareKernelSpot(normal, { maxBytes: Infinity });
+      ({ focus } = kernelSpot);
+      root = lazyTree(kernelSpot).root;
+    } else {
+      normal = normalizeSpec(spec);
+      const prepared = prepareSpot(normal);
+      ({ focus } = prepared);
+      root = prepared.tree.root;
+    }
   } catch (error) {
     if (error.code === 'SOLVER_TOO_LARGE') throw error;
     return refuse('evidence');
   }
-  let node = prepared.tree.root;
-  for (const step of prepared.focus.path) node = node.children[step];
+  let node = root;
+  for (const step of focus.path) node = node.children[step];
   const action = actionIndex(node, chosen, normal.stack);
-  if (prepared.focus.player !== heroSide || action < 0) return refuse('action');
+  if (focus.player !== heroSide || action < 0) return refuse('action');
   return {
-    eligible: true, spec: normal, heroSide, hole: [...hole], line, chosen, path: prepared.focus.path, action,
+    eligible: true, spec: normal, heroSide, hole: [...hole], line, chosen, path: focus.path, action,
     spotKeys: charted.spotKeys, seated: situation.seated, positions, potType: situation.potType,
     // Whether the solve holds the host's hand is read from the ranges the solve will use (weights below 0.0001 are gone).
     outside: !(normal.ranges[heroSide][classOfCards(hole)] > 0), projected, depthBb: round4(depth), openBb: situation.openBb, threeBetBb: situation.threeBetBb,
   };
 }
 
-function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null) {
+function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS) {
   const prefix = replayPrefix(replay, decisionId);
   if (!prefix) return refuse('evidence');
-  try { return analyze(prefix, chartOf, tree, memo, trace); } catch (error) {
+  try { return analyze(prefix, chartOf, tree, memo, trace, streets); } catch (error) {
     if (error?.code === 'SOLVER_TOO_LARGE') throw error;
     return refuse('evidence');
   }
@@ -455,8 +472,8 @@ export function replayDecisions(replay, chartOf, options) {
   return [...replayDecisionRows(replay, chartOf, options)];
 }
 
-/** The rows of `replayDecisions`, one at a time. */
-export function* replayDecisionRows(replay, chartOf, { trace = null } = {}) {
+/** The rows of `replayDecisions`, one at a time. `streets`: those whose decisions may be eligible (REPLAY_STREETS). */
+export function* replayDecisionRows(replay, chartOf, { trace = null, streets = REPLAY_STREETS } = {}) {
   if (!isObject(replay) || !Array.isArray(replay.actions)) return;
   const memo = new Map();
   const host = replay.actions.filter((action) => isObject(action) && action.playerId === HOST_ID && typeof action.decisionId === 'string');
@@ -476,7 +493,7 @@ export function* replayDecisionRows(replay, chartOf, { trace = null } = {}) {
     if (!['flop', 'turn', 'river'].includes(action.street)) continue;
     // A decision id the host used more than once is refused as replayPrefix would refuse it, without its scan.
     let result = refuse('evidence');
-    if (uses.get(action.decisionId) === 1) try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace); } catch { /* refused */ }
+    if (uses.get(action.decisionId) === 1) try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace, streets); } catch { /* refused */ }
     yield { decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
       eligible: result.eligible, reason: result.eligible ? null : result.reason };
   }
@@ -490,16 +507,20 @@ export function* replayDecisionRows(replay, chartOf, { trace = null } = {}) {
  * `hero.action` its index at that node. A sized choice is the spot's
  * `observed` action, so the tree holds the size actually used next to its
  * preset sizes. Throws SOLVER_TOO_LARGE when the tree preset is too big for
- * the stacks.
+ * the stacks. `streets`: those whose decisions may be eligible (REPLAY_STREETS; FLOP_STREETS for a flop decision, whose
+ * tree is one of the flop's; its spec has the line and the action taken, which only the kernel takes on a flop, and the
+ * effective stack the hand started with is said besides, `depthBb`: with it the lab decides whether the spot is made,
+ * flop-limits.js kernelShape).
  */
-export function replaySpot(replay, decisionId, chartOf, { tree = 'standard' } = {}) {
-  treePreset(tree);
-  const found = inspect(replay, decisionId, chartOf, tree);
+export function replaySpot(replay, decisionId, chartOf, { tree = 'standard', streets = REPLAY_STREETS } = {}) {
+  const flop = streets.includes('flop');
+  treePreset(tree, flop ? 'flop' : null);
+  const found = inspect(replay, decisionId, chartOf, tree, null, null, streets);
   if (!found.eligible) return found;
   const context = { origin: 'replay', handNo: replayPrefix(replay, decisionId).handNo, decisionId, seated: found.seated, potType: found.potType,
     positions: found.positions, tree, openBb: found.openBb, threeBetBb: found.threeBetBb,
     ranges: { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false,
       projected: found.projected.length > 0, projection: found.projected, depthBb: found.depthBb, heroOutside: found.outside } };
   const hero = { side: found.heroSide, hand: found.hole, line: found.line, chosen: found.chosen, path: found.path, action: found.action };
-  return { eligible: true, spec: found.spec, context, hero, spotKeys: found.spotKeys };
+  return { eligible: true, spec: found.spec, context, hero, spotKeys: found.spotKeys, ...(flop ? { depthBb: found.depthBb } : {}) };
 }
