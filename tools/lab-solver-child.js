@@ -74,10 +74,10 @@ export function serveLabSolver({ watch = WATCH, post = createOutbox() } = {}) {
   let ready = false;
   let choosing = false;
   const early = [];
-  const flush = () => { for (const message of early.splice(0)) job.handle(message); };
+  const flush = () => { for (const [message, at] of early.splice(0)) job.handle(message, at); };
   function choose() {
     if (!ready || job || choosing || early.length === 0) return;
-    if (early[0]?.type !== 'preflopStart') {
+    if (early[0][0]?.type !== 'preflopStart') {
       job = createLabJob({ post });
       flush();
       return;
@@ -85,9 +85,12 @@ export function serveLabSolver({ watch = WATCH, post = createOutbox() } = {}) {
     choosing = true;
     import('./lab-solver-preflop-job.js').then(({ createPreflopJob }) => { job = createPreflopJob({ post }); flush(); }, die);
   }
+  // A message that waits is kept with when it came, on this process's monotonic clock: a preflop solve's deadline counts from the
+  // moment its start was received, not from when the job was ready for it (DESIGN §11.5). The start is the message the job is
+  // chosen by, so it always waits; the postflop job takes no such time.
   process.on('message', (message) => {
     if (job) job.handle(message);
-    else { early.push(message); choose(); }
+    else { early.push([message, performance.now()]); choose(); }
   });
   // A solve that failed has let go of what it was made of (tools/lab-solver-job.js), and the process stays, answering what
   // was asked before the parent heard of it, until the parent ends it: as the worker thread did, it does not go by itself.

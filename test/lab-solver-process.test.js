@@ -1731,6 +1731,25 @@ test('B1: in one service, a solve whose child speaks another protocol fails with
   assert.deepEqual([done.preflop.state, made, done.summary.seats], ['done', 2, 2]);
 });
 
+test('B1: a preflop solve\'s deadline counts from when the child received its start, the wait for its watching thread included', async (t) => {
+  const { message } = await preflopStartOf();
+  // A watching thread that is at its read two seconds late: the start waits for it in the child.
+  const late = script("import { parentPort } from 'node:worker_threads'; setTimeout(() => parentPort.postMessage('reading'), 2000); setInterval(() => {}, 60_000);");
+  const slow = await solverHere(t, { file: childFile(`serve({ watch: new URL(${JSON.stringify(late.href)}) });`) });
+  // a second's deadline: past by the time the job has the start
+  slow.solver.postMessage({ ...message, deadlineMs: 1000 });
+  const refused = await slow.until((m) => m.id === 1);
+  assert.deepEqual([refused.ok, refused.code], [false, 'LAB_TIMEOUT']);
+  assert.equal((await slow.until((m) => m.event === 'failed')).code, 'LAB_TIMEOUT');
+  // the control: the same wait, a deadline that covers it
+  const roomy = await solverHere(t, { file: childFile(`serve({ watch: new URL(${JSON.stringify(late.href)}) });`) });
+  roomy.solver.postMessage({ ...message, deadlineMs: 60_000 });
+  const started = await roomy.until((m) => m.id === 1);
+  assert.equal(started.ok, true);
+  assert.ok(started.result.status.elapsedMs >= 1900, `the wait is in its elapsed time (${started.result.status.elapsedMs} ms)`);
+  assert.equal((await roomy.until((m) => m.event === 'done' || m.event === 'failed', MORTAL_MS)).event, 'done');
+});
+
 test('B1: the child picks its job by the first message: a preflopStart the preflop job, anything else the postflop one', async (t) => {
   const { message } = await preflopStartOf();
   // a postflop child takes a preflopStart that comes after its start as a request it does not know

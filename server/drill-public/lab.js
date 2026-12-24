@@ -1804,12 +1804,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         const answer = usable(await ask('/api/lab/preflop-solve', { method: 'POST', ...patience('river', { queued: true }), body: { ...input, ...(old ? { replace: old } : {}) } }));
         if (answer.code === 'DISPOSED') return;
         if (!answer.ok) {
-          // A table the start needs is not there (or not the committed one): the push/fold tab's guidance is shown for it.
-          const tables = state.presets?.pushFold?.tables;
-          if (tables && (answer.code === 'PFLAB_TABLE_MISSING' || answer.code === 'PFLAB_TABLE_MISMATCH')) {
-            const which = answer.table === 'pair' || answer.table === 'triple' ? answer.table : input.seats >= 3 ? 'triple' : 'pair';
-            tables[which] = answer.code === 'PFLAB_TABLE_MISSING' ? 'missing' : 'mismatch';
-          }
+          // (A table the start needs is not there, or not the committed one: the refusal says which, and the tab words it from the
+          // refusal alone. The push/fold tab's table status is the push/fold tab's: nothing of the preflop tab changes it.)
           if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && watching === preWatch) state.pre.occupied = { id: answer.solve.solveId, input };
           preFail(answer.code, gen, answer);
           return;
@@ -3114,15 +3110,16 @@ export function mountLab({ doc = document, location = window.location, history =
   function preNotice(lab, code, answer, asking) {
     lab.append(el('p', preflopError(code, answer), 'ui-banner ui-banner--warn'));
     if (code === 'LAB_NOT_FOUND' && answer?.reason === 'gone' && asking) lab.append(button('다시 풀기', () => controller.preAgain(), 'ui-btn ui-btn--secondary'));
-    // A table the start needed: the push/fold tab's guidance, with how to build it.
-    const tables = state.presets?.pushFold?.tables;
-    if ((code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') && tables) {
-      const which = answer?.table === 'pair' ? 'pair' : 'triple';
-      if (which === 'pair') lab.append(el('p', `2인 올인 에퀴티 표(allin2-v1.bin)가 ${tables.pair === 'mismatch' ? '저장소에 고정된 값과 다릅니다' : '없습니다'}. 저장소의 파일을 다시 받아 주세요.`, 'ui-banner ui-banner--warn'));
+    // A table the start needed, as the refusal names it (the service names the table, and tells a two-seat table of the wrong size as
+    // missing): what to do about it, with how to build the three-way one (its file name and command, from the push/fold presets).
+    if (code === 'PFLAB_TABLE_MISSING' || code === 'PFLAB_TABLE_MISMATCH') {
+      const missing = code === 'PFLAB_TABLE_MISSING';
+      if (answer?.table === 'pair') lab.append(el('p', `2인 올인 에퀴티 표(allin2-v1.bin)가 ${missing ? '없거나 크기가 맞지 않습니다' : '저장소에 고정된 값과 다릅니다'}. 저장소의 파일을 다시 받아 주세요.`, 'ui-banner ui-banner--warn'));
       else {
+        const tables = state.presets?.pushFold?.tables;
         const note = el('div', null, 'ui-banner ui-banner--warn');
-        note.append(el('p', `3인 이상 풀이에는 올인 에퀴티 표(${tables.tripleFile})가 필요한데 ${tables.triple === 'mismatch' ? '저장소에 고정된 값과 다릅니다' : tables.triple === 'wrong-size' ? '크기가 맞지 않습니다' : '없습니다'}. 2인(헤즈업)은 지금도 풀 수 있습니다. 표는 아래 명령으로 만들며 몇 시간 걸립니다. 만든 뒤 이 화면을 새로 열어 주세요.`));
-        note.append(el('pre', (tables.build ?? []).join('\n')));
+        note.append(el('p', `3인 이상 풀이에는 올인 에퀴티 표(${tables?.tripleFile ?? 'allin3-v1.bin'})가 필요한데 ${missing ? '없습니다' : '크기나 내용이 저장소에 고정된 값과 다릅니다'}. 2인(헤즈업)은 지금도 풀 수 있습니다. 표는 아래 명령으로 만들며 몇 시간 걸립니다. 만든 뒤 이 화면을 새로 열어 주세요.`));
+        if (tables?.build?.length) note.append(el('pre', tables.build.join('\n')));
         lab.append(note);
       }
     }

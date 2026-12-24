@@ -228,7 +228,10 @@ test('a heads-up solve: started with metadata, over with a summary and nodes thr
   assert.notEqual(again.preflop.solveId, solveId);
   assert.equal(it.made.length, 1);
   assert.deepEqual((await it.json('GET', `preflop-solve?id=${again.preflop.solveId}`)).summary, done.summary);
-  assert.equal(fs.existsSync(path.join(it.store, '.training', 'grid-exposure-log.json')), false);
+  // nothing is recorded: neither chart exposure file (the ledger and the drill's window) nor the trainer's answer log
+  for (const name of ['grid-exposure-log.json', 'grid-exposures.json', 'lab-trainer.json']) {
+    assert.equal(fs.existsSync(path.join(it.store, '.training', name)), false, name);
+  }
   // another service on the same cache folder reads it from the disk
   const other = lab(t, { preflopCacheDir: it.cache });
   const hit = await other.service.preflopSolve(HU, () => {});
@@ -377,6 +380,33 @@ test('a preflop start replaces a river or a push/fold solve only when it names i
   assert.equal(it.pfThreads[0].ended, 1);
 });
 
+test('with a preflop solve in the place: a push/fold start without its table and a flop start too large leave it; a river start refused for its size has ended it first (main\'s orders)', async (t) => {
+  let memory = 16 * 2 ** 30;
+  const it = lab(t, { solver: { preflopJob: stalled }, memory: () => memory });
+  const preId = (await it.service.preflopSolve(HU, () => {})).preflop.solveId;
+  await until(async () => (await it.state(preId)) === 'running');
+  // push/fold: its table is checked before the place is cleared (the stand-in has no three-seat table)
+  const noTable = await errorOf(it.service.pushfoldSolve({ seats: 3, stacksBb: [10, 10, 10], ante: false, payouts: null, replace: preId }));
+  assert.equal(noTable.code, 'PFLAB_TABLE_MISSING');
+  assert.deepEqual([it.pfThreads.length, it.made.length, it.made[0].terminateCalls, await it.state(preId)], [0, 1, 0, 'running']);
+  // flop: what it may take is looked at before the place is cleared
+  memory = 1000;
+  const spot = (await it.service.spot(FLOP, () => {})).spotId;
+  const flop = (await it.service.editSpot({ spotId: spot, ranges: QUICK }, () => {})).spotId;
+  const tooLarge = await errorOf(it.service.solve({ spotId: flop, iterations: 10, replace: preId }));
+  assert.equal(tooLarge.code, 'LAB_TOO_LARGE');
+  assert.deepEqual([it.made.length, it.made[0].terminateCalls, await it.state(preId)], [1, 0, 'running']);
+  // turn and river: the place is cleared first, what the new solve may take after (its child is made and refuses it): so the
+  // preflop solve is gone, and so is the start
+  const river = (await it.service.spot(RIVER, () => {})).spotId;
+  const refused = await errorOf(it.service.solve({ spotId: river, iterations: 10, replace: preId }));
+  assert.equal(refused.code, 'LAB_TOO_LARGE');
+  assert.equal(it.made[0].terminated, true);
+  assert.deepEqual([it.made.length, it.made[1].types()[0]], [2, 'start'], 'the river solve\'s child, made after the preflop one ended');
+  // (a solve that was replaced is not kept, as before: unknown)
+  assert.equal(await codeOf(it.service.preflopStatus(preId, () => {})), 'LAB_NOT_FOUND');
+});
+
 test('a child not confirmed gone keeps every start from making another, a preflop one in either direction (LAB_STUCK)', async (t) => {
   const it = lab(t, { solver: { preflopJob: stalled }, limits: { ...LAB_LIMITS, terminateMs: 15 } });
   const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
@@ -433,21 +463,23 @@ test('one deadline from the start: a child that never answers is ended at the de
   await until(async () => (await slow.state(late)) === 'running');
 });
 
-test('a result that comes past the absolute deadline is not committed, even before the deadline\'s timer has run', async (t) => {
-  for (const past of [false, true]) {
+test('a result that comes past the absolute deadline is not committed, even before the deadline\'s timer has run; one within its grace is', async (t) => {
+  const { deadlineMs: { headsUp }, graceMs } = LAB_LIMITS.preflop;
+  // when the held result is let out, on the service's clock from the start: just past the deadline (in the grace), at the end of
+  // the grace, and a millisecond past it
+  for (const [at, committed] of [[headsUp + 1, true], [headsUp + graceMs, true], [headsUp + graceMs + 1, false]]) {
     let clock = 0;
     const it = lab(t, { monotonic: () => clock });
-    const releaseOf = { release: null };
     const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
-    // hold the result's answer, move the clock past start + deadline + grace (or not), then let it out
-    it.made[0] && (releaseOf.release = it.made[0].hold((message) => message.result?.bytes !== undefined));
+    const release = it.made[0].hold((message) => message.result?.bytes !== undefined);
     await until(async () => (await it.state(solveId)) === 'finishing');
-    clock = past ? LAB_LIMITS.preflop.deadlineMs.headsUp + LAB_LIMITS.preflop.graceMs + 1 : 1;
-    releaseOf.release();
+    await until(() => it.made[0].holding() === 1, 'the result is held');
+    clock = at;
+    release();
     await it.over(solveId);
     const meta = (await it.service.preflopStatus(solveId, () => {})).preflop;
-    assert.deepEqual([meta.state, meta.code], past ? ['failed', 'LAB_TIMEOUT'] : ['done', null], String(past));
-    assert.equal(cacheFiles(it.cache).length, past ? 0 : 1);
+    assert.deepEqual([meta.state, meta.code], committed ? ['done', null] : ['failed', 'LAB_TIMEOUT'], String(at));
+    assert.equal(cacheFiles(it.cache).length, committed ? 1 : 0, String(at));
   }
 });
 
@@ -724,8 +756,17 @@ test('a hit, the same live solve and a place another solve holds, asked for in a
     assert.equal(answer.status, status, name);
     if (name === 'occupied') assert.equal(answer.code, 'LAB_OCCUPIED');
     const gates = open.gate.passed;
-    assert.ok(gates >= 2, `${name}: at least the entrance and its turn (${gates})`);
+    // the entrance, its turn, and the one the answer is said in: all three are asked whatever the case
+    assert.equal(gates, 3, `${name}: the entrance, its turn and the answer's`);
     assert.equal(open.made.length, made, `${name}: nothing is made`);
+    // the answer, or the refusal, is written while the drill lock is held (as everything of a flop is)
+    const told = await make();
+    const heard = [];
+    const lockHeld = () => fs.existsSync(path.join(told.store, '.training', 'drill.lock.d'));
+    const send = Object.assign((payload) => { heard.push({ said: payload.preflop?.state ?? null, locked: lockHeld() }); },
+      { refuse: (error) => { heard.push({ said: error.code, locked: lockHeld() }); } });
+    await told.service.preflopSolve(body(told), send).catch(() => {});
+    assert.deepEqual(heard, [{ said: name === 'occupied' ? 'LAB_OCCUPIED' : name === 'hit' ? 'done' : 'running', locked: true }], `${name}: said once, in the gate`);
     // a run that opens after any gate but the last: locked, and nothing of the flop solve or the place changes
     for (let k = 1; k < gates; k += 1) {
       const it = await make();
@@ -853,7 +894,7 @@ test('a table that is not of its size by the time it is read is read no further 
   assert.equal(it.made.length, 0);
 });
 
-test('the committed three-seat table with a byte more is not it: the read looks one byte past the table', { skip: process.env.PF_ALLIN3_FILE ? false : 'set PF_ALLIN3_FILE to the built three-way table to run this check' }, async (t) => {
+test('the committed three-seat table with a byte more or a byte less is not it: the read looks one byte past the table, and wants all of it', { skip: process.env.PF_ALLIN3_FILE ? false : 'set PF_ALLIN3_FILE to the built three-way table to run this check' }, async (t) => {
   const THREE = { seats: 3, stacksBb: [15, 15, 15], anteBbPercent: 0, payouts: null };
   const tables = fresh('tables');
   const file = path.join(tables, 'allin3-v1.bin');
@@ -862,6 +903,13 @@ test('the committed three-seat table with a byte more is not it: the read looks 
   const it = lab(t, { pushFoldTablesDir: tables, preflopTableStatus: (options) => ({ ...pushFoldTablesStatus(options), triple: 'present' }) });
   const longer = await errorOf(it.service.preflopSolve(THREE, () => {}));
   assert.deepEqual([longer.code, longer.table], ['PFLAB_TABLE_MISMATCH', 'triple']);
+  // a byte less: its last record (one no deal can reach) is all zero bytes, so a read that filled the rest with zeros would be
+  // the committed table byte for byte; it is a file of another size all the same
+  fs.copyFileSync(process.env.PF_ALLIN3_FILE, file);
+  fs.truncateSync(file, tableBytes(3) - 1);
+  const shorter = await errorOf(it.service.preflopSolve(THREE, () => {}));
+  assert.deepEqual([shorter.code, shorter.table], ['PFLAB_TABLE_MISMATCH', 'triple']);
+  assert.equal(it.made.length, 0);
   // the table itself: read and solved on
   fs.copyFileSync(process.env.PF_ALLIN3_FILE, file);
   const started = await it.service.preflopSolve(THREE, () => {});

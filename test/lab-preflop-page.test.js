@@ -310,19 +310,33 @@ test('the form: two to nine seats, a stack field per seat in BB from 15 to 100, 
   assert.equal(page.$('pre-custom-field').hidden, true);
 });
 
-test('a table the start needed: the push/fold tab\'s guidance for that table, the build command for the three-way one', async (t) => {
+test('a table the start needed: said from the refusal, the build command for the three-way one; the push/fold tab is left as the service said it', async (t) => {
   let answer = { ok: false, code: 'PFLAB_TABLE_MISSING', table: 'triple' };
-  const page = await open(t, { script: { '/api/lab/preflop-solve': () => answer } });
+  // (the three-seat table was there when the page opened)
+  const presets = structuredClone(PRESETS);
+  presets.pushFold.tables.triple = 'present';
+  const page = await open(t, { presets, script: { '/api/lab/preflop-solve': () => answer } });
   page.$('tab-preflop').click();
   page.$('pre-seats').value = '3'; page.$('pre-seats').dispatch('change');
   page.$('pre-form').dispatch('submit');
   await until(() => page.view().includes('3인 이상 풀이에는'), 'the three-way guidance');
   assert.match(page.view(), /올인 에퀴티 표\(allin3-v1\.bin\)가 필요한데 없습니다/);
   assert.match(page.view(), /node tools\/build-allin-tables\.js --table 3 --part 1\/8/);
-  answer = { ok: false, code: 'PFLAB_TABLE_MISMATCH', table: 'pair' };
+  answer = { ok: false, code: 'PFLAB_TABLE_MISMATCH', table: 'triple' };
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.view().includes('크기나 내용이 저장소에 고정된 값과 다릅니다'), 'the three-way table not the committed one');
+  answer = { ok: false, code: 'PFLAB_TABLE_MISSING', table: 'pair' };
   page.$('pre-form').dispatch('submit');
   await until(() => page.view().includes('allin2-v1.bin'), 'the heads-up guidance');
-  assert.match(page.view(), /2인 올인 에퀴티 표\(allin2-v1\.bin\)가 저장소에 고정된 값과 다릅니다/);
+  assert.match(page.view(), /2인 올인 에퀴티 표\(allin2-v1\.bin\)가 없거나 크기가 맞지 않습니다/);
+  assert.doesNotMatch(page.view(), /3인 이상 풀이에는/);
+  answer = { ok: false, code: 'PFLAB_TABLE_MISMATCH', table: 'pair' };
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.view().includes('allin2-v1.bin)가 저장소에 고정된 값과 다릅니다'), 'the heads-up table not the committed one');
+  // the push/fold tab: three seats can still be solved, as the service said at the opening
+  page.$('tab-pushfold').click();
+  page.$('pf-seats').value = '3'; page.$('pf-seats').dispatch('change');
+  assert.equal(page.$('pf-submit').disabled, false);
   assert.doesNotMatch(page.view(), /3인 이상 풀이에는/);
 });
 

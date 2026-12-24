@@ -537,28 +537,22 @@ test('a finished solve the page started is still the one a start names', async (
   assert.equal(h.sent('POST', '/api/lab/preflop-solve')[1].body.replace, ID);
 });
 
-test('a start waits for its answer as long as a river request and the queue allow; a table it lacks is told to the push/fold tab\'s guidance', async () => {
+test('a start waits for its answer as long as a river request and the queue allow; a table it lacks is kept as refused, the push/fold tab\'s table status left as it is', async () => {
   let answer = { ok: false, code: 'PFLAB_TABLE_MISSING', table: 'triple' };
   const h = harness({ 'POST /api/lab/preflop-solve': () => answer });
-  h.state.presets = { limits: { streets: { river: { replyMs: 30_000 } }, queueMs: 600_000 }, pushFold: { tables: { pair: 'present', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] } } };
+  const TABLES = { pair: 'present', triple: 'present', tripleFile: 'allin3-v1.bin', build: ['x'] };
+  h.state.presets = { limits: { streets: { river: { replyMs: 30_000 } }, queueMs: 600_000 }, pushFold: { tables: structuredClone(TABLES) } };
   await h.controller.setMode('preflop');
   await h.controller.preStart({ ...INPUT, seats: 3, stacksBb: [40, 40, 40] });
   await h.controller.settled();
   assert.equal(h.requests.at(-1).waitMs, 30_000 + 10_000 + 600_000, 'the river\'s reply time, the margin and the queue\'s allowance');
-  assert.deepEqual([h.state.presets.pushFold.tables.triple, h.state.pre.error], ['missing', 'PFLAB_TABLE_MISSING']);
-  // (A table named; and none: the one the seat count needs.)
+  assert.deepEqual([h.state.pre.error, h.state.pre.errorAnswer.table], ['PFLAB_TABLE_MISSING', 'triple']);
   answer = { ok: false, code: 'PFLAB_TABLE_MISMATCH', table: 'pair' };
-  await h.controller.preStart({ ...INPUT, seats: 3, stacksBb: [40, 40, 40] });
-  await h.controller.settled();
-  assert.deepEqual([h.state.presets.pushFold.tables.pair, h.state.presets.pushFold.tables.triple], ['mismatch', 'missing']);
-  answer = { ok: false, code: 'PFLAB_TABLE_MISMATCH' };
-  await h.controller.preStart({ ...INPUT, seats: 3, stacksBb: [40, 40, 40] });
-  await h.controller.settled();
-  assert.equal(h.state.presets.pushFold.tables.triple, 'mismatch');
-  h.state.presets.pushFold.tables.pair = 'present';
   await h.controller.preStart(INPUT);
   await h.controller.settled();
-  assert.equal(h.state.presets.pushFold.tables.pair, 'mismatch');
+  assert.deepEqual([h.state.pre.error, h.state.pre.errorAnswer.table], ['PFLAB_TABLE_MISMATCH', 'pair']);
+  // (what the service said of the tables at the page's opening is the push/fold tab's: a preflop refusal changes none of it)
+  assert.deepEqual(h.state.presets.pushFold.tables, TABLES);
 });
 
 test('a preflop start queued behind a push/fold start that lets the held preflop solve go is not sent: what it would replace is no longer the page\'s', async () => {

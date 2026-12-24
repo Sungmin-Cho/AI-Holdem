@@ -9,7 +9,7 @@
 //   result       → { bytes } (the result's encoding) once the solve is done; before: LAB_NOT_READY. Once that answer
 //                  was written, `measured` (below) is said once
 //   status       → { status, maxRssBytes }
-//   threads      { active }: a notice (no answer but `heard`), from the next step on
+//   threads      { active }: a notice (no answer but `heard`), from the runner's next batch of requests to its workers on
 // and says, unasked: progress { status } (at most every PROGRESS_MS), done { status } (converged or out of iterations),
 // failed { code, status }, heard { notices } (a threads notice heard). A status is { phase, iteration, maxIterations,
 // elapsedMs }: no gain, no value. And a diagnostic the service ignores (the acceptance runs read it from the worker they
@@ -48,7 +48,9 @@ function modelOf(seats, { pairTable, tripleTable, pins }, shared) {
 
 /**
  * `post(message, sent?)` sends to the service (`sent`: called once that message was written). `now` (ms), `start` (startPreflopSolve's stand-in), `rss` (the process's high-water
- * resident set in bytes) and `createWorker` are seams for tests.
+ * resident set in bytes) and `createWorker` are seams for tests. `handle(message, receivedAt?)`: `receivedAt` is when the message
+ * reached the process, on the clock of `now` (the child gives it): a start's deadline and its elapsed time count from then, not
+ * from when the job was made and given it (DESIGN §11.5).
  */
 export function createPreflopJob({
   post, now = () => performance.now(), start = startPreflopSolve, rss = () => process.resourceUsage().maxRSS * 1024, createWorker,
@@ -86,9 +88,9 @@ export function createPreflopJob({
     return failed;
   }
 
-  async function run(body, answer, refuse) {
+  async function run(body, answer, refuse, receivedAt) {
     const { request, specHash, tables, deadlineMs, workers, maxBytes } = body;
-    state.startedAt = now();
+    state.startedAt = Number.isFinite(receivedAt) ? receivedAt : now();
     state.phase = 'preparing';
     const deadlineAt = state.startedAt + deadlineMs;
     const inTime = () => { if (now() > deadlineAt) throw coded('LAB_TIMEOUT', 'the solve ran out of time'); };
@@ -167,7 +169,7 @@ export function createPreflopJob({
     post({ event: 'measured', maxRssBytes: rss(), threads: workersUsed, active: activeUsed, ...times, notices });
   };
 
-  function take(message) {
+  function take(message, receivedAt) {
     const { id, type, ...body } = message ?? {};
     const answer = (result) => post({ id, ok: true, result, notices }, type === 'result' ? measure : undefined);
     const refuse = (error) => post({ id, ok: false, code: codeOf(error), notices });
@@ -176,7 +178,7 @@ export function createPreflopJob({
         if (begun) throw coded('LAB_BUSY', 'this child has a solve');
         begun = true;
         active = Number.isSafeInteger(body.active) && body.active >= 1 ? body.active : null;
-        void run(body, answer, refuse);
+        void run(body, answer, refuse, receivedAt);
         return;
       }
       if (!Object.hasOwn(handlers, type)) throw coded('LAB_SPEC_INVALID', 'unknown request');
@@ -185,7 +187,7 @@ export function createPreflopJob({
   }
 
   return {
-    handle(message) {
+    handle(message, receivedAt) {
       if (message?.type === 'threads') {
         notices += 1;
         if (Number.isSafeInteger(message.active) && message.active >= 1) {
@@ -196,7 +198,7 @@ export function createPreflopJob({
         if (begun && failed === null && bytes === null) post({ event: 'heard', notices });
         return;
       }
-      take(message);
+      take(message, receivedAt);
     },
   };
 }

@@ -13,8 +13,9 @@
 // the check a solve's result passes before it is kept (checkResult: that spec hash, the expected model identity — of the
 // committed tables — and seats, blocks as long as its nodes and actions say, every number finite).
 // A file of this format and version that fails one is removed (a failed removal is ignored) and is a miss. A file of
-// another magic or version, one too large, and a read that fails are misses that remove nothing; a write does not
-// replace such a file, and the pruning of the oldest neither counts nor removes it.
+// another magic or version, one too large, and a read that fails are misses that remove nothing. A write does not replace
+// a file of another magic or version or one it cannot read, and the pruning of the oldest neither counts nor removes one;
+// a file too large that begins as one of this format and version is treated as one by both (replaced, or pruned in turn).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';

@@ -77,10 +77,10 @@ function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = ()
   };
   // (`sent` is called as soon as a message is taken: as the outbox does once it was written)
   const job = createPreflopJob({ post: (message, sent) => { said.push(structuredClone(message)); sent?.(); }, now: () => clock.ms, start, rss: () => 4242 });
-  const begin = (over = {}) => job.handle({
+  const begin = (over = {}, receivedAt = undefined) => job.handle({
     id: 1, type: 'preflopStart', request: { ...REQUEST, gainTarget: 0.009 }, specHash: LAB.hash,
     tables: { pair: { bytes: PAIR, sha256: PINS.pair } }, deadlineMs: 60_000, workers: 2, active: 2, maxBytes: 123_456, ...over,
-  });
+  }, receivedAt);
   const until = async (seen) => {
     for (let k = 0; k < 400 && !said.some(seen); k += 1) await sleep(1);
     const found = said.find(seen);
@@ -202,6 +202,24 @@ test('a result the runner cannot give after its last step fails the solve: no do
   assert.deepEqual(answerTo(h.said, 2), { id: 2, ok: false, code: 'LAB_FAILED', notices: 0 });
   assert.equal(h.said.some((message) => message.event === 'measured'), false);
   assert.doesNotMatch(JSON.stringify(h.said), /bytes|gains|"ev"|strategy/);
+});
+
+test('a start\'s deadline counts from when it was received, not from when the job was given it; its elapsed time too', async () => {
+  // Received five seconds before the job had it (the child waited for its watching thread and loaded the job meanwhile): the
+  // deadline is 55 s after the job had it. At it, still in time; a millisecond past it, LAB_TIMEOUT with no value.
+  for (const late of [0, 1]) {
+    let h = null;
+    h = harness({ steps: 2, onResult: () => { h.clock.ms = 1000 + 55_000 + late; } });
+    h.begin({}, 1000 - 5_000);
+    await h.prepare();
+    const start = await h.until((message) => message.id === 1);
+    assert.equal(start.result.status.elapsedMs, 5_000, 'counted from the receipt');
+    const end = await h.runOut();
+    if (!late) { assert.deepEqual([end.event, end.status.elapsedMs], ['done', 60_000]); continue; }
+    assert.deepEqual([end.event, end.code], ['failed', 'LAB_TIMEOUT']);
+    h.ask(2, 'result');
+    assert.deepEqual(answerTo(h.said, 2), { id: 2, ok: false, code: 'LAB_FAILED', notices: 0 });
+  }
 });
 
 test('a solve that fails says so once and gives nothing: too large, a step that fails, a table not the pinned one, another spec', async () => {
