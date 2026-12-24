@@ -4249,7 +4249,7 @@ test('#487 a solve against a bot in words: its phase, what it found, its decisio
   // The refusals, with their reasons.
   assert.equal(labError('LAB_SPEC_INVALID', { code: 'LAB_SPEC_INVALID', reason: 'exploit-spot' }), LAB_BOT_SPOT_KO);
   assert.match(labError('LAB_SPEC_INVALID', { code: 'LAB_SPEC_INVALID', reason: 'exploit' }), /아는 봇이 아닙니다/);
-  assert.match(labError('LAB_TOO_LARGE', { code: 'LAB_TOO_LARGE', reason: 'policy-calls' }), /더 가벼운 벳 크기/);
+  assert.match(labError('LAB_TOO_LARGE', { code: 'LAB_TOO_LARGE', reason: 'policy-calls' }), /봇 정책을 너무 많이 불러야 합니다\. 더 가벼운 벳 크기/);
   // Practice against a bot is counted apart; without any, the summary is word for word what it was.
   const free = [{ comparable: true, converged: true, gapShare: 0.02 }, { comparable: true, converged: true, gapShare: 0.04 }];
   assert.equal(sessionSummary(free), '이 창의 연습: 문제 2개 · 견줄 수 있었던 답 2개 · 그 답들의 평균 차이 팟의 3.0%');
