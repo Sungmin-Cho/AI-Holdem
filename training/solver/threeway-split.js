@@ -161,6 +161,7 @@ export function createOperations(transport) {
  *   strategies(addresses)            the average strategies of decisions (kernel-split.js resolveAddress)
  *   valuesBelow(address, pl, reaches)  pl's values at each child of its decision (valuesQuery), times the pairs' weight
  *   iteration, broken, refusal, breakWith   as in the heads-up solver
+ *   check()                          throws what broke the solve, if something did
  */
 export function createThreewaySolver({ spot, plan, upper, transport, utility }) {
   const size = spot.hands.map((h) => h.c1.length);
@@ -173,10 +174,16 @@ export function createThreewaySolver({ spot, plan, upper, transport, utility }) 
   const sums = size.map((n) => new Float64Array(slots * n));
   const seats = [0, 1, 2].filter((p) => (spot.alive >> p) & 1);
   const operations = createOperations(transport);
+  // For each player the hands that hold a card: where it is dealt they have nothing. (An empty seat's two cards are in no deck.)
+  const holding = spot.hands.map(({ c1, c2 }) => {
+    const lists = Array.from({ length: 54 }, () => []);
+    c1.forEach((card, i) => { lists[card].push(i); lists[c2[i]].push(i); });
+    return lists;
+  });
   let iteration = 0;
 
   // The entries' vectors of one evaluation, all of them read and then each checked: a value is at most the bound times the
-  // pairs of hands its exit's reaches allow. What is checked here is what is added up.
+  // pairs of hands its exit's reaches allow, and 0 for a hand that holds the card. What is checked here is what is added up.
   function checkedEntries(outs, pl) {
     const list = listOf(outs, plan.entries.length);
     if (list === null) throw defect('child vectors');
@@ -188,8 +195,9 @@ export function createThreewaySolver({ spot, plan, upper, transport, utility }) 
     });
     plan.entries.forEach((entries, h) => {
       if (plainTyped(list[h], 'Float64Array')?.length !== entries.length * n) throw defect('child vectors');
-      entries.forEach(({ slot }, e) => {
+      entries.forEach(({ slot, card }, e) => {
         for (let x = e * n; x < (e + 1) * n; x += 1) if (!(Math.abs(list[h][x]) <= limits[slot])) throw defect('a child value is out of range');
+        for (const i of holding[pl][card]) if (list[h][e * n + i] !== 0) throw defect('a value for a hand that holds the dealt card');
       });
     });
     return list;
@@ -252,6 +260,7 @@ export function createThreewaySolver({ spot, plan, upper, transport, utility }) 
     get broken() { return operations.broken; },
     get refusal() { return operations.refusal; },
     breakWith: operations.breakWith,
+    check() { if (operations.broken) throw operations.broken; },
     iterate: () => operations.perform(iterateSteps(), (next) => { iteration = next; return iteration; }),
     gains: () => operations.perform(gainSteps()),
     strategies: (addresses) => operations.perform(strategySteps(strategyQuery(spot, plan, addresses))),

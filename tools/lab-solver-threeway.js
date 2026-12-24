@@ -6,6 +6,7 @@
 //   await solver.gains();            // { gains, values }: how much more each player could still have, and what each has
 //   await solver.strategies(list); await solver.valuesBelow(address, player, reaches);   // threeway-solution.js reads with these
 //   solver.setActive(1);             // how many workers compute at once, from the next request on (a game is being played)
+//   solver.check();                  // throws what broke or closed the solve
 //   const { confirmed } = await solver.close();   // may be called again: a worker whose end was not seen is ended again
 //
 // A spot that is not taken is refused before anything starts: SOLVER_TOO_LARGE with `reason` and `estimate` (training/solver/
@@ -53,10 +54,11 @@ const defaultCreateWorker = () => new Worker(WORKER_URL, threewayWorkerOptions()
 export const threewayRoundTripMs = (spot) => Math.min(MAX_TIMER_MS, Math.ceil(threewayEstimate(spot, { threads: 1 }).perIterationMs * 6 + 60_000));
 
 /**
- * Admits a spot and starts its solve on at most `threads` workers within `maxBytes`. `playing`: a game is being played.
+ * Admits a spot and starts its solve on at most `threads` workers within `maxBytes`. `playing`: a game is being played, so one
+ * worker computes at a time until setActive says otherwise.
  * `active`, `signal`, `roundTripMs`, `terminateMs` and `createWorker` are createThreewayWorkers'.
  */
-export async function startThreewaySolve({ spec, threads, maxBytes, playing = false, ...options }) {
+export async function startThreewaySolve({ spec, threads, maxBytes, playing = false, active, ...options }) {
   const spot = prepareThreewaySpot(spec);
   const admission = admitThreeway(spot, { threads, limit: maxBytes, playing });
   if (!admission.fits) {
@@ -65,7 +67,7 @@ export async function startThreewaySolve({ spec, threads, maxBytes, playing = fa
     error.estimate = admission;
     throw error;
   }
-  return createThreewayWorkers(spot, { ...options, threads: admission.threads, bytes: admission.bytes });
+  return createThreewayWorkers(spot, { ...options, active: playing ? 1 : active, threads: admission.threads, bytes: admission.bytes });
 }
 
 /**
@@ -115,6 +117,7 @@ export async function createThreewayWorkers(spot, { threads, bytes = null, activ
     closing = true;
     if (terminating) return terminating;
     const run = (async () => {
+      await null; // a worker that is being made while this is called is owned by then
       let timer = null;
       const bound = new Promise((resolve) => { timer = setTimeout(resolve, terminateMs); });
       const asked = new Set();
@@ -199,10 +202,12 @@ export async function createThreewayWorkers(spot, { threads, bytes = null, activ
       worker.on('exit', (code) => { record.ended(); if (!closing) void fail(failed(`a worker exited (${code})`)); });
     } catch (error) { throw failed(`could not watch a worker: ${textOf(error)}`); }
   }
-  // `count` tasks, at most `active` at a time (as the number stands when each lane takes its next), in order.
+  // `count` tasks in order, at most `active` at a time: as the number stands when the next one starts, if it was lowered; one
+  // that was raised counts from the next request on.
   async function inTurns(count, run) {
     let next = 0;
-    const lane = async () => { while (next < count) { const k = next; next += 1; await run(k); } };
+    let running = 0;
+    const lane = async () => { while (next < count && running < active) { const k = next; next += 1; running += 1; await run(k); running -= 1; } };
     await Promise.all(Array.from({ length: Math.min(active, count) }, lane));
   }
 
@@ -328,6 +333,10 @@ export async function createThreewayWorkers(spot, { threads, bytes = null, activ
       if (ended()) throw refusal();
       active = count;
     },
+    /** Throws what broke or closed the solve: for a reader, once it has put its answer together. */
+    check() { if (ended()) throw refusal(); },
+    /** Breaks the solve: for a reader that found an answer to be wrong. The first reason stays. */
+    breakWith(error) { void fail(asCoded(error)); },
     close: () => fail(failure ?? coded('SOLVER_CLOSED', 'closed')),
   };
 }

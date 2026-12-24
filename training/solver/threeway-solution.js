@@ -26,6 +26,7 @@ import { NODE } from './kernel-base.js';
 import { handCards, handIndex } from './ranges.js';
 import { SOLUTION_LIMITS } from './solution.js';
 import { createTerminals } from './threeway-terminals.js';
+import { threewayModel } from './threeway-utility.js';
 import { STREETS } from './tree.js';
 
 export const THREEWAY_VIEW = Object.freeze({
@@ -55,6 +56,9 @@ export function createThreewaySolution({ spot, solver }) {
   const { templates, root, deck } = spot.templateSet;
   const size = hands.map((h) => h.c1.length);
   const terminals = createTerminals({ hands, board });
+  const { bound } = threewayModel(spot);
+  // What cannot be came from the solve: it is broken by it, like by any answer that is found to be wrong.
+  const wrong = (what) => { solver.breakWith(coded('SOLVER_INTERNAL', what)); solver.check(); };
   const holds = (p, i, cards) => cards.includes(hands[p].c1[i]) || cards.includes(hands[p].c2[i]);
 
   // Whether somebody else still decides after an action that leads to `node`: whoever acts next is another player, and on a later
@@ -120,7 +124,7 @@ export function createThreewaySolution({ spot, solver }) {
     const sum = total(weight);
     const allowed = total(joint(p, start));
     const lineShare = allowed > 0 ? sum / allowed : 0;
-    if (!(lineShare <= 1 + 1e-9)) throw coded('SOLVER_INTERNAL', 'a line played more often than it can be');
+    if (!(lineShare <= 1 + 1e-9)) wrong('a line played more often than it can be');
     const reached = lineShare >= SOLUTION_LIMITS.reachShare;
     const overall = new Float64Array(actions);
     if (sum > 0) for (let a = 0; a < actions; a += 1) { let part = 0; for (let i = 0; i < n; i += 1) part += weight[i] * average[a * n + i]; overall[a] = part / sum; }
@@ -136,7 +140,13 @@ export function createThreewaySolution({ spot, solver }) {
       same();
       // Chips are counted from an equal share of the pot, with what the player has put in taken off: both are added back.
       const offset = utility === null ? pot / 3 + meta.commit[p] : 0;
-      supported.forEach((yes, a) => { if (yes) ev[a] = Float64Array.from({ length: n }, (_, i) => (!valued[i] ? NaN : settled[a] ? 0 : below[a][i] / facing[i] + offset)); });
+      const worth = (a, i) => {
+        const value = below[a][i] / facing[i];
+        // The answer was checked against all pairs of hands; for a hand that meets few of them this says more.
+        if (!(Math.abs(value) <= bound * (1 + 1e-6))) wrong('a hand is worth more than all the money');
+        return value + offset;
+      };
+      supported.forEach((yes, a) => { if (yes) ev[a] = Float64Array.from({ length: n }, (_, i) => (!valued[i] ? NaN : settled[a] ? 0 : worth(a, i))); });
     } else supported.forEach((yes, a) => { if (yes) ev[a] = Float64Array.from({ length: n }, (_, i) => (valued[i] ? 0 : NaN)); });
 
     // The two others' hands as they are dealt with what reaches this node: the same deals, seen from each seat.
@@ -214,6 +224,8 @@ export function createThreewaySolution({ spot, solver }) {
       if (at.kind === 'chance') return { ...shown, street: STREETS[T.street + 1], cards: Array.from(deck).filter((card) => !at.dealt.includes(card)).map((card) => cardStr(card)) };
       if (at.kind !== 'decision') return shown;
       const view = decisionView(await decisionNumbers(at), options);
+      // The solve may have broken, or been closed, since it gave its last answer: nothing is shown of it then.
+      solver.check();
       return { ...shown, street: STREETS[T.street], ...view, alive: [0, 1, 2].map((x) => ((T.aliveAt[at.node] >> x) & 1) === 1) };
     },
   };

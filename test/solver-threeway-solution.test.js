@@ -151,6 +151,13 @@ async function hold(spot, solver, wanted = () => true, { cards = [], loose = 1e-
     assert.deepEqual(view.alive, [0, 1, 2].map((x) => ((T.aliveAt[entry.node] >> x) & 1) === 1));
     assert.equal(view.evZero, spot.utility === null ? 'fold' : 'start');
     if (!got.reached) { assert.deepEqual([view.overall, view.classes], [null, []]); continue; }
+    assert.deepEqual(view.opponents.map(({ player, folded }) => [player, folded]), [0, 1, 2].filter((x) => x !== p).map((x) => [x, !view.alive[x]]), what);
+    for (const { player, classes } of view.opponents) {
+      const shares = new Map();
+      expected.joint[player].forEach((mass, j) => { if (mass > 0) shares.set(spot.hands[player].cls[j], (shares.get(spot.hands[player].cls[j]) ?? 0) + mass / expected.total); });
+      assert.deepEqual(classes.map(({ cls }) => HAND_CLASSES.indexOf(cls)), [...shares.keys()].sort((a, b) => a - b), `${what} seat ${player}`);
+      classes.forEach(({ cls, share: x }) => near(x, shares.get(HAND_CLASSES.indexOf(cls)), 1e-6, `${what} seat ${player} ${cls}`));
+    }
     near(sum(view.classes.map(({ share: x }) => x)), 1, 1e-5, `${what} classes`);
     for (const row of view.classes) {
       const cls = HAND_CLASSES.indexOf(row.cls);
@@ -288,9 +295,37 @@ test('an answer is of one state of the solve', async () => {
   const spot = ranged({ board: LOW, pot: 8, stack: 5, ranges: [{ KK: 1, 22: 1 }, { AA: 1, 99: 1 }, { AKs: 1, JJ: 0.5 }] });
   const { solver } = solveOf(spot, 3);
   for (const during of ['strategies', 'valuesBelow']) {
-    const moving = { get iteration() { return solver.iteration; }, strategies: (list) => solver.strategies(list), valuesBelow: (...query) => solver.valuesBelow(...query) };
-    const plain = moving[during];
-    moving[during] = async (...args) => { const answer = await plain(...args); solver.iterate(); return answer; };
+    const moving = Object.create(solver, { [during]: { value: async (...args) => { const answer = await solver[during](...args); solver.iterate(); return answer; } } });
     await assert.rejects(createThreewaySolution({ spot, solver: moving }).node([]), { code: 'SOLVER_INTERNAL' }, during);
+    // Nor of a solve that broke.
+    const { solver: other } = solveOf(spot, 3);
+    const breaking = Object.create(other, { [during]: { value: async (...args) => { const answer = await other[during](...args); other.breakWith(Object.assign(new Error('gone'), { code: 'SOLVER_WORKER_FAILED' })); return answer; } } });
+    await assert.rejects(createThreewaySolution({ spot, solver: breaking }).node([]), { code: 'SOLVER_WORKER_FAILED' }, during);
   }
+});
+
+test('a value that no hand can have breaks the solve, though it is within what all the pairs of hands allow', async () => {
+  // Two aces of the third player's four meet six pairs of kings of a hundredth each: 0.0006 of 36 pairs.
+  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot: 8, stack: 6.1, ranges: [{ AA: 1, 22: 0.2 }, { AA: 1, KK: 0.01 }, { AA: 1, KK: 0.01 }] });
+  const { solver } = solveOf(spot, 20);
+  const aces = [...spot.hands[0].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[0].c2[i]) === 'Ad');
+  const lying = Object.create(solver, { valuesBelow: { value: (...query) => { const below = solver.valuesBelow(...query); assert.ok(sum([...query[2][0]]) * sum([...query[2][1]]) > 1); below.at(-1)[aces] = 1; return below; } } });
+  const honest = await createThreewaySolution({ spot, solver }).numbers([]);
+  assert.ok(aces >= 0 && honest.valued[aces] && honest.facing[aces] < 0.01);
+  await assert.rejects(createThreewaySolution({ spot, solver: lying }).node([]), { code: 'SOLVER_INTERNAL' });
+  assert.throws(() => solver.iterate(), { code: 'SOLVER_INTERNAL' });
+});
+
+test('in a large pot the rounding goes with the money, and is not seen', async () => {
+  // Two aces of the third player's just above the least share: a check behind wins the whole pot from kings.
+  const pot = 800;
+  const stack = 1600;
+  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot, stack, ranges: [{ AA: 0.9947, KK: 0.0003 }, { AA: 0.9947, KK: 0.0003 }, { AA: 1, 22: 0.2 }] });
+  const solution = createThreewaySolution({ spot, solver: solveOf(spot, 20).solver });
+  const { valued, facing, reach, ev } = await solution.numbers([0, 0]);
+  const aces = [...spot.hands[2].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[2].c2[i]) === 'Ad');
+  const share = facing[aces] / (sum([...reach[0]]) * sum([...reach[1]]));
+  assert.ok(valued[aces] && share < 2e-7, `${share}`);
+  near(ev[0][aces], pot, 1e-9 * (pot + 3 * stack), 'a check behind');
+  assert.equal((await solution.node([0, 0], { side: 2, hand: ['Ah', 'Ad'] })).hand.ev[0], pot);
 });
