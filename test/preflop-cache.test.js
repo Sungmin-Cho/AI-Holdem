@@ -196,6 +196,28 @@ test('a file that changes once it was looked at is read by its open descriptor a
   }
 });
 
+test('a file that fails a check is removed only while it is the one that was read: a result another service put at the address meanwhile stays, and is a hit', () => {
+  const dir = freshDir();
+  const file = place(dir, A.hash, envelopeOf(A.hash, B.bytes));   // (the result of another spec: it fails a check)
+  let replaced = false;
+  const racing = {
+    ...fs,
+    readSync: (...args) => {
+      const read = fs.readSync(...args);
+      // once the damaged file is open and read, another study service commits the same spec: its rename takes the address
+      if (!replaced) { replaced = true; assert.equal(writeCachedResult(A.hash, A.bytes, { dir }), true); }
+      return read;
+    },
+  };
+  assert.equal(readCachedResult(A.hash, { dir, fsApi: racing, expect: EXPECT }), null, 'what was read failed its check');
+  assert.equal(replaced, true);
+  assert.notEqual(readCachedResult(A.hash, { dir, expect: EXPECT }), null, 'the result put there meanwhile stays: a hit');
+  // the control: the same damaged file, nothing put there meanwhile, is removed
+  place(dir, A.hash, envelopeOf(A.hash, B.bytes));
+  assert.equal(readCachedResult(A.hash, { dir, expect: EXPECT }), null);
+  assert.equal(fs.existsSync(file), false);
+});
+
 test('a file of another format or version at the address is not replaced by a write, nor counted or removed by the pruning', () => {
   const dir = freshDir();
   const foreign = envelopeOf(A.hash, A.bytes, { version: 2 });

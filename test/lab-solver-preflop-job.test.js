@@ -166,6 +166,31 @@ test('a start is answered once the solve is prepared; it runs to the end and giv
   assert.doesNotMatch(JSON.stringify(h.said.filter((m) => m.id !== 3 && m.id !== 5)), /gains|"ev"|strategy|classValue/);
 });
 
+test('a solve of three seats or more has its own deadline: the runner is given it as its round trip, and a preparation and steps past two minutes within it are not cut', async () => {
+  // (The service gives a solve of three seats or more 480 seconds: a preparation of 121 seconds and an iteration well past two
+  // minutes, a postflop or PR-A bound, end in time; at the deadline itself it is still in time.)
+  const MORE = 480_000;
+  let h = null;
+  h = harness({ steps: 3, onPrepare: () => { h.clock.ms = 1000 + 121_000; }, onStep: (n) => { h.clock.ms = 1000 + [0, 240_000, 400_000, MORE][n]; } });
+  h.begin({ deadlineMs: MORE });
+  await h.prepare();
+  assert.equal((await h.until((message) => message.id === 1)).ok, true, 'prepared in time');
+  assert.equal(h.calls[0].roundTripMs, MORE, 'the workers\' round trip is the deadline itself');
+  const end = await h.runOut();
+  assert.equal(end.event, 'done');
+  h.ask(2, 'result');
+  assert.ok(answerTo(h.said, 2).result.bytes.length > 0);
+  const measured = h.said.find((message) => message.event === 'measured');
+  assert.deepEqual([measured.prepMs, measured.iterateMs], [121_000, MORE - 121_000]);
+  // the control: the same solve a millisecond past that deadline fails
+  let late = null;
+  late = harness({ steps: 3, onStep: (n) => { late.clock.ms = 1000 + [0, 240_000, 400_000, MORE + 1][n]; } });
+  late.begin({ deadlineMs: MORE });
+  await late.prepare();
+  const over = await late.runOut();
+  assert.deepEqual([over.event, over.code], ['failed', 'LAB_TIMEOUT']);
+});
+
 test('past its deadline a solve fails with LAB_TIMEOUT and gives no value: after the preparation, a step or the encoding', async () => {
   // at the deadline itself it is still in time (the positive control of each bound below)
   for (const [where, late] of [['preparation', 0], ['step', 0], ['encoding', 0], ['preparation', 1], ['step', 1], ['encoding', 1]]) {

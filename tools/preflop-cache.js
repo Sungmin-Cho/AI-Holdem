@@ -54,12 +54,15 @@ function envelope(hash, content) {
 /**
  * The bytes of the file, read by what its open descriptor says and no further: a regular file of at most `most` bytes, read to
  * the size the descriptor gave and one byte past it. A file replaced or grown after it was looked at is so read at most one byte
- * past that size, and is null (a miss), as one that shrank meanwhile is. Throws what the file system throws.
+ * past that size, and is null (a miss), as one that shrank meanwhile is. Throws what the file system throws. `seen` is told which
+ * file was read (its device and inode, as the descriptor says).
  */
-function readBounded(file, most, fsApi) {
+function readBounded(file, most, fsApi, seen = {}) {
   const fd = fsApi.openSync(file, 'r');
   try {
     const stat = fsApi.fstatSync(fd);
+    seen.dev = stat.dev;
+    seen.ino = stat.ino;
     if (!stat.isFile() || stat.size > most) return null;
     const bytes = Buffer.alloc(stat.size + 1);
     let length = 0;
@@ -81,14 +84,24 @@ export function readCachedResult(hash, { expect, dir = solverCacheDir(), fsApi =
   let file;
   try { file = cacheFileOf(hash, { dir }); } catch { return null; }
   let bytes;
+  const seen = {};
   try {
     const stat = fsApi.lstatSync(file);
     if (!stat.isFile() || stat.size > HEADER + PREFLOP_CACHE.maxContentBytes) return null;
-    bytes = readBounded(file, HEADER + PREFLOP_CACHE.maxContentBytes, fsApi);
+    bytes = readBounded(file, HEADER + PREFLOP_CACHE.maxContentBytes, fsApi, seen);
   } catch { return null; }
   if (bytes === null) return null;
   if (bytes.length < 8 || bytes.toString('latin1', 0, 4) !== MAGIC || bytes.readUInt32LE(4) !== PREFLOP_CACHE.version) return null;
-  const drop = () => { try { fsApi.unlinkSync(file); } catch { /* another service, or nothing to remove */ } return null; };
+  // Only the file that was read and failed is removed. Another study service may have put its result at the address meanwhile: the
+  // address is looked at again just before, and a file that is not the one read stays. (What is left between that look and the
+  // removal is, at worst, a result removed that is solved again: the cache may be cleared at any time.)
+  const drop = () => {
+    try {
+      const now = fsApi.lstatSync(file);
+      if (now.dev === seen.dev && now.ino === seen.ino) fsApi.unlinkSync(file);
+    } catch { /* another service, or nothing to remove */ }
+    return null;
+  };
   if (bytes.length < HEADER || bytes.toString('hex', 8, 40) !== hash) return drop();
   const length = bytes.readUInt32LE(72) + bytes.readUInt32LE(76) * 2 ** 32;
   if (length !== bytes.length - HEADER) return drop();

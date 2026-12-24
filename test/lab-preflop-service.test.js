@@ -505,6 +505,51 @@ test('a result that comes past the absolute deadline is not committed, even befo
   }
 });
 
+test('a failure heard past the absolute deadline is the solve\'s timeout, whatever it was, even before the deadline\'s timer has run; one heard at its end keeps its code', async (t) => {
+  const { deadlineMs: { headsUp }, graceMs } = LAB_LIMITS.preflop;
+  // How it fails: the child ends (the relay's exit), the child says it failed (with a code of the solve's own), the start is refused,
+  // the result is refused once the child said it was done.
+  const ways = {
+    'the child ends': { kept: 'LAB_FAILED', job: stalled, fail: (it) => it.made[0].lose() },
+    'the child says it failed': { kept: 'LAB_TOO_LARGE', job: stalled, fail: (it, say) => say({ event: 'failed', code: 'LAB_TOO_LARGE', status: { phase: 'iterating', iteration: 25, maxIterations: 3000, elapsedMs: 9 }, notices: 0 }) },
+    'its start is refused': { kept: 'LAB_FAILED', job: null, fail: (it, say, refuse) => refuse() },
+    'its result is refused': { kept: 'LAB_FAILED', job: null, result: true, fail: (it, say, refuse) => refuse() },
+  };
+  for (const [how, { kept, job, result = false, fail }] of Object.entries(ways)) {
+    // when it is heard, on the service's clock from the start: at the end of the grace, and a millisecond past it
+    for (const [at, code] of [[headsUp + graceMs, kept], [headsUp + graceMs + 1, 'LAB_TIMEOUT']]) {
+      const what = `${how}, at ${at}`;
+      let clock = 0;
+      let say = null;
+      let refuse = null;
+      const it = lab(t, { monotonic: () => clock, solver: { preflopJob: (post) => {
+        say = post;
+        if (job) return job(post);
+        return { handle(message) {
+          if (message.type === 'preflopStart' && result) {
+            post({ id: message.id, ok: true, result: { status: { phase: 'iterating', iteration: 0, maxIterations: 3000, elapsedMs: 0 } }, notices: 0 });
+            post({ event: 'done', status: { phase: 'encoding', iteration: 150, maxIterations: 3000, elapsedMs: 5 }, notices: 0 });
+          } else if (message.type === 'preflopStart' || message.type === 'result') refuse = () => post({ id: message.id, ok: false, code: 'LAB_FAILED', notices: 0 });
+        } };
+      } } });
+      const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+      if (job) await until(async () => (await it.state(solveId)) === 'running', `${what}: it runs`);
+      else await until(() => refuse !== null, `${what}: the request is with the child`);
+      clock = at;
+      fail(it, say, refuse);
+      await it.over(solveId);
+      const meta = (await it.service.preflopStatus(solveId, () => {})).preflop;
+      assert.deepEqual([meta.state, meta.code], ['failed', code], what);
+      assert.equal(await codeOf(it.service.preflopNode({ id: solveId, node: 0 }, () => {})), code, `${what}: no node`);
+      assert.equal(cacheFiles(it.cache).length, 0, `${what}: nothing cached`);
+      // once the child's end is confirmed, the next start makes a child
+      await until(() => it.made[0].terminated, `${what}: the child is gone`);
+      assert.equal((await it.service.preflopSolve({ ...HU, stacksBb: [16, 16] }, () => {})).preflop.state, 'starting', what);
+      assert.equal(it.made.length, 2, what);
+    }
+  }
+});
+
 test('a game of this store: one thread from the start when it is there; noticed later, told to the child for its next request', async (t) => {
   let playing = true;
   const it = lab(t, { solver: { preflopJob: stalled }, playing: () => playing, limits: { ...LAB_LIMITS, gameEveryMs: 20 } });
@@ -932,11 +977,13 @@ test('the committed three-seat table with a byte more or a byte less is not it: 
   const shorter = await errorOf(it.service.preflopSolve(THREE, () => {}));
   assert.deepEqual([shorter.code, shorter.table], ['PFLAB_TABLE_MISMATCH', 'triple']);
   assert.equal(it.made.length, 0);
-  // the table itself: read and solved on
+  // the table itself: read and solved on, with the deadline of three seats or more (said to the page, and to the child)
   fs.copyFileSync(process.env.PF_ALLIN3_FILE, file);
   const started = await it.service.preflopSolve(THREE, () => {});
   assert.equal(started.preflop.state, 'starting');
   assert.equal(it.made.length, 1);
+  assert.deepEqual([started.preflop.limitMs, it.made[0].posted[0].deadlineMs], [LAB_LIMITS.preflop.deadlineMs.more, LAB_LIMITS.preflop.deadlineMs.more]);
+  assert.notEqual(LAB_LIMITS.preflop.deadlineMs.more, LAB_LIMITS.preflop.deadlineMs.headsUp);
 });
 
 test('what a child says of its solve is told field by field: a phase it does not know, or a count that is not a whole number, is not', async (t) => {

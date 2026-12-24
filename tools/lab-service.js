@@ -1079,7 +1079,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         const status = childStatus(message.status);
         if (status) entry.status = status;
         if (message.event === 'done') collect(entry);
-        else if (message.event === 'failed') void endPreflop(entry, 'failed', PREFLOP_FAILURES.has(message.code) ? message.code : 'LAB_FAILED');
+        else if (message.event === 'failed') void endPreflop(entry, 'failed', failedAs(entry, PREFLOP_FAILURES.has(message.code) ? message.code : 'LAB_FAILED'));
         return;
       }
       const waiter = entry.pending.get(message.id);
@@ -1092,7 +1092,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         waiter.resolve(message.result);
       } else waiter.reject(coded('LAB_FAILED', 'the solver refused'));
     });
-    const lost = () => { void endPreflop(entry, 'failed', 'LAB_FAILED'); };
+    const lost = () => { void endPreflop(entry, 'failed', failedAs(entry, 'LAB_FAILED')); };
     entry.worker.on('error', lost);
     entry.worker.on('exit', () => { entry.exited = true; entry.left?.(); lost(); });
     // Last: a listener added after unref() would hold the event loop again, and with it the study service.
@@ -1116,15 +1116,20 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const { seats, stacks, ante } = parsed.request;
     ask(entry, 'preflopStart', { request: { seats, stacks: [...stacks], ante, gainTarget }, specHash: parsed.hash, tables, deadlineMs,
       workers: admitted.threads, active: entry.active, maxBytes: admitted.allowance })
-      .then(() => { if (pre === entry && entry.state === 'starting') entry.state = 'running'; }, () => { void endPreflop(entry, 'failed', 'LAB_FAILED'); });
+      .then(() => { if (pre === entry && entry.state === 'starting') entry.state = 'running'; }, () => { void endPreflop(entry, 'failed', failedAs(entry, 'LAB_FAILED')); });
     // A game of this store is looked for from now on, as for a flop solve: from the request after it is noticed, one thread.
     follow(entry);
     return entry;
   }
+  // Past the solve's absolute deadline: its start, deadline and grace, on the monotonic clock (a deadline whose timer has not run yet
+  // counts all the same). A failure heard then is the solve's timeout, as a result heard then is not committed: whatever the child
+  // said, or however it ended, it was heard after the solve had run out of time.
+  const pastDeadline = (entry) => monotonic() - entry.startedAt > entry.limitMs + entry.graceMs;
+  const failedAs = (entry, code) => (pastDeadline(entry) ? 'LAB_TIMEOUT' : code);
   // A solve that is done is asked for its result; what comes back is committed, or nothing is.
   function collect(entry) {
     entry.state = 'finishing';
-    ask(entry, 'result').then((answer) => { commit(entry, answer?.bytes); }, () => { void endPreflop(entry, 'failed', 'LAB_FAILED'); });
+    ask(entry, 'result').then((answer) => { commit(entry, answer?.bytes); }, () => { void endPreflop(entry, 'failed', failedAs(entry, 'LAB_FAILED')); });
   }
   /**
    * The commit of a solve's result, in one synchronous step, only while it is the solve in the place and within its absolute
@@ -1134,7 +1139,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
    */
   function commit(entry, bytes) {
     if (entry !== pre) return;
-    if (monotonic() - entry.startedAt > entry.limitMs + entry.graceMs) { void endPreflop(entry, 'failed', 'LAB_TIMEOUT'); return; }
+    if (pastDeadline(entry)) { void endPreflop(entry, 'failed', 'LAB_TIMEOUT'); return; }
     let result = null;
     try { result = decodeResult(bytes); } catch { result = null; }
     if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, seats: entry.request.seats })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }

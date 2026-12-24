@@ -94,6 +94,9 @@ test('every simplification label has its own sentence, and one the page does not
   assert.match(abstractionLine('triple-table-sampled'), /3인 쇼다운 확률은 표본으로 만든 표.+RMS 0\.45%p/);
   assert.match(abstractionLine('triple-table-sampled'), /3인 테이블에서는 한 좌석이 접은 뒤 두 좌석의 올인도 이 표에서 옵니다/);
   assert.match(abstractionLine('triple-table-sampled'), /4인 이상에서 두 좌석만 남은 올인은 정확한 2인 표의 값입니다/);
+  // (DESIGN §7) after a fold at a three-seat table, the flop's equity is the pair table's of the two seats left; the folded hand's
+  // cards are taken out through the weights alone
+  assert.match(abstractionLine('three-seat-flop-pair-equity'), /남은 두 좌석의 2인 표 값입니다\(접은 패의 카드 제거는 무게에만 반영합니다\)/);
   assert.equal(abstractionLine('a-label-of-later'), '단순화: a-label-of-later');
 });
 

@@ -657,8 +657,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (a push/fold solve this page held was replaced by this start: its poll, its content and its id go with it)
     if (pfHeld !== null || state.pf.solve) clearPf();
     pfHeld = null;
-    // (and a preflop one likewise)
+    // (and a preflop one likewise; the preflop tab's offer to replace the solve that held the place is no one's now)
     if (preHeld !== null || state.pre.solve) preReplaced();
+    state.pre.occupied = null;
     Object.assign(state, { solve: started.solve, stopping: null, occupied: null });
     // (It left the screen while it was asked for: nothing of it is shown until it is asked about again.)
     if (!current) { unseeSolve(); return; }
@@ -1595,6 +1596,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         state.pf.solve = answer.pushfold;
         pfHeld = answer.pushfold.id;
         if (preHeld !== null || state.pre.solve) preReplaced();
+        // (the preflop tab's offer to replace the solve that held the place is no one's now: the place is this page's)
+        state.pre.occupied = null;
         // (a postflop solve this page held was replaced by this start: its poll, its content and its id go with it; a flop's
         // takes the flop's place back to where a spot is made)
         if (isFlop() && state.solve) flopLost(null);
@@ -1805,7 +1808,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts }`. A solve this page holds, of any kind, is named as the one it replaces. */
   function preStart(input, replace = null) {
     if (!preUsable() || state.mode !== 'preflop' || state.pre.starting) return Promise.resolve();
-    // (A live preflop solve is the one held: `preHeld` is set as it starts and let go only once it is not live.)
+    // (`preHeld` is the last preflop solve the service took for this page: set as it starts, let go once it is stopped, gone or
+    // replaced. A live one is always it.)
     const old = replace ?? preHeld ?? pfHeld ?? ownSolveId;
     clearPre(true);
     const gen = preGen;
@@ -1829,17 +1833,23 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // authorization or leaving the page answers this one with a refusal; anything else waits its turn behind it.)
         state.pre.solve = answer.preflop;
         preInput = input;
-        if (PRE_LIVE.has(answer.preflop.state)) {
-          // A solve was started (or the same live one found): whatever solve of another kind this page held was replaced by it.
+        const live = PRE_LIVE.has(answer.preflop.state);
+        // A solve was started (or the same live one found): whatever solve of another kind this page held was replaced by it, and an
+        // offer to replace the solve that held the place is no one's now (the place is this page's). One that was started may be over
+        // before its answer came (done, failed or stopped): it says its deadline all the same. A hit, a record of a result that was
+        // there, has none (`limitMs` null) and took nothing: the solve that is live, of whatever kind, goes on.
+        if (live || typeof answer.preflop.limitMs === 'number') {
+          // (the last preflop solve the service took for this page, over or not, as one polled to its end stays)
           preHeld = answer.preflop.solveId;
           if (pfHeld !== null || state.pf.solve) pfReplaced();
           if (isFlop() && state.solve) flopLost(null);
           else if (ownSolveId !== null || state.solve) { unwatch(); staleRuns = 0; state.stalled = false; clearContent(); Object.assign(state, { solve: null, occupied: null, progressError: null }); }
           ownSolveId = null;
-          preSchedule(answer.preflop.solveId);
-          return;
+          state.pf.occupied = null;
+          state.occupied = null;
         }
-        // A hit: the result is there already (the solve that is live, of whatever kind, goes on). Its content is read through the gate.
+        if (live) { preSchedule(answer.preflop.solveId); return; }
+        // Over: what it came to (a hit's result, or that of a solve done before its answer came) is read through the gate.
         if (answer.preflop.state === 'done') await preShow();
       } finally { if (watching === preWatch) state.pre.starting = false; }
     });
@@ -1954,8 +1964,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!answer.ok && pfPageWide(answer.code)) { preFail(answer.code, preGen); return; }
       if (watching !== preWatch) return;
       if (!answer.ok) { if (answer.code === 'LAB_NOT_FOUND') { preDropSolve(answer); return; } preFail(answer.code, preGen, answer, true, 'solve'); return; }
-      state.pre.solveError = null;
-      state.pre.solveAnswer = null;
+      // (what the service says of the solve is heard: a poll that gave up is no longer said, as the solve is over)
+      Object.assign(state.pre, { solveError: null, solveAnswer: null, stalled: false });
       state.pre.solve = answer.preflop;
       if (prePoller) { clearTimer(prePoller); prePoller = null; }
       if (answer.preflop.solveId === preHeld && !PRE_LIVE.has(answer.preflop.state)) preHeld = null;
