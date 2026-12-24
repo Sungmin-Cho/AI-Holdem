@@ -13,7 +13,7 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
   FGS_NOTE_KO, FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm,
   ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_EXPLOIT_SHARES_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_ELSEWHERE_VIEWS_KO, LAB_FLOP_ROW_WAIT_KO, LAB_ICM_SPOT_KO,
-  LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel } from './lab-format.js';
+  LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -261,8 +261,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // What the lab's views read of the solve on screen goes, of a turn or river solve too: the solve failed, or was replaced
   // (#445 PR-D design 10). It is read again by the next read that succeeds.
   function dropViews() {
-    if (!state.more && !state.feedbackMore) return;
-    Object.assign(state, { more: null, feedbackMore: null });
+    if (!state.more && !state.feedbackMore && !state.equityRefused) return;
+    // (A refusal of the equities says how long they would take at a node of that solve: it goes with them.)
+    Object.assign(state, { more: null, feedbackMore: null, equityRefused: null });
     offScreen('views');
   }
   // A played hand's flop decisions (#445 PR-D design 8.3) passed the gate like content: a cover, a lock, leaving the tab, another
@@ -1012,13 +1013,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const equity = views && state.view === 'equity' && state.equityRefused?.at !== key;
     const body = reading({ path, ...(detail ? { detail } : {}), ...(views ? { extra: true } : {}), ...(equity ? { equity: true } : {}) });
     let costly = null;
+    let put = false;
     await content('/api/lab/node', body, () => go(path, steps, detail), wanted,
       (answer) => {
         const kept = state.equityRefused?.at === key ? state.equityRefused : null;
         Object.assign(state, { node: answer.node, path, steps, detail, more: views ? { extra: answer.extra ?? null, equity: answer.equity ?? null } : null, equityRefused: kept });
+        put = true;
       },
       { detail: Boolean(detail), redo: () => goNow(path, steps, detail, latest), own: equity ? ['LAB_SPEC_INVALID'] : [],
         refuse: (code, answer) => { costly = answer; } });
+    // The view may have changed while the node was on its way (the equity view picked over the node that was on screen then,
+    // which had them): what it asks of this node is read now (design 3.2, 10).
+    if (put && viewsMissing() && wanted()) { await goNow(path, steps, state.detail, latest); return; }
     if (!costly) return;
     if (costly.reason === 'equity-cost') {
       state.equityRefused = { at: key, answer: costly };
@@ -1055,7 +1061,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // Whether what the lab's views say of the node on screen is not all there: what its hands are worth and hold, its class's
   // combos one by one when a class is open, and in the equity view the equities (unless refused there for what they take).
-  const viewsMissing = () => viewsOn() && Boolean(state.node) && (!state.more?.extra || (state.detail !== null && state.view !== 'opponent' && !state.more.extra.detail)
+  // (Only a decision has them: a deal or the hand's end has nothing more to read.)
+  const viewsMissing = () => viewsOn() && state.node?.kind === 'decision' && (!state.more?.extra || (state.detail !== null && state.view !== 'opponent' && !state.more.extra.detail)
     || (state.view === 'equity' && (!state.more?.equity || (state.detail !== null && !state.more.equity.detail)) && state.equityRefused?.at !== nodeKey(state.path)));
   /**
    * The lab's views of the node of a played decision's comparison: what its hands are worth and hold (`extra`) and, in the
@@ -1069,10 +1076,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const detail = state.view !== 'opponent' ? state.detail : null;
     const here = () => JSON.stringify(state.path) === JSON.stringify(path) && state.detail === detail;
     let costly = null;
+    let put = false;
     await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}), extra: true, ...(equity ? { equity: true } : {}) }),
       () => selection((later) => moreNow(path, later)), () => latest() && Boolean(state.mine) && here(),
-      (answer) => { Object.assign(state, { more: { extra: answer.extra ?? null, equity: answer.equity ?? null } }); },
+      (answer) => { Object.assign(state, { more: { extra: answer.extra ?? null, equity: answer.equity ?? null } }); put = true; },
       { detail: Boolean(detail), redo: () => moreNow(path, latest), own: equity ? ['LAB_SPEC_INVALID'] : [], refuse: (code, answer) => { costly = answer; } });
+    // (As in goNow: what the view picked meanwhile asks of this node is read now.)
+    if (put && viewsMissing() && latest() && Boolean(state.mine)) { await moreNow(state.path, latest); return; }
     if (!costly) return;
     if (costly.reason === 'equity-cost') {
       state.equityRefused = { at: key, answer: costly };
@@ -2703,6 +2713,22 @@ export function mountLab({ doc = document, location = window.location, history =
     if (rows) head.append(el('th', '전략의 값'), el('th', '분류'));
     if (equities) head.append(el('th', '에퀴티'));
     table.append(head);
+    const signedText = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${value.toFixed(2)}` : '값 없음');
+    // With the lab's views, the class's own row first: each action's share and its average value over the class (design 3.1),
+    // then what the mix the class plays is worth and its equity, as the grid says them.
+    const own = rows ? node.classes?.find((row) => row.cls === picked) : null;
+    if (own && !filter) {
+      const tr = el('tr', null, 'lab-detail-class');
+      tr.append(el('th', '클래스 평균'));
+      own.freq.forEach((share, a) => tr.append(el('td', `${pct(share)} · ${own.ev?.[a] === null || own.ev?.[a] === undefined ? '값 없음' : own.ev[a].toFixed(2)}`, 'ui-num')));
+      const mix = more?.extra?.classes?.find((row) => row.cls === picked);
+      tr.append(el('td', signedText(mix?.value), 'ui-num'), el('td', ''));
+      if (equities) {
+        const share = more?.equity?.classes?.find((row) => row.cls === picked)?.value;
+        tr.append(el('td', Number.isFinite(share) ? pct(share, 1) : '값 없음', 'ui-num'));
+      }
+      table.append(tr);
+    }
     node.detail.forEach((combo, k) => {
       const kinds = rows?.[k] ?? null;
       // (A filter keeps the combos it knows to be of its category: one whose categories have not come is not shown yet.)
@@ -2711,16 +2737,18 @@ export function mountLab({ doc = document, location = window.location, history =
       const th = el('th');
       th.append(cards(combo.cards));
       tr.append(th);
-      // (On a line too rare to show, no hand has a strategy; one the board leaves its cards still has its categories and equity.)
-      const rare = !combo.reached && node.reached === false && Boolean(kinds?.made);
-      if (!combo.reached && !rare) { const td = el('td', '이 자리에서 가질 수 없음'); td.colSpan = node.actions.length + (rows ? 2 : 0) + (equities ? 1 : 0); tr.append(td); table.append(tr); return; }
-      if (rare) { const td = el('td', '드문 라인 · 전략 없음'); td.colSpan = node.actions.length; tr.append(td); }
+      // (A hand without a strategy here — on a line too rare to show, or one that meets too little of the opponent's range for
+      // its strategy to be shown — that the board leaves its cards still has its categories and equity, as the views said.)
+      const valued = !combo.reached && Boolean(kinds?.made);
+      if (!combo.reached && !valued) { const td = el('td', '이 자리에서 가질 수 없음'); td.colSpan = node.actions.length + (rows ? 2 : 0) + (equities ? 1 : 0); tr.append(td); table.append(tr); return; }
+      if (valued) { const td = el('td', node.reached === false ? '드문 라인 · 전략 없음' : '전략 없음'); td.colSpan = node.actions.length; tr.append(td); }
       else combo.freq.forEach((share, a) => tr.append(el('td', `${pct(share)} · ${combo.ev[a] === null ? '값 없음' : combo.ev[a].toFixed(2)}`, 'ui-num')));
       if (rows) {
-        tr.append(el('td', Number.isFinite(kinds?.value) ? `${kinds.value >= 0 ? '+' : ''}${kinds.value.toFixed(2)}` : '값 없음', 'ui-num'),
+        tr.append(el('td', signedText(kinds?.value), 'ui-num'),
           el('td', kinds ? [kinds.made ? categoryLabel('made', kinds.made) : '', ...(kinds.draws ?? []).map((id) => categoryLabel('draws', id))].filter(Boolean).join(' · ') : ''));
       }
-      if (equities) tr.append(el('td', Number.isFinite(equities[k]) ? pct(equities[k], 1) : '—', 'ui-num'));
+      // (An equity read as none — no hand of the opponent's range left to meet — is said so; one not read is a dash.)
+      if (equities) tr.append(el('td', Number.isFinite(equities[k]) ? pct(equities[k], 1) : equities[k] === null ? '값 없음' : '—', 'ui-num'));
       table.append(tr);
     });
     box.append(table);
@@ -2793,7 +2821,9 @@ export function mountLab({ doc = document, location = window.location, history =
       if (refused) box.append(el('p', labError(refused.code, refused), 'ui-banner ui-banner--warn'));
       const source = view === 'ev' ? more?.extra?.classes : more?.equity?.classes;
       const values = new Map((source ?? []).map((row) => [row.cls, row.value]));
-      if (source || !refused) renderMatrix(box, node, view, { picked, select, key, values, unit, kept });
+      // (Values not read yet are not values of none: the view says they are on their way.)
+      if (source) renderMatrix(box, node, view, { picked, select, key, values, unit, kept });
+      else if (!refused) box.append(el('p', LAB_VIEWS_READING_KO, 'ui-muted lab-views-reading'));
       box.append(el('p', view === 'ev' ? LAB_EV_NOTE_KO : LAB_EQUITY_NOTE_KO, 'ui-caption'));
       renderDetail(box, node, picked, { more, unit, filter: state.filter });
       return;
@@ -2821,6 +2851,7 @@ export function mountLab({ doc = document, location = window.location, history =
       if (refused) box.append(el('p', labError(refused.code, refused), 'ui-banner ui-banner--warn'));
       const source = more?.equity?.classes;
       if (source) renderMatrix(box, node, 'equity', { picked, select, key, values: new Map(source.map((row) => [row.cls, row.value])), kept: keptBy(more?.extra) });
+      else if (!refused) box.append(el('p', LAB_VIEWS_READING_KO, 'ui-muted lab-views-reading'));
       box.append(el('p', LAB_EQUITY_NOTE_KO, 'ui-caption'));
     } else box.append(el('p', LAB_RARE_VIEWS_KO, 'ui-caption'));
     renderDetail(box, node, picked, { more, unit: tournament() ? ICM_UNIT_KO : 'BB', filter: state.filter });
@@ -2859,8 +2890,10 @@ export function mountLab({ doc = document, location = window.location, history =
     const summary = state.history?.period === state.historyPeriod ? state.history : null;
     if (summary) {
       const view = trainerHistoryView(summary);
-      if (view.unavailable) card.append(el('p', `기록을 읽을 수 없습니다. ${view.unavailable}`, 'ui-banner ui-banner--warn lab-history-unavailable'));
-      else {
+      if (view.unavailable) {
+        card.append(el('p', `기록을 읽을 수 없습니다. ${view.unavailable}`, 'ui-banner ui-banner--warn lab-history-unavailable'));
+        if (view.apart) card.append(el('p', view.apart, 'ui-caption lab-history-apart'));
+      } else {
         card.append(el('p', view.headline, 'lab-history-headline'));
         if (view.excluded) card.append(el('p', view.excluded, 'ui-caption'));
         for (const [title, rows] of [['스팟 종류별', view.kinds], ['벳 크기 설정별', view.trees], ['날짜별', view.days]]) {
@@ -3478,9 +3511,12 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     // A played hand of a tournament was solved in chips (design 8.4): said at the head of the comparison, above its values.
     // While that is not known (the hand's flop list was refused), it is said that it may be.
+    // (So it is while the list is asked for again, or not yet back: only a list of this hand that says it is a cash hand's
+    // takes the notice off. A service without the lab's views lists no flop decisions and says nothing of it, as before.)
     const ofHand = Boolean(state.spot.hero) && state.flopHand?.gameId === state.spot.origin?.gameId && state.flopHand?.handNo === state.spot.origin?.handNo;
-    if (ofHand && state.flopHand.tournament === true) lab.append(el('p', LAB_MINE_CHIP_ONLY_KO, 'ui-banner lab-chip-only'));
-    else if (ofHand && state.flopHand.tournament === null) lab.append(el('p', LAB_MINE_CHIP_UNKNOWN_KO, 'ui-banner lab-chip-only'));
+    const handKind = ofHand ? state.flopHand.tournament : null;
+    if (handKind === true) lab.append(el('p', LAB_MINE_CHIP_ONLY_KO, 'ui-banner lab-chip-only'));
+    else if (state.spot.hero && controller.viewsOn() && handKind !== false) lab.append(el('p', LAB_MINE_CHIP_UNKNOWN_KO, 'ui-banner lab-chip-only'));
     if (state.spot.hero && state.mineRefused) {
       const held = el('p', null, 'lab-node-head');
       held.append(el('span', '내 패 '), cards(state.spot.hero.hand));

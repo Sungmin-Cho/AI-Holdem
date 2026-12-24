@@ -69,6 +69,29 @@ test('the trends say how many answers were kept apart, when there are any, and c
   assert.equal(told.apart, '플랍·토너먼트($EV) 스팟의 답 7개는 따로 남겼고 위 추세에 넣지 않았습니다.');
   assert.deepEqual({ ...told, apart: undefined }, { ...plain, apart: undefined }, 'nothing else changes');
   for (const odd of [{ answers: -1 }, { answers: 1.5 }, { answers: '7' }, null, []]) assert.equal(Object.hasOwn(trainerHistoryView({ ...empty, flopIcm: odd }), 'apart'), false, JSON.stringify(odd));
+  // The trends' own record cannot be read: the answers kept apart are read from their own file, and said all the same (r4).
+  for (const reason of ['newer', 'corrupt', 'unavailable', 'charts']) {
+    const unreadable = trainerHistoryView({ available: false, reason, flopIcm: { answers: 3 } });
+    assert.ok(unreadable.unavailable.length > 0, reason);
+    assert.equal(unreadable.apart, '플랍·토너먼트($EV) 스팟의 답 3개는 따로 남겼고 위 추세에 넣지 않았습니다.', reason);
+    assert.deepEqual(trainerHistoryView({ available: false, reason }), { unavailable: unreadable.unavailable }, reason);
+    assert.deepEqual(trainerHistoryView({ available: false, reason, flopIcm: { answers: 0 } }), { unavailable: unreadable.unavailable }, reason);
+  }
+});
+
+test('the grid of a view: a class the views give a value or an explicit none of is shown, faint, though the strategy has no row for it (r4)', () => {
+  const node = { kind: 'decision', street: 'river', player: 0, pot: 5.5, toCall: 0, commit: [0, 0], base: 0, board: ['Ks', '9d', '4c', '7h', '2s'], reached: true,
+    actions: [{ kind: 'check', to: null, supported: true }], classes: [{ cls: 'AA', combos: 6, share: 1, freq: [1], ev: [1] }] };
+  const cells = (values, kind) => new Map(valueMatrixModel(node, new Map(values), kind).cells.map((cell) => [cell.cls, cell]));
+  const equity = cells([['AA', 0.75], ['AKs', null]], 'equity');
+  assert.deepEqual([equity.get('AA').present, equity.get('AA').label], [true, 'AA: 승률 75%']);
+  assert.deepEqual([equity.get('AKs').present, equity.get('AKs').weight, equity.get('AKs').heat, equity.get('AKs').label], [true, 0.25, null, 'AKs: 값 없음']);
+  assert.equal(equity.get('KK').present, false);
+  const ev = cells([['AA', 1.5], ['QQ', -0.5]], 'ev');
+  assert.deepEqual([ev.get('QQ').present, ev.get('QQ').weight], [true, 0.25]);
+  // Values that name nothing beyond the strategy's rows: the grid is the strategy's, cell for cell.
+  const strategyOnly = cells([['AA', 0.75]], 'equity');
+  assert.deepEqual([...strategyOnly.values()].filter((cell) => cell.present).map((cell) => cell.cls), ['AA']);
 });
 
 test('an equity refused for its cost says about how long it would take and the limit; a tournament spot\'s refusals say which input', () => {

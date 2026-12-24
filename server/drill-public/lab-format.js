@@ -342,6 +342,9 @@ export function valueMatrixModel(node, values, kind, { unit = 'BB' } = {}) {
   const low = known.length ? Math.min(...known) : 0;
   const high = known.length ? Math.max(...known) : 0;
   const cells = base.cells.map((cell) => {
+    // (A class the views give a value or an explicit none of is in the acting range here, even when the strategy display has no
+    // row for it — every hand of it meets too little of the opponent's range for a strategy: it is shown, faint.)
+    if (!cell.present && values.has(cell.cls)) cell = { cls: cell.cls, row: cell.row, col: cell.col, present: true, weight: 0.25, segments: [], label: cell.cls };
     if (!cell.present) return { ...cell, heat: null };
     const value = values.has(cell.cls) ? values.get(cell.cls) : null;
     const heat = !Number.isFinite(value) ? null : kind === 'equity' ? value : high > low ? (value - low) / (high - low) : 0.5;
@@ -360,6 +363,8 @@ function rareMatrix(values) {
   }
   return { cells };
 }
+/** Said in a view's place while what it shows of the node on screen is on its way. */
+export const LAB_VIEWS_READING_KO = '이 노드의 값을 읽는 중입니다.';
 /** What a line too rare for the strategy display shows of the lab's views, said where a view has nothing of it. */
 export const LAB_RARE_VIEWS_KO = '이 라인은 드물어 전략·EV·상대 레인지를 보이지 않습니다. 패 분류와 에퀴티는 이 라인에 오는 레인지로 봅니다.';
 /** Whether a hand of the listed detail is of the category picked (`filter` { group, id }), by what the views said of it. */
@@ -577,7 +582,11 @@ const counted = (cell) => `답 ${cell.answers}개, 견줄 수 있었던 답 ${ce
  * left out, the rows by kind of spot, bet sizes and day (those with answers), and what the record still holds.
  */
 export function trainerHistoryView(summary) {
-  if (!summary?.available) return { unavailable: HISTORY_UNAVAILABLE[summary?.reason] ?? HISTORY_UNAVAILABLE.unavailable };
+  // (The answers to flop and tournament spots are kept in a file of their own and counted in none of the trends: how many, when
+  // any — also when the trends' own record cannot be read, for that file is read apart.)
+  const apart = Number.isSafeInteger(summary?.flopIcm?.answers) && summary.flopIcm.answers > 0
+    ? `플랍·토너먼트($EV) 스팟의 답 ${summary.flopIcm.answers}개는 따로 남겼고 위 추세에 넣지 않았습니다.` : null;
+  if (!summary?.available) return { unavailable: HISTORY_UNAVAILABLE[summary?.reason] ?? HISTORY_UNAVAILABLE.unavailable, ...(apart ? { apart } : {}) };
   const { totals, metrics, retention } = summary;
   const headline = metrics.answers
     ? `견줄 수 있었던 답 ${metrics.answers}개 · 모델과의 평균 차이 팟의 ${pct(metrics.meanGapShare, 1)} · 거의 같음(팟의 1% 이하) ${pct(metrics.closeShare)}`
@@ -597,9 +606,6 @@ export function trainerHistoryView(summary) {
   if (typeof retention.oldestKeptDate === 'string') kept.push(`가장 오래된 답 ${retention.oldestKeptDate}`);
   else if (retention.oldestKeptAt) kept.push(`가장 오래된 답 ${day(retention.oldestKeptAt)}`);
   if (retention.skippedRows) kept.push(`읽지 못한 행 ${retention.skippedRows}개`);
-  // (The answers to flop and tournament spots are kept in a file of their own and counted in none of the above: how many, when any.)
-  const apart = Number.isSafeInteger(summary.flopIcm?.answers) && summary.flopIcm.answers > 0
-    ? `플랍·토너먼트($EV) 스팟의 답 ${summary.flopIcm.answers}개는 따로 남겼고 위 추세에 넣지 않았습니다.` : null;
   return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · '), ...(apart ? { apart } : {}) };
 }
 

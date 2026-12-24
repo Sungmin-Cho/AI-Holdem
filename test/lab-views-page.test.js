@@ -3,7 +3,7 @@
 // one that does not (an older study service) is asked for nothing new, and the page is what it was.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, gradeView, labError } from '../server/drill-public/lab-format.js';
+import { ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_VIEWS_READING_KO, categoryLabel, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, gradeView, labError } from '../server/drill-public/lab-format.js';
 import { ESTIMATE, GAME, PRESETS, open, service, stoppedFlop } from './helpers/lab-page-harness.mjs';
 import { treePreset } from '../training/solver/presets.js';
 
@@ -489,10 +489,10 @@ test('a played decision\'s comparison comes with the views of its node, a turn d
 });
 
 // ---------------------------------------------------------------- r2 of the implementation review
-// The rows of the class's combo table on screen (its header aside), or -1 without one.
+// The rows of the class's combo table on screen (its header and the class's own row aside), or -1 without one.
 const detailRows = (page) => {
   const table = [...page.$('lab-view').querySelectorAll('table')].find((node) => node.textContent.includes('콤보별 전략과 값'));
-  return table ? [...table.querySelectorAll('tr')].length - 1 : -1;
+  return table ? [...table.querySelectorAll('tr')].filter((tr) => !String(tr.className ?? '').includes('lab-detail-class')).length - 1 : -1;
 };
 
 test('a played decision\'s class open with a filter: another view reads the views with that class, and a combo whose categories are not there is not shown', async (t) => {
@@ -775,10 +775,131 @@ test('a played decision compared while its hand\'s flop list is refused: that it
     assert.ok(page.view().includes(LAB_MINE_CHIP_UNKNOWN_KO), page.view());
     assert.equal(page.view().includes(LAB_MINE_CHIP_ONLY_KO), false);
     refused = false;
-    await page.controller.relistFlop();
+    // While the list is asked for again, it is not known either: the notice stays (r4).
+    const held = page.svc.hold('/api/lab/hand');
+    const again = page.controller.relistFlop();
+    await held.reached;
+    assert.equal(page.controller.state.flopHand, null);
+    assert.ok(page.view().includes(LAB_MINE_CHIP_UNKNOWN_KO), `${tournament}: ${page.view()}`);
+    held.go();
+    await again;
     await page.settled();
     assert.equal(page.controller.state.flopHand?.tournament, tournament);
     assert.equal(page.view().includes(LAB_MINE_CHIP_UNKNOWN_KO), false, String(tournament));
     assert.equal(page.view().includes(LAB_MINE_CHIP_ONLY_KO), tournament);
   }
+});
+
+// ---------------------------------------------------------------- r4 of the implementation review
+test('a hand without a strategy at a node that is shown (it meets too little of the opponent\'s range): its category and equity are shown, the class\'s own row first, and a class of explicit none is on the grid (r4 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  svc.answers['/api/lab/node'] = (body, query) => {
+    const said = base(body, query);
+    if (!said.ok || said.node.kind !== 'decision') return said;
+    // AsAd has no strategy here (reached false at a node that is shown); AhAc has one and meets no hand of the opponent's.
+    const node = { ...said.node, ...(body.detail ? { detail: [{ cards: ['As', 'Ad'], reached: false }, { cards: ['Ah', 'Ac'], reached: true, share: 0.1, freq: [0.25, 0.75], ev: [1, 2] }] } : {}) };
+    return { ...said, node,
+      ...(said.extra ? { extra: { ...said.extra, ...(body.detail ? { detail: [{ value: null, made: 'full-house', draws: [] }, { value: 1.75, made: 'overpair', draws: [] }] } : {}) } } : {}),
+      ...(said.equity ? { equity: { classes: [{ cls: 'AA', value: 0.8276 }, { cls: 'AKs', value: null }], ...(body.detail ? { detail: [1, null] } : {}) } } : {}) };
+  };
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  page.press('에퀴티');
+  await page.settled();
+  const cell = (cls) => page.$('lab-view').querySelector(`[data-lab-cell="node:equity:${cls}"]`);
+  assert.equal(cell('AA').getAttribute('aria-label'), 'AA: 승률 83%');
+  // AKs has no strategy row; the equities name it, with none: it is on the grid and says so.
+  assert.ok(cell('AKs') && !cell('AKs').classList.contains('is-absent'), page.view());
+  assert.equal(cell('AKs').getAttribute('aria-label'), 'AKs: 값 없음');
+  assert.ok(cell('KK').classList.contains('is-absent'));
+  cell('AA').click();
+  await page.settled();
+  const table = [...page.$('lab-view').querySelectorAll('table')].find((node) => node.textContent.includes('콤보별 전략과 값'));
+  const rows = [...table.querySelectorAll('tr')].slice(1).map((tr) => tr.textContent);
+  assert.equal(rows.length, 3, JSON.stringify(rows));
+  // The class's own row: each action's share and average value, the mix's value and the class's equity.
+  assert.match(rows[0], /^클래스 평균25% · 1\.0075% · 2\.00\+1\.5082\.8%$/);
+  assert.match(rows[1], /전략 없음/);
+  assert.equal(rows[1].includes('이 자리에서 가질 수 없음'), false, rows[1]);
+  assert.ok(rows[1].includes(categoryLabel('made', 'full-house')) && rows[1].includes('100.0%'), rows[1]);
+  assert.ok(rows[2].includes('+1.75') && rows[2].endsWith('값 없음'), rows[2]);
+});
+
+test('the equity view picked while a node read without them is out: the node read then has its equities read, and none is said of a value not read (r4 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  // (As the service answers them: a deal or the hand's end has no views — what they read of it is empty, and no equities.)
+  svc.answers['/api/lab/node'] = (body, query) => {
+    const said = base(body, query);
+    return said.ok && said.node.kind !== 'decision' ? { ...said, ...(body.extra ? { extra: {} } : {}), ...(body.equity ? { equity: null } : {}) } : said;
+  };
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(state.more?.equity);
+  page.press('전략');
+  await page.settled();
+  const held = page.svc.hold((route, body) => route === '/api/lab/node' && JSON.stringify(body?.path) === '[0]' && body?.equity === undefined);
+  const going = page.controller.descend(0);
+  await held.reached;
+  // The node on screen still has its equities: picking the view asks for nothing yet.
+  const asked = page.svc.sent('/api/lab/node').length;
+  page.press('에퀴티');
+  await Promise.resolve();
+  assert.equal(page.svc.sent('/api/lab/node').length, asked);
+  const again = page.svc.hold((route, body) => route === '/api/lab/node' && JSON.stringify(body?.path) === '[0]' && body?.equity === true);
+  held.go();
+  await again.reached;
+  // The node came without them: until they do, the view says they are on their way — not "none" for every class.
+  assert.deepEqual([state.path, state.more?.equity ?? null], [[0], null]);
+  assert.ok(page.view().includes(LAB_VIEWS_READING_KO), page.view());
+  assert.equal(page.$('lab-view').querySelector('[data-lab-cell^="node:equity:"]'), null);
+  again.go();
+  await going;
+  await page.settled();
+  assert.deepEqual(state.path, [0]);
+  const last = page.svc.sent('/api/lab/node').at(-1).body;
+  assert.deepEqual([last.path, last.extra, last.equity], [[0], true, true], JSON.stringify(last));
+  assert.ok(state.more?.equity?.classes, 'the equities of the node on screen');
+  assert.equal(page.$('lab-view').querySelector('[data-lab-cell="node:equity:AA"]').getAttribute('aria-label'), 'AA: 승률 83%');
+  assert.equal(page.view().includes(LAB_VIEWS_READING_KO), false);
+  // (A deal or the hand's end has no views to read: the equity view asks nothing of it, and reads it once.)
+  const reads = page.svc.sent('/api/lab/node').length;
+  await page.controller.descend(1);
+  await page.settled();
+  assert.equal(state.node.kind, 'chance');
+  assert.equal(page.svc.sent('/api/lab/node').length, reads + 1, 'one read of the deal');
+});
+
+test('the trainer record\'s trends unreadable: the answers kept apart, read from their own file, are said all the same (r4 of #445 PR-D)', async (t) => {
+  const svc = viewsService({ answers: { '/api/lab/trainer-history': () => ({ ok: true, available: false, reason: 'corrupt', flopIcm: { answers: 3 } }) } });
+  const page = await open(t, { svc });
+  page.$('tab-trainer').click();
+  await page.settled();
+  if (!page.svc.sent('/api/lab/trainer-history').length) { await page.controller.loadHistory(); await page.settled(); }
+  assert.ok(page.view().includes('기록을 읽을 수 없습니다.'), page.view());
+  assert.ok(page.view().includes('플랍·토너먼트($EV) 스팟의 답 3개는 따로 남겼고 위 추세에 넣지 않았습니다.'), page.view());
+});
+
+test('an equity refused for its cost on screen goes with the views when the solve is heard to have failed (r4 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  const COST = { code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 3000, limit: 2000 };
+  svc.answers['/api/lab/node'] = (body, query) => (body.equity && !svc.failed ? { ok: false, ...COST } : base(body, query));
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  page.press('에퀴티');
+  await page.settled();
+  const said = labError(COST.code, COST);
+  assert.ok(page.view().includes(said), page.view());
+  assert.ok(page.controller.state.equityRefused);
+  // The solve failed, heard in a read's answer: how long its equities would take goes with the rest of what the views said.
+  page.svc.failed = true;
+  await page.controller.descend(0);
+  await page.settled();
+  assert.equal(page.controller.state.equityRefused, null);
+  assert.equal(page.view().includes(said), false, page.view());
 });

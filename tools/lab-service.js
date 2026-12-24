@@ -825,7 +825,9 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       result = await (long ? longRead(entry, asking, () => passes(send, judge)) : asking());
     } catch (error) {
       if (said.has(error)) throw error;
-      return refuse(send, error, judge);
+      // (How long the equities would take is of the revision asked for, as a value is: content's refusal of it, too.)
+      const asked = revision ?? entry?.status?.revision ?? null;
+      return refuse(send, error, entry && error?.reason === 'equity-cost' ? () => { judge(); unchanged(entry, asked)(); } : judge);
     }
     return say(entry.entry.spotKeys, send, () => ({ ...shape(result, entry), solve: progress(entry) }),
       () => { judge(); unchanged(entry, revision ?? result.status.revision)(); });
@@ -888,12 +890,17 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     if (how.views) {
       let entry;
       let result;
+      let asked = null;
       try {
         entry = liveSolve(solveId);
+        asked = how.revision ?? entry.status?.revision ?? null;
         result = await (how.long ? longRead(entry, () => ask(entry, type, body)) : ask(entry, type, body));
       } catch (error) {
         if (said.has(error)) throw error;
-        return refuse(send, translate(error));
+        // (How long the equities would take is of the node's reaches at the revision asked for: it leaves, as a value does, only
+        // while that solve is the live one at that revision — design 2a.)
+        const refusal = translate(error);
+        return refuse(send, refusal, entry && refusal.reason === 'equity-cost' ? unchanged(entry, asked) : undefined);
       }
       const payload = { ...shape(result, entry), solve: progress(entry) };
       await release(entry.entry.spotKeys, handing(send, () => send(payload)), unchanged(entry, how.revision ?? result.status.revision));

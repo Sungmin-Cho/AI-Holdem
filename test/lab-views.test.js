@@ -469,6 +469,17 @@ test('equity of hands asked about one by one: valued whatever their own reach, c
   assert.equal(equityWork({ ...input, asked: hearts }).evaluations, plain.evaluations + plain.runouts * 3);
   const live = input.reach[0].findIndex((x) => x > 0);
   assert.equal(equityWork({ ...input, asked: [live, live, -1, 9999] }).evaluations, plain.evaluations);
+  // A hand the board blocks (r4): the range was made on the turn, and the river is the two of spades. Not valued, no work.
+  const turn = 'Kh 9h 4h 7h'.split(' ').map(cardInt);
+  const ranged = [rangeHands({ AA: 1, 22: 1 }, turn), rangeHands({ KK: 1 }, turn)];
+  const river = { hands: ranged, p: 0, reach: [Float64Array.from(ranged[0].weight), Float64Array.from(ranged[1].weight)], board: [...turn, cardInt('2s')] };
+  const blocked = [];
+  for (let i = 0; i < ranged[0].c1.length; i += 1) if (ranged[0].c1[i] === cardInt('2s') || ranged[0].c2[i] === cardInt('2s')) { blocked.push(i); river.reach[0][i] = 0; }
+  assert.equal(blocked.length, 3);
+  assert.equal(equityWork({ ...river, asked: blocked }).evaluations, equityWork(river).evaluations);
+  const shown = run(equitySteps({ ...river, asked: blocked }));
+  assert.ok(blocked.every((i) => Number.isNaN(shown.combos[i])), 'a blocked hand asked about has no equity');
+  assert.deepEqual([...shown.classes], [...run(equitySteps(river)).classes]);
 });
 
 test('classMixValues: weights are scaled by a power of two, so ordinary ones round as they did and unequal subnormal ones keep their proportions (r3 of #445 PR-D)', () => {

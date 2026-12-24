@@ -252,6 +252,10 @@ test('a hand asked about that its own strategy never brings to the node still ha
   // What is counted of the range is the same whether a hand is asked about or not.
   const bare = (await lab.ask('node', { path, revision: 2, extra: true, equity: true })).result;
   assert.deepEqual([bare.equity.classes, bare.extra.categories, bare.extra.classes], [result.equity.classes, result.extra.categories, result.extra.classes]);
+  // The hand asked about alone, without its class open (r4): valued all the same.
+  const alone = (await lab.ask('node', { path, revision: 2, extra: true, equity: true, side: 0, hand: ['Ah', 'As'] })).result;
+  assert.deepEqual([alone.equity.hand, alone.extra.hand.made, alone.equity.detail], [1, 'flush', undefined]);
+  assert.deepEqual([alone.equity.classes, alone.extra.categories], [result.equity.classes, result.extra.categories]);
 });
 
 test('the views neither read nor fill the nodes kept: a node kept is computed again with them, and one computed with them is not kept', async () => {
