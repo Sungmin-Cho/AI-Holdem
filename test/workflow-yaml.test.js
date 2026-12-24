@@ -142,7 +142,7 @@ test('an error names the line of the unsupported construct', () => {
 
 test('the real workflow parses into the jobs the contract tests read', () => {
   const workflow = parseWorkflowYaml(WORKFLOW);
-  assert.deepEqual(Object.keys(workflow.jobs), ['ui-browser', 'windows-publisher', 'test', 'linux-suite', 'windows', 'windows-suite']);
+  assert.deepEqual(Object.keys(workflow.jobs), ['ui-presentation', 'ui-sessions', 'ui-study', 'windows-publisher', 'test', 'linux-suite', 'windows', 'windows-suite']);
   assert.deepEqual(workflow.jobs.test.strategy.matrix.partition, ['services', 'loops', 'mixed', 'rest']);
   assert.equal(workflow.jobs.windows.steps.at(-1).with.overwrite, 'true');
 });
