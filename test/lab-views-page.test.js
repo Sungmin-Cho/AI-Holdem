@@ -3,7 +3,7 @@
 // one that does not (an older study service) is asked for nothing new, and the page is what it was.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_MINE_CHIP_ONLY_KO, labError } from '../server/drill-public/lab-format.js';
+import { ICM_UNIT_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_RANGE_CAVEAT_KO, gradeView, labError } from '../server/drill-public/lab-format.js';
 import { ESTIMATE, GAME, PRESETS, open, service, stoppedFlop } from './helpers/lab-page-harness.mjs';
 import { treePreset } from '../training/solver/presets.js';
 
@@ -218,4 +218,117 @@ test('a played hand\'s flop list during a measurement run is not shown: GRID_LOC
   assert.equal(page.controller.state.flopHand, null);
   assert.equal(page.$('flop-hand-panel').textContent.includes('d-3-flop'), false);
   assert.ok(page.controller.state.locked || page.controller.state.veiled, 'the lab is covered');
+});
+
+// A service whose spot is a tournament's when the form asks for one (its spec carries the utility), and whose node read with
+// the views says what the pot is worth to the player who acts there.
+const POT_VALUE = 5.25;
+function tournamentService() {
+  return viewsService({ answers: {
+    '/api/lab/spot': (body, query, svc, base) => {
+      const made = base(body, query);
+      return body.icm ? { ...made, spec: { ...made.spec, utility: { kind: 'icm', stacks: body.icm.stacks, payouts: [5000, 3000, 2000], seats: [0, 1] } } } : made;
+    },
+    '/api/lab/node': (body, query, svc, base) => {
+      const said = base(body, query);
+      if (!said.ok) return said;
+      return { ...said, ...(body.extra ? { extra: { ...EXTRA, ...(svc.spot && svc.icm ? { potValue: POT_VALUE } : {}) } } : {}), ...(body.equity ? { equity: EQUITY } : {}) };
+    } } });
+}
+const spotBodies = (page) => page.svc.sent('/api/lab/spot').map((request) => request.body);
+
+test('the $EV form: a tournament spot is asked for with every seat\'s stack, the payouts, the depth and the ante; chip EV with none of them', async (t) => {
+  const page = await open(t, { svc: tournamentService() });
+  assert.equal(page.$('f-utility-field').hidden, false, 'offered by a service with the views');
+  page.pick('f-street', 'river');
+  assert.equal(page.$('f-icm').hidden, true, 'chip EV first');
+  page.pick('f-utility', 'icm');
+  assert.deepEqual([page.$('f-icm').hidden, page.$('f-icm-note').textContent], [false, LAB_RANGE_CAVEAT_KO]);
+  const stacks = () => [...page.$('f-icm-stacks').querySelectorAll('input')];
+  assert.deepEqual(stacks().map((input) => [input.dataset.seat, input.value]), PRESETS.positions[6].map((seat) => [seat, '100']));
+  page.pick('f-street-depth', '40');
+  page.$('f-icm-equal').click();
+  stacks()[0].value = '25';
+  page.$('f-ante').checked = true;
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  const river = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', tree: 'light' };
+  assert.deepEqual(spotBodies(page).at(-1), { ...river, depth: 40, icm: { stacks: [25, 40, 40, 40, 40, 40], payouts: 'sng-50-30-20' }, ante: 'bb' });
+  // Shares given by hand; a stack that is not one is said, and nothing is asked for.
+  page.pick('f-icm-payouts', 'custom');
+  assert.equal(page.$('f-icm-custom-field').hidden, false);
+  page.$('f-icm-custom').value = '5000, 3000, 2000';
+  page.$('f-ante').checked = false;
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.deepEqual(spotBodies(page).at(-1), { ...river, depth: 40, icm: { stacks: [25, 40, 40, 40, 40, 40], payouts: [5000, 3000, 2000] } });
+  const asked = spotBodies(page).length;
+  stacks()[1].value = '0';
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.equal(spotBodies(page).length, asked, 'nothing is asked for');
+  assert.equal(page.$('f-icm-error').textContent, '좌석마다 0보다 큰 스택(BB)을 적어 주세요.');
+  // Chip EV again: none of them.
+  page.pick('f-utility', 'chip');
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.deepEqual(spotBodies(page).at(-1), river);
+  // A flop's depth is the flop form's own, sent once.
+  page.pick('f-street', 'flop');
+  page.$('f-depth').value = '20';
+  page.pick('f-tree', 'minimal');
+  page.pick('f-utility', 'icm');
+  stacks()[1].value = '20';
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  const flop = spotBodies(page).at(-1);
+  assert.deepEqual([flop.street, flop.depth, Object.hasOwn(flop.icm, 'stacks'), flop.ante], ['flop', 20, true, undefined]);
+});
+
+test('the $EV form is not offered by an older service, and nothing of it is sent', async (t) => {
+  const page = await open(t, { svc: viewsService({ presets: PRESETS }) });
+  assert.equal(page.$('f-utility-field').hidden, true);
+  page.pick('f-street', 'river');
+  page.$('f-utility').value = 'icm';
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  const [body] = spotBodies(page);
+  assert.deepEqual([Object.hasOwn(body, 'icm'), Object.hasOwn(body, 'depth'), Object.hasOwn(body, 'ante')], [false, false, false]);
+});
+
+test('a tournament spot refused for an input says which one', async (t) => {
+  const page = await open(t, { svc: tournamentService() });
+  page.pick('f-street', 'river');
+  page.pick('f-utility', 'icm');
+  page.svc.refusals['/api/lab/spot'] = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'icm-stacks' };
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  const said = labError('LAB_SPEC_INVALID', { code: 'LAB_SPEC_INVALID', reason: 'icm-stacks' });
+  assert.notEqual(said, labError('LAB_SPEC_INVALID'), 'the reason has words of its own');
+  assert.ok(page.status().includes(said), page.status());
+});
+
+test('a tournament spot\'s values are in prize-equivalent big blinds, and an answer\'s gap is put against what the pot is worth at its node', async (t) => {
+  const svc = tournamentService();
+  const page = await open(t, { svc });
+  page.pick('f-street', 'river');
+  page.pick('f-utility', 'icm');
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  svc.icm = true;
+  svc.at(40, 'done');
+  await page.poll();
+  await page.controller.select('AA');
+  await page.settled();
+  assert.ok(page.view().includes(`AA 콤보별 전략과 값(${ICM_UNIT_KO.trim()})`), page.view());
+  page.$('tab-trainer').click();
+  await page.settled();
+  const reads = page.svc.sent('/api/lab/node').length;
+  page.press('체크');
+  await page.settled();
+  // After the grade, the node of the question is read with the views, at the question's revision, for what the pot is worth there.
+  assert.deepEqual(page.svc.sent('/api/lab/node').slice(reads).map((request) => request.body), [{ solveId: 'solve-1', revision: 40, path: [], extra: true }]);
+  const expected = gradeView(GRADED(0), { icm: true, potValue: POT_VALUE });
+  for (const line of expected.lines) assert.ok(page.view().includes(line), `${line}\n${page.view()}`);
+  assert.match(expected.lines.join(' '), /그 사람 몫의 팟 값/);
 });
