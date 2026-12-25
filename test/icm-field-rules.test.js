@@ -66,17 +66,44 @@ test('thin: the thinner side counts from 30 hits on, and the rule of three adds 
   assert.equal(isThin([0, 0, 1000], [100, 10], 1000, 0.01), true); // 0.33 > 0.03: nobody finished in a paid place at all
 });
 
-test('paired crossings: the boundaries seen fewer than 30 times add up with the rule of three, under 3 se and under 5% of the difference', () => {
+test('paired crossings: the boundaries not trusted add up with the rule of three, under 3 se and under 5% of the difference', () => {
   const { pairResolved } = resolutionRules;
   const shifted = [100, 0];
   const at = (q1, q2) => Int32Array.from([0, q1, q2]);
-  assert.equal(pairResolved(at(30, 0), shifted, 1000, 0.1, 1), true);
+  assert.equal(pairResolved(at(44, 0), shifted, 1000, 0.1, 1), true);
   assert.equal(pairResolved(at(29, 0), shifted, 1000, 0.1, 1000), false); // 3.2 > 0.3
   assert.equal(pairResolved(at(29, 0), shifted, 1000, 1.05, 1000), false); // 3.2 > 3.15
   assert.equal(pairResolved(at(29, 0), shifted, 1000, 1.0667, 1000), true); // 3.2 <= 3.2001 and 3.2 <= 50
   assert.equal(pairResolved(at(29, 0), shifted, 1000, 1.0667, 63), false); // 3.2 > 5% of 63 = 3.15
   assert.equal(pairResolved(at(29, 0), shifted, 1000, 1.0667, 64.1), true); // 3.2 <= 3.205
   assert.equal(pairResolved(at(29, 0), shifted, 1000, 1.0667, -64.1), true); // the size of the difference counts
+});
+
+test('a boundary is trusted only when count - 2 sqrt(count), a lower bound for the expected count, is 30 or more: 43 is not, 44 is (#517)', () => {
+  const { pairResolved, bubbleOf } = resolutionRules;
+  const shifted = [100, 0];
+  const at = (q1, q2) => Int32Array.from([0, q1, q2]);
+  for (const count of [30, 35, 43]) assert.equal(pairResolved(at(count, 0), shifted, 1000, 0.1, 1000), false, `count ${count}`);
+  assert.equal(pairResolved(at(44, 0), shifted, 1000, 0.1, 1000), true);
+  // what an untrusted boundary may carry is still sized (count + 3) / n: 100 * 38 / 1000 = 3.8 against 3 se and 5%
+  assert.equal(pairResolved(at(35, 0), shifted, 1000, 1.27, 77), true);
+  assert.equal(pairResolved(at(35, 0), shifted, 1000, 1.26, 77), false);
+  // two paid places (one paid place would be a chip share that needs no sample): the unresolved sample publishes nothing
+  const paid = [100, 50];
+  const noise = { n: 500, varL: 1, varW: 1, cov: 0, resolved: pairResolved(at(35, 0), paid, 1000, 0.1, 1000) };
+  assert.equal(bubbleOf(1, paid, 1, 1, noise, null).status, 'noisy');
+});
+
+test('the reported tail geometry publishes no bubble factor at the three seeds that did (#517)', () => {
+  const request = {
+    players: 10, totalChips: 409, table: { stacks: [200, 200], hero: 0 }, field: { model: 'groups', groups: [{ count: 7, stack: 1 }, { count: 1, stack: 2 }] }, prizes: [1000000000001, 1000000000000], samples: 1000,
+  };
+  for (const seed of [186, 1186, 1833]) {
+    const row = estimateFieldIcm({ ...request, seed }).bubble[0];
+    assert.equal(row.status, 'noisy', `seed ${seed}`);
+    assert.equal(row.bf, null, `seed ${seed}`);
+    assert.equal(row.riskPremium, null, `seed ${seed}`);
+  }
 });
 
 test('the bubble factor needs resolved pilot findings and a defined estimating ratio; for an exact result a gap over the rounding', () => {
@@ -241,9 +268,21 @@ test('publication is decided on the pilot: the same pilot publishes the same way
     players: 10, totalChips: 409, table: { stacks: [200, 200], hero: 0 }, field: { model: 'groups', groups }, prizes: [1, 1], samples, seed,
   }).bubble[0];
   // 1354 and 1355 samples have the same 677-sample pilot (the streams are the same); the estimating half has one sample more
+  // since #517 (a pilot count of 44 or more is needed) a 677-sample pilot of this request rarely publishes: these seeds compare noisy with noisy
   for (const seed of [15467, 32515, 1, 2, 3, 4, 5, 6]) assert.equal(at(1354, seed).status, at(1355, seed).status, `seed ${seed}`);
-  assert.equal(at(1355, 15467).status, 'ok'); // a pilot that found its crossings publishes; a thin estimating half only widens the interval
-  assert.ok(at(1355, 15467).se > 10);
+  // 2000 and 2001 samples share a 1000-sample pilot. The seeds are taken by rule, not picked: from 1 upward, the first
+  // three that publish at 2001 samples and the first three that do not.
+  const taken = { ok: [], noisy: [] };
+  for (let seed = 1; seed <= 2000 && (taken.ok.length < 3 || taken.noisy.length < 3); seed += 1) {
+    const { status } = at(2001, seed);
+    if (taken[status].length < 3) taken[status].push(seed);
+  }
+  assert.equal(taken.ok.length, 3, 'published cases to compare');
+  assert.equal(taken.noisy.length, 3, 'unpublished cases to compare');
+  for (const seed of [...taken.ok, ...taken.noisy]) assert.equal(at(2000, seed).status, at(2001, seed).status, `seed ${seed}`);
+  // moved here from at(1355, 15467), whose pilot counts too few winning crossings for the #517 rule
+  assert.equal(at(2001, 35275).status, 'ok'); // a pilot that found its crossings publishes; a thin estimating half only widens the interval
+  assert.ok(at(2001, 35275).se > 10);
 });
 
 test('every property of a request is read once: a getter that answers differently later cannot split a check from its use', () => {
