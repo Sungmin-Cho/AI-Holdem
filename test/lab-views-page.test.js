@@ -1642,6 +1642,7 @@ test('a cost refusal said from what a superseded read met, with no values on scr
   const mend = page.breakPaint();
   // (A turn's or a river's solve goes on as it is started, by its spot: the start is held before the service has it.)
   const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined, { answered: false });
+  t.after(() => held.go());
   page.$('solve-more').click();
   await held.reached;
   assert.equal(page.view().includes('약 3.1초'), false, page.view());
@@ -1669,6 +1670,7 @@ test('a push/fold start that names the solve whose trainer answer\'s read failed
   const prompt = '스택과 가치 기준을 정하고';
   assert.ok(page.view().includes(prompt), page.view());
   const held = page.svc.hold((route) => route === '/api/lab/pushfold-solve');
+  t.after(() => held.go());
   const going = page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
   await held.reached;
   assert.equal(page.svc.sent('/api/lab/pushfold-solve').at(-1).body.replace, 'solve-1');
@@ -1702,10 +1704,16 @@ test('a push/fold start that names the turn or river solve on screen: what its r
   await page.controller.setMode('pushfold');
   await page.settled();
   const held = page.svc.hold((route) => route === '/api/lab/pushfold-solve');
+  t.after(() => held.go());
   const started = page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
   await held.reached;
   assert.equal(page.svc.sent('/api/lab/pushfold-solve').at(-1).body.replace, 'solve-1');
+  // (Every paint of the tab counts, the first one at the click too: it is made before the tab's own read is queued.)
+  const from = page.views.length;
   page.$('tab-mine').click();
+  const painted = page.views.slice(from);
+  assert.ok(painted.length > 0, 'the tab was painted');
+  assert.equal(painted.some((text) => text.includes('약 3.1초')), false, painted.join('\n---\n'));
   assert.equal(page.view().includes('약 3.1초'), false, page.view());
   page.controller.repaint();
   assert.equal(page.view().includes('약 3.1초'), false, page.view());
