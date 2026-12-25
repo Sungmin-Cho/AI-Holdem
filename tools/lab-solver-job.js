@@ -21,7 +21,11 @@ import { icmModel } from '../training/solver/icm-table.js';
 import { LOCK_LIMITS, checkBlocking, checkStrategy, lockDigest, packLocks } from '../training/solver/locks.js';
 import { CONVERGED_SHARE, createSolution, nodeAt } from '../training/solver/solution.js';
 import { xorshift32 } from '../shared/poker-eval.js';
-import { createWorkerSolver } from './solver-workers.js';
+import {
+  EXPLOIT_FIELDS, EXPLOIT_POLICY_IDS, distinctBlocks, exploitRequestHash, exploitSummary, lockBytes, lockedCellsHash, policyCalls, seedPlan, sizeSummary,
+} from '../training/solver/exploit.js';
+import { conversionBytes, createConversion, locksOf, offsetsOf, readReplay } from './lab-solver-policy.js';
+import { WORKER_LIMITS, createWorkerSolver } from './solver-workers.js';
 
 const MEASURE_EVERY = 20;
 const PROGRESS_MS = 400;
@@ -63,8 +67,49 @@ export function workersWithin(kernelSpot, { workers, maxBytes, locks = null }) {
 }
 
 // The fields of a start. One with locks holds these and no other: a field this version does not know could change what
-// the locks mean.
+// the locks mean. So does one with a bot's policy to exploit.
 const START_FIELDS = Object.freeze(['spec', 'target', 'goal', 'deadlineMs', 'workers', 'active', 'maxBytes']);
+
+/**
+ * The bot of a start (design §3.4): { policyId, side, seeds, blocks, replay }, the policy of the catalog to convert for
+ * `side` of a turn or river spot in chips, with the seeds and blocks of its street and the replay of the preset the spot
+ * was made from (tools/lab-solver-policy.js). Anything else is LAB_SPEC_INVALID.
+ */
+function readExploit(given, spec) {
+  const bad = (what) => coded('LAB_SPEC_INVALID', `exploit: ${what}`);
+  if (typeof given !== 'object' || given === null || Object.keys(given).sort().join() !== EXPLOIT_FIELDS.join()) throw bad('a policy, a side, its seeds and blocks, a replay');
+  if (spec?.utility !== undefined || (spec?.street !== 'turn' && spec?.street !== 'river')) throw bad('a turn or river spot in chips');
+  const { policyId, side, seeds, blocks } = given;
+  if (!EXPLOIT_POLICY_IDS.includes(policyId)) throw bad('a policy of the catalog');
+  if (side !== 0 && side !== 1) throw bad('the side of the bot');
+  const plan = seedPlan(spec.street);
+  if (seeds !== plan.seeds || blocks !== plan.blocks) throw bad('the seeds and blocks of the street');
+  let replay;
+  try { replay = readReplay(given.replay); } catch { throw bad('the replay of a preset'); }
+  return { policyId, side, seeds, blocks, replay };
+}
+
+/**
+ * Whether an exploit solve of a bot on `side` fits in `limit` bytes in each of its phases (design §3.8), on the most
+ * threads up to `threads` with which it does: the conversion (`converters` workers, CHILD_BYTES and the locked
+ * strategies), the equilibrium (admitLab beside the locked strategies) and the best responses (the copy of the storage
+ * and the locked strategies). { fits, threads, converters, lock, bytes: { convert, solve, answer } }.
+ */
+export function admitExploit(prepared, kernelSpot, { side, plan, threads, limit }) {
+  const lock = lockBytes(prepared, side, plan);
+  // What the conversion holds besides, in this thread: its workers' copy of the index and their halt flag (4 bytes each),
+  // and what each unit's walk told of its raises (an error and its node, 12 bytes a raise, at most one a call of the policy).
+  const held = 4 * (prepared.tree.decisions.length + 1) + 12 * policyCalls(prepared, side, plan.seeds);
+  const solve = admitLab(kernelSpot, { threads, limit: limit - lock });
+  let converters = threads;
+  let convert;
+  for (;; converters -= 1) {
+    convert = CHILD_BYTES + lock + held + conversionBytes(prepared, plan, converters);
+    if (convert <= limit || converters <= 1) break;
+  }
+  return { fits: solve.fits && convert <= limit, threads: solve.threads, converters, lock,
+    bytes: { convert, solve: solve.bytes + lock, answer: CHILD_BYTES + lock + kernelSpot.layout.cells * 8 } };
+}
 
 /**
  * The locks of a start, [{ path, strategy }], as a Map of the tree's nodes to strategies (training/solver/locks.js):
@@ -143,6 +188,7 @@ function bestResponseSolve({ tree, board, hands, hero, bytes, maxBytes, makeSolv
  *   kernel    the solver that iterates and measures (tools/solver-workers.js)
  *   settle    puts a copy of the kernel's storage under the tree; until then, and after unsettle, the tree has none
  *   solution  the answers (solution.js), read from the tree through cfr.js's query methods
+ *   reader    the cfr.js solver they are read with, made without the tree's decisions: it reads the arrays under them
  * `workers` is how many worker threads there may be, `active` how many of them compute at once.
  *
  * `locks` (readLocks) are decisions whose player does not choose. The solve then has as well:
@@ -165,7 +211,8 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
   }
   const { tree, hands, board, bytes } = prepareSpot(spec);
   // A cfr.js solver makes arrays for every decision it is told of: told of none, it makes none and reads the nodes'.
-  const { size, averageStrategy, valuesAt, compatibleExact, pairs, utility: valued = null } = makeSolver({ tree: { ...tree, decisions: [] }, board, hands, ...(utility ? { utility } : {}) });
+  const reader = makeSolver({ tree: { ...tree, decisions: [] }, board, hands, ...(utility ? { utility } : {}) });
+  const { size, averageStrategy, valuesAt, compatibleExact, pairs, utility: valued = null } = reader;
   const view = { size, averageStrategy, valuesAt, compatibleExact, utility: valued };
   const strategies = given === undefined ? null : readLocks(given, { tree, hands });
   if (strategies) { try { checkBlocking(hands, pairs); } catch (error) { throw coded('LAB_SPEC_INVALID', error.message); } }
@@ -209,7 +256,7 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
     if (error?.code === 'SOLVER_TOO_LARGE') throw coded('SOLVER_INTERNAL', 'an array could not be made as the kernel started');
     throw error;
   }
-  return { tree, bytes, size, kernel, ...held, solution: createSolution({ spec, tree, solver: view, hands, asked, utility }), unsettle,
+  return { tree, hands, reader, bytes, size, kernel, ...held, solution: createSolution({ spec, tree, solver: view, hands, asked, utility }), unsettle,
     settle: async () => { layStorage(kernelSpot, nodes, await kernel.copyStorage()); } };
 }
 
@@ -248,15 +295,25 @@ async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, 
     } } };
 }
 
+// Ends what `closing` ends (a promise of its end): { confirmed } once it has ended, not confirmed when it fails or takes
+// longer than a worker's end may (solver-workers.js).
+function ended(closing) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ confirmed: false }), WORKER_LIMITS.terminateMs);
+    closing.then(() => { clearTimeout(timer); resolve({ confirmed: true }); }, () => { clearTimeout(timer); resolve({ confirmed: false }); });
+  });
+}
+
 /**
  * The state machine behind the messages, with the clock and the yield
  * injected so it can be driven without a process.
  *   post(message)            sends an event or a reply to the service
  *   pause()                  resolves once queued messages have been handled
  *   makeSolve(spec, options) makes the solve, as createLabSolve does
+ *   convert(options)         makes the conversion of a bot's policy, as lab-solver-policy.js createConversion does
  */
 export function createLabJob({ post, now = Date.now, pause = () => new Promise((resolve) => setImmediate(resolve)), makeSolve = createLabSolve,
-  collect = globalThis.gc }) {
+  convert = createConversion, collect = globalThis.gc }) {
   let job = null;
   let starting = false;
   // While an iteration, a measurement or the copy is under way, what comes waits: for the pause between two iterations,
@@ -286,10 +343,12 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       ...(job.potValues ? { icm: { potValues: [...job.potValues], gains: job.icm ? [...job.icm.gains] : null, gainShares: job.icm ? [...job.icm.gainShares] : null } } : {}),
       // What the solve is, and not what it found: a status is told without the checks a content answer passes in the service.
       ...(job.exploit ? { exploit: { method: job.exploit.method, hero: job.exploit.hero } } : {}),
+      ...(job.bot ? { exploit: { policyId: job.bot.policyId, side: job.bot.side, seeds: job.bot.seeds, phase: job.bot.phase } } : {}),
       ...(job.locks ? { locks: { count: job.locks.count, players: [...job.locks.players] } } : {}) };
   }
   // What a content answer of a solve with locks says besides: which locks, and the value of the best answer to them.
   function lockFacts() {
+    if (job.bot) return { locked: { ...job.bot.locked }, exploit: structuredClone(job.bot.summary) };
     if (!job.locked) return {};
     return { locked: { ...job.locked }, ...(job.exploit ? { exploit: { ...job.exploit } } : {}) };
   }
@@ -325,6 +384,9 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
         await measure();
         if (job.icm ? job.icm.share <= job.goal : job.gap <= job.goal * job.spec.pot) return 'goal';
       }
+      // A bot's equilibrium that reached its target has ended, past its deadline too: one held there at the most iterations
+      // a solve may have would never end (it could not be told to go on).
+      if (job.bot && job.kernel.iteration >= job.target) return 'target';
       if (now() - job.since + job.elapsed >= job.deadlineMs) return 'deadline';
       if (now() - job.posted >= PROGRESS_MS) { job.posted = now(); post({ event: 'progress', status: snapshot(), notices }); }
     }
@@ -335,11 +397,14 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   async function run() {
     let stopped;
     try {
-      stopped = await advance();
+      // A bot's policy is converted before its equilibrium is solved (converting).
+      // (A conversion that stands has run no iteration: nothing is measured or laid after it.)
+      stopped = job.bot?.phase === 'convert' ? await converting() : await advance();
       if (job.kernel.iteration > 0 && job.measuredAt !== job.kernel.iteration) await measure();
       // Nothing is read at iteration 0 (ready), so a solve that ran nothing has no copy to make: it touches no thread, and
       // one lost after the solve stood ready fails the first iteration, as in main, not this stop.
       if (!job.laid && job.kernel.iteration > 0) { await job.settle(); job.laid = true; }
+      if (job.bot && (stopped === 'goal' || stopped === 'target')) await respond();
     } catch { stopped = null; }
     // A flop solve that lost its workers has no answers left, even when nothing was asked of them since (it was stopped
     // before its next iteration): it failed.
@@ -350,9 +415,91 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     if (stopped === null) fail();
     else {
       job.stopped = stopped;
-      post({ event: 'done', status: snapshot() });
+      // A bot's solve that has ended says which locks it answers from; one that only stands (converting or solving) does not.
+      post({ event: 'done', status: snapshot(), ...(job.bot?.phase === 'done' ? { locked: { ...job.bot.locked } } : {}) });
     }
     release();
+  }
+
+  /**
+   * The conversion of a bot's policy (design §3.8), until it is whole or something stops it: what comes meanwhile is
+   * answered at once (it cannot change what the workers do), a stop or the deadline holds the workers after their unit,
+   * and progress is told as a solve's. A whole conversion's workers end before the equilibrium is made, which then runs
+   * as any solve (advance). Returns what stopped it.
+   */
+  async function converting() {
+    const { bot } = job;
+    let outcome = null;
+    const running = bot.conversion.run().then((result) => { outcome = result; }, (error) => { outcome = { error }; });
+    void running.then(() => bot.wake?.());
+    let held = null;
+    for (;;) {
+      release();
+      const left = job.deadlineMs - (now() - job.since + job.elapsed);
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, Math.max(0, Math.min(PROGRESS_MS, left)));
+        bot.wake = () => { clearTimeout(timer); resolve(); };
+        if (outcome) bot.wake();
+      });
+      bot.wake = null;
+      busy = true;
+      if (outcome) break;
+      if (held === null && (job.halt || now() - job.since + job.elapsed >= job.deadlineMs)) { held = job.halt ? 'stopped' : 'deadline'; bot.conversion.stop(); }
+      if (now() - job.posted >= PROGRESS_MS) { job.posted = now(); post({ event: 'progress', status: snapshot(), notices }); }
+    }
+    if (outcome.error) throw outcome.error;
+    // A hold that came first holds it, even when the last unit ended meanwhile: what was converted is taken over when the
+    // solve is told to go on (the conversion's next run is then finished at once).
+    if (!outcome.finished || held !== null) return held;
+    // Its threads end before what it made is read (the sizes are summed in this thread then, with no worker left beside
+    // it), and before the next phase's start, or nothing more is done.
+    if (!(await job.kernel.close()).confirmed) throw coded('SOLVER_INTERNAL', 'a worker of the conversion was not seen to end');
+    const { cells, offsets, length, sizes } = bot.conversion.result();
+    Object.assign(bot, { conversion: null, cells, sizes });
+    const made = await makeSolve(job.spec, { workers: bot.workers, active: job.active, maxBytes: bot.maxBytes - bot.lock });
+    // The tree it is solved on is the tree it was converted on.
+    const n = made.hands[bot.side].c1.length;
+    const own = offsetsOf(made.tree, bot.side, n);
+    if (own.length !== length || own.offsets.some((at, i) => at !== offsets[i])) {
+      // Its threads end as a failed solve's do (fail): the kernel is the job's from here.
+      job.kernel = made.kernel;
+      throw coded('SOLVER_INTERNAL', 'the conversion is not of the tree that is solved');
+    }
+    Object.assign(job, { tree: made.tree, hands: made.hands, reader: made.reader, size: made.size, kernel: made.kernel, solution: made.solution, settle: made.settle, unsettle: made.unsettle });
+    // A notice heard while it was made counts too: the service does not say the same count again.
+    job.kernel.setActive(job.active);
+    bot.offsets = offsets;
+    bot.phase = 'solve';
+    return advance();
+  }
+
+  /**
+   * From the equilibrium to the best responses (design §3.8), on the one storage there is: the copy laid under the tree.
+   * The kernel's threads end first, or nothing is answered. Then, with the bot's decisions locked to the strategy of all
+   * seeds and of each block in turn: the equilibrium hero's value against it, every one of them before the first best
+   * response writes over the hero's strategy; then each block's best response, and the whole's last, so that the tree
+   * keeps the whole's lock and the best answer to it (one action a hand, in the copy's own arrays).
+   */
+  async function respond() {
+    const { bot, tree, reader } = job;
+    if (!(await job.kernel.close()).confirmed) throw coded('SOLVER_INTERNAL', 'a worker of the solve was not seen to end');
+    const { iteration } = job.kernel;
+    // What solved it goes with its threads, what laid its copy too (that would keep the kernel and its own pages): the
+    // copy under the tree is what is read from here on, and nothing is laid or let go of again.
+    Object.assign(job, { kernel: { iteration, setActive() {}, close: async () => ({ confirmed: true }) }, settle: null, unsettle() {} });
+    const hero = 1 - bot.side;
+    const n = job.hands[bot.side].c1.length;
+    const lay = (c) => { for (const [node, strategy] of locksOf(tree, bot.offsets, bot.cells[c], n)) node.lock = strategy; };
+    const eqValue = reader.gameValue(hero);
+    const eqVsBot = bot.cells.map((_, c) => { lay(c); return reader.gameValue(hero); });
+    const values = [];
+    for (const c of [...bot.cells.keys()].slice(1).concat(0)) { lay(c); values[c] = reader.bestResponse(hero, tree.decisions); }
+    const gapShare = job.gap / job.spec.pot;
+    bot.summary = exploitSummary({ value: values[0], eqValue, eqVsBot: eqVsBot[0], blockValues: values.slice(1), blockEqVsBot: eqVsBot.slice(1),
+      eq: { iterations: iteration, gapShare, converged: gapShare <= CONVERGED_SHARE }, distinct: distinctBlocks(bot.cells), sizes: bot.sizes, pot: job.spec.pot });
+    bot.locked = { nodes: bot.nodes, hash: lockedCellsHash(bot.cells) };
+    job.solution = createSolution({ spec: job.spec, tree, solver: reader, hands: job.hands, exact: hero, asked: [hero] });
+    bot.phase = 'done';
   }
   // Whatever it was, the storage may be half updated: the solve is over, and nothing is measured or read any more. What
   // it was made of goes: its threads end, and the tree, the solution and the copy are let go of. What is left answers what
@@ -366,7 +513,8 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     job.final = snapshot();
     post({ event: 'failed', code: job.failed, status: snapshot() });
     const closing = job.kernel.close().catch(() => {});
-    for (const key of ['kernel', 'tree', 'solution', 'size', 'settle', 'unsettle', 'cache']) job[key] = null;
+    for (const key of ['kernel', 'tree', 'solution', 'size', 'settle', 'unsettle', 'cache', 'reader', 'hands']) job[key] = null;
+    if (job.bot) Object.assign(job.bot, { conversion: null, cells: null });
     // Garbage is not looked for by itself in a process that does nothing more, so it is asked for: once the threads are
     // gone and this turn is over (asked for here, the closing kernel and the stack of the run would still hold the solve).
     void closing.then(() => new Promise((resolve) => { setImmediate(resolve); })).then(() => { try { collect?.(); } catch { /* it goes when it goes */ } });
@@ -378,20 +526,47 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     job.posted = 0;
   }
 
+  /**
+   * An exploit solve as it starts: the conversion of the bot's policy, its workers made (lab-solver-policy.js), once the
+   * solve is known to fit in every phase (admitExploit). Until the equilibrium is made, the conversion is what the job
+   * holds as its kernel: what a threads notice and a close reach.
+   */
+  function makeExploit(spec, asked, { workers, active, maxBytes }) {
+    const prepared = prepareSpot(spec);
+    let kernelSpot;
+    try { kernelSpot = prepareKernelSpot(spec, { maxBytes: Infinity }); } catch { throw coded('SOLVER_INTERNAL', 'the kernel does not take the spot'); }
+    const plan = { seeds: asked.seeds, blocks: asked.blocks };
+    const admitted = admitExploit(prepared, kernelSpot, { side: asked.side, plan, threads: workers, limit: maxBytes });
+    if (!admitted.fits) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
+    // (Told more at once than it has workers, a conversion takes them all.)
+    const conversion = convert({ spec, replay: asked.replay, policyId: asked.policyId, side: asked.side, workers: admitted.converters, active });
+    const nodes = prepared.tree.decisions.filter((node) => node.player === asked.side).length;
+    return { bytes: prepared.bytes, decisions: prepared.tree.decisions.length, size: prepared.hands.map((hand) => hand.c1.length), active,
+      kernel: { iteration: 0, setActive: (count) => conversion.setActive(count), close: () => ended(conversion.close()) }, settle: async () => {}, unsettle() {},
+      bot: { ...asked, phase: 'convert', conversion, nodes, request: exploitRequestHash(asked), workers: admitted.threads, maxBytes, lock: admitted.lock } };
+  }
+
   // Answers once the solve stands ready; it begins after the answer, so no event of it comes first.
   function start(body, answer, refuse) {
     if (job || starting) throw coded('LAB_BUSY', 'this job already holds a solve');
     const { spec, target, goal, deadlineMs, workers, active, maxBytes, locks } = body;
+    // A start of a kind this job does not know is refused, not solved as a plain spot: the service it came from expects
+    // another answer (main's job read only the fields it knew, so the service checks what the answer says it solved).
+    if (Object.keys(body).some((field) => field !== 'locks' && field !== 'exploit' && !START_FIELDS.includes(field))) {
+      throw coded('LAB_SPEC_INVALID', 'a start of an unknown kind');
+    }
     const locking = Object.hasOwn(body, 'locks');
     if (locking && (locks === undefined || Object.keys(body).some((field) => field !== 'locks' && !START_FIELDS.includes(field)))) {
       throw coded('LAB_SPEC_INVALID', 'a start with locks');
     }
+    // (One with a bot and anything else is refused above: a field this job does not know, or locks beside it.)
+    const asked = Object.hasOwn(body, 'exploit') ? readExploit(body.exploit, spec) : null;
     // What the starting pot is worth to each player of a tournament spot: the units of its gap (snapshot). Known before
     // anything is made, so nothing is made for a spot this cannot be said of.
     const model = spec?.utility === undefined ? null : icmModel(spec);
     const potValues = model === null ? null : [model.potValue(0, [0, 0]), model.potValue(1, [0, 0])];
     starting = true;
-    makeSolve(spec, { workers, active, maxBytes, ...(locking ? { locks } : {}) }).then((made) => {
+    (asked ? Promise.resolve().then(() => makeExploit(spec, asked, { workers, active, maxBytes })) : makeSolve(spec, { workers, active, maxBytes, ...(locking ? { locks } : {}) })).then((made) => {
       job = { ...made, decisions: made.decisions ?? made.tree.decisions.length, spec, target: made.target ?? target, goal, deadlineMs, gap: null, potValues, icm: null, measuredAt: -1,
         running: false, lost: false, halt: false, stopped: null, failed: null, elapsed: 0, since: 0, posted: 0, cache: new Map(), laid: false };
       // A kernel that breaks while the solve runs fails what it was asked for (run). One that breaks while the solve stands
@@ -401,7 +576,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       // (A flop solve has no copy. It fails then and there, or as its run ends.)
       if (made.live) void made.kernel.broken.then(() => { if (job.failed) return; job.lost = true; if (!job.running) fail(); });
       begin();
-      answer({ bytes: made.bytes, ...(job.locked ? { locked: { ...job.locked } } : {}), status: snapshot() });
+      answer({ bytes: made.bytes, ...(job.locked ? { locked: { ...job.locked } } : {}), ...(job.bot ? { locked: { nodes: job.bot.nodes, hash: job.bot.request } } : {}), status: snapshot() });
       void run();
     }).catch((error) => { starting = false; refuse(error); });
   }
@@ -410,8 +585,9 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   function more({ target, deadlineMs }) {
     need();
     if (job.failed) throw coded('LAB_FAILED', 'the solve failed');
-    // An exact best response has nothing to go on with: a caller sees that from a status that does not run.
-    if (job.exploit) return { status: snapshot() };
+    // An exact best response has nothing to go on with, nor has a bot's solve that has ended: a caller sees that from a
+    // status that does not run.
+    if (job.exploit || job.bot?.phase === 'done') return { status: snapshot() };
     if (job.running) {
       job.target = Math.max(job.target, target);
       // A flop solve's request to go on that came after a stop takes its place: the service sends one only once it was asked
@@ -431,11 +607,21 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   function need() {
     if (!job) throw coded('LAB_NOT_FOUND', 'no solve');
   }
+  // A node of a bot's decision says how its raises were moved onto the tree's sizes (sizeSummaries).
+  function sized(path, node) {
+    const at = job.bot ? nodeAt(job.tree, path) : null;
+    if (at?.type !== 'decision' || at.player !== job.bot.side) return node;
+    const own = job.bot.sizes.nodes.find((entry) => entry.node === at.id);
+    const { mapped, unmapped, p50, p90, max } = own ?? sizeSummary([], 0);
+    return { ...node, sizes: { mapped, unmapped, p50, p90, max } };
+  }
   // Content is read from a strategy that is standing still, and from the revision the caller saw.
   function ready(revision) {
     need();
     if (job.failed || job.lost) throw coded('LAB_FAILED', 'the solve failed');
     if (job.running || job.kernel.iteration < 1) throw coded('LAB_NOT_READY', 'the solve is still running');
+    // A bot's solve has answers once its best responses are made, and none while it converts or solves.
+    if (job.bot && job.bot.phase !== 'done') throw coded('LAB_NOT_READY', 'the bot\'s solve has not ended');
     if (revision !== undefined && revision !== null && revision !== job.kernel.iteration) throw coded('LAB_STALE', 'the solve has moved on');
   }
   function keep(key, value) {
@@ -460,22 +646,24 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
 
   const handlers = {
     more,
-    stop() { need(); if (job.running) job.halt = true; return { status: snapshot() }; },
+    stop() { need(); if (job.running) { job.halt = true; job.bot?.wake?.(); } return { status: snapshot() }; },
     status() { need(); return { status: snapshot() }; },
     node({ path, side = null, hand = null, detail = null, revision = null }) {
       ready(revision);
       const key = JSON.stringify(['node', path, side, hand, detail]);
       if (job.live && !job.cache.has(key)) return liveNode(key, path, { side, hand, detail });
-      return { node: cached(key, () => job.solution.node(path, { side, hand, detail })), ...lockFacts(), status: snapshot() };
+      return { node: cached(key, () => sized(path, job.solution.node(path, { side, hand, detail }))), ...lockFacts(), status: snapshot() };
     },
     grade({ path, side, hand, action, revision = null }) {
       ready(revision);
-      if (job.locked && nodeAt(job.tree, path).lock) throw coded('LAB_SPEC_INVALID', 'a strategy that was set is not graded');
+      if ((job.locked || job.bot) && nodeAt(job.tree, path).lock) throw coded('LAB_SPEC_INVALID', 'a strategy that was set is not graded');
       const converged = (job.icm ? job.icm.share : job.gap / job.spec.pot) <= CONVERGED_SHARE;
       return { grade: cached(JSON.stringify(['grade', path, side, hand, action]), () => job.solution.grade(path, { side, hand, action, converged })), ...lockFacts(), status: snapshot() };
     },
     deal({ side = null, seed = null, revision = null }) {
       ready(revision);
+      // Of a bot's solve the hero is asked (solution.js `asked`), never the bot.
+      if (job.bot && side === job.bot.side) throw coded('LAB_SPEC_INVALID', 'a question is of the hero, not of the bot');
       let uniform;
       if (seed === null) uniform = () => randomInt(0x100000000) / 0x100000000;
       else { const next = xorshift32(seed); uniform = () => next() / 0x100000000; }
@@ -514,7 +702,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   return {
     handle(message) {
       // How many workers compute at once, from the next traversal on. Not a request: it does not wait and has no answer.
-      if (message?.type === 'threads') { notices += 1; if (job && !job.failed) job.kernel.setActive(message.active); heard(); }
+      if (message?.type === 'threads') { notices += 1; if (job && !job.failed) { job.active = message.active; job.kernel.setActive(message.active); } heard(); }
       else if (busy) held.push(message);
       else take(message);
     },

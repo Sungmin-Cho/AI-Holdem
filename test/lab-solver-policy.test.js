@@ -598,8 +598,19 @@ test('a failure is final: a part a worker finishes after it is no result, no wor
   assert.equal(await settled(run), failure);
   threads[0].emit('message', part(threads[0].posts[0].task));
   assert.equal(threads[0].posts.length, 1);
+  // The first failure is the one that stands: another after it changes nothing.
+  threads[0].emit('error', new Error('a later one'));
+  // Nor is any worker given more when how many convert at once changes after it.
+  conversion.setActive(2);
+  assert.deepEqual(threads.map((thread) => thread.posts.length), [1, 1]);
   assert.equal(caught(() => conversion.result()), failure);
+  assert.equal(await settled(conversion.run()), failure);
   await conversion.close();
+
+  // The limits each worker runs with are its thread's own.
+  const limited = start(2, (k) => Object.assign(new FakeWorker(), { resourceLimits: { maxOldGenerationSizeMb: 10 + k } }));
+  assert.deepEqual(limited.conversion.limits(), [{ maxOldGenerationSizeMb: 10 }, { maxOldGenerationSizeMb: 11 }]);
+  await limited.conversion.close();
 
   // The same ranges with no failure: every part counted, and the result is given.
   const fine = start(2);
@@ -658,6 +669,8 @@ test('a failure is final: a part a worker finishes after it is no result, no wor
   for (const thread of quiet.threads) thread.emit('message', { type: 'paused', task: thread.posts[0].task, used: 1 });
   assert.deepEqual(await first, { finished: false });
   quiet.threads[1].emit('exit', 0);
+  // Nothing waits for that failure between two runs: the worker left is ended by the conversion itself.
+  assert.deepEqual(quiet.threads.map((thread) => thread.ended), [true, true]);
   const after = await settled(quiet.conversion.run());
   assert.equal(after?.code, 'SOLVER_INTERNAL');
   assert.match(after.message, /ended before close/);
@@ -671,6 +684,32 @@ test('a failure is final: a part a worker finishes after it is no result, no wor
     createWorker: () => { if (made.length === 2) throw refused; const thread = new FakeWorker(); made.push(thread); return thread; } }));
   assert.equal(thrown, refused);
   assert.deepEqual(made.map((thread) => thread.ended), [true, true]);
+});
+
+test('fewer converting at once than there are workers: one that holds a range of hands goes on before another takes the next', async () => {
+  const n = prepareSpot(RIVER_SPOT.spec).hands[1].c1.length;
+  const threads = [];
+  const conversion = createConversion({ spec: RIVER_SPOT.spec, replay: RIVER_SPOT.replay, policyId: 'tag-v3', side: 1, workers: 2, chunk: Math.ceil(n / 3),
+    createWorker: () => { const thread = new FakeWorker(); threads.push(thread); return thread; } });
+  const part = (task) => ({ type: 'done', task, used: 1, calls: 1, errors: new Float64Array([0.25]), at: new Int32Array([0]), unmapped: new Int32Array(0) });
+  const types = () => threads.map((thread) => thread.posts.map((message) => message.type));
+  try {
+    // A unit each: the first ends its range of hands, the second holds its own.
+    const first = conversion.run({ units: 1 });
+    assert.deepEqual(types(), [['task'], ['task']]);
+    threads[0].emit('message', part(threads[0].posts[0].task));
+    threads[1].emit('message', { type: 'paused', task: threads[1].posts[0].task, used: 1 });
+    assert.deepEqual(await first, { finished: false });
+    // One at a time from here: the second goes on with the range it holds, and the first waits for the next.
+    conversion.setActive(1);
+    const second = conversion.run();
+    assert.deepEqual(types(), [['task'], ['task', 'go']]);
+    threads[1].emit('message', part(threads[1].posts[0].task));
+    assert.deepEqual(types(), [['task', 'task'], ['task', 'go']]);
+    threads[0].emit('message', part(threads[0].posts[1].task));
+    assert.deepEqual(await second, { finished: true });
+    assert.equal(conversion.result().sizes.mapped, 3);
+  } finally { await conversion.close(); }
 });
 
 test('a worker whose unit throws fails its conversion for good: the run, the next run and the result', async () => {
