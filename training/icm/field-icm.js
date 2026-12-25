@@ -32,6 +32,8 @@ const ASSUMPTIONS = Object.freeze([
 const EPS = 2 ** -52;
 const RELATIVE_WIDTH = 1e-6;
 const THIN_HITS = 30;
+// how many square roots of an observed crossing count lie between it and the expected count that is trusted
+const CROSSING_Z = 2;
 const UNSIZED_SHARE = 0.05;
 
 // The prizes every kernel works on: each place shifted down by the smallest prize every finisher gets (the last place's
@@ -79,8 +81,12 @@ function isThin(places, shifted, n, se) {
 // A bubble factor is a ratio of two paired differences (hero's prize before
 // minus after losing the wager, after winning minus before), and the shared clocks make the configurations nested: a
 // big prize is changed by the wager in only a few samples even where each configuration reached it often. `crossings[q]`
-// counts the samples in which the two prizes lay on different sides of the boundary after place q; the boundaries seen
-// fewer than THIN_HITS times are not trusted: each may carry up to jump * (count + 3) / n that the sample cannot size.
+// counts the PILOT samples in which the two prizes lay on different sides of the boundary after place q. What the
+// estimating half (never fewer samples) can expect to see is what matters, not this one count: a pilot that happens to
+// count 30 where 20 are expected would publish, and the estimating half may then see almost none. So a boundary is
+// trusted only when a lower bound for the expected count, count - CROSSING_Z * sqrt(count), is THIN_HITS or more (a
+// count of 44 or more). That makes such a miss rarer; it does not rule it out. A boundary not trusted may carry up to
+// jump * (count + 3) / n that the sample cannot size.
 // The difference is `resolved` only when those amounts, added up, stay under three of its standard errors AND under
 // UNSIZED_SHARE of the difference itself: the first alone lets a sample that missed a crossing by luck through (its
 // standard error is small exactly because the crossing is missing), the second caps what the answer may rest on
@@ -89,7 +95,7 @@ function pairResolved(crossings, shifted, n, se, magnitude) {
   const k = shifted.length;
   let unseen = 0;
   for (let q = 1; q <= k; q += 1) {
-    if (crossings[q] >= THIN_HITS) continue;
+    if (crossings[q] - CROSSING_Z * Math.sqrt(crossings[q]) >= THIN_HITS) continue;
     unseen += (shifted[q - 1] - (q < k ? shifted[q] : 0)) * (crossings[q] + 3) / n;
   }
   return unseen <= 3 * se && unseen <= UNSIZED_SHARE * Math.abs(magnitude);
@@ -110,6 +116,8 @@ function exactResult(request, villains, shifted) {
   return { base, bubble };
 }
 
+// The first floor(samples / 2) samples are the pilot: the only ones publication is decided on (and the only ones that
+// count crossings). The rest estimate, never fewer, so a count the pilot trusts is expected at least as often there.
 function sampledResult(request, villains, shifted) {
   const { stacks, hero, groups, samples, seed } = request;
   const configurations = [stacks];
