@@ -1589,3 +1589,126 @@ test('what is remembered of a solve\'s views is told apart by its solve exactly:
   for (const key of ['solve-1|40|[0]|', 'solve-1|40|[0]|AA', 'solve-1|41|*', { solveId: 'solve-1', revision: 40, path: [] }]) assert.equal(reasonOfSolve(key, 'solve-1'), true, JSON.stringify(key));
   for (const key of ['solve-10|40|[0]|', 'solve-10|40|*', 'solve-|40|*', 'solve-1x|40|[]|', { solveId: 'solve-10', revision: 40, path: [] }, null, undefined]) assert.equal(reasonOfSolve(key, 'solve-1'), false, JSON.stringify(key));
 });
+
+// The check after round 8: a refusal said from what the reads met, with no values on screen, comes off the screen in the step its
+// solve is heard to have failed or is started again, as values do, also when the paint after it fails; and a push/fold start that
+// names the solve does not leave its own tab blank while its answer is on the way.
+/**
+ * A played turn decision's comparison whose read of the views failed (busy), so no values are on screen; then the equity view, whose
+ * read a click on the child superseded and which met a refusal for its cost: the view says it, with its numbers, from what that
+ * read met alone. `at.failed`: from then on the node reads hear that the solve failed.
+ */
+async function costAlone(t) {
+  const svc = playedService('turn');
+  const base = svc.answers['/api/lab/node'];
+  const at = { failing: true, failed: false };
+  svc.answers['/api/lab/node'] = (body, query) => {
+    if (at.failed) return { ok: false, code: 'LAB_FAILED' };
+    if (!at.failing) return base(body, query);
+    if (JSON.stringify(body.path) === '[0]' && body.equity) return { ok: false, ...COST };
+    return { ok: false, code: 'LAB_BUSY' };
+  };
+  const page = await comparedPlayed(t, 'turn', svc);
+  const { state } = page.controller;
+  assert.deepEqual([state.path, state.more], [[0], null]);
+  const held = page.svc.hold((route, body) => route === '/api/lab/node' && body?.equity === true && JSON.stringify(body?.path) === '[0]');
+  page.press('에퀴티');
+  await held.reached;
+  const going = page.controller.descend(0);
+  held.go();
+  await going;
+  await page.settled();
+  page.controller.repaint();
+  assert.deepEqual([state.path, state.more, state.equityRefused], [[0], null, null]);
+  assert.ok(page.view().includes(labError(COST.code, COST)) && page.view().includes('약 3.1초'), page.view());
+  return { page, state, at };
+}
+
+test('a cost refusal said from what a superseded read met, with no values on screen: a read that hears the solve failed takes its numbers off the screen in that step, also when the paint after it fails (r8 check of #445 PR-D)', async (t) => {
+  const { page, at } = await costAlone(t);
+  const mend = page.breakPaint();
+  at.failed = true;
+  await page.controller.descend(0);
+  await page.settled();
+  assert.equal(page.view().includes('약 3.1초'), false, page.view());
+  mend();
+  await page.settled();
+  assert.equal(page.view().includes('약 3.1초'), false, page.view());
+});
+
+test('a cost refusal said from what a superseded read met, with no values on screen: the solve asked to go on takes its numbers off the screen as the request goes, also when the paint then fails (r8 check of #445 PR-D)', async (t) => {
+  const { page } = await costAlone(t);
+  assert.equal(page.$('solve-more').hidden, false);
+  const mend = page.breakPaint();
+  const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body?.solveId === 'solve-1', { answered: false });
+  page.$('solve-more').click();
+  await held.reached;
+  assert.equal(page.view().includes('약 3.1초'), false, page.view());
+  mend({ paint: false });
+  held.go();
+  await page.settled();
+  page.controller.repaint();
+  assert.equal(page.view().includes('약 3.1초'), false, page.view());
+});
+
+test('a push/fold start that names the solve whose trainer answer\'s read failed: while its answer is on the way, the push/fold tab still says what to do (r8 check of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  svc.answers['/api/lab/node'] = (body, query, s, b) => (body.hand ? { ok: false, code: 'LAB_BUSY' } : base(body, query, s, b));
+  svc.answers['/api/lab/pushfold-solve'] = () => ({ ok: false, code: 'LAB_BUSY' });
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  page.$('tab-trainer').click();
+  await page.settled();
+  await page.controller.answer(0);
+  await page.settled();
+  assert.ok(page.svc.sent('/api/lab/node').at(-1).body.hand, 'the answered hand\'s read went out, and failed');
+  await page.controller.setMode('pushfold');
+  await page.settled();
+  const prompt = '스택과 가치 기준을 정하고';
+  assert.ok(page.view().includes(prompt), page.view());
+  const held = page.svc.hold((route) => route === '/api/lab/pushfold-solve');
+  const going = page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+  await held.reached;
+  assert.equal(page.svc.sent('/api/lab/pushfold-solve').at(-1).body.replace, 'solve-1');
+  assert.ok(page.view().includes(prompt), page.view());
+  held.go();
+  await going;
+  await page.settled();
+});
+
+test('a push/fold start that names the turn or river solve on screen: what its reads met is off the page as the request goes, not as its answer comes — the solve\'s own tab, shown while the answer is on the way, does not say a cost refusal\'s numbers (r8 check of #445 PR-D)', async (t) => {
+  const svc = playedService('turn');
+  const base = svc.answers['/api/lab/node'];
+  const at = { failing: false };
+  svc.answers['/api/lab/node'] = (body, query) => {
+    if (!at.failing) return base(body, query);
+    if (JSON.stringify(body.path) === '[0]' && body.equity) return { ok: false, ...COST };
+    return { ok: false, code: 'LAB_BUSY' };
+  };
+  svc.answers['/api/lab/pushfold-solve'] = () => ({ ok: false, code: 'LAB_BUSY' });
+  const page = await comparedPlayed(t, 'turn', svc);
+  at.failing = true;
+  const read = page.svc.hold((route, body) => route === '/api/lab/node' && body?.equity === true && JSON.stringify(body?.path) === '[0]');
+  page.press('에퀴티');
+  await read.reached;
+  const going = page.controller.descend(0);
+  read.go();
+  await going;
+  await page.settled();
+  page.controller.repaint();
+  assert.ok(page.view().includes('약 3.1초'), page.view());
+  await page.controller.setMode('pushfold');
+  await page.settled();
+  const held = page.svc.hold((route) => route === '/api/lab/pushfold-solve');
+  const started = page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+  await held.reached;
+  assert.equal(page.svc.sent('/api/lab/pushfold-solve').at(-1).body.replace, 'solve-1');
+  page.$('tab-mine').click();
+  assert.equal(page.view().includes('약 3.1초'), false, page.view());
+  page.controller.repaint();
+  assert.equal(page.view().includes('약 3.1초'), false, page.view());
+  held.go();
+  await started;
+  await page.settled();
+});

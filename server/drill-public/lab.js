@@ -344,7 +344,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!state.stalled) state.readError = null;
   }
   function clearContent() {
-    const viewed = Boolean(state.more || state.feedbackMore);
+    // (What the views say may be a refusal with its numbers, or what their reads met, with no values: r8 check.)
+    const viewed = Boolean(state.more || state.feedbackMore || state.equityRefused) || viewMisses.size > 0;
     supersede();
     Object.assign(state, NO_CONTENT);
     viewMisses.clear();
@@ -359,7 +360,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const solveId = state.solve?.solveId;
     let forgot = false;
     if (typeof solveId === 'string') {
-      if (answer) viewMissed(`${solveId}|${state.solve.revision}|*`, answer);
+      // (What the reads of the solve met may be what a view says, a refusal's numbers with it, with no values on screen: it comes
+      // off the screen in this step too, whatever paints next; r8 check.)
+      if (answer) { forgot = [...viewMisses.keys()].some((key) => reasonOfSolve(key, solveId)); viewMissed(`${solveId}|${state.solve.revision}|*`, answer); }
       // (The page itself asks to replace that solve: what its reads met goes too, a refusal's numbers with it — they come of the
       // solve's reach, as its values do — and is not said again without a read; r8.)
       else for (const key of [...viewMisses.keys()]) if (reasonOfSolve(key, solveId)) { viewMisses.delete(key); forgot = true; }
@@ -1940,8 +1943,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (watching !== pfWatch) return;
         // Asked to replace the turn or river solve on screen: what the lab's views read of it goes as the request goes, as it does
         // when a postflop start is sent (`begin`) — the service may let that solve go whatever its answer says. If it is still
-        // there, they are read again as the spot tab shows it (`show`; design 10).
-        if (old && old === state.solve?.solveId) dropViews();
+        // there, they are read again as the tab that shows it does (the spot tab or "my hand": `show`; design 10).
+        // (What the views said is taken off the screen with them, and with it whatever this tab shows: it is painted again at once.)
+        if (old && old === state.solve?.solveId) { dropViews(); emit(); }
         // (It takes its turn behind whatever solve is being asked for, as a postflop one does.)
         const answer = usable(await ask('/api/lab/pushfold-solve', { method: 'POST', ...patience('river', { queued: true }), body: { ...input, ...(old ? { replace: old } : {}) } }));
         if (answer.code === 'DISPOSED') return;
