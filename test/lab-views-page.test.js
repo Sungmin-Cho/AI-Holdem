@@ -1640,7 +1640,8 @@ test('a cost refusal said from what a superseded read met, with no values on scr
   const { page } = await costAlone(t);
   assert.equal(page.$('solve-more').hidden, false);
   const mend = page.breakPaint();
-  const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body?.solveId === 'solve-1', { answered: false });
+  // (A turn's or a river's solve goes on as it is started, by its spot: the start is held before the service has it.)
+  const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined, { answered: false });
   page.$('solve-more').click();
   await held.reached;
   assert.equal(page.view().includes('약 3.1초'), false, page.view());
