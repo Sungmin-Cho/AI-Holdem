@@ -516,11 +516,12 @@ export function createSolver({ tree, board, hands, float64 = false, locks = null
    * The exact best response of player `pl` to an opponent whose every decision is locked, in one traversal: its value
    * (bb per pair). What `pl` plays is left as the average strategy of its decisions, one action a hand (the first of
    * those of the same value), and nothing is left to gain (exploitability). A hand that cannot be at a decision has a
-   * row there too, which says nothing.
+   * row there too, which says nothing. `decisions` are those whose locks are checked: the tree's, unless the solver was
+   * made without them (it then reads the arrays its nodes hold, as the solver lab's job does) and is told them here.
    */
-  function bestResponse(pl) {
+  function bestResponse(pl, decisions = tree.decisions) {
     if (general) throw coded('SOLVER_SPEC_INVALID', 'an exact best response is of chip EV only');
-    if (!tree.decisions.every((node) => Boolean(node.lock) === (node.player !== pl))) {
+    if (!decisions.every((node) => Boolean(node.lock) === (node.player !== pl))) {
       throw coded('SOLVER_SPEC_INVALID', 'a best response needs every decision of the opponent locked, and none of the player');
     }
     return valueOf(pl, 3);

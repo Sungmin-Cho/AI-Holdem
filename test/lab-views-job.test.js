@@ -7,14 +7,17 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLabJob, createLabSolve, FLOP_SAMPLE_MS } from '../tools/lab-solver-job.js';
+import { replayOf } from '../tools/lab-solver-policy.js';
+import { seedPlan } from '../training/solver/exploit.js';
+import { presetSpot } from '../training/solver/presets.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createSolution } from '../training/solver/solution.js';
-import { normalizeSpec } from '../training/solver/spot.js';
+import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
 import { equitySteps, equityView, madeCategory } from '../training/solver/views.js';
 import { TREE_PRESETS } from '../training/solver/presets.js';
 import { cardStr, scoreCards, toCardInts, xorshift32 } from '../shared/poker-eval.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
-import { referenceFor, spec as spotOf } from './helpers/solver-kernel-fixtures.mjs';
+import { RIVER as RIVER_BOARD, chartOf, referenceFor, spec as spotOf } from './helpers/solver-kernel-fixtures.mjs';
 
 // A flop whose only bet is all in (half the pot is more than the stack): its lines that bet and call run out the board.
 const SPEC = normalizeSpec(spotOf({ street: 'flop', board: ['Ks', '9d', '4c'], pot: 5.5, stack: 2.5,
@@ -425,4 +428,33 @@ test('the tree a question walks is let go of past its limit as a node\'s is, and
     if (before > 60 && lab.solve.nodes < before) afresh += 1;
   }
   assert.ok(afresh >= 1, 'a tree was let go of');
+});
+
+test('a bot\'s decision read with the views is the node read without them: it says how the bot\'s raises were moved onto the tree\'s sizes (merge of #487 PR-B2a)', async () => {
+  // A river spot of the preset table, its ranges narrowed to keep the policy's calls few (as test/lab-solver-exploit.test.js).
+  const made = presetSpot({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: RIVER_BOARD, tree: 'light' }, chartOf);
+  const spec = normalizeSpec({ ...made.spec, ranges: [{ AA: 1, KK: 1, QQ: 1, AKs: 1 }, { KQs: 1, QJs: 1, '99': 1, A9s: 1 }] });
+  const lab = drive();
+  const ended = lab.ends(0);
+  const started = await lab.ask('start', { spec, target: 20, goal: 0, deadlineMs: 1e9, workers: 1, active: 1, maxBytes: 4 * 1024 ** 3,
+    exploit: { policyId: 'tag-v3', side: 0, ...seedPlan('river'), replay: replayOf(made.context) } });
+  assert.equal(started.ok, true, started.code);
+  assert.equal((await ended).event, 'done');
+  const decisions = [];
+  (function walk(node, path) {
+    if (node.type !== 'decision') return;
+    decisions.push({ path, player: node.player });
+    node.children.forEach((child, action) => walk(child, [...path, action]));
+  })(prepareSpot(spec).tree.root, []);
+  let bots = 0;
+  for (const { path, player } of decisions) {
+    const plain = await lab.ask('node', { path });
+    const viewed = await lab.ask('node', { path, extra: true, equity: true });
+    assert.equal(viewed.ok, true, `${JSON.stringify(path)}: ${viewed.code}`);
+    assert.equal(JSON.stringify(viewed.result.node), JSON.stringify(plain.result.node), JSON.stringify(path));
+    assert.deepEqual(viewed.result.locked, plain.result.locked);
+    assert.equal('sizes' in viewed.result.node, player === 0, JSON.stringify(path));
+    if (player === 0) bots += 1;
+  }
+  assert.ok(bots > 0);
 });
