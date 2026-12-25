@@ -1,0 +1,136 @@
+// #498 PR-B1: the words and view models of the lab's preflop tab (server/drill-public/lab-format.js). The refusals of what is not
+// taken yet are said in their own words; the claim is shown only when the solve converged with every gain inside 0.01BB; the
+// exploitability only for two seats; every simplification label has a sentence (one the page does not know too); a class name
+// finds its cell of the 13x13 grid.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { PREFLOP_CLAIM_KO, PREFLOP_GONE_KO, PREFLOP_UNSUPPORTED_KO, abstractionLine, preflopActionLabel, preflopCells, preflopDetail, preflopError, preflopHistoryLine,
+  preflopPositions, preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView } from '../server/drill-public/lab-format.js';
+import { PREFLOP_ORDERS_V3 } from '../shared/preflop-key.js';
+
+const SUMMARY = { specHash: 'f'.repeat(64), seats: 2, stacksBb: [37.5, 37.5], anteBbPercent: 50, iterations: 150, converged: true, stopReason: 'converged', gainTarget: 0.009,
+  gains: [0.004, 0.0031], exploitability: 0.00355, ev: [-0.125, 0.125], claim: true, abstraction: ['tree-v1'], positions: ['SB', 'BB'], root: 0 };
+
+test('what is not taken yet, in its own words, for each reason; a result that is gone; the memory a solve would need', () => {
+  assert.equal(PREFLOP_UNSUPPORTED_KO, '이 판은 아직 프리플랍 풀이가 받지 않습니다.');
+  assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'PREFLOP_UNSUPPORTED', reason: 'stacks' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 좌석마다 스택이 다릅니다. 다음 단계에서 지원합니다.');
+  assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 상금 구조의 ICM 은 아직 풀지 않습니다. 다음 단계에서 지원합니다.');
+  assert.equal(preflopError('PREFLOP_UNSUPPORTED'), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 다음 단계에서 지원합니다.');
+  // (the reason is the refusal's own: an answer of another code says nothing of it)
+  assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'LAB_BUSY', reason: 'stacks' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 다음 단계에서 지원합니다.');
+  assert.equal(preflopError('LAB_NOT_FOUND', { code: 'LAB_NOT_FOUND', reason: 'gone' }), PREFLOP_GONE_KO);
+  assert.equal(PREFLOP_GONE_KO, '결과가 더 이상 없습니다 — 다시 풀기');
+  assert.notEqual(preflopError('LAB_NOT_FOUND'), PREFLOP_GONE_KO);
+  assert.match(preflopError('LAB_TOO_LARGE', { code: 'LAB_TOO_LARGE', reason: 'memory', needed: 3.2e9, limit: 1.5e9 }), /메모리 .+가 필요한데 허용량은 .+입니다/);
+  assert.doesNotMatch(preflopError('LAB_TOO_LARGE'), /허용량은/);
+  assert.match(preflopError('LAB_TIMEOUT'), /값은 보이지 않습니다/);
+  assert.match(preflopError('LAB_SPEC_INVALID'), /15~100BB/);
+  // the table refusals are the push/fold tab's words; anything else is the lab's
+  assert.match(preflopError('PFLAB_TABLE_MISSING'), /올인 에퀴티 표/);
+  assert.match(preflopError('LAB_OCCUPIED'), /다른 창에서 연 풀이/);
+});
+
+test('where a solve stands, from its metadata alone: no value in any state', () => {
+  assert.match(preflopStateLine({ state: 'starting' }), /시작합니다/);
+  assert.equal(preflopStateLine({ state: 'running', phase: 'preparing', iteration: 0, maxIterations: 3000, elapsedMs: 900 }), '준비하는 중 · 반복 0/3000 · 0.9초 경과');
+  assert.equal(preflopStateLine({ state: 'running', phase: 'iterating', iteration: 75, maxIterations: 3000, elapsedMs: 12_400 }), '반복하는 중 · 반복 75/3000 · 12초 경과');
+  assert.equal(preflopStateLine({ state: 'finishing', phase: 'encoding', iteration: 150, maxIterations: 3000, elapsedMs: null }), '결과를 부호화하는 중 · 반복 150/3000');
+  assert.equal(preflopStateLine({ state: 'running', phase: null, iteration: 3, maxIterations: null, elapsedMs: null }), '진행 중 · 반복 3');
+  assert.equal(preflopStateLine({ state: 'done', iteration: 150, elapsedMs: null }), '풀이 완료 · 반복 150');
+  assert.match(preflopStateLine({ state: 'stopped', iteration: 40 }), /중지했습니다 · 반복 40\. 중지한 풀이의 값은 보이지 않습니다/);
+  assert.equal(preflopStateLine({ state: 'failed', code: 'LAB_TIMEOUT', limitMs: 60_000 }), '시한(1분) 안에 끝나지 않아 멈췄습니다. 값은 보이지 않습니다.');
+  assert.equal(preflopStateLine({ state: 'failed', code: 'LAB_TOO_LARGE', limitMs: 60_000 }), preflopError('LAB_TOO_LARGE'));
+  assert.equal(preflopStateLine({ state: 'failed', code: null }), preflopError('LAB_FAILED'));
+  assert.equal(preflopStateLine(null), '');
+});
+
+test('the summary: the claim only for a converged solve with every gain inside 0.01BB, the exploitability only for two seats', () => {
+  const view = preflopSummaryView(SUMMARY);
+  assert.deepEqual([view.claim, view.tone, view.unsolved], [PREFLOP_CLAIM_KO, 'ok', null]);
+  assert.equal(view.setup, '2인 · 스택 37.5BB(모든 좌석 같음) · BB 앤티 50% · 칩 EV');
+  assert.deepEqual(view.seats, [{ position: 'SB', ev: '-0.13BB', gain: '0.0040BB' }, { position: 'BB', ev: '+0.13BB', gain: '0.0031BB' }]);
+  assert.equal(view.exploitability, '착취 가능성 0.0036BB/핸드(두 자리 최적 대응 이득의 평균)');
+  assert.match(view.progress, /목표 이득\(0\.009BB\)에 닿았습니다/);
+  assert.deepEqual(view.abstraction, [abstractionLine('tree-v1')]);
+  for (const extra of [{ claim: false }, { converged: false }, { gains: [0.004, 0.0101] }, { gains: [0.004] }, { gains: [0.004, Number.NaN] }, { claim: 'yes' }]) {
+    const unclaimed = preflopSummaryView({ ...SUMMARY, ...extra });
+    assert.deepEqual([unclaimed.claim, unclaimed.tone], [null, 'warn'], JSON.stringify(extra));
+    assert.match(unclaimed.unsolved, /덜 풀림/);
+  }
+  assert.equal(preflopSummaryView({ ...SUMMARY, gains: [0.01, 0.01] }).claim, PREFLOP_CLAIM_KO, 'the line is inclusive');
+  assert.match(preflopSummaryView({ ...SUMMARY, converged: false, claim: false }).progress, /목표 이득에 닿지 못했습니다/);
+  const three = preflopSummaryView({ ...SUMMARY, seats: 3, stacksBb: [40, 40, 40], gains: [0.001, 0.002, 0.003], ev: [0.2, -0.1, -0.1], exploitability: 0.002, positions: ['BTN', 'SB', 'BB'] });
+  assert.equal(three.exploitability, null, 'no exploitability above two seats, whatever is sent');
+  assert.equal(three.claim, PREFLOP_CLAIM_KO);
+  assert.equal(preflopSetupLabel({ ...SUMMARY, anteBbPercent: 0 }), '2인 · 스택 37.5BB(모든 좌석 같음) · 앤티 없음 · 칩 EV');
+});
+
+test('the form names its seats as the result does: the preflop solver\'s positions, for every number of seats', () => {
+  for (let seats = 2; seats <= 9; seats += 1) assert.deepEqual(preflopPositions(seats), [...PREFLOP_ORDERS_V3[seats]], `${seats} seats`);
+  assert.deepEqual(preflopPositions(1), []);
+});
+
+test('every simplification label has its own sentence, and one the page does not know is still said', () => {
+  const labels = ['tree-v1', 'caps-3322', 'independent-seats', 'triple-table-sampled', 'three-way-rank-16', 'three-seat-flop-pair-equity', 'eqr-v1-uncalibrated', 'eqr-v2-calibrated',
+    'eqr-three-additive', 'icm-outcome-v1', 'no-equilibrium-guarantee'];
+  const lines = labels.map(abstractionLine);
+  assert.equal(new Set(lines).size, labels.length, 'one sentence each');
+  for (const line of lines) assert.doesNotMatch(line, /^단순화: /);
+  assert.match(abstractionLine('caps-3322'), /3\/3\/2\/2명/);
+  assert.match(abstractionLine('tree-v1'), /크기 표 v1/);
+  // (J4) what the caps change, with what was not measured
+  assert.match(abstractionLine('caps-3322'), /6인 100BB에서 최대 0\.018BB, 9인 100BB에서 최대 0\.032BB.+재지 않았습니다/);
+  // (B9 of PR-A, the product model on the committed tables: both families' errors and the least decomposed shares)
+  assert.match(abstractionLine('three-way-rank-16'), /16항.+주 팟 몫은 무게 RMS 0\.67%p, 클래스별 RMS 최악 0\.76%p\(22\), 딜할 수 있는 칸 하나에서 최대 15\.44%p/);
+  assert.match(abstractionLine('three-way-rank-16'), /사이드 팟 몫은 무게 RMS 0\.40%p, 클래스별 RMS 최악 0\.42%p\(22\), 칸 하나에서 최대 2\.61%p/);
+  assert.match(abstractionLine('three-way-rank-16'), /분해한 몫의 최소는 주 팟 0\.0088, 사이드 팟 0\.029/);
+  assert.doesNotMatch(abstractionLine('three-way-rank-8'), /RMS/, 'the error measured for 16 terms is not said of another count');
+  assert.match(abstractionLine('eqr-three-additive'), /최소는 −0\.057, .+분해한 몫의 최소는 −0\.0084/);
+  assert.match(abstractionLine('eqr-v1-uncalibrated'), /표 v1.+보정 전/);
+  assert.doesNotMatch(abstractionLine('eqr-v2-calibrated'), /보정 전/, 'a calibrated table is not said to be uncalibrated');
+  assert.match(abstractionLine('eqr-three-additive'), /덧셈 정규화/);
+  // (DESIGN §7) The sampled three-seat table: its three-seat showdowns, and at a three-seat table the all-in of two seats after a fold
+  // (the joint model prices it from that table, with the folded seat's range); at four seats or more two seats' all-in is the exact pair table.
+  assert.match(abstractionLine('triple-table-sampled'), /3인 쇼다운 확률은 표본으로 만든 표.+RMS 0\.45%p/);
+  assert.match(abstractionLine('triple-table-sampled'), /3인 테이블에서는 한 좌석이 접은 뒤 두 좌석의 올인도 이 표에서 옵니다/);
+  assert.match(abstractionLine('triple-table-sampled'), /4인 이상에서 두 좌석만 남은 올인은 정확한 2인 표의 값입니다/);
+  // (DESIGN §7) after a fold at a three-seat table, the flop's equity is the pair table's of the two seats left; the folded hand's
+  // cards are taken out through the weights alone
+  assert.match(abstractionLine('three-seat-flop-pair-equity'), /남은 두 좌석의 2인 표 값입니다\(접은 패의 카드 제거는 무게에만 반영합니다\)/);
+  assert.equal(abstractionLine('a-label-of-later'), '단순화: a-label-of-later');
+});
+
+test('the grid: a class name finds its cell, a class that does not come here is faint, the colours are the action shares', () => {
+  const actions = [{ code: 'f', label: '폴드', child: null }, { code: 'c', label: '콜', child: null }, { code: 'r300', label: '레이즈 3BB', child: 4 }, { code: 'r900', label: '레이즈 9BB', child: 5 }, { code: 'a', label: '올인', child: 6 }];
+  assert.deepEqual(preflopSlots(actions), ['fold', 'passive', 'size-1', 'size-2', 'allin']);
+  assert.deepEqual(preflopSlots([{ code: 'k' }, { code: 'l' }]), ['passive', 'passive']);
+  const node = { index: 3, seat: 1, position: 'BB', history: '0r250', actions, classes: {
+    AA: { mass: 0.8, strategy: [0, 0, 0, 0.5, 0.5], value: 9.5 }, AKs: { mass: 0.2, strategy: [0, 1, 0, 0, 0], value: 1 }, AKo: { mass: 0.2, strategy: [0.25, 0.75, 0, 0, 0], value: 0.4 },
+    '72o': { mass: 0, strategy: [0, 0, 0, 0, 0], value: null } } };
+  const { cells } = preflopCells(node);
+  assert.equal(cells.length, 169);
+  const at = (cls) => cells.findIndex((cell) => cell.cls === cls);
+  assert.deepEqual([at('AA'), at('AKs'), at('AKo'), at('22'), at('72o')], [0, 1, 13, 168, 13 * 12 + 7]);
+  assert.deepEqual(cells[0].segments, [{ slot: 'size-2', share: 0.5 }, { slot: 'allin', share: 0.5 }]);
+  assert.equal(cells[0].label, 'AA: 레이즈 9BB 50%, 올인 50%');
+  assert.equal(cells[0].weight, 1);
+  assert.ok(cells[at('AKs')].weight < 1 && cells[at('AKs')].weight > 0.25);
+  assert.deepEqual([cells[at('72o')].present, cells[at('72o')].label], [false, '72o: 이 자리에 오지 않음']);
+  assert.deepEqual([cells[at('KK')].present, cells[at('KK')].segments], [false, []], 'a class the node does not hold is not drawn as one that comes here');
+  const detail = preflopDetail(node, 'AKo');
+  assert.deepEqual(detail.rows.map((row) => `${row.label} ${row.share}`), ['폴드 25.0%', '콜 75.0%', '레이즈 3BB 0.0%', '레이즈 9BB 0.0%', '올인 0.0%']);
+  assert.equal(detail.value, '이 자리에서 AKo의 EV +0.40BB(시작 스택 기준, 이 자리에 왔을 때)');
+  assert.equal(preflopDetail(node, '72o').value, '72o는 이 자리에 오지 않아 값이 없습니다.');
+  // (A class that does not come here has no value, whatever an answer carries for it.)
+  const stray = { ...node, classes: { ...node.classes, '72o': { mass: 0, strategy: [0, 0, 0, 0, 0], value: 0.5 } } };
+  assert.equal(preflopDetail(stray, '72o').value, '72o는 이 자리에 오지 않아 값이 없습니다.');
+  assert.equal(preflopDetail(node, 'KK'), null);
+});
+
+test('the play that led to a node, in words', () => {
+  assert.equal(preflopActionLabel('r250'), '레이즈 2.5BB');
+  assert.deepEqual(['f', 'c', 'k', 'l', 'a', 'x'].map(preflopActionLabel), ['폴드', '콜', '체크', '림프', '올인', 'x']);
+  assert.equal(preflopHistoryLine('', ['SB', 'BB']), '첫 행동');
+  assert.equal(preflopHistoryLine('0f 1r300 2c', ['UTG', 'BTN', 'SB', 'BB']), 'UTG 폴드 → BTN 레이즈 3BB → SB 콜');
+  assert.equal(preflopHistoryLine('5a', ['SB', 'BB']), '좌석 6 올인');
+});

@@ -1594,3 +1594,188 @@ test('the child gets none of the options of this process, and does not run in th
   assert.deepEqual(told, { coverage: '', options: undefined, cache: undefined, gc: 'function' });
   assert.deepEqual([options.detached, options.windowsHide, options.serialization, options.stdio], [undefined, true, 'advanced', ['ignore', 'ignore', 'ignore', 'pipe', 'ipc']]);
 });
+
+// #498 PR-B1 (DESIGN §11.6): the product's relay and child entry as the service starts them, not childFile(), which clears
+// the arguments and so the child's check of the protocol.
+const preflopData = (name) => new URL(`../training/data/${name}`, import.meta.url);
+const PREFLOP_PINS = Object.fromEntries(['allin2', 'allin3'].map((name) => [name === 'allin2' ? 'pair' : 'triple', fs.readFileSync(preflopData(`${name}-v1.sha256`), 'utf8').split(/\s+/)[0]]));
+async function preflopStartOf() {
+  const { labSpecOf, preflopLabRequest } = await import('../training/preflop-solver/request.js');
+  const request = preflopLabRequest({ seats: 2, stacksBb: [15, 15] });
+  const { hash } = labSpecOf(request, { pins: PREFLOP_PINS });
+  return { hash, message: { id: 1, type: 'preflopStart', request: { ...request, gainTarget: 0.009 }, specHash: hash,
+    tables: { pair: { bytes: fs.readFileSync(preflopData('allin2-v1.bin')), sha256: PREFLOP_PINS.pair } }, deadlineMs: 60_000, workers: 0, maxBytes: 2 ** 31 } };
+}
+/** The product's solver, with what it says and how it ended. */
+function productSolver(t, options) {
+  const solver = startLabSolver(options);
+  const heard = [];
+  const errors = [];
+  solver.on('message', (message) => heard.push(message));
+  solver.on('error', (error) => errors.push(error));
+  const exited = new Promise((resolve) => { solver.once('exit', resolve); });
+  t.after(() => within(solver.terminate()));
+  return { solver, heard, errors, exited };
+}
+
+test('B1: the relay tells the child the protocol the service loaded: a child of another ends at once and answers nothing; with the same one the next solve stands', async (t) => {
+  const { message, hash } = await preflopStartOf();
+  const other = productSolver(t, { protocol: `${CHILD_PROTOCOL}x` });
+  other.solver.postMessage(message);
+  assert.equal(await within(other.exited), true, 'its end is seen');
+  assert.deepEqual(other.heard, [], 'nothing was answered');
+  assert.deepEqual(other.errors.map((error) => error?.code), ['LAB_CHILD_ENDED'], 'a death, not a start that failed otherwise');
+  assert.equal(endedItself(other.solver.child.exit), true, 'it ended itself');
+  // the same protocol (the default: this process's): the start is answered and the two-seat solve runs to its end
+  const same = productSolver(t, {});
+  same.solver.postMessage(message);
+  await waitFor(() => same.heard.some((m) => m.event === 'done' || m.event === 'failed'), MORTAL_MS);
+  assert.equal(same.heard.find((m) => m.id === 1)?.ok, true);
+  assert.equal(same.heard.find((m) => m.event === 'done' || m.event === 'failed').event, 'done');
+  same.solver.postMessage({ id: 2, type: 'result' });
+  await waitFor(() => same.heard.some((m) => m.event === 'measured'));
+  const { decodeResult } = await import('../training/preflop-solver/result.js');
+  const answer = same.heard.find((m) => m.id === 2);
+  assert.equal(decodeResult(answer.result.bytes).hashes.spec, hash);
+  // the diagnostic comes after the answer it measures, from the child's own process
+  assert.ok(same.heard.indexOf(answer) < same.heard.findIndex((m) => m.event === 'measured'));
+  assert.ok(same.heard.find((m) => m.event === 'measured').maxRssBytes > 0);
+  assert.deepEqual(same.errors, []);
+});
+
+test('B1: a service started before B1 (its workerData has no protocol) still solves through the new relay and child: the protocol it speaks, 2', async (t) => {
+  const { MessageChannel: Channel } = await import('node:worker_threads');
+  const { LEGACY_PROTOCOL } = await import('../tools/lab-solver-relay.js');
+  assert.equal(LEGACY_PROTOCOL, '2');
+  // main's LabSolver, as it made its relay
+  const { port1: control, port2 } = new Channel();
+  const relayUrl = new URL('../tools/lab-solver-relay.js', import.meta.url);
+  const childUrl = new URL('../tools/lab-solver-child.js', import.meta.url);
+  const relay = new Worker(relayUrl, { execArgv: [], workerData: { labSolverRelay: true, file: String(childUrl), spawnModule: null, control: port2 }, transferList: [port2] });
+  const heard = [];
+  const notes = [];
+  relay.on('message', (message) => heard.push(message));
+  relay.on('error', () => {});
+  control.on('message', (note) => notes.push(note));
+  const gone = new Promise((resolve) => { relay.once('exit', resolve); });
+  t.after(async () => { control.postMessage({ end: true }); await within(gone); control.close(); });
+  relay.postMessage({ ...START, spec: normalizeSpec(presetSpec('river', 'light')), target: 3, workers: 1, active: 1 });
+  await waitFor(() => heard.some((m) => m.event === 'done' || m.event === 'failed'), MORTAL_MS);
+  assert.equal(heard.find((m) => m.id === 1)?.ok, true);
+  assert.equal(heard.find((m) => m.event === 'done' || m.event === 'failed').event, 'done', 'a river solve of the old service, as before');
+  assert.ok(notes.some((note) => typeof note?.pid === 'number'));
+});
+
+test('B1: a relay started with no protocol tells its child LEGACY_PROTOCOL, the literal, even beside a protocol on disk that is another', async () => {
+  const { LEGACY_PROTOCOL } = await import('../tools/lab-solver-relay.js');
+  // A copy of the relay beside a lab-solver-process.js of a later version (its CHILD_PROTOCOL is not the legacy one): a relay
+  // that took the protocol on disk for a service that names none would tell the child that one, and the child would speak it.
+  const root = createOwnedTempDir('lab-solver-process');
+  fs.mkdirSync(path.join(root, 'tools'));
+  fs.mkdirSync(path.join(root, 'shared'));
+  fs.copyFileSync(new URL('../tools/lab-solver-relay.js', import.meta.url), path.join(root, 'tools', 'lab-solver-relay.js'));
+  fs.copyFileSync(new URL('../shared/child-spawn-options.js', import.meta.url), path.join(root, 'shared', 'child-spawn-options.js'));
+  const later = `${LEGACY_PROTOCOL}9`;
+  fs.writeFileSync(path.join(root, 'tools', 'lab-solver-process.js'),
+    `export const CHILD_FLAG = ${JSON.stringify(CHILD_FLAG)};\nexport const PARENT_PIPE = ${PARENT_PIPE};\nexport const CHILD_PROTOCOL = ${JSON.stringify(later)};\n`);
+  // The relay's thread, with a spawn that says what it was asked for and makes nothing (the relay then ends its thread).
+  const entry = path.join(root, 'entry.mjs');
+  fs.writeFileSync(entry, [
+    "import { parentPort, workerData } from 'node:worker_threads';",
+    'const { relayThread } = await import(workerData.relay);',
+    "const spawnChild = (command, args) => { parentPort.postMessage({ args }); throw new Error('recorded'); };",
+    "await relayThread({ file: workerData.file, control: workerData.control, ...('protocol' in workerData ? { protocol: workerData.protocol } : {}), spawnChild });",
+  ].join('\n'));
+  const told = async (named) => {
+    const { port1, port2 } = new MessageChannel();
+    const thread = new Worker(entry, { execArgv: [], transferList: [port2], workerData: {
+      relay: String(pathToFileURL(path.join(root, 'tools', 'lab-solver-relay.js'))), file: String(new URL('../tools/lab-solver-child.js', import.meta.url)), control: port2, ...named } });
+    const ended = once(thread, 'exit');
+    const [message] = await once(thread, 'message');
+    await ended;
+    port1.close();
+    return message.args.at(-1);
+  };
+  assert.equal(await told({}), LEGACY_PROTOCOL, 'a service that names none: the literal');
+  assert.notEqual(LEGACY_PROTOCOL, later);
+  assert.equal(await told({ protocol: later }), later, 'a service that names one: that one');
+});
+
+test('B1: in one service, a solve whose child speaks another protocol fails with nothing of it kept, and the next start of the same spec solves', async (t) => {
+  let made = 0;
+  const cache = createOwnedTempDir('lab-solver-process');
+  const service = createLabService({ storeDir: createOwnedTempDir('lab-solver-process'), preflopCacheDir: cache, threads: () => 1, playing: () => false,
+    createWorker: () => startLabSolver((made += 1) === 1 ? { protocol: `${CHILD_PROTOCOL}x` } : {}) });
+  t.after(() => service.dispose().catch(() => {}));
+  // (a ref'd timer: the service unrefs its child, and this test must hear the child's end)
+  const keep = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(keep));
+  const body = { seats: 2, stacksBb: [15, 15], anteBbPercent: 0, payouts: null };
+  const over = async (solveId) => {
+    let answer;
+    for (const start = performance.now(); ; await sleep(10)) {
+      answer = await service.preflopStatus(solveId, () => {});
+      if (!['starting', 'running', 'finishing'].includes(answer.preflop.state)) return answer;
+      assert.ok(performance.now() - start < MORTAL_MS, 'it ends');
+    }
+  };
+  const first = (await service.preflopSolve(body, () => {})).preflop.solveId;
+  const failed = await over(first);
+  assert.deepEqual([failed.preflop.state, failed.preflop.code, failed.summary], ['failed', 'LAB_FAILED', undefined]);
+  await assert.rejects(service.preflopNode({ id: first, node: 0 }, () => {}), { code: 'LAB_FAILED' });
+  assert.deepEqual(fs.readdirSync(cache, { recursive: true }).filter((name) => String(name).endsWith('.bin')), [], 'nothing of it in the cache');
+  // the same spec again, in the same service: a new solve on a new child, which solves it
+  const second = (await service.preflopSolve(body, () => {})).preflop.solveId;
+  assert.notEqual(second, first);
+  const done = await over(second);
+  assert.deepEqual([done.preflop.state, made, done.summary.seats], ['done', 2, 2]);
+});
+
+test('B1: a preflop solve\'s deadline counts from when the child received its start, the wait for its watching thread included', async (t) => {
+  const { message } = await preflopStartOf();
+  // A watching thread that is at its read two seconds after the child received its first message (a mark the child makes as it
+  // receives it): the start waits that long in the child, however late after the child's start the parent sent it.
+  let marks = 0;
+  const lateChild = () => {
+    marks += 1;
+    const mark = path.join(folder, `received-${marks}`);
+    const late = script(`import { parentPort } from 'node:worker_threads'; import fs from 'node:fs';
+      const look = setInterval(() => { if (fs.existsSync(${JSON.stringify(mark)})) { clearInterval(look); setTimeout(() => parentPort.postMessage('reading'), 2000); } }, 5);
+      setInterval(() => {}, 60_000);`);
+    return childFile(`const { writeFileSync } = await import('node:fs');
+      process.once('message', () => { writeFileSync(${JSON.stringify(mark)}, ''); });
+      serve({ watch: new URL(${JSON.stringify(late.href)}) });`);
+  };
+  const slow = await solverHere(t, { file: lateChild() });
+  // a second's deadline: past by the time the job has the start
+  slow.solver.postMessage({ ...message, deadlineMs: 1000 });
+  const refused = await slow.until((m) => m.id === 1);
+  assert.deepEqual([refused.ok, refused.code], [false, 'LAB_TIMEOUT']);
+  assert.equal((await slow.until((m) => m.event === 'failed')).code, 'LAB_TIMEOUT');
+  // the control: the same wait, a deadline that covers it
+  const roomy = await solverHere(t, { file: lateChild() });
+  roomy.solver.postMessage({ ...message, deadlineMs: 60_000 });
+  const started = await roomy.until((m) => m.id === 1);
+  assert.equal(started.ok, true);
+  assert.ok(started.result.status.elapsedMs >= 1900, `the wait is in its elapsed time (${started.result.status.elapsedMs} ms)`);
+  assert.equal((await roomy.until((m) => m.event === 'done' || m.event === 'failed', MORTAL_MS)).event, 'done');
+});
+
+test('B1: the child picks its job by the first message: a preflopStart the preflop job, anything else the postflop one', async (t) => {
+  const { message } = await preflopStartOf();
+  // a postflop child takes a preflopStart that comes after its start as a request it does not know
+  const postflop = productSolver(t, {});
+  postflop.solver.postMessage({ ...START, spec: normalizeSpec(presetSpec('river', 'light')), target: 1 });
+  postflop.solver.postMessage({ ...message, id: 2 });
+  await waitFor(() => postflop.heard.some((m) => m.id === 1) && postflop.heard.some((m) => m.id === 2));
+  assert.equal(postflop.heard.find((m) => m.id === 1).ok, true);
+  assert.deepEqual(postflop.heard.find((m) => m.id === 2), { id: 2, ok: false, code: 'LAB_SPEC_INVALID', notices: 0 });
+  // a preflop child takes a postflop start as a request it does not know
+  const preflop = productSolver(t, {});
+  preflop.solver.postMessage(message);
+  preflop.solver.postMessage({ ...START, id: 2 });
+  await waitFor(() => preflop.heard.some((m) => m.id === 2));
+  assert.deepEqual(preflop.heard.find((m) => m.id === 2), { id: 2, ok: false, code: 'LAB_SPEC_INVALID', notices: 0 });
+  await waitFor(() => preflop.heard.some((m) => m.event === 'done' || m.event === 'failed'), MORTAL_MS);
+  assert.equal(preflop.heard.find((m) => m.event === 'done' || m.event === 'failed').event, 'done');
+});
