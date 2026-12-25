@@ -118,6 +118,8 @@ test('the bubble factor needs resolved pilot findings and a defined estimating r
   assert.equal(status(1, 0.3), 'ok');
   assert.equal(status(0.3, 1), 'ok');
   assert.equal(status(1, 0.1), 'ok'); // nor does a difference of only one of its own standard errors
+  assert.equal(status(1, 1e-9), 'ok'); // only the sign of each difference is asked of the estimating half
+  assert.equal(status(1e-9, 1), 'ok');
   assert.equal(status(1, 0), 'noisy');
   assert.equal(status(0, 1), 'noisy');
   assert.equal(status(1, -1), 'noisy');
