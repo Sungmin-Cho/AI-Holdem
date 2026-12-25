@@ -3,7 +3,7 @@
 // one that does not (an older study service) is asked for nothing new, and the page is what it was.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_VIEWS_READING_KO, categoryLabel, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, gradeView, labError } from '../server/drill-public/lab-format.js';
+import { ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_UNREAD_KO, categoryLabel, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, gradeView, labError } from '../server/drill-public/lab-format.js';
 import { ESTIMATE, GAME, PRESETS, open, service, stoppedFlop } from './helpers/lab-page-harness.mjs';
 import { treePreset } from '../training/solver/presets.js';
 
@@ -1268,4 +1268,244 @@ test('the tab come back to with a node whose equities were left with it: their r
   await checked;
   await page.settled();
   assert.equal(equityCell(page), 'AA: 승률 83%', page.view());
+});
+
+// Round 7: what a view says while its values are not on the page, through supersessions, losses and refusals one after another.
+const missedSay = (code, answer) => `${LAB_VIEWS_MISSED_KO} ${labError(code, answer)}`;
+
+test('a views read made again and superseded by a click while it waits its turn: the view does not say it is on its way, it says why, with its own button (r7 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  let busy = true;
+  svc.answers['/api/lab/node'] = (body, query) => (busy && body.equity && JSON.stringify(body.path) === '[]' ? { ok: false, code: 'LAB_BUSY' } : base(body, query));
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(viewsAgain(page), page.view());
+  const gate = page.svc.hold((route) => route === '/api/lab/gate');
+  const checked = page.controller.checkGate();
+  await gate.reached;
+  viewsAgain(page).click();
+  await Promise.resolve();
+  assert.ok(page.view().includes(LAB_VIEWS_READING_KO), page.view());
+  const reads = page.svc.sent('/api/lab/node').length;
+  // "After this action", clicked while the read again waits: that read will be skipped, and the node on screen says so.
+  const going = page.controller.descend(0);
+  // (Painted at the click, before anything else paints the page.)
+  assert.equal(page.view().includes(LAB_VIEWS_READING_KO), false, page.view());
+  page.controller.repaint();
+  assert.deepEqual(state.path, []);
+  assert.equal(page.view().includes(LAB_VIEWS_READING_KO), false, page.view());
+  assert.ok(page.view().includes(missedSay('LAB_BUSY')), page.view());
+  assert.ok(viewsAgain(page), page.view());
+  busy = false;
+  gate.go();
+  await checked;
+  await going;
+  await page.settled();
+  const fresh = page.svc.sent('/api/lab/node').slice(reads).map((request) => request.body);
+  assert.deepEqual(fresh.map((body) => JSON.stringify(body.path)), ['[0]'], JSON.stringify(fresh));
+  assert.deepEqual(state.path, [0]);
+});
+
+test('a view whose read failed and waits for the user: the page come back reads what it shows behind a gate check, and that view does not say it is on its way (r7 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  svc.answers['/api/lab/node'] = (body, query) => (body.equity ? { ok: false, code: 'LAB_BUSY' } : base(body, query));
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(page.view().includes(missedSay('LAB_BUSY')), page.view());
+  page.controller.hide();
+  const first = page.svc.hold((route) => route === '/api/lab/gate');
+  const second = page.svc.hold((route) => route === '/api/lab/gate');
+  const back = page.controller.resume();
+  await first.reached;
+  const again = page.controller.checkGate();
+  first.go();
+  await second.reached;
+  // The cover is lifted; the tab's read waits behind the second check, and will not read the equities (their retry waits for the user).
+  assert.equal(state.veiled, false);
+  page.controller.repaint();
+  assert.equal(page.view().includes(LAB_VIEWS_READING_KO), false, page.view());
+  assert.ok(page.view().includes(missedSay('LAB_BUSY')), page.view());
+  assert.ok(viewsAgain(page), page.view());
+  const reads = page.svc.sent('/api/lab/node').length;
+  second.go();
+  await back;
+  await again;
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/node').length, reads, 'nothing read behind the user\'s back');
+});
+
+test('a view whose read failed busy, its solve heard gone since (the range editor): it says the solve is gone, not that the service was busy (r7 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  let gone = false;
+  svc.answers['/api/lab/node'] = (body, query) => (gone ? { ok: false, code: 'LAB_NOT_FOUND' } : body.equity ? { ok: false, code: 'LAB_BUSY' } : base(body, query));
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(page.view().includes(missedSay('LAB_BUSY')), page.view());
+  gone = true;
+  page.svc.refusals['/api/lab/spot-ranges'] = { ok: false, code: 'LAB_NOT_FOUND' };
+  await page.controller.openEditor();
+  await page.settled();
+  assert.equal(state.more, null);
+  assert.ok(page.view().includes(missedSay('LAB_NOT_FOUND')), page.view());
+  assert.equal(page.view().includes(missedSay('LAB_BUSY')), false, page.view());
+});
+
+test('the solve heard to have failed through a click on another node: the node on screen keeps saying why its values went, whatever that click\'s retry meets (r7 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  let child = 0;
+  svc.answers['/api/lab/node'] = (body, query) => {
+    if (JSON.stringify(body.path) !== '[0]') return base(body, query);
+    child += 1;
+    if (child === 1) return { ok: false, code: 'LAB_FAILED' };
+    throw new Error('the connection dropped');
+  };
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  assert.equal(equityCell(page), 'AA: 승률 83%');
+  await page.controller.descend(0);
+  await page.settled();
+  assert.deepEqual(state.path, []);
+  assert.equal(state.more, null);
+  assert.ok(page.view().includes(missedSay('LAB_FAILED')), page.view());
+  // The click's own retry goes out, and meets a lost connection: of the node on screen, what was heard of its solve still holds.
+  await page.controller.retryRead();
+  await page.settled();
+  assert.equal(child, 2);
+  assert.deepEqual(state.path, []);
+  page.controller.repaint();
+  assert.ok(page.view().includes(missedSay('LAB_FAILED')), page.view());
+  assert.equal(page.view().includes(LAB_VIEWS_UNREAD_KO), false, page.view());
+});
+
+test('a views read superseded by a click while on its way, both it and the click\'s read failing: the node that stays on screen says why its values are not there (r7 of #445 PR-D)', async (t) => {
+  for (const how of ['LAB_BUSY', 'CONNECTION']) {
+    const svc = viewsService();
+    const base = svc.answers['/api/lab/node'];
+    let failing = false;
+    svc.answers['/api/lab/node'] = (body, query) => {
+      if (!failing) return base(body, query);
+      if (JSON.stringify(body.path) === '[]') return { ok: false, code: 'LAB_BUSY' };
+      if (how === 'CONNECTION') throw new Error('the connection dropped');
+      return { ok: false, code: how };
+    };
+    const page = await open(t, { svc });
+    await riverSolved(page);
+    const { state } = page.controller;
+    failing = true;
+    const held = page.svc.hold((route, body) => route === '/api/lab/node' && body?.equity === true && JSON.stringify(body?.path) === '[]');
+    page.press('에퀴티');
+    await held.reached;
+    const going = page.controller.descend(0);
+    held.go();
+    await going;
+    await page.settled();
+    assert.deepEqual(state.path, [], how);
+    assert.equal(state.more?.equity ?? null, null, how);
+    page.controller.repaint();
+    assert.ok(page.view().includes(missedSay('LAB_BUSY')), `${how}: ${page.view()}`);
+    assert.equal(page.view().includes(LAB_VIEWS_UNREAD_KO), false, `${how}: ${page.view()}`);
+    assert.ok(viewsAgain(page), how);
+  }
+});
+
+test('an equity refused for its cost at the node a click goes to, whose read without them then fails: the class on screen keeps its own refusal said (r7 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  const OWN = { code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 2500, limit: 2000 };
+  const OTHER = { code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 2600, limit: 2000 };
+  let closing = false;
+  svc.answers['/api/lab/node'] = (body, query) => {
+    if (body.equity && body.detail === 'AA') return { ok: false, ...OWN };
+    if (closing && !body.detail) return body.equity ? { ok: false, ...OTHER } : { ok: false, code: 'LAB_BUSY' };
+    return base(body, query);
+  };
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  await page.controller.select('AA');
+  await page.settled();
+  assert.equal(state.detail, 'AA');
+  assert.ok(page.view().includes(labError(OWN.code, OWN)), page.view());
+  // AA closed: the node without a class is refused its equities for what they would take, and its read without them fails.
+  closing = true;
+  await page.controller.select('AA');
+  await page.settled();
+  assert.equal(state.detail, 'AA', 'the node without a class did not come');
+  assert.ok(page.view().includes(labError(OWN.code, OWN)), page.view());
+  assert.equal(page.view().includes(labError(OTHER.code, OTHER)), false, page.view());
+});
+
+test('the strategy view of a class whose views went (a push/fold start that names the solve): said to be on their way while read, why when that fails, and read again by their own button (r7 of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  let busy = false;
+  svc.answers['/api/lab/node'] = (body, query) => (busy ? { ok: false, code: 'LAB_BUSY' } : base(body, query));
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  await page.controller.select('AA');
+  await page.settled();
+  assert.equal(state.view, 'strategy');
+  assert.ok(state.more?.extra?.detail);
+  assert.ok(page.view().includes('전략의 값'), page.view());
+  page.svc.answers['/api/lab/pushfold-solve'] = () => ({ ok: false, code: 'PFLAB_INVALID' });
+  await page.controller.setMode('pushfold');
+  await page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+  await page.settled();
+  assert.equal(state.more, null);
+  // (The read back on the tab is answered busy, once it is let go.)
+  busy = true;
+  const held = page.svc.hold((route, body) => route === '/api/lab/node' && body?.detail === 'AA');
+  page.$('tab-spot').click();
+  await held.reached;
+  page.controller.repaint();
+  assert.equal(state.detail, 'AA');
+  assert.ok(page.view().includes(LAB_VIEWS_READING_KO), page.view());
+  held.go();
+  await page.settled();
+  assert.ok(page.view().includes(missedSay('LAB_BUSY')), page.view());
+  assert.ok(viewsAgain(page), page.view());
+  busy = false;
+  viewsAgain(page).click();
+  await page.settled();
+  assert.ok(page.view().includes('전략의 값'), page.view());
+  assert.equal(viewsAgain(page), null);
+});
+
+test('a push/fold start that names the turn or river solve on screen: its views go as the start is sent, before its answer (r7 of #445 PR-D)', async (t) => {
+  const page = await open(t, { svc: viewsService() });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(state.more?.equity?.classes);
+  page.svc.answers['/api/lab/pushfold-solve'] = () => ({ ok: false, code: 'PFLAB_INVALID' });
+  await page.controller.setMode('pushfold');
+  const held = page.svc.hold('/api/lab/pushfold-solve');
+  const started = page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+  await held.reached;
+  // (Looked at while the start is held, and said once it is let go: a held request is never left behind.)
+  const early = state.more;
+  held.go();
+  await started;
+  await page.settled();
+  assert.equal(early, null);
 });

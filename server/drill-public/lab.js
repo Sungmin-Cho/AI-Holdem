@@ -146,8 +146,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // why the last read of one ended without its values (`viewMisses`: the answer; `solve|revision|*`, of every view of that solve
   // as it stood, when the page heard it gone or failed). Only while a read of exactly the view on screen waits or is out does the
   // view say its values are on their way; otherwise it says why they are not there, with its own way to read them again.
+  // (r7: what is said of a view is numbered as it is said, `missSeq`, and the newer of the view's own and its solve's is said; a
+  // read that goes out is said of its view only, not of the solve's other views. The reads waiting in the queue are `viewQueue`.)
   const viewReads = new Map();
   const viewMisses = new Map();
+  const viewQueue = [];
+  let missSeq = 0;
   const allOf = (key) => (typeof key === 'string' ? `${key.split('|', 2).join('|')}|*` : `${key.solveId}|${key.revision}|*`);
   // The view on screen whose values are read: the node's (its class open), or a trainer answer's own.
   const onScreen = (key) => key === state.question || key === refusalKey(state.path, state.detail);
@@ -158,19 +162,41 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (A view on screen that was not waiting for its values is told, as the read is asked for, that they are on their way.)
     if (by > 0 && n === 1 && onScreen(key)) emit();
   }
-  // A read of `key` goes out: why the last one ended without its values (or what was heard of its solve) is not said any more.
-  function readOut(key) {
+  function noteMiss(key, answer) {
     viewMisses.delete(key);
-    viewMisses.delete(allOf(key));
+    viewMisses.set(key, { answer, seq: (missSeq += 1) });
+    if (viewMisses.size > 256) viewMisses.delete(viewMisses.keys().next().value);
+  }
+  // A read of `key` goes out: why the last one ended without its values (or what was heard of its solve before) is not said of
+  // that view any more. Of the solve's other views it still is.
+  function readOut(key) {
+    noteMiss(key, null);
     counted(key, 1);
   }
-  function viewMissed(key, answer) {
-    viewMisses.delete(key);
-    viewMisses.set(key, { ...answer });
-    if (viewMisses.size > 64) viewMisses.delete(viewMisses.keys().next().value);
+  function viewMissed(key, answer) { noteMiss(key, { ...answer }); }
+  // Why the values of `key` are not there: the newer of what was said of that view and what was heard of its solve.
+  function missOf(key) {
+    const own = viewMisses.get(key);
+    const all = viewMisses.get(allOf(key));
+    return (!all || (own && own.seq > all.seq) ? own : all)?.answer ?? null;
+  }
+  // Whether a read of `key` waits in the queue (or is being made): a selection's until a later one supersedes it (it is skipped
+  // then); a trainer answer's own; a `show` not yet begun, as long as no selection waits before it (the screen changes first)
+  // and it would read that view as the page stands (`shownViews`, the conditions `show` reads them under).
+  function queuedFor(key) {
+    let ahead = false;
+    for (const read of viewQueue) {
+      if (read.about === SHOWN) { if (!read.started && !ahead && shownViews() === key) return true; continue; }
+      if (read.live && !read.live()) continue;
+      if (read.about === key) return true;
+      if (read.live) ahead = true;
+    }
+    return false;
   }
   /** What the view of `key` says while its values are not on the page: that they are on their way, or why not. */
-  const viewWait = (key) => (viewReads.has(key) ? { reading: true, missed: null } : { reading: false, missed: viewMisses.get(key) ?? viewMisses.get(allOf(key)) ?? null });
+  const viewWait = (key) => (viewReads.has(key) || queuedFor(key) ? { reading: true, missed: null } : { reading: false, missed: missOf(key) });
+  // What the views on screen say of their reads, to paint them again when a read queued or superseded changes it.
+  const screenWaits = () => [refusalKey(state.path, state.detail), state.question].map((key) => Boolean(key) && (viewReads.has(key) || queuedFor(key))).join();
   // The solve this page last started, shown or not: the one it may ask the service to replace.
   let ownSolveId = null;
   // The push/fold solve this page holds (the last one the service accepted): one solve of either kind lives at a time, so a start
@@ -207,17 +233,28 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     heard(code);
   }
   const GONE = { ok: false, code: 'DISPOSED' };
+  // A `show` waiting in the queue, as what it reads: whichever view of the tab it will read when its turn comes (`queuedFor`).
+  const SHOWN = Symbol('show');
   // What an operation says that changed nothing of what is on screen: the page is not painted again for it.
   const NOTHING_NEW = Symbol('nothing new');
   // Runs `op` after everything asked before it; an operation never overlaps another.
-  // (`about`: the view this operation reads, if it is one that reads what the tab shows — a `show`, a selection — counted as a
-  // read of it from now until it is over.)
-  function enqueue(op, about = op === show ? shownViews() : null) {
-    counted(about, 1);
+  // (`about`: the view this operation reads, if it is one that reads what the tab shows — a `show` (SHOWN: whichever view it
+  // will read), a selection (`live`: until a later one supersedes it), a trainer answer's own read —, a read of it in the queue
+  // from now until it is over: `queuedFor`.)
+  function enqueue(op, about = op === show ? SHOWN : null, live = null) {
+    const read = about === null ? null : { about, live, started: false };
+    if (read) {
+      const before = screenWaits();
+      viewQueue.push(read);
+      // (A view on screen that was not waiting for its values is told, as the read is asked for, that they are on their way.)
+      if (screenWaits() !== before) emit();
+    }
+    const unqueue = () => { if (read && viewQueue.includes(read)) viewQueue.splice(viewQueue.indexOf(read), 1); };
     const run = queue.then(async () => {
-      if (disposed) { counted(about, -1); return; }
+      if (read) read.started = true;
+      if (disposed) { unqueue(); return; }
       let said;
-      try { said = await op(); } finally { counted(about, -1); follow(); if (said !== NOTHING_NEW || about !== null) emit(); }
+      try { said = await op(); } finally { unqueue(); follow(); if (said !== NOTHING_NEW || about !== null) emit(); }
     });
     queue = run.catch(() => {});
     return run;
@@ -939,10 +976,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * which it is found usable and still `valid`, and only if no cover came while it was on its way: then, if still
    * wanted, it is owed, and `redo` makes it again once the cover is lifted (#371). `arrived` hears every success;
    * `waiting` says whether the read, owed, is to be left to a click that is waiting its turn. `grading` is the answer
-   * reservation this read may release.
+   * reservation this read may release. `missed` hears why a read failed (or was refused) that the caller does not install,
+   * of the view it was of, wanted still or not (r7: a view superseded may stay on screen); `about` is that view, owed.
    */
   async function content(route, body, again, valid, install, { detail = false, own = [], refuse = () => {}, final = [], redo, arrived = () => {}, waiting = null, grading = null,
-    solveId = body.solveId, missed = () => {} } = {}) {
+    solveId = body.solveId, missed = () => {}, about = null } = {}) {
     // A read sent now is newer than the one owed, if any: that one was sent before the cover, and whatever has its
     // turn since queued after it (or is the owed read itself, made again).
     owed = null;
@@ -957,7 +995,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const owe = () => {
       state.retryContent = null;
       if (!state.stalled) state.readError = null;
-      owed = { valid, redo, waiting };
+      owed = { valid, redo, waiting, about };
     };
     if (!answer.ok) {
       // A failure that is about the whole page is acted on whoever asked.
@@ -975,7 +1013,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         staleRuns = 0;
         release();
         if (state.veiled) { if (valid()) owe(); return null; }
-        if (valid()) refuse(answer.code, answer);
+        if (valid()) refuse(answer.code, answer); else missed(answer);
         // Painted in this turn too, like content that is installed: a refusal heard later never paints it first.
         emit();
         return null;
@@ -984,8 +1022,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // Anything else than "moved on" ends a run of them, whoever asked.
       if (!moved) staleRuns = 0;
       if (!valid()) {
+        // (Why it failed is said of the view it was of, which may still be on screen: a click took the page elsewhere, and its
+        // read failed too, say. Of a solve moved on, the views go below.)
+        if (!moved) missed(answer);
         // Nobody is waiting for this read any more (another tab, another class, another question): its failure is
-        // nobody's business. But if it says the solve moved on, everything read from the revision that is gone
+        // nobody's business as the page's. But if it says the solve moved on, everything read from the revision that is gone
         // comes off the screen now (the tab's own selection, if one is waiting, is left alone), and the solve is
         // looked at, quietly, before the next read.
         // (Of a flop solve what its progress said is as old, and goes too: `show` asks about it first.)
@@ -1042,7 +1083,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // A selection: of those still waiting in the queue only the last one is made.
   function selection(run, about = null) {
     const at = here();
+    // (A read of a view waiting in the queue that this selection supersedes is skipped: the view on screen says so at once.)
+    const before = screenWaits();
     supersede();
+    if (screenWaits() !== before) emit();
     const mine = turn;
     return enqueue(async () => {
       if (mine !== turn) return;
@@ -1052,13 +1096,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (await look()) { void enqueue(show); return; }
       if (mine !== turn) return;
       if (same(at) && readable() && visible()) await run(() => mine === turn);
-    }, about);
+    }, about, () => mine === turn);
   }
   // Where a node was read, for what the lab's views say of it.
   const nodeKey = (path) => `${state.solve?.solveId}|${state.solve?.revision}|${JSON.stringify(path)}`;
   // What an equity refusal is of: what the values asked for are of, the class open included (its combos add to the work).
   const refusalKey = (path, detail) => `${nodeKey(path)}|${detail ?? ''}`;
-  async function goNow(path, steps, detail, latest = () => true) {
+  // (`refused`: an equity refused at this node for what it would take, read without them now: put on screen with the node this read
+  // brings, not before — a read that fails leaves what is on screen as it was, r7.)
+  async function goNow(path, steps, detail, latest = () => true, refused = null) {
     if (state.spot.hero ? state.mode !== 'mine' : state.mode !== 'spot') return;
     // The combos of a class are read for the views of the acting range only: not asked for, and not shown, on the opponent's.
     if (detail && state.view === 'opponent') return;
@@ -1069,7 +1115,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // them, and the refusal is said in their place (design 3.2).
     const views = viewsOn();
     const key = refusalKey(path, detail);
-    const equity = views && state.view === 'equity' && state.equityRefused?.at !== key;
+    const equity = views && state.view === 'equity' && state.equityRefused?.at !== key && refused?.at !== key;
     const body = reading({ path, ...(detail ? { detail } : {}), ...(views ? { extra: true } : {}), ...(equity ? { equity: true } : {}) });
     let costly = null;
     let put = false;
@@ -1077,19 +1123,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     try {
       await content('/api/lab/node', body, () => go(path, steps, detail), wanted,
         (answer) => {
-          const kept = state.equityRefused?.at === key ? state.equityRefused : null;
+          const kept = refused?.at === key ? refused : state.equityRefused?.at === key ? state.equityRefused : null;
           Object.assign(state, { node: answer.node, path, steps, detail, more: views ? { extra: answer.extra ?? null, equity: answer.equity ?? null } : null, equityRefused: kept });
           put = true;
         },
-        { detail: Boolean(detail), redo: () => goNow(path, steps, detail, latest), own: equity ? ['LAB_SPEC_INVALID'] : [],
-          refuse: (code, answer) => { costly = answer; }, missed: (answer) => { if (views) viewMissed(key, answer); } });
+        { detail: Boolean(detail), redo: () => goNow(path, steps, detail, latest, refused), own: equity ? ['LAB_SPEC_INVALID'] : [],
+          refuse: (code, answer) => { costly = answer; }, missed: (answer) => { if (views) viewMissed(key, answer); }, about: views ? key : null });
       // The view may have changed while the node was on its way (the equity view picked over the node that was on screen then,
       // which had them): what it asks of this node is read now (design 3.2, 10).
       if (put && viewsMissing() && wanted()) { await goNow(path, steps, state.detail, latest); return; }
       if (!costly) return;
       if (costly.reason === 'equity-cost') {
-        state.equityRefused = { at: key, answer: costly };
-        await goNow(path, steps, detail, latest);
+        await goNow(path, steps, detail, latest, { at: key, answer: costly });
         return;
       }
       state.readError = costly.code;
@@ -1128,8 +1173,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       : go(state.path, state.steps, state.detail);
   }
   // What a `show` waiting in the queue reads of the views on screen: those of the spot tab's node, or of a played decision's
-  // compared node, when they are not all there (`show` reads them then, and only then).
-  const shownViews = () => ((state.mode === 'spot' || (state.mode === 'mine' && state.mine)) && viewsMissing() ? refusalKey(state.path, state.view !== 'opponent' ? state.detail : null) : null);
+  // compared node, when they are not all there — under the conditions `show` reads them under, as the page stands: not on a page
+  // stalled, covered, hidden or without a readable solve; not while a failed read's retry waits for the user; and while a read
+  // owed since a cover is made in their place, that read's own view (none while a click waiting its turn is to make it).
+  function shownViews() {
+    if (state.stalled || !readable() || !visible() || state.retryContent) return null;
+    if (owed?.valid()) return owed.waiting?.() ? null : owed.about ?? null;
+    return (state.mode === 'spot' || (state.mode === 'mine' && state.mine && !state.mineRefused)) && viewsMissing()
+      ? refusalKey(state.path, state.view !== 'opponent' ? state.detail : null) : null;
+  }
   // Whether what the lab's views say of the node on screen is not all there: what its hands are worth and hold, its class's
   // combos one by one when a class is open, and in the equity view the equities (unless refused there for what they take).
   // (Only a decision has them: a deal or the hand's end has nothing more to read.)
@@ -1139,12 +1191,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * The lab's views of the node of a played decision's comparison: what its hands are worth and hold (`extra`) and, in the
    * equity view, their equities. The node itself stays the comparison's.
    */
-  async function moreNow(path, latest = () => true) {
+  // (`refused`: as goNow's, put on screen with the views this read brings.)
+  async function moreNow(path, latest = () => true, refused = null) {
     if (!viewsOn() || !state.spot?.hero || state.mode !== 'mine') return;
     // (The class open on screen is read with them: its combos' categories and equities are the views' too.)
     const detail = state.view !== 'opponent' ? state.detail : null;
     const key = refusalKey(path, detail);
-    const equity = state.view === 'equity' && state.equityRefused?.at !== key;
+    const equity = state.view === 'equity' && state.equityRefused?.at !== key && refused?.at !== key;
     const here = () => JSON.stringify(state.path) === JSON.stringify(path) && state.detail === detail;
     let costly = null;
     let put = false;
@@ -1152,15 +1205,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     try {
       await content('/api/lab/node', reading({ path, ...(detail ? { detail } : {}), extra: true, ...(equity ? { equity: true } : {}) }),
         () => selection((later) => moreNow(path, later), key), () => latest() && Boolean(state.mine) && here(),
-        (answer) => { Object.assign(state, { more: { extra: answer.extra ?? null, equity: answer.equity ?? null } }); put = true; },
-        { detail: Boolean(detail), redo: () => moreNow(path, latest), own: equity ? ['LAB_SPEC_INVALID'] : [], refuse: (code, answer) => { costly = answer; },
-          missed: (answer) => viewMissed(key, answer) });
+        (answer) => { Object.assign(state, { more: { extra: answer.extra ?? null, equity: answer.equity ?? null }, ...(refused?.at === key ? { equityRefused: refused } : {}) }); put = true; },
+        { detail: Boolean(detail), redo: () => moreNow(path, latest, refused), own: equity ? ['LAB_SPEC_INVALID'] : [], refuse: (code, answer) => { costly = answer; },
+          missed: (answer) => viewMissed(key, answer), about: key });
       // (As in goNow: what the view picked meanwhile asks of this node is read now.)
       if (put && viewsMissing() && latest() && Boolean(state.mine)) { await moreNow(state.path, latest); return; }
       if (!costly) return;
       if (costly.reason === 'equity-cost') {
-        state.equityRefused = { at: key, answer: costly };
-        await moreNow(path, latest);
+        await moreNow(path, latest, { at: key, answer: costly });
         return;
       }
       state.readError = costly.code;
@@ -1299,7 +1351,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         extra: true, ...(equity ? { equity: true } : {}) }, () => enqueue(() => feedbackMoreNow(question, feedback, { equity, refused }), question),
       current, (answered) => { state.feedbackMore = { ...(answered.extra ?? {}), handEquity: equity ? (answered.equity?.hand ?? null) : null, equityRefused: refused }; },
       { redo: () => feedbackMoreNow(question, feedback, { equity, refused }), solveId: question.solveId, own: equity ? ['LAB_SPEC_INVALID'] : [],
-        refuse: (code, answer) => { costly = answer; }, missed: (answer) => viewMissed(question, answer) });
+        refuse: (code, answer) => { costly = answer; }, missed: (answer) => viewMissed(question, answer), about: question });
       if (costly?.reason === 'equity-cost') await feedbackMoreNow(question, feedback, { equity: false, refused: costly });
       else if (costly) viewMissed(question, costly);
     } finally { counted(question, -1); }
@@ -2136,7 +2188,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // The refused authorization, while it holds (the status line says so whatever else was cleared since).
   const refusal = () => (authLost() ? lostBy : null);
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
-    readViews, readHand, viewWait,
+    readViews, readHand, viewWait, viewsMissing,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, flopStartable, estimateAgain, setFilter, viewsOn, flopTab, relistFlop,
@@ -2928,6 +2980,9 @@ export function mountLab({ doc = document, location = window.location, history =
     renderMatrix(box, node, view, { picked, select, key, kept });
     if (view === 'strategy') {
       box.append(el('p', '칸을 누르면 그 패의 콤보별 전략과 값을 봅니다. 흐린 칸은 이 자리에 드물게 오는 패입니다.', 'ui-caption'));
+      // (What the views add here — the categories to filter by, the open class's value and categories — not on the page: that
+      // they are on their way, or why not, with their own way to read them again, r7.)
+      if (views && controller.viewsMissing()) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       renderDetail(box, node, picked, { more, unit, filter: views ? state.filter : null });
     } else box.append(el('p', '칸에 초점을 두거나 마우스를 올리면 그 패가 상대 레인지에서 차지하는 비율을 읽을 수 있습니다.', 'ui-caption'));
   }
@@ -2950,7 +3005,10 @@ export function mountLab({ doc = document, location = window.location, history =
       if (source) renderMatrix(box, node, 'equity', { picked, select, key, values: new Map(source.map((row) => [row.cls, row.value])), kept: keptBy(more?.extra) });
       else if (!refused) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       box.append(el('p', LAB_EQUITY_NOTE_KO, 'ui-caption'));
-    } else box.append(el('p', LAB_RARE_VIEWS_KO, 'ui-caption'));
+    } else {
+      box.append(el('p', LAB_RARE_VIEWS_KO, 'ui-caption'));
+      if (controller.viewsMissing()) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
+    }
     renderDetail(box, node, picked, { more, unit: tournament() ? ICM_UNIT_KO : 'BB', filter: state.filter });
   }
   const tournament = () => state.spot?.spec?.utility !== undefined && state.spot?.spec?.utility !== null;

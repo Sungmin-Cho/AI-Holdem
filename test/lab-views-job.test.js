@@ -453,8 +453,37 @@ test('a bot\'s decision read with the views is the node read without them: it sa
     assert.equal(viewed.ok, true, `${JSON.stringify(path)}: ${viewed.code}`);
     assert.equal(JSON.stringify(viewed.result.node), JSON.stringify(plain.result.node), JSON.stringify(path));
     assert.deepEqual(viewed.result.locked, plain.result.locked);
+    // (What the best answer to the bot is worth, as a plain read says it: r7 of #445 PR-D.)
+    assert.ok(plain.result.exploit, JSON.stringify(path));
+    assert.deepEqual(viewed.result.exploit, plain.result.exploit, JSON.stringify(path));
     assert.equal('sizes' in viewed.result.node, player === 0, JSON.stringify(path));
     if (player === 0) bots += 1;
   }
   assert.ok(bots > 0);
+});
+
+test('a bot\'s solve held before its best responses are made: a read with the views is refused LAB_NOT_READY, as one without them is (r7 of #445 PR-D)', async () => {
+  const made = presetSpot({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: RIVER_BOARD, tree: 'light' }, chartOf);
+  const spec = normalizeSpec({ ...made.spec, ranges: [{ AA: 1, KK: 1, QQ: 1, AKs: 1 }, { KQs: 1, QJs: 1, '99': 1, A9s: 1 }] });
+  const lab = drive();
+  // Held by the deadline after every step: the conversion, then the equilibrium, then the best responses.
+  let ended = lab.ends(0);
+  const started = await lab.ask('start', { spec, target: 20, goal: 0, deadlineMs: 0, workers: 1, active: 1, maxBytes: 4 * 1024 ** 3,
+    exploit: { policyId: 'tag-v3', side: 0, ...seedPlan('river'), replay: replayOf(made.context) } });
+  assert.equal(started.ok, true, started.code);
+  let held = 0;
+  for (let k = 0; k < 500; k += 1) {
+    const done = await ended;
+    assert.equal(done.event, 'done');
+    if (done.status.exploit.phase === 'done') break;
+    if (done.status.iteration >= 1) {
+      held += 1;
+      const plain = await lab.ask('node', { path: [] });
+      const viewed = await lab.ask('node', { path: [], extra: true, equity: true });
+      assert.deepEqual([plain.ok, plain.code, viewed.ok, viewed.code], [false, 'LAB_NOT_READY', false, 'LAB_NOT_READY'], done.status.exploit.phase);
+    }
+    ended = lab.ends(lab.said.length);
+    assert.equal((await lab.ask('more', { target: 20, deadlineMs: 0 })).ok, true);
+  }
+  assert.ok(held > 0, 'held at least once with an iteration made and no best responses');
 });
