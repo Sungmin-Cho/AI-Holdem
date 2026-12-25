@@ -505,12 +505,14 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
    * Whether a solve against a bot fits in memory in each of its phases, asked as the child asks it (admitExploit, the same
    * limit; tools/lab-solver-job.js makeExploit): one that does not is refused before what is in its place goes, as a flop's
    * is, and not by the child once it has. Whether it fits does not depend on the threads (the most that fit are taken, down
-   * to one), so the bytes said are those of one thread: the least it needs.
+   * to one), so the bytes said are those of one thread: the least it needs. The limit it was let in with is the one its start
+   * sends (`maxBytes`), so that the child asks what was asked here even if the machine says another limit by then.
    */
   function fitsBot(spec, bot) {
     const limit = memory();
     const { fits, bytes } = admitExploit(prepareSpot(spec), kernelSpotOf(spec), { side: bot.side, plan: { seeds: bot.request.seeds, blocks: bot.request.blocks }, threads: 1, limit });
     if (!fits) throw reasoned('LAB_TOO_LARGE', 'memory', { needed: Math.max(bytes.convert, bytes.solve), limit });
+    return limit;
   }
 
   function randomBoard(count) {
@@ -1227,8 +1229,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           if (goesOn(live, target)) await goOn(live, target);
           return progress(live);
         }
-        // (One against a bot that would not fit ends nothing.)
-        if (bot) fitsBot(entry.spec, bot);
+        // (One against a bot that would not fit ends nothing; one that fits is started with the limit it was let in with.)
+        const admitted = bot ? fitsBot(entry.spec, bot) : null;
         await clearPlace(replace, send);
         // (The flop's solver took its time to be gone.)
         if (forFlop) await passes(send, () => {});
@@ -1238,7 +1240,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         try {
           fresh.workers = threadsNow();
           fresh.active = playing() ? 1 : fresh.workers;
-          const started = await ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs: limits.deadlineMs, workers: fresh.workers, active: fresh.active, maxBytes: memory(),
+          const started = await ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs: limits.deadlineMs, workers: fresh.workers, active: fresh.active, maxBytes: admitted ?? memory(),
             ...(bot ? { exploit: handed(bot.request) } : {}) });
           // A solver that took the start of a solve against a bot says so, with the digest of what it was asked and how many
           // decisions it locks: one that answers otherwise (main's, which would solve the spot without the bot) is let go of.
