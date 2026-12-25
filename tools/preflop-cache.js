@@ -84,8 +84,9 @@ function readBounded(file, most, fsApi, seen = {}) {
 /**
  * Removes the file at `file` only while it is the one `seen` was told of (its device and exact inode, by an open descriptor's
  * record, as when it was looked at). Another study service may have put its file at the address meanwhile: that one stays.
- * (What is left between this look and the removal is, at worst, a result removed that is solved again: the cache may be
- * cleared at any time.) Throws nothing.
+ * (What is left is, at worst, a result removed that is solved again — the cache may be cleared at any time: one put there
+ * between this look and the removal, and one put there once the file looked at was removed, which may be given its freed
+ * inode, as Linux's file systems do.) Throws nothing.
  */
 function removeIfSame(file, seen, fsApi) {
   try {

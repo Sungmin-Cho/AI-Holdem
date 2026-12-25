@@ -279,6 +279,9 @@ test('a FIFO put at the address before the read opens it, or before a removal, o
     const { url, before, removal, write, hash } = JSON.parse(process.env.PREFLOP_FIFO_CASE);
     const { readCachedResult, writeCachedResult, cacheFileOf } = await import(url);
     const swap = (file) => { fs.unlinkSync(file); execFileSync('mkfifo', [file]); };
+    // Before a removal, the file read is kept under another name: removed, its inode could be given to the FIFO at once (as
+    // Linux's file systems do), which would then be taken for it (tools/preflop-cache.js, removeIfSame).
+    const swapKeeping = (file) => { fs.renameSync(file, file + '.read'); execFileSync('mkfifo', [file]); };
     const out = {};
     {
       const file = cacheFileOf(hash, { dir: before });
@@ -291,7 +294,7 @@ test('a FIFO put at the address before the read opens it, or before a removal, o
     {
       const file = cacheFileOf(hash, { dir: removal });
       let done = false;
-      const fsApi = { ...fs, closeSync: (fd) => { fs.closeSync(fd); if (!done) { done = true; swap(file); } } };
+      const fsApi = { ...fs, closeSync: (fd) => { fs.closeSync(fd); if (!done) { done = true; swapKeeping(file); } } };
       out.removal = readCachedResult(hash, { dir: removal, fsApi, expect: {} });
       out.removalSwapped = done;
       out.removalStays = fs.lstatSync(file).isFIFO();
