@@ -303,6 +303,12 @@ test('pinned outputs: the whole serialized result of an exact, a sampled and a c
   });
   // #517 trusts a payout boundary only from a pilot count of 44 (30 before), so the bubble rows of this table changed
   assert.equal(sha(table), '9d54dd6acb433b7f3e78e57695c1fe747f64dbdb4584123c041c7f15a6185bae');
+  // the table above publishes no bubble row since #517, so a partly published one is pinned beside it
+  const partly = buildErrorTable({
+    cells: [{ name: 'g', players: 30, totalChips: 3000, stacks: [160, 90, 70, 120], hero: 0, prizes: [500, 300, 200, 120, 80] }], reps: 5, samples: 2000, seed: 9,
+  });
+  assert.ok(partly.cells[0].bubble.some((row) => row.ok > 0 && row.ok < row.reps && row.coverage95 > 0));
+  assert.equal(sha(partly), '9bd5b047db6c4ab32d6a08352087d137d70b6ae765ff172143e6c5bea24a13bb');
 });
 
 test('a rare big prize that every configuration reached often but the wager almost never changed leaves the bubble factor unresolved (paired crossings)', () => {
