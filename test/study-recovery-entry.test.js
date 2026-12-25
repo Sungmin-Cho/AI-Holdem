@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createPrivateDirectory } from '../shared/platform-files.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { nodeOptionsRequire } from './helpers/stalling-fetch.mjs';
 
 // #416: the recovery tool's command on every supported Node (Node 20 included). `tools/study-recovery-run.cjs` is a
 // CommonJS entry whose one decision is node's own record of the module it started (`require.main`, the module's
@@ -27,8 +28,9 @@ function leftoverStore() {
   const descriptor = path.join(training, 'study-service.json');
   const lock = path.join(training, 'study.lock.d');
   fs.writeFileSync(descriptor, '{}\n', { mode: 0o600 });
-  fs.mkdirSync(lock);
-  fs.writeFileSync(path.join(lock, 'pid'), '1\n2\n');
+  // The modes the study service gives them (a umask that clears fewer bits must not loosen them).
+  fs.mkdirSync(lock, { mode: 0o700 });
+  fs.writeFileSync(path.join(lock, 'pid'), '1\n2\n', { mode: 0o600 });
   return { root, training, descriptor, lock };
 }
 const intact = (s) => fs.existsSync(s.descriptor) && fs.existsSync(path.join(s.lock, 'pid'));
@@ -136,7 +138,7 @@ new Worker(${entry}, { argv: process.argv.slice(2) });\n`),
     { name: 'a --require preload', file: idle, flags: ['--require', preloadCjs], useArgs: (a) => a },
     { name: '-e', file: null, flags: ['-e', `require(${entry})`, 'placeholder'], useArgs: (a) => a },
     { name: 'stdin', file: null, flags: ['-'], input: `require(${entry});\n`, useArgs: (a) => a },
-    { name: 'NODE_OPTIONS --require', file: idle, flags: [], env: { NODE_OPTIONS: `--require ${preloadCjs.replace(/\\/g, '/')}` }, useArgs: (a) => a },
+    { name: 'NODE_OPTIONS --require', file: idle, flags: [], env: { NODE_OPTIONS: nodeOptionsRequire(preloadCjs) }, useArgs: (a) => a },
   ];
 }
 
@@ -150,14 +152,13 @@ test('#416: a program that loads the entry starts no plan and no removal, and re
     return /^plan ([0-9a-f]{16})$/m.exec(planned.stdout)?.[1];
   })();
   assert.ok(id, 'a plan id to try the removal with');
-  const posix = (file) => file.replace(/\\/g, '/');
   const observe = (extra, args) => {
     const name = `observed-${Math.random().toString(16).slice(2)}`;
     const out = path.join(dir, `${name}.json`);
     // Where the program loads from NODE_OPTIONS (it runs before any command-line preload), the watch is the first of
     // them; elsewhere it is the command line's first preload.
     const env = { ...process.env, OBSERVE_STORE: extra.store, OBSERVE_OUT: out, ...(extra.env ?? {}) };
-    if (extra.env?.NODE_OPTIONS) env.NODE_OPTIONS = `--require ${posix(watch)} ${extra.env.NODE_OPTIONS}`;
+    if (extra.env?.NODE_OPTIONS) env.NODE_OPTIONS = `${nodeOptionsRequire(watch)} ${extra.env.NODE_OPTIONS}`;
     const result = node([...(extra.env?.NODE_OPTIONS ? [] : ['--require', watch]), ...extra.flags, ...(extra.file ? [extra.file] : []), ...args], {
       cwd: dir, input: extra.input, env,
     });
@@ -179,7 +180,7 @@ test('#416: a program that loads the entry starts no plan and no removal, and re
   const workerRead = observe({ flags: ['-e', `new (require('node:worker_threads').Worker)(${JSON.stringify(`require(${JSON.stringify(reader)})`)}, { eval: true })`], store: s.root }, []);
   assert.equal(workerRead.result.status, 0, workerRead.result.stderr);
   assert.ok(workerRead.threads >= 2 && readsStore(workerRead), 'the watch sees a worker\'s reads');
-  const optionsRead = observe({ flags: [], file: path.join(dir, 'reader.cjs'), store: s.root, env: { NODE_OPTIONS: `--require ${posix(reader)}` } }, []);
+  const optionsRead = observe({ flags: [], file: path.join(dir, 'reader.cjs'), store: s.root, env: { NODE_OPTIONS: nodeOptionsRequire(reader) } }, []);
   assert.equal(optionsRead.result.status, 0, optionsRead.result.stderr);
   assert.ok(readsStore(optionsRead), 'the watch sees a NODE_OPTIONS preload\'s reads');
 

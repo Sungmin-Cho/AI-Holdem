@@ -131,7 +131,7 @@ test('#416: the runbook\'s plan and removal steps run the command that works on 
   for (const example of [
     'node tools/study-recovery-run.cjs "$STORE"', 'node tools/study-recovery-run.cjs $store',
     'node tools/study-recovery-run.cjs --remove <계획 id> "$STORE"', 'node tools/study-recovery-run.cjs --remove <계획 id> $store',
-  ]) assert.ok(runbook.includes(example), `the runbook lacks ${example}`);
+  ]) assert.ok(runbook.includes(`\`${example}\``), `the runbook lacks the whole command ${example}`);
   assert.ok(!/node tools\/study-recovery-plan\.js/.test(runbook), 'a runbook step still runs the command that needs Node 22.18+');
   // Beside the refusal a Node 20 operator sees, the way out.
   const refusal = runbook.split('\n').find((line) => line.includes('refused runtime (needs Node 22.18+ or 24.2+)'));
