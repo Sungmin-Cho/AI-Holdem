@@ -1509,3 +1509,83 @@ test('a push/fold start that names the turn or river solve on screen: its views 
   await page.settled();
   assert.equal(early, null);
 });
+
+// Round 8: a cost refusal's numbers come of the solve's reach, as its values do. When the page itself asks to replace that solve
+// (a push/fold start that names it), what its reads met goes with what they read, and is not shown again without a new read.
+const COST = { code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 3100, limit: 2000 };
+/**
+ * A played turn decision's comparison with the equity view, whose read "after this action" superseded and which met a refusal
+ * for its cost (the click's own read refused busy, so the node stays): the page says that refusal, with its numbers. Then a
+ * push/fold start that names the solve, answered as `pushfold(at)` says, and the tab come back to while the hand's flop list is
+ * held (the tab's read has begun, and nothing of the solve has been asked for yet). `at.retired`: the service knows the solve no
+ * more; `at.failing`: the node reads fail as above.
+ */
+async function costAfterReplace(t, pushfold) {
+  const svc = playedService('turn');
+  const base = svc.answers['/api/lab/node'];
+  const at = { failing: false, retired: false };
+  svc.answers['/api/lab/node'] = (body, query) => {
+    if (at.retired) return { ok: false, code: 'LAB_NOT_FOUND' };
+    if (!at.failing) return base(body, query);
+    if (JSON.stringify(body.path) === '[0]' && body.equity) return { ok: false, ...COST };
+    return { ok: false, code: 'LAB_BUSY' };
+  };
+  svc.answers['/api/lab/pushfold-solve'] = () => pushfold(at);
+  const page = await comparedPlayed(t, 'turn', svc);
+  const { state } = page.controller;
+  assert.deepEqual(state.path, [0]);
+  at.failing = true;
+  const held = page.svc.hold((route, body) => route === '/api/lab/node' && body?.equity === true && JSON.stringify(body?.path) === '[0]');
+  page.press('에퀴티');
+  await held.reached;
+  const going = page.controller.descend(0);
+  held.go();
+  await going;
+  await page.settled();
+  assert.deepEqual(state.path, [0]);
+  page.controller.repaint();
+  const said = labError(COST.code, COST);
+  assert.ok(page.view().includes(said), page.view());
+  await page.controller.setMode('pushfold');
+  await page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/pushfold-solve').at(-1).body.replace, 'solve-1');
+  const list = page.svc.hold((route) => route === '/api/lab/hand', { answered: false });
+  const reads = page.svc.sent('/api/lab/node').length;
+  page.$('tab-mine').click();
+  await list.reached;
+  page.controller.repaint();
+  assert.equal(page.svc.sent('/api/lab/node').length, reads, 'nothing of the solve asked for yet');
+  return { page, state, at, list, said, reads };
+}
+
+test('a push/fold start that names the turn or river solve on screen, failing after the service let that solve go: the numbers of a cost refusal a superseded read met there are not on screen again (r8 of #445 PR-D)', async (t) => {
+  const { page, list, said } = await costAfterReplace(t, (at) => { at.retired = true; return { ok: false, code: 'LAB_STUCK' }; });
+  assert.equal(page.view().includes(said), false, page.view());
+  assert.equal(page.view().includes('약 3.1초'), false, page.view());
+  list.go();
+  await page.settled();
+  page.controller.repaint();
+  assert.equal(page.view().includes('약 3.1초'), false, page.view());
+});
+
+test('a push/fold start that names the turn or river solve on screen, refused busy with that solve still there: the numbers go with the request, and back on the tab what is read of the solve is said again (r8 of #445 PR-D)', async (t) => {
+  const { page, state, at, list, said, reads } = await costAfterReplace(t, () => ({ ok: false, code: 'LAB_BUSY' }));
+  assert.equal(page.view().includes(said), false, page.view());
+  at.failing = false;
+  list.go();
+  await page.settled();
+  page.controller.repaint();
+  // (The tab's own read, once the hand's flop list is in, reads the views of the node on screen again: r6.)
+  assert.ok(page.svc.sent('/api/lab/node').length > reads, 'read again by the tab');
+  assert.deepEqual(page.svc.sent('/api/lab/node').at(-1).body.path, [0]);
+  assert.ok(state.more?.equity?.classes, page.view());
+  assert.equal(viewsAgain(page), null, page.view());
+  assert.equal(page.view().includes(said), false, page.view());
+});
+
+test('what is remembered of a solve\'s views is told apart by its solve exactly: a node view\'s, the solve\'s own, a trainer question\'s; another solve whose id begins the same is not (r8 of #445 PR-D)', async () => {
+  const { reasonOfSolve } = await import('../server/drill-public/lab.js');
+  for (const key of ['solve-1|40|[0]|', 'solve-1|40|[0]|AA', 'solve-1|41|*', { solveId: 'solve-1', revision: 40, path: [] }]) assert.equal(reasonOfSolve(key, 'solve-1'), true, JSON.stringify(key));
+  for (const key of ['solve-10|40|[0]|', 'solve-10|40|*', 'solve-|40|*', 'solve-1x|40|[]|', { solveId: 'solve-10', revision: 40, path: [] }, null, undefined]) assert.equal(reasonOfSolve(key, 'solve-1'), false, JSON.stringify(key));
+});

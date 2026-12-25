@@ -73,6 +73,13 @@ function newPf() {
 // How many iterations a solve of that street may be asked for (the street's own number, from a service that says it).
 const maxIterationsOf = (presets, street) => presets?.limits?.streets?.[street]?.maxIterations ?? presets?.limits?.maxIterations ?? 1000;
 
+/**
+ * Whether what the page remembers under `key` of the lab's views is of the solve `solveId`: a node view's
+ * (`solve|revision|node|class`), the solve's own (`solve|revision|*`), or a trainer question's (an object that names its solve).
+ * By the solve exactly: another whose id begins the same is not (#445 PR-D r8).
+ */
+export const reasonOfSolve = (key, solveId) => (typeof key === 'string' ? key.split('|', 1)[0] === solveId : key?.solveId === solveId);
+
 export function createLabController({ api, onState = () => {}, setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (id) => clearTimeout(id),
   // `now` measures elapsed time: a clock that never goes back (a wall clock can be set back).
   onPaintError = (error) => queueMicrotask(() => { throw error; }), now = () => performance.now(),
@@ -349,8 +356,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // (#445 PR-D design 10). It is read again by the next read that succeeds.
   // (`answer`: what was heard of the solve, said in their place until a read of one of them goes out.)
   function dropViews(answer = null) {
-    if (answer && typeof state.solve?.solveId === 'string') viewMissed(`${state.solve.solveId}|${state.solve.revision}|*`, answer);
-    if (!state.more && !state.feedbackMore && !state.equityRefused) return;
+    const solveId = state.solve?.solveId;
+    let forgot = false;
+    if (typeof solveId === 'string') {
+      if (answer) viewMissed(`${solveId}|${state.solve.revision}|*`, answer);
+      // (The page itself asks to replace that solve: what its reads met goes too, a refusal's numbers with it — they come of the
+      // solve's reach, as its values do — and is not said again without a read; r8.)
+      else for (const key of [...viewMisses.keys()]) if (reasonOfSolve(key, solveId)) { viewMisses.delete(key); forgot = true; }
+    }
+    if (!forgot && !state.more && !state.feedbackMore && !state.equityRefused) return;
     // (A refusal of the equities says how long they would take at a node of that solve: it goes with them.)
     Object.assign(state, { more: null, feedbackMore: null, equityRefused: null });
     offScreen('views');
