@@ -590,10 +590,10 @@ const errorMessages = {
   STUDY_LOCK_PERMISSION_DENIED:
     "학습 서비스를 시작하지 못했습니다. 저장소의 .training 폴더에 새 하위 폴더를 만들 권한이 없습니다(Windows는 그 폴더의 하위 폴더 만들기 거부 항목, 그 밖의 시스템은 쓰기 권한). 권한을 되돌린 뒤 다시 열어 주세요. 복구 도구로는 해결되지 않습니다.",
   STUDY_SERVICE_INCOMPATIBLE:
-    "업그레이드 전에 시작한 학습 서비스가 실행 중이라 게임을 시작하지 않았습니다. 서버에서 npm run study:stop -- <저장소 경로>로 멈춘 뒤 다시 시작하세요.",
+    "업그레이드 전에 시작한 학습 서비스가 실행 중이라 게임을 시작하지 않았습니다. 서버에서 node tools/study-service.js stop '<저장소 경로>'로 멈춘 뒤 다시 시작하세요.",
   // Lobby-only key (not a server code): the same refusal once the game exists.
   STUDY_SERVICE_INCOMPATIBLE_KEPT:
-    "업그레이드 전에 시작한 학습 서비스가 이 게임을 거부했습니다. 게임은 저장되어 있습니다. 서버에서 npm run study:stop -- <저장소 경로>로 멈춘 뒤 불러오기로 이어 가세요.",
+    "업그레이드 전에 시작한 학습 서비스가 이 게임을 거부했습니다. 게임은 저장되어 있습니다. 서버에서 node tools/study-service.js stop '<저장소 경로>'로 멈춘 뒤 불러오기로 이어 가세요.",
   RECOVERY_REQUIRED:
     "저장된 진행 정보를 자동으로 복구하지 못했습니다. 기록은 보존되어 있습니다.",
   SESSION_RECOVERABLE: "저장된 게임이 있습니다. 불러온 뒤 계속할 수 있습니다.",

@@ -16,7 +16,7 @@
 
 로비의 "훈련 세션" 프리셋은 기존 설정 필드를 캐시 트레이닝·로컬 정책·AI 5명·100BB·빠름·50핸드(쇼다운·복기 AI 카드 공개, 유리한 딜·파생 정책 끔)로 채우는 묶음이다. 서버 설정 schema·새 게임 기본값·재개 설정은 바꾸지 않고, 세션 방이 열려 있거나 진행 중이면 고를 수 없다. 비교 가능한 핸드 진척은 `yardstickKey`가 묶은 세그먼트에서만 센다(`report.results.progress`, `trainingProgressOf`). 로비는 그 수를 루프백 전용 호스트 경로 `GET /api/training-progress`로 받으며, 이 경로는 원격 호스트 허용 목록과 참가자 리스너에 넣지 않는다.
 
-학습 서비스(`tools/study-service.js`)는 store마다 별도 수명·토큰을 가진다. 게임 relay가 종료되어도 study가 유지되며, 다음 게임은 검증된 같은 서비스를 재사용한다. 열기는 `npm run study -- /absolute/store`, 정지는 `npm run study:stop -- /absolute/store`다. 열기·정지가 계속 `STUDY_DESCRIPTOR_CORRUPT`로 실패하면 그 store를 쓰는 프로세스가 없는 정비 시간에 `tools/study-recovery-plan.js`로 계획을 보고 `--remove <계획 id>`로 치운다(절차는 `docs/operations.ko.md` "끝날 때와 이어서 할 때"의 학습 서비스 문단). URL과 descriptor의 토큰은 공유하지 않는다. 학습 수치는 휴리스틱 기준표 비교이며 실제 포커 실력·수익·GTO 정답의 증명이 아니다. v2 정책과 원본 이벤트를 보존하고, 구버전으로 강제 변환하지 말고 호환 버전으로 roll-forward한다. 미해소 액션의 엔진 결과부터 확인한 뒤 복구한다.
+학습 서비스(`tools/study-service.js`)는 store마다 별도 수명·토큰을 가진다. 게임 relay가 끝나도 study는 유지되고 다음 게임은 검증된 서비스를 재사용한다. 열기는 `node tools/study-service.js open '/abs/store'`, 정지는 `stop`이다(따옴표 필수, `npm run`은 인자를 셸이 펼친다). 열기·정지가 계속 `STUDY_DESCRIPTOR_CORRUPT`로 실패하면 그 store를 쓰는 프로세스가 없는 정비 시간에 `tools/study-recovery-plan.js`로 계획을 보고 `--remove <계획 id>`로 치운다(절차: `docs/operations.ko.md` "끝날 때와 이어서 할 때"). URL과 descriptor의 토큰은 공유하지 않는다. 학습 수치는 휴리스틱 기준표 비교이며 실제 포커 실력·수익·GTO 정답의 증명이 아니다. v2 정책과 원본 이벤트를 보존하고, 구버전으로 강제 변환하지 말고 호환 버전으로 roll-forward한다. 미해소 액션의 엔진 결과부터 확인한 뒤 복구한다.
 
 LLM 모드의 플레이어와 LLM 코치·evaluator·종합자는 사이드카가 부르는 **무도구 LLM CLI 자식**이다(`tools/player-runtime.js`). 기본 policy 플레이어는 로컬 정책으로 결정한다. 호스트의 서브에이전트 스폰 경로는 쓰지 않으며, 호스트별 플레이어 정의 파일도 없다 — LLM 플레이어 프롬프트 정본은 `tools/player-prompt.md` 하나이고 회신 규약은 "JSON 한 줄을 최종 출력으로"다.
 

@@ -10600,7 +10600,7 @@ export async function initializePreparedSession(gameDir, args) {
 // #256: a study service started before #256 cannot read the Linux evidence line of a store
 // loop lock, so it refuses that loop as its parent (`PARENT_IDENTITY_MISMATCH`). Only a
 // four-line loop lock can be refused that way; the refusal is then named for what it most
-// likely is, with the way out (`npm run study:stop` stops an older service from a newer client).
+// likely is, with the way out (`node tools/study-service.js stop` stops an older service from a newer client).
 function hasLockEvidence(lockHandle) {
   try {
     return Boolean(parseOwnedLockIdentity(fs.readFileSync(path.join(lockHandle.dir, 'pid'), 'utf8'))?.evidence);
@@ -10614,7 +10614,7 @@ function studyRefusal(error, lockHandle, storeDir, { committed = false } = {}) {
   if (error?.code !== 'PARENT_IDENTITY_MISMATCH' || !lockHandle || !hasLockEvidence(lockHandle)) return error;
   return codedError(
     'STUDY_SERVICE_INCOMPATIBLE',
-    `실행 중인 학습 서비스가 이 게임 루프의 락을 확인하지 못했습니다. 업그레이드 전에 시작한 서비스라면 \`npm run study:stop -- ${storeDir}\`로 멈춘 뒤 ${committed ? '이 게임을 재개하세요' : '다시 시작하세요'}.`,
+    `실행 중인 학습 서비스가 이 게임 루프의 락을 확인하지 못했습니다. 업그레이드 전에 시작한 서비스라면 \`node tools/study-service.js stop '${storeDir}'\`로 멈춘 뒤 ${committed ? '이 게임을 재개하세요' : '다시 시작하세요'}.`,
     { cause: error },
   );
 }

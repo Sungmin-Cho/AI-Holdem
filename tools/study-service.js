@@ -1541,8 +1541,32 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     process.once('SIGINT', () => { void stop('SIGINT'); });
   } catch (error) { await stop(`startup ${error?.code ?? error?.name ?? 'unknown'}`); throw error; }
 }
+// `open <store>` and `stop <store>` are what the documents tell a person to run (#417): the store is one argument of this
+// process, so no shell sits between the user's quoting and it. `npm run study` hands its arguments to `sh -c` unquoted,
+// which reads a glob character in a store path (`store[12]`) as a pattern and opens or stops another store.
+// Same calls and same one-shot exit as the package scripts; a failure prints the error's code and detail on stderr.
+async function runStudyCommand(verb, store) {
+  if (verb === 'open') {
+    const handle = await ensureStudyService(store);
+    fs.writeSync(1, `${handle.studyUrl}\n`);
+  } else {
+    const handle = await inspectStudyService(store);
+    if (handle.status === 'running') await stopStudyService(store, { expectedInstanceId: handle.instanceId });
+    fs.writeSync(1, '학습 서비스를 정지했습니다.\n');
+  }
+}
 const direct = process.argv[1] && path.resolve(process.argv[1]) === SELF;
-if (direct) {
+if (direct && (process.argv[2] === 'open' || process.argv[2] === 'stop')) {
+  let status = 0;
+  try {
+    if (process.argv.length !== 4 || !path.isAbsolute(process.argv[3])) throw new Error(`usage: node tools/study-service.js ${process.argv[2]} '/absolute/store'`);
+    await runStudyCommand(process.argv[2], process.argv[3]);
+  } catch (error) {
+    status = 1;
+    try { fs.writeSync(2, `${error?.message ?? error}\n`); } catch { /* A closed stderr never changes the exit status. */ }
+  }
+  process.exit(status);
+} else if (direct) {
   try {
     if (process.argv[2] !== '--serve' || process.argv.length !== 7) fail();
     const config = JSON.parse(process.argv[4]);
