@@ -207,7 +207,9 @@ export async function createThreewayWorkers(spot, { threads, bytes = null, activ
   async function inTurns(count, run) {
     let next = 0;
     let running = 0;
-    const lane = async () => { while (next < count && running < active) { const k = next; next += 1; running += 1; await run(k); running -= 1; } };
+    let most = active;
+    const room = () => { most = Math.min(most, active); return running < most; };
+    const lane = async () => { while (next < count && room()) { const k = next; next += 1; running += 1; await run(k); running -= 1; } };
     await Promise.all(Array.from({ length: count }, lane));
   }
 

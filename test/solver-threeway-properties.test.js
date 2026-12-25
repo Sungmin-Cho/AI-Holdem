@@ -3,15 +3,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cardInt, cardStr } from '../shared/poker-eval.js';
+import { FLOP_CHILD_BYTES } from '../training/solver/flop-limits.js';
 import { BASE_BYTES, planSplit } from '../training/solver/kernel-split.js';
 import { rangeHands } from '../training/solver/ranges.js';
+import { ICM_LIMITS, SPOT_LIMITS } from '../training/solver/spot.js';
 import { createThreewayPart, partScratchBytes } from '../training/solver/threeway-kernel.js';
 import { CHILD_BYTES, checkedGains, checkedStrategy, createLocalThreeway, createOperations, createThreewaySolver, estimateThreewayBytes, valuesQuery } from '../training/solver/threeway-split.js';
-import { makeThreeway, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
+import { THREEWAY_VIEW } from '../training/solver/threeway-solution.js';
+import { THREEWAY_LIMITS, makeThreeway, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { TABLE_BYTES } from '../training/solver/threeway-terminals.js';
 import { THREEWAY_TREES } from '../training/solver/threeway-tree.js';
 import { threewayModel, threewayTables } from '../training/solver/threeway-utility.js';
-import { cellsOf, decisionsOf, farthest, handsOf, ints, moneyOf, random, within, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { LEAST_SHARE, cellsOf, decisionsOf, farthest, handsOf, ints, moneyOf, random, within, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 
 const solved = (spot, iterations, options = {}) => {
   const solve = createLocalThreeway({ spot, ...options });
@@ -67,6 +70,24 @@ test('in a large pot the three values add up to 0 but for a rounding that goes w
       ranges: [{ AA: 1 }, { AA: 1 }, { AA: 1, KK: 0.0013 }] });
     const { values } = solved(spot, 20).solver.gains();
     assert.ok(Math.abs(sum(values)) <= within.solve(spot), `${values}`);
+  }
+});
+
+test('ranges of which nearly every hand is blocked are solved, and their values add up to 0 within the rounding', () => {
+  // Two aces are on the board and the first player has the others: of all the aces of the two others none can be dealt, and what
+  // is left is kings against kings, a share of 0.0001000 of the deals: the first sum is 4.29e-9 big blinds off, of the 1.5e-8 that
+  // are allowed for this money. In the second spot the pot is the smallest there is and
+  // the stacks the deepest: the solver itself holds the sum of the values against the pot, and must not take rounding for a defect.
+  const aces = (weight) => Object.fromEntries([...'KQJT98765432'].flatMap((rank) => [[`A${rank}s`, weight], [`A${rank}o`, weight]]));
+  for (const [pot, stack] of [[300, 1], [SPOT_LIMITS.minPotBb, SPOT_LIMITS.maxStackBb]]) {
+    const others = { ...aces(0.975), KK: 0.3673 };
+    const spot = prepareThreewaySpot({ schemaVersion: 1, kind: 'threeway', street: 'river', board: ['Ac', 'Ad', '9h', '3s', '8c'], pot, stacks: [stack, stack, stack], tree: 'small', line: null, observed: null,
+      ranges: [{ AA: 1 }, others, others] });
+    const share = spot.triples / spot.hands.reduce((product, h) => product * sum([...h.weight]), 1);
+    assert.ok(share > 1e-4 && share < 1.001e-4, `${share}`);
+    const { gains, values } = solved(spot, 20).solver.gains();
+    assert.ok(Math.abs(sum(values)) <= within.solve(spot), `${values}`);
+    assert.ok(gains.every((gain) => gain >= 0) && values[0] > 0, `${gains} ${values}`);
   }
 });
 
@@ -207,6 +228,10 @@ test('the money that rounding goes with is the largest value the solver allows',
     const spot = spotOf(fixture, [0, 1, 2, 3]);
     assert.ok(Math.abs(threewayModel(spot).bound / moneyOf(spot) - 1) <= 1e-12, `${threewayModel(spot).bound} ${moneyOf(spot)}`);
   }
+  // The shares it is divided by are the least that are taken, and what is allowed of a value that is shown is less than a step of it.
+  assert.deepEqual(LEAST_SHARE, { solve: THREEWAY_LIMITS.minDealShare, read: THREEWAY_VIEW.facingShare });
+  const largest = { pot: SPOT_LIMITS.maxPotBb, stack: SPOT_LIMITS.maxStackBb, utility: null };
+  assert.deepEqual([largest, { ...largest, utility: { starts: Array(ICM_LIMITS.maxSeats).fill(SPOT_LIMITS.maxStackBb) } }].map((spot) => Math.round(within.read(spot) * 1e7) / 1e7), [0.0004, 0.0009]);
   assert.deepEqual([NO_TIE, HUGE, BUBBLE].map((fixture) => Math.round(moneyOf(spotOf(fixture, [0, 1, 2, 3])) * 100) / 100), [48.04, 6000, 14004]);
 });
 
@@ -283,6 +308,21 @@ test('the parts a solve is split into, and which of them answers first, do not c
 });
 
 // ------------------------------------------------------------ questions and answers
+/** A solve in this thread whose vectors are changed on their way: `change(outs, request, entries)` gives what is answered. */
+function changed(spot, change) {
+  const utility = threewayTables(spot);
+  const plan = planSplit(spot, { threads: 0 });
+  const [entries] = plan.entries;
+  const part = createThreewayPart({ spot, utility, role: 'shard', entries });
+  const transport = { sync: true, eval(request) {
+    const outs = new Float64Array(entries.length * part.size[request.pl]);
+    part.begin(request.previous);
+    part.evaluate(request.pl, request.mode, request.reach, outs, request.slots);
+    return [change(outs, request, entries)];
+  } };
+  return createThreewaySolver({ spot, plan, upper: createThreewayPart({ spot, utility, role: 'upper' }), transport, utility });
+}
+
 test('a question is checked before anything runs, and an answer before it is taken', () => {
   const hands = [handsOf(['AsAh', 'QsQh']), handsOf(['JsJh', 'AdKd']), handsOf(['8s8h', 'AcKc'])];
   const spot = makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stack: 6.1, hands, sizes: THREEWAY_TREES.small });
@@ -297,11 +337,51 @@ test('a question is checked before anything runs, and an answer before it is tak
   assert.equal(query.reaches[0][0], 1, 'a copy');
   assert.throws(() => valuesQuery(spot, plan, address, 0, [Float64Array.of(1, 0.1), Float64Array.of(1, 0.5)]), { code: 'SOLVER_SPEC_INVALID' });
   assert.throws(() => valuesQuery(spot, plan, address, 1, [Float64Array.of(1, 0), Float64Array.of(1, 0)]), { code: 'SOLVER_SPEC_INVALID' });
+  // Two lists, of a number for every hand of the one and of the other.
+  const [one, two] = [Float64Array.of(1, 0), Float64Array.of(1, 0.5)];
+  for (const bad of [null, [one], [one, two, two], [Float64Array.of(1), two], [one, Float64Array.of(1, 0.5, 0)], [[1, 0], two], [one, Float32Array.of(1, 0.5)]]) {
+    assert.throws(() => valuesQuery(spot, plan, address, 0, bad), { code: 'SOLVER_SPEC_INVALID' }, JSON.stringify(bad));
+  }
+  // The vectors of the entries are as long as the entries are many, and a part is of one of the two kinds.
+  assert.equal(changed(spot, (outs) => outs).iterate(), 1);
+  for (const [what, change] of Object.entries({ shorter: (outs) => outs.slice(1), longer: (outs) => Float64Array.of(...outs, 0), '32 bits': (outs) => Float32Array.from(outs) })) {
+    assert.throws(() => changed(spot, change).iterate(), { code: 'SOLVER_INTERNAL' }, what);
+  }
+  assert.throws(() => createThreewayPart({ spot, utility: threewayTables(spot), role: 'both' }), { code: 'SOLVER_INTERNAL' });
   // Adds up to 1, and is no strategy.
   assert.deepEqual(checkedStrategy(spot, Float64Array.of(0.25, 1, 0.75, 0), { player: 0, actions: 2 }), Float64Array.of(0.25, 1, 0.75, 0));
   assert.throws(() => checkedStrategy(spot, Float64Array.of(1.5, 1, -0.5, 0), { player: 0, actions: 2 }), { code: 'SOLVER_INTERNAL' });
   // What rounding leaves of a gain of nothing is nothing.
   assert.deepEqual(checkedGains(spot, threewayTables(spot), { gains: [-1e-12, 0.5, 0], values: [1, -0.5, -0.5] }), { gains: [0, 0.5, 0], values: [1, -0.5, -0.5] });
+});
+
+test('a check lets rounding pass and nothing beyond it: each a tenth to both sides of its limit', () => {
+  const hands = [handsOf(['KhKd', 'QsQh']), handsOf(['AsAh']), handsOf(['8s8h', 'JcTc'])];
+  const spot = makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stack: 6.1, hands, sizes: THREEWAY_TREES.small });
+  const utility = threewayTables(spot);
+  const most = 7.93 + 3 * 6.1;
+  const gainsOf = (gains, values) => () => checkedGains(spot, utility, { gains, values });
+  const limits = {
+    'all the money, as a value': (by) => gainsOf([0, 0, 0], [most * (1 + by * 1e-9), -most / 2, -most / 2]),
+    'all the money, as what could be had': (by) => gainsOf([most * (1 + by * 1e-9) - 1, 0, 0], [1, -0.5, -0.5]),
+    'a best response that is no better': (by) => gainsOf([-by * 3e-9, 0, 0], [1, -0.5, -0.5]),
+    'the sum of the three': (by) => gainsOf([0, 0, 0], [1 + by * 7.93e-6, -0.5, -0.5]),
+    'the sum of a strategy': (by) => () => checkedStrategy(spot, Float64Array.of(0.25 + by * 1e-9, 1, 0.75, 0), { player: 0, actions: 2 }),
+    // After the ace of spades the second player has no hand left, and what is worth 0 may be off by rounding of all the pairs.
+    'a value after a card that leaves nobody a hand': (by) => () => changed(spot, (outs, { pl, reach }, entries) => {
+      if (pl !== 0) return outs;
+      const e = entries.findIndex(({ card }) => card === cardInt('As'));
+      const from = 3 * entries[e].slot; // (one hand of the second player and two of the third at every exit)
+      const pairs = reach[from] * (reach[from + 1] + reach[from + 2]);
+      assert.ok(pairs > 0 && outs[2 * e] === 0);
+      outs[2 * e] = by * 1e-12 * most * pairs;
+      return outs;
+    }).iterate(),
+  };
+  for (const [what, at] of Object.entries(limits)) {
+    assert.doesNotThrow(at(0.9), what);
+    assert.throws(at(1.1), { code: 'SOLVER_INTERNAL' }, what);
+  }
 });
 
 test('one operation at a time; the first failure stays, and nothing is taken after it', async () => {
@@ -363,6 +443,11 @@ test('a solve takes the memory that was said', async () => {
   // What another hand for each player takes, to the byte: nothing that goes with the hands is hidden behind the templates.
   const more = small.map((h, p) => { const next = handsOf([['5s5h'], ['TdTc'], ['Ac2c']][p]); return Object.fromEntries(['c1', 'c2', 'weight', 'cls'].map((key) => [key, h[key].constructor.from([...h[key], ...next[key]])])); });
   const [few, many] = [small, more].map((hands) => makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stack: 6.1, hands, sizes: THREEWAY_TREES.small }));
+  // What is left of what is said is the process, and the templates: their arrays, a number a node more, and 200 bytes a decision.
+  assert.equal(CHILD_BYTES, FLOP_CHILD_BYTES);
+  const { templates } = few.templateSet;
+  const arrays = sum([...templates, ...few.layout.templates].flatMap((one) => Object.values(one).filter(ArrayBuffer.isView).map(({ byteLength }) => byteLength)));
+  const ofTemplates = arrays + 4 * sum(templates.map(({ size }) => size)) + 200 * sum(templates.map(({ decisions }) => decisions));
   for (const threads of [1, 2, 5]) {
     const [a, b] = await Promise.all([few, many].map(async (spot) => {
       const { plan, upper, parts } = await split(spot, threads);
@@ -375,11 +460,14 @@ test('a solve takes the memory that was said', async () => {
       // One worker has it all: the order is kept in it too.
       return threads === 1 ? { coordinator: 0, workers: order + theirs } : { coordinator: order, workers: theirs };
     }));
+    assert.deepEqual(estimateThreewayBytes(few, { threads }), { storage: 8 * few.layout.cells, coordinator: BASE_BYTES.process + CHILD_BYTES + ofTemplates + a.coordinator,
+      workers: threads * (BASE_BYTES.worker + ofTemplates) + a.workers, total: BASE_BYTES.process + CHILD_BYTES + threads * BASE_BYTES.worker + (threads + 1) * ofTemplates + a.coordinator + a.workers }, `${threads}`);
     const [said, saidMore] = [few, many].map((spot) => estimateThreewayBytes(spot, { threads }));
     for (const key of ['coordinator', 'workers']) assert.equal(saidMore[key] - said[key], b[key] - a[key], `${key} of ${threads}`);
   }
   // A tournament spot takes the tables of its ends besides, in every worker, and wider working arrays.
   const [chips, prizes] = [null, icm].map((utility) => makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stack: 6.1, hands: small, sizes: THREEWAY_TREES.small, utility }));
+  assert.equal(threewayTables(chips).tables, null);
   const values = threewayTables(prizes).tables.reduce((all, { byteLength }) => all + byteLength, 0);
   const wider = (role) => partScratchBytes(prizes, role, true) - partScratchBytes(chips, role, false);
   for (const threads of [0, 2, 5]) {

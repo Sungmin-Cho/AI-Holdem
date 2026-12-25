@@ -4,9 +4,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { NODE } from '../training/solver/kernel-base.js';
 import { planSplit, resolveAddress, sumSlot } from '../training/solver/kernel-split.js';
-import { normalizeSpec } from '../training/solver/spot.js';
+import { SPOT_LIMITS, normalizeSpec } from '../training/solver/spot.js';
 import { describeThreeway, makeThreeway, normalizeThreewaySpot, prepareThreewaySpot, threewaySpotOf } from '../training/solver/threeway-spot.js';
-import { THREEWAY_TREES, buildThreewayTemplates, threewayShape } from '../training/solver/threeway-tree.js';
+import { MAX_TEMPLATE_NODES, THREEWAY_TREES, buildThreewayTemplates, threewayLayout, threewayShape } from '../training/solver/threeway-tree.js';
+import { threewayModel } from '../training/solver/threeway-utility.js';
 import { boardOn, decisionsOf, handsOf, ints } from './helpers/solver-threeway-fixtures.mjs';
 
 // ------------------------------------------------------------ the tree
@@ -109,6 +110,33 @@ test('the sizes of the trees the limits were set by', () => {
   assert.throws(() => threewayShape({ street: 'river', pot: 9, stack: 17.5, tree: 'toString' }), { code: 'SOLVER_SPEC_INVALID' });
 });
 
+test('what no tree can be made of, or addressed in, is refused', () => {
+  const sizes = THREEWAY_TREES.small;
+  const river = { street: 'river', pot: 9, stack: 17.5, sizes, deck: [] };
+  for (const change of [{ street: 'preflop' }, { pot: 0 }, { pot: NaN }, { pot: Infinity }, { stack: -1 }, { stack: NaN }, { stack: Infinity }, { alive: 0 }, { alive: 1 }, { alive: 4 }, { alive: 8 }]) {
+    assert.throws(() => buildThreewayTemplates({ ...river, ...change }), { code: 'SOLVER_SPEC_INVALID' }, String(Object.entries(change)));
+  }
+  // Offsets inside a street's block are 32-bit: the largest block that fits is addressed, one hand more for everybody is refused.
+  const set = buildThreewayTemplates(river);
+  const perHand = threewayLayout(set, [1, 1, 1]).cells;
+  const most = Math.floor((2 ** 31 - 1) / perHand);
+  assert.equal(threewayLayout(set, [most, most, most]).cells, most * perHand);
+  assert.throws(() => threewayLayout(set, [most + 1, most + 1, most + 1]), { code: 'SOLVER_TOO_LARGE' });
+  // So is a size that is no exact number of cells.
+  for (const counts of [[NaN, 1, 1], [1, undefined, 1], [1, 1, 0.3]]) assert.throws(() => threewayLayout(set, counts), { code: 'SOLVER_TOO_LARGE' }, String(counts));
+});
+
+test('a tree is not built past the most nodes there may be', () => {
+  // One street with a bet, four raises and stacks nobody comes near: the nodes below a player who faces a bet, `next` of the
+  // `alive` still to act and `left` raises to come, and those before anybody has bet.
+  const facing = (next, alive, left) => (alive === 1 || next === 0 ? 1 : 1 + facing(next - 1, alive - 1, left) + facing(next - 1, alive, left) + (left > 0 ? 4 * facing(alive - 1, alive, left - 1) : 0));
+  const nodes = (raises, next = 3) => (next === 0 ? 1 : 1 + nodes(raises, next - 1) + facing(2, 3, raises));
+  const build = (maxRaises) => { const sizes = { bet: [1], raise: [0.5, 1, 1.5, 2], maxRaises }; return buildThreewayTemplates({ street: 'river', pot: 1, stack: 1e7, sizes: { 3: sizes, 2: sizes }, deck: [] }); };
+  for (const raises of [0, 1, 2, 3]) assert.equal(build(raises).templates[0].size, nodes(raises), `${raises}`);
+  assert.deepEqual([MAX_TEMPLATE_NODES, nodes(5)], [1_000_000, 1_111_189]);
+  assert.throws(() => build(5), { code: 'SOLVER_TOO_LARGE' });
+});
+
 // ------------------------------------------------------------ the spot
 const RANGES = [{ AA: 1, KQs: 1, T9s: 0.5 }, { QQ: 1, AKs: 1, JTs: 0.75 }, { 99: 1, 88: 1, A5s: 1 }];
 const SPOT = Object.freeze({ schemaVersion: 1, kind: 'threeway', street: 'turn', board: ['Ks', '9d', '4c', '7h'], pot: 9, stacks: [17.5, 17.5, 16.5], ranges: RANGES, tree: 'medium', line: null, observed: null });
@@ -140,6 +168,7 @@ test('what is not a spot is refused, field by field', () => {
     'a card twice': { board: ['Ks', '9d', '4c', 'Ks'] }, 'no card': { board: ['Ks', '9d', '4c', '1x'] }, 'a pot of text': { pot: '9' }, 'a pot of nothing': { pot: 0 }, 'a pot of NaN': { pot: NaN },
     'a large pot': { pot: 2001 }, 'two stacks': { stacks: [17, 17] }, 'a hole in the stacks': { stacks: hole }, 'no stack': { stacks: [0, 17, 17] }, 'a large stack': { stacks: [2001, 2001, 2001] },
     'two ranges': { ranges: RANGES.slice(0, 2) }, 'a weight over 1': { ranges: [{ AA: 2 }, RANGES[1], RANGES[2]] }, 'no hand class': { ranges: [{ ZZ: 1 }, RANGES[1], RANGES[2]] },
+    'a card too many': { board: [...SPOT.board, '2s'] }, 'a stack too many': { stacks: [...SPOT.stacks, 17.5] }, 'a range too many': { ranges: [...RANGES, { TT: 1 }] }, 'stacks that are no list': { stacks: { 0: 17.5, 1: 17.5, 2: 16.5, length: 3 } },
     'a tree of numbers': { tree: {} }, 'a tree without a name': { tree: 'huge' }, 'a name of every object': { tree: 'constructor' }, 'a line': { line: [] }, 'an observed action': { observed: { player: 0, kind: 'check' } },
   };
   for (const [name, change] of Object.entries(cases)) assert.throws(() => normalizeThreewaySpot({ ...SPOT, ...change }), { code: 'SOLVER_SPEC_INVALID' }, name);
@@ -182,15 +211,26 @@ test('a tournament spot says where everyone sits, and its chips add up', () => {
   assert.deepEqual(prepareThreewaySpot({ ...SPOT, utility: ICM }).utility, ICM);
   const refused = (change, spot = {}) => { try { normalizeThreewaySpot({ ...SPOT, ...spot, utility: { ...ICM, ...change } }); return null; } catch (error) { return error.reason ?? error.code; } };
   const cases = {
-    kind: { kind: 'chips' }, 'a key too many': { seat: 1 }, 'two seats': { stacks: [17.5, 17.5], starts: [20, 20] }, 'as many starts as stacks': { starts: [30.5, 20, 20, 20] },
+    kind: { kind: 'chips' }, 'a key too many': { seat: 1 }, 'two seats': { stacks: [17.5, 17.5], starts: [20, 20] }, 'ten seats': { stacks: [...ICM.stacks, 10, 10, 10, 10, 10], starts: [...ICM.starts, 10, 10, 10, 10, 10] }, 'as many starts as stacks': { starts: [30.5, 20, 20, 20] },
     'the same seat twice': { seats: [1, 1, 3] }, 'no seat': { seats: [1, 2, 5] }, 'two players': { seats: [1, 2] }, 'another stack than the player has': { seats: [0, 2, 3] },
-    'a seat without chips': { stacks: [30, 17.5, 17.5, 16.5, 0], starts: [42.5, 20, 20, 20, 0] }, 'more now than at the start': { starts: [29, 21.5, 20, 20, 12] },
+    'a seat without chips': { stacks: [30, 17.5, 17.5, 16.5, 0], starts: [30.5, 20, 20, 20, 0] }, 'more now than at the start': { starts: [29, 21.5, 20, 20, 12] },
     'a pot of other chips': { starts: [30.5, 20, 20, 20, 12.0001] }, 'shares that do not add up': { payouts: [5000, 3000] }, 'a rising share': { payouts: [3000, 5000, 2000] },
     'a share that is no number': { payouts: [5000, 3000, '2000'] }, 'more places than seats': { payouts: [5000, 1000, 1000, 1000, 1000, 1000] },
   };
   for (const [name, change] of Object.entries(cases)) assert.equal(refused(change), 'SOLVER_SPEC_INVALID', name);
+  // One seat less than ten, and the least a seat may have: both are taken.
+  assert.equal(refused({ stacks: [...ICM.stacks, 10, 10, 10, 10], starts: [...ICM.starts, 10, 10, 10, 10] }), null);
+  assert.equal(refused({ stacks: [30, 17.5, 17.5, 16.5, SPOT_LIMITS.minStackBb], starts: [30.5, 20, 20, 20, SPOT_LIMITS.minStackBb] }), null);
   // Every place pays the same: the pot is worth nothing.
   assert.equal(refused({ payouts: [2000, 2000, 2000, 2000, 2000] }), 'icm-flat');
+  // Or nothing to one of them, who has nearly all the chips and is paid whatever happens, wherever that one sits.
+  for (const rich of [0, 1, 2]) {
+    const behind = [0, 1, 2].map((p) => (p === rich ? 1997.5 : 2.5));
+    const change = { stacks: [...behind, ...Array(6).fill(10)], starts: [...behind.map((stack) => stack + 2.5), ...Array(6).fill(10)], payouts: Array(8).fill(1250), seats: [0, 1, 2] };
+    const model = threewayModel({ pot: 7.5, stack: 2.5, utility: { kind: 'icm', ...change } });
+    assert.deepEqual([0, 1, 2].map((p) => model.potValue(p) > 1), [0, 1, 2].map((p) => p !== rich), `${rich}`);
+    assert.equal(refused(change, { pot: 7.5, stacks: behind }), 'icm-flat', `${rich}`);
+  }
   // First place alone: the game in chips, by its description too.
   assert.deepEqual(normalizeThreewaySpot({ ...SPOT, utility: { ...ICM, payouts: [10000, 0, 0] } }), SPOT);
   assert.deepEqual(normalizeThreewaySpot({ ...SPOT, utility: { ...ICM, payouts: [6000, 4000, 0] } }).utility.payouts, [6000, 4000]);

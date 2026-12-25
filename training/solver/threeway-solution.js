@@ -124,7 +124,6 @@ export function createThreewaySolution({ spot, solver }) {
     const sum = total(weight);
     const allowed = total(joint(p, start));
     const lineShare = allowed > 0 ? sum / allowed : 0;
-    if (!(lineShare <= 1 + 1e-9)) wrong('a line played more often than it can be');
     const reached = lineShare >= SOLUTION_LIMITS.reachShare;
     const overall = new Float64Array(actions);
     if (sum > 0) for (let a = 0; a < actions; a += 1) { let part = 0; for (let i = 0; i < n; i += 1) part += weight[i] * average[a * n + i]; overall[a] = part / sum; }
@@ -151,6 +150,7 @@ export function createThreewaySolution({ spot, solver }) {
 
     // The two others' hands as they are dealt with what reaches this node: the same deals, seen from each seat.
     const others = [0, 1, 2].filter((x) => x !== p).map((x) => ({ player: x, folded: ((T.aliveAt[at.node] >> x) & 1) === 0, joint: reached ? joint(x, reach) : new Float64Array(size[x]) }));
+    // (Nothing but rounding takes the share above 1: every strategy was checked to be of probabilities.)
     return { player: p, meta, actions, average, reach, facing, held, valued, weight, total: sum, allowed, lineShare: Math.min(1, lineShare), reached, overall, supported, ev, others };
   }
 

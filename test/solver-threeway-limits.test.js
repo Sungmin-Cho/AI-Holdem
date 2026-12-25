@@ -232,12 +232,12 @@ test('what is said of a solve is no less than it took, and near it where the siz
     assert.deepEqual([spot.layout.ends, handsIn(spot)], [row.ends, row.hands], label(row));
     const estimate = threewayEstimate(spot, { threads: row.threads });
     const ratio = estimate.solveMs / 1000 / row.seconds;
+    // The peak of the whole process, with Node and what it had not yet given back; of what is refused too.
+    assert.ok(estimate.bytes >= row.rss, `${label(row)}: ${estimate.bytes} ${row.rss}`);
     // Taken is what was in time, and nothing that was not.
     assert.equal(estimate.solveBound, inTime(row) ? 'about' : 'at-least', label(row));
     if (inTime(row)) {
       assert.ok(ratio >= 1, `${label(row)}: said ${ratio.toFixed(2)} of its time`);
-      // The peak of the whole process, with Node and what it had not yet given back.
-      assert.ok(estimate.bytes >= row.rss, `${label(row)}: ${estimate.bytes} ${row.rss}`);
       const one = threewayClass(row);
       if (!row.icm) said.set(one, [...(said.get(one) ?? []), ratio]);
     } else {
@@ -274,11 +274,19 @@ test('the workers and the prize money are worth what was measured', () => {
   }
   const rows = [...measured.solves, ...measured.iterations];
   const ratios = rows.filter((row) => row.icm).map((row) => row.perIterationMs / rows.find((other) => !other.icm && ['trio', 'street', 'tree', 'depth', 'threads'].every((key) => other[key] === row[key])).perIterationMs);
-  assert.ok(ratios.length >= 6 && ratios.every((ratio) => ratio <= THREEWAY_ICM_FACTOR), ratios.join(' '));
+  // Twice, or the next half above the largest there was.
+  assert.ok(ratios.length >= 6 && ratios.every((ratio) => ratio > 1), ratios.join(' '));
+  assert.equal(THREEWAY_ICM_FACTOR, Math.max(2, Math.ceil(2 * Math.max(...ratios)) / 2));
   // The least that is said of a refused spot starts from the fastest end there was.
   for (const street of Object.keys(CARDS)) {
     const fastest = Math.min(...rows.filter((row) => row.street === street && !row.icm).map((row) => (row.perIterationMs * 1e6 / row.ends / row.hands) * (THREEWAY_SPEEDUP[street][row.threads - 1] ?? 1)));
     assert.equal(THREEWAY_FASTEST[street], Math.floor(fastest), street);
   }
-  for (const street of ['flop', 'turn']) assert.deepEqual([...new Set(measured.iterations.filter((row) => row.street === street && !row.icm).map((row) => row.threads))].sort(), THREEWAY_SPEEDUP[street].map((_, k) => k + 1), street);
+  // How many times faster the workers are: one spot of the street on one to five of them.
+  for (const [street, tree, depth] of [['flop', 'small', '5'], ['turn', 'medium', '100']]) {
+    const times = [1, 2, 3, 4, 5].map((threads) => measured.iterations.filter((row) => row.street === street && row.tree === tree && row.depth === depth && !row.icm && row.threads === threads).map((row) => row.perIterationMs));
+    assert.ok(times.every((list) => list.length === 1), street);
+    assert.deepEqual(THREEWAY_SPEEDUP[street], times.map(([ms]) => Math.round((100 * times[0][0]) / ms) / 100), street);
+  }
+  assert.deepEqual(THREEWAY_SPEEDUP.river, [1]);
 });

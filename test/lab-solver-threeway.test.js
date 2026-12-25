@@ -6,11 +6,13 @@ import { EventEmitter } from 'node:events';
 import { readFileSync, readdirSync } from 'node:fs';
 import { cardInt } from '../shared/poker-eval.js';
 import { planSplit } from '../training/solver/kernel-split.js';
+import { threewayEstimate } from '../training/solver/threeway-limits.js';
 import { createLocalThreeway, estimateThreewayBytes } from '../training/solver/threeway-split.js';
 import { createThreewaySolution } from '../training/solver/threeway-solution.js';
 import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
-import { createThreewayWorkers, startThreewaySolve, threewayRoundTripMs } from '../tools/lab-solver-threeway.js';
+import { THREEWAY_WORKER_LIMITS, createThreewayWorkers, startThreewaySolve, threewayRoundTripMs } from '../tools/lab-solver-threeway.js';
 import { PROTOCOL, createThreewayWorkerHandler } from '../tools/lab-solver-threeway-thread.js';
+import { WORKER_LIMITS } from '../tools/solver-workers.js';
 import { decisionsOf } from './helpers/solver-threeway-fixtures.mjs';
 
 const TURN = { schemaVersion: 1, kind: 'threeway', street: 'turn', board: ['Ks', '9d', '4c', '7h'], pot: 7.93, stacks: [6.1, 6.1, 6.1], tree: 'small', line: null, observed: null,
@@ -69,11 +71,12 @@ test('a spot that is not taken starts no worker and says why', async () => {
   // What does start gets as far as the worker, a turn while a game is being played too.
   assert.deepEqual(await refusal({ spec: TURN, playing: true }), ['SOLVER_WORKER_FAILED', null, null]);
   const spot = prepareThreewaySpot(TURN);
-  for (const options of [{ threads: 0 }, { threads: 1.5 }, { threads: 1, active: 0 }, { threads: 1, roundTripMs: 0 }, { threads: 1, terminateMs: Infinity }, { threads: 1, signal: {} }]) {
+  for (const options of [{ threads: 0 }, { threads: 1.5 }, { threads: 1, active: 0 }, { threads: 1, roundTripMs: 0 }, { threads: 1, roundTripMs: 2 ** 31 }, { threads: 1, terminateMs: Infinity }, { threads: 1, terminateMs: 2 ** 31 }, { threads: 1, signal: {} }]) {
     await assert.rejects(createThreewayWorkers(spot, { ...none, ...options }), { code: 'SOLVER_SPEC_INVALID' }, JSON.stringify(options));
   }
   await assert.rejects(createThreewayWorkers({ ...spot, description: null }, { ...none, threads: 1 }), { code: 'SOLVER_SPEC_INVALID' });
-  assert.ok(threewayRoundTripMs(spot) > 60_000 && Number.isInteger(threewayRoundTripMs(spot)));
+  // Six traversals of one worker, two iterations' work, and a minute for a slower machine.
+  for (const asked of [spot, spotRiver]) assert.equal(threewayRoundTripMs(asked), Math.ceil(6 * threewayEstimate(asked, { threads: 1 }).perIterationMs + 60_000));
 });
 
 // ------------------------------------------------------------ workers that fail
@@ -242,12 +245,12 @@ test('an answer to a question is a strategy or values, or the solve is broken', 
     const value = async (solver) => { await solver.iterate(); return solver.valuesBelow(first.address, first.player, others(spot, first.player)); };
     const everyone = (fault) => [fault, fault];
     for (const [name, make] of Object.entries({
-      'one too few': (all) => all.slice(1), 'shorter': ([a, ...rest]) => [a.slice(1), ...rest], 'over 1': ([a, ...rest]) => [a.map(() => 2), ...rest],
+      'one too few': (all) => all.slice(1), 'shorter': ([a, ...rest]) => [a.slice(1), ...rest], 'longer': ([a, ...rest]) => [Float64Array.of(...a, 0), ...rest], 'over 1': ([a, ...rest]) => [a.map(() => 2), ...rest],
       'below 0': ([a, ...rest]) => [a.map((x, i) => (i === 0 ? -0.1 : x)), ...rest], 'not adding up': ([a, ...rest]) => [a.map((x) => x * 0.9), ...rest],
       'twice the same': ([a]) => [a, a], 'no list': () => null,
     })) await breaks({ spot, faults: everyone(on('strategy', 1, strategies(make))), use: ask, iteration: 1, code: /SOLVER_(INTERNAL|WORKER_FAILED)/ }, `strategies: ${name}`);
     for (const [name, make] of Object.entries({
-      'one too few': (all) => all.slice(1), 'shorter': ([a, ...rest]) => [a.slice(1), ...rest], 'far too large': ([a, ...rest]) => [a.map(() => 1e9), ...rest], 'no number': ([a, ...rest]) => [a.map(() => NaN), ...rest],
+      'one too few': (all) => all.slice(1), 'shorter': ([a, ...rest]) => [a.slice(1), ...rest], 'longer': ([a, ...rest]) => [Float64Array.of(...a, 0), ...rest], 'far too large': ([a, ...rest]) => [a.map(() => 1e9), ...rest], 'no number': ([a, ...rest]) => [a.map(() => NaN), ...rest],
       'twice the same': ([a, , ...rest]) => [a, a, ...rest], 'no list': () => undefined,
     })) await breaks({ spot, faults: everyone(on('values', 1, values(make))), use: value, iteration: 1, code: /SOLVER_(INTERNAL|WORKER_FAILED)/ }, `values: ${name}`);
     // A question that is none is refused and leaves the solve as it was.
@@ -358,6 +361,19 @@ test('a start that fails ends the workers it made', async () => {
   assert.ok(first.gone);
 });
 
+test('an end that comes right behind an answer to the start is not passed over', async () => {
+  // Of two workers that are asked one after the other, behind the answer of the first (the second is still to be asked: an
+  // answer to that would never come) or of the last (nothing is to be waited for any more).
+  const ends = { SOLVER_CLOSED: (_, controller) => controller.abort(), SOLVER_WORKER_FAILED: (worker) => worker.emit('error', new Error('out of memory')) };
+  for (const which of [0, 1]) for (const [code, end] of Object.entries(ends)) {
+    const controller = new AbortController();
+    const fault = { act: (worker, type) => { if (type === 'init') worker.on('message', () => end(worker, controller)); return false; } };
+    const { made, createWorker } = fakes(which === 0 ? [fault] : [{}, fault]);
+    await assert.rejects(createThreewayWorkers(spotTurn, { threads: 2, active: 1, signal: controller.signal, roundTripMs: Infinity, createWorker }), { code, confirmed: true }, `${which} ${code}`);
+    assert.ok(made.length === 2 && made.every((worker) => worker.gone), `${which} ${code}`);
+  }
+});
+
 test('closing refuses what is on its way and is asked again for a worker that was not seen to end', async () => {
   const { made, createWorker } = fakes([{ stubborn: 1 }, {}]);
   const solver = await createThreewayWorkers(spotTurn, { threads: 2, createWorker, terminateMs: 50 });
@@ -401,10 +417,10 @@ test('an abort closes the solve at any time', async () => {
   assert.deepEqual([solver.state, solver.iteration], ['closed', 0]);
 });
 
-/** Workers of which it is known how many are at work: `most` at once since it was last set, `asked` for each request sent. */
+/** Workers of which it is known how many are at work: `most` at once since it was last set; `asked` for each request sent, `answered` just before each answer arrives. */
 function counted() {
-  const seen = { now: 0, most: 0, asked: () => {} };
-  const one = { act: (_, type) => { if (type === 'eval') { seen.now += 1; seen.most = Math.max(seen.most, seen.now); seen.asked(); } return false; }, before: (type) => { if (type === 'eval') seen.now -= 1; } };
+  const seen = { now: 0, most: 0, asked: () => {}, answered: () => {} };
+  const one = { act: (_, type) => { if (type === 'eval') { seen.now += 1; seen.most = Math.max(seen.most, seen.now); seen.asked(); } return false; }, before: (type) => { if (type === 'eval') { seen.now -= 1; seen.answered(); } } };
   return { seen, createWorker: fakes([one, one, one, one]).createWorker };
 }
 
@@ -440,6 +456,22 @@ test('setActive limits how many compute at once, from the next request on, and c
   alone.iterate();
   assert.deepEqual(atWork.slice(0, 5), [1, 2, 1, 1, 1]);
   assert.equal(atWork.length, 12);
+  // Raised while the first request of an evaluation is being sent: this evaluation goes on one at a time, the next ones do not.
+  atWork.length = 0;
+  seen.asked = () => { atWork.push(seen.now); if (atWork.length === 1) solver.setActive(4); };
+  await solver.iterate();
+  alone.iterate();
+  assert.deepEqual(atWork, [1, 1, 1, 1, 1, 2, 3, 4, 1, 2, 3, 4]);
+  // Lowered to one when the first of three has its answer, and raised again when the second has: the fourth request waits for
+  // the third all the same.
+  solver.setActive(3);
+  atWork.length = 0;
+  let answers = 0;
+  seen.asked = () => { atWork.push(seen.now); };
+  seen.answered = () => { answers += 1; if (answers <= 2) solver.setActive(answers === 1 ? 1 : 3); };
+  await solver.iterate();
+  alone.iterate();
+  assert.deepEqual(atWork, [1, 2, 3, 1, 1, 2, 3, 3, 1, 2, 3, 3]);
   assert.deepEqual(await solver.gains(), alone.gains());
   for (const wrong of [0, -1, 1.5, NaN, '2']) assert.throws(() => solver.setActive(wrong), { code: 'SOLVER_SPEC_INVALID' });
   await solver.close();
@@ -461,6 +493,18 @@ test('nothing large is made anew for a traversal: the reaches are read in shared
     if (k >= 6) assert.deepEqual([length, sent.length], [plan.entries[k % 2].length * spotTurn.hands[pl].c1.length, 1], `${k}`);
   });
   await solver.close();
+});
+
+test('a wait may be as long as a timer can be; a longer one would be over at once', async () => {
+  const longest = 2 ** 31 - 1;
+  const { made, createWorker } = fakes([]);
+  const solver = await createThreewayWorkers(spotRiver, { threads: 1, createWorker, roundTripMs: longest, terminateMs: longest });
+  assert.equal(await solver.iterate(), 1);
+  assert.deepEqual(await solver.close(), { confirmed: true });
+  assert.ok(made.length === 1 && made[0].gone);
+  // The rest is as with the heads-up solver's workers.
+  const { terminateMs, maxOldGenerationSizeMb } = WORKER_LIMITS;
+  assert.deepEqual(THREEWAY_WORKER_LIMITS, { terminateMs, maxOldGenerationSizeMb });
 });
 
 // ------------------------------------------------------------ what the product may use

@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cardInt, scoreCards } from '../shared/poker-eval.js';
-import { createTerminals, tripleMass } from '../training/solver/threeway-terminals.js';
+import { createTerminals, terminalBytes, tripleMass } from '../training/solver/threeway-terminals.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
 import { handsOf, ints, random } from './helpers/solver-threeway-fixtures.mjs';
 
@@ -163,6 +163,25 @@ test('small masses among large ones have their digits', () => {
   assert.ok(small > 200, `${small}`);
 });
 
+test('the arrays of the ends take the memory that is said, to the byte', () => {
+  const rnd = random(5);
+  const hands = [12, 30, 7].map((count) => randomHands(rnd, without(ints(['Ks', '9d', '4c', '7h', '2s'])), count));
+  const kinds = ['Float64Array', 'Int32Array', 'Uint8Array', 'Uint16Array'];
+  const real = Object.fromEntries(kinds.map((kind) => [kind, globalThis[kind]]));
+  for (const general of [false, true]) {
+    let made = 0;
+    let terminals;
+    // Every typed array that is made meanwhile is counted.
+    for (const kind of kinds) globalThis[kind] = class extends real[kind] { constructor(...given) { super(...given); made += this.byteLength; } };
+    try { terminals = createTerminals({ hands, board: ints(['Ks', '9d', '4c', '7h', '2s']), general }); } finally { Object.assign(globalThis, real); }
+    assert.ok(made > 0);
+    assert.equal(terminalBytes(30, general), made, `${general}`);
+    // A strength table is its columns and nothing else.
+    const columns = terminals.tableFor([]).flatMap(({ order, strength, c1, c2, below, above }) => [order, strength, c1, c2, ...below, ...above].filter(Boolean));
+    assert.equal(terminals.tableBytes, sum(columns.map(({ byteLength }) => byteLength)));
+  }
+});
+
 // ------------------------------------------------------------ values
 test('chips: what each has at an end, and nothing made or lost', () => {
   const model = threewayModel({ pot: 9, stack: 20 });
@@ -206,6 +225,28 @@ test('prizes: two players who go out in one hand share the places below the winn
     }), 'nobody out');
 });
 
+/** The prize money of seat p when the places are drawn one after the other, each seat's chance being its share of the chips left. */
+function prizeOf(chips, payouts, p, left = chips.map((_, seat) => seat)) {
+  if (payouts.length === 0) return 0;
+  const all = sum(left.map((seat) => chips[seat]));
+  return sum(left.map((seat) => (chips[seat] / all) * (seat === p ? payouts[0] : prizeOf(chips, payouts.slice(1), p, left.filter((other) => other !== seat)))));
+}
+
+test('prizes: what the pot is worth is worked out for each player', () => {
+  const pot = 7.5;
+  const behind = [5, 12, 2.5, 8, 30];
+  const starts = [7.5, 14.5, 5, 8, 30];
+  const payouts = [5000, 3000, 2000];
+  for (const seats of [[0, 1, 2], [2, 0, 1], [1, 2, 0]]) {
+    const model = threewayModel({ pot, stack: 2.5, utility: { kind: 'icm', stacks: behind, starts, payouts, seats } });
+    // With all of it, less with the two others sharing it.
+    const expected = seats.map((seat) => (sum(starts) / 10000) * (prizeOf(behind.map((chips, k) => chips + (k === seat ? pot : 0)), payouts, seat)
+      - prizeOf(behind.map((chips, k) => chips + (seats.includes(k) && k !== seat ? pot / 2 : 0)), payouts, seat)));
+    near([0, 1, 2].map((p) => model.potValue(p)), expected, String(seats));
+    assert.equal(new Set(expected.map((worth) => worth.toFixed(2))).size, 3, String(expected));
+  }
+});
+
 test('prizes: a table of three splits the same money whatever happens; the pot is worth something, and more to one than to two', () => {
   const rnd = random(5);
   for (let n = 0; n < 60; n += 1) {
@@ -229,6 +270,13 @@ test('prizes: a table of three splits the same money whatever happens; the pot i
     }
     for (const p of [0, 1, 2]) assert.ok(model.potValue(p) > 0);
   }
+});
+
+test('prizes: an amount that is no whole unit is not rounded to one', () => {
+  // A unit is 0.00005 big blinds: every amount of four decimals lies on one, a fiftieth of a unit more does not.
+  const model = threewayModel({ pot: 9, stack: 11, utility: { kind: 'icm', stacks: [11, 11.5, 30, 4], starts: [14, 14.5, 33, 4], payouts: [6500, 3500], seats: [0, 1, 2] } });
+  assert.ok(model.value(0, [3.0001, 3.0001, 0], 1) > model.value(0, [3, 3, 0], 1));
+  assert.throws(() => model.value(0, [3.000001, 3, 0], 1), { code: 'SOLVER_INTERNAL' });
 });
 
 test('prizes for first place alone are the chips', () => {

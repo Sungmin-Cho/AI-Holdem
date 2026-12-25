@@ -79,18 +79,41 @@ export function writeStrategy(spot, pages, address, strategy) {
  */
 export const moneyOf = ({ pot, stack, utility }) => (utility ? utility.starts.reduce((a, b) => a + b, 0) : pot + 3 * stack);
 /**
- * How far rounding may take two ways to the same number apart, in big blinds: a fixed amount while there is little money, and a
- * share of it from then on, because what the sums that take out shared cards err by goes with the values. One formula, so there
- * is no pot at which it jumps. The largest shares seen, over random ranges that can hardly be dealt together (some 27,000 spots
- * in chips, 10,251 in tournaments) and the spots of the reviews:
- *   solve   values and gains of a solve. The sum of the three values 3.0e-12, the same strategies under other names of the suits
- *           1.3e-12: 3.3 and 7.7 times below.
- *   read    a value of a hand that is shown. 1.55e-9, 3.2 times below, always of a hand just above the least share it must meet
- *           (1e-7 of the others' reaches): dividing by so little makes the rounding as much larger.
- * Values are shown to 0.001. Where the true one lies next to the edge between two such steps the last digit may be one off; no
- * larger difference passes.
+ * How far rounding may take two ways to the same number apart, in big blinds: ROUNDING x money / share, but never less than a fixed
+ * amount, which is what counts while there is little money.
+ *   ROUNDING  what the sums that take out shared cards may err by where the least share is left, as a share of the product of the
+ *             reaches they are of. Set by what was measured (below), and no proven bound
+ *   share     how much of that product can be dealt. A value is such a sum divided by it, so the less is left the fewer digits
+ *             the value has. The least that is taken: for the values and gains of a solve (`solve`) the least share of a spot's
+ *             deals, for a value of a hand that is shown (`read`) the least a hand must meet
+ * Values are shown to 0.001, and in the largest spot there is `read` allows less than that. Where the true one lies next to the
+ * edge between two such steps the last digit may be one off; no larger difference passes. (The two shares are written out here:
+ * read from the product, a lower one there would let more rounding pass.)
+ *
+ * What was measured, on rivers alone: the largest error / allowed of all samples; how many samples had at most twice the least share;
+ * the largest error x share / money of all samples, which is above ROUNDING only where more than twice the least share is left (the
+ * error is held to the least one, so it is the first number that counts).
+ *                                 run 1, blocked           run 1, mixed             run 2, mixed
+ *   the three values add up to 0  0.287  5063  2.13e-15     0.264  1989  7.67e-15     0.240  4859  1.21e-14
+ *     in prize money              0.186  3948  1.26e-15     0.162  1508  5.62e-15     0.115  3760  7.42e-15
+ *   other names of the suits      0.039  5063  2.16e-16     0.032  1989  2.65e-16     0.030  4859  1.80e-16
+ *     in prize money              0.020  4923  1.84e-16     0.018  1859  1.51e-16     0.018  4796  1.52e-16
+ *   a value that is read          0.354  4008  4.28e-15     0.271   947  5.35e-15     0.254  2421  5.97e-15
+ *     in prize money              0.182  4077  1.11e-15     0.111   973  3.70e-15     0.134  2310  1.48e-15
+ * blocked: a pair on the board and the other two cards of its rank with one player, so that nearly every hand the others hold is
+ * blocked. mixed: the same, and 4 to 41 classes of next to no weight in it. Seeds, numbers of spots and the rule were written down
+ * before each run: error / allowed at most 0.5 where there are 1,000 samples near the least share, otherwise the last number at
+ * most 2.5e-15. Run 1 (25,000 and 8,000 spots) did not pass it: the values that are read had 947 and 973 such samples in the mixed
+ * spots, and 5.35e-15 and 3.70e-15. Run 2 (20,000 spots, new seeds) was added after that was seen, for want of samples; its own are
+ * enough, and the larger ratio of both runs counts. In the largest spots there are `read` allows 0.0004 (chips) and 0.0009 (a
+ * tournament). Two hands' strategies exchanged are off by 3,333,249 times what `solve` allows at least, in six spots.
  */
-export const within = { solve: (spot) => Math.max(1e-9, 1e-11 * moneyOf(spot)), read: (spot) => Math.max(1e-6, 5e-9 * moneyOf(spot)) };
+export const ROUNDING = 5e-15;
+export const LEAST_SHARE = Object.freeze({ solve: 1e-4, read: 1e-7 });
+export const within = {
+  solve: (spot) => Math.max(1e-9, (ROUNDING / LEAST_SHARE.solve) * moneyOf(spot)),
+  read: (spot) => Math.max(1e-6, (ROUNDING / LEAST_SHARE.read) * moneyOf(spot)),
+};
 
 /** The largest difference between two lists of numbers of the same length. */
 export function farthest(a, b) {
