@@ -1815,11 +1815,12 @@ function pickBot(page, side = '0') {
 test('#487 a solve against a bot opened in the trainer: what it found comes with its first question, before any node is read', async (t) => {
   const page = await open(t);
   const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
-  // The deal's summary with values that each read differently (as the service's do), kept as the page is told them.
+  // The deal's summary with values that each read differently (as the service's do), kept as the page is told them (a copy:
+  // what the page does with its own is not what it was told).
   const dealt = [];
   page.faults.push({ keep: true, match: (p) => p === '/api/lab/deal', answer: (body) => {
     const told = body.ok && body.exploit ? { ...body, exploit: { ...body.exploit, value: 1.234, valueSe: 0.056, gain: 0.432, gainSe: 0.012 } } : body;
-    dealt.push(told);
+    dealt.push(structuredClone(told));
     return told;
   } });
   page.click('tab-trainer');
@@ -1835,6 +1836,7 @@ test('#487 a solve against a bot opened in the trainer: what it found comes with
   // What is shown is what the deal answered, each line of it.
   const summary = dealt.findLast((body) => body.ok && body.exploit)?.exploit;
   assert.ok(summary, 'the deal answered what the solve found');
+  assert.match(page.view(), /최적 대응 값: 쌍당 1\.23BB ± 0\.06/);
   assert.match(page.view(), /공략 이득: 0\.43BB ± 0\.01/);
   for (const line of botSummaryLines(summary)) assert.ok(page.view().includes(line), line);
 });
@@ -1851,18 +1853,20 @@ test('#487 a bot\'s decision says how its raises were moved; a second spot again
   assert.equal(botNodeLine({ locked: true, sizes: SIZES }), caption);
   assert.ok(page.view().includes(caption), 'the root, the bot\'s decision, says how its raises were moved');
   assert.match(page.view(), /봇 공략 결과/);
-  // Another spot against the bot (its other seat), whose solve stands still in its conversion: nothing the first one found
-  // is on the screen. It is asked against the bot on that seat, and the service solves it so.
+  // Another spot against another bot on the other seat, whose solve stands still in its conversion: nothing the first one
+  // found is on the screen. It is asked against that bot on that seat, and the service solves it so.
   const posted = [];
   const answered = [];
   page.faults.push({ keep: true, match: (p, init) => { if (p !== '/api/lab/solve' || init.method !== 'POST') return false; posted.push(JSON.parse(init.body)); return true; },
     answer: (body) => { answered.push(body); return body.ok ? { ...body, solve: { ...body.solve, state: 'done', running: false, stopped: 'deadline', exploit: { ...body.solve.exploit, phase: 'convert' } } } : body; } });
+  page.$('f-bot').value = 'tag-v3';
+  page.$('f-bot').dispatch('change');
   page.$('f-bot-side').value = '1';
   page.$('spot-form').dispatch('submit');
   await until(() => page.shown('solve-more') && page.controller.state.spot?.exploit?.side === 1, 'the second solve stands still');
   await bounded(page.settled(), 'the queue is through');
-  assert.deepEqual(posted.map((body) => body.exploit), [{ policyId: 'calling-station-v3', side: 1 }]);
-  assert.deepEqual(answered.map((body) => [body.ok, body.solve?.exploit?.policyId, body.solve?.exploit?.side]), [[true, 'calling-station-v3', 1]]);
+  assert.deepEqual(posted.map((body) => body.exploit), [{ policyId: 'tag-v3', side: 1 }]);
+  assert.deepEqual(answered.map((body) => [body.ok, body.solve?.exploit?.policyId, body.solve?.exploit?.side]), [[true, 'tag-v3', 1]]);
   assert.match(page.view(), /최적 대응까지 끝나야 내용을 보입니다/);
   assert.equal(page.view().includes('봇 공략 결과'), false, 'what the first solve found is gone');
   assert.equal(page.view().includes('최적 대응 값'), false);
