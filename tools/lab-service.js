@@ -128,7 +128,7 @@ export const LAB_LIMITS = Object.freeze({
 });
 /** The memory a preflop solve is let have: twice what is estimated (DESIGN §11.9). It is checked against the limit before the start,
  * and it is an estimate, not a bound on the child's RSS: PR-A's B10 in a thread measured up to 1.8 times the estimate, and B1's B10
- * through the service and the child up to 2.19 times (7 of 43 runs above the allowance, at most 1.095 times it). */
+ * through the service and the child up to 2.19 times (8 of 57 runs above the allowance, at most 1.095 times it). */
 export const PREFLOP_ALLOWANCE = 2;
 // Solver errors as the lab's client errors.
 // What the lab's solves may take of this machine at most, in bytes, beside a large-field computation (design 15.4): the larger of
