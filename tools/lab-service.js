@@ -126,7 +126,9 @@ export const LAB_LIMITS = Object.freeze({
   // any time), the grace for encoding and sending its result, the records of the last solves and the results kept in memory.
   preflop: Object.freeze({ deadlineMs: Object.freeze({ headsUp: 60_000, more: 480_000 }), graceMs: 60_000, records: 8, kept: 2, keptIdleMs: 15 * 60_000 }),
 });
-/** The memory a preflop solve is let have: twice what is estimated (DESIGN §11.9; PR-A B10 measured up to 1.8 times). */
+/** The memory a preflop solve is let have: twice what is estimated (DESIGN §11.9). It is checked against the limit before the start,
+ * and it is an estimate, not a bound on the child's RSS: PR-A's B10 in a thread measured up to 1.8 times the estimate, and B1's B10
+ * through the service and the child up to 2.19 times (7 of 43 runs above the allowance, at most 1.095 times it). */
 export const PREFLOP_ALLOWANCE = 2;
 // Solver errors as the lab's client errors.
 // What the lab's solves may take of this machine at most, in bytes, beside a large-field computation (design 15.4): the larger of
