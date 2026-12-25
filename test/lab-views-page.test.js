@@ -1642,12 +1642,14 @@ test('a cost refusal said from what a superseded read met, with no values on scr
   const mend = page.breakPaint();
   // (A turn's or a river's solve goes on as it is started, by its spot: the start is held before the service has it.)
   const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined, { answered: false });
-  t.after(() => held.go());
-  page.$('solve-more').click();
-  await held.reached;
-  assert.equal(page.view().includes('약 3.1초'), false, page.view());
-  mend({ paint: false });
-  held.go();
+  // (Let go in the body, failing or not: with a paint left broken the harness's own after-hook fails first, and the start held
+  // would keep the process alive.)
+  try {
+    page.$('solve-more').click();
+    await held.reached;
+    assert.equal(page.view().includes('약 3.1초'), false, page.view());
+    mend({ paint: false });
+  } finally { held.go(); }
   await page.settled();
   page.controller.repaint();
   assert.equal(page.view().includes('약 3.1초'), false, page.view());
