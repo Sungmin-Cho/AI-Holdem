@@ -1655,6 +1655,57 @@ test('a cost refusal said from what a superseded read met, with no values on scr
   assert.equal(page.view().includes('약 3.1초'), false, page.view());
 });
 
+// The closed check after round 8: what the views say from what the reads met, with no values on screen, comes off the screen in
+// the step the solve is heard gone through the range editor too (the spot unknown to the service), whatever paints next.
+test('a cost refusal said from what a superseded read met, with no values on screen: the solve heard gone through the range editor takes its numbers off the screen in that step, also when the paint after it fails (r8 closed check of #445 PR-D)', async (t) => {
+  const svc = viewsService();
+  const base = svc.answers['/api/lab/node'];
+  const at = { failing: false };
+  svc.answers['/api/lab/node'] = (body, query, s, b) => {
+    if (!at.failing) return base(body, query, s, b);
+    if (JSON.stringify(body.path) === '[]' && body.equity) return { ok: false, ...COST };
+    return { ok: false, code: 'LAB_BUSY' };
+  };
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  // A read heard the solve fail: what the views read of it went, and the node stayed (as on main).
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+  await page.controller.descend(0);
+  await page.settled();
+  assert.deepEqual([state.path, state.more], [[], null]);
+  // Then the equity view, whose read a click on the child superseded and which met a refusal for its cost (the click's own read
+  // refused busy, so the node stays): the view says that refusal, with its numbers, from what that read met alone.
+  at.failing = true;
+  const held = page.svc.hold((route, body) => route === '/api/lab/node' && body?.equity === true && JSON.stringify(body?.path) === '[]');
+  page.press('에퀴티');
+  await held.reached;
+  const going = page.controller.descend(0);
+  held.go();
+  await going;
+  await page.settled();
+  page.controller.repaint();
+  assert.deepEqual([state.path, state.more, state.equityRefused], [[], null, null]);
+  assert.ok(page.view().includes(labError(COST.code, COST)) && page.view().includes('약 3.1초'), page.view());
+  // The range editor's answer says the spot is unknown (its solve is gone), and the paint after it fails.
+  page.svc.refusals['/api/lab/spot-ranges'] = { ok: false, code: 'LAB_NOT_FOUND' };
+  const reply = page.svc.hold('/api/lab/spot-ranges');
+  const opening = page.controller.openEditor();
+  // (Let go in the body, failing or not: a held reply would keep the process alive.)
+  try {
+    await reply.reached;
+    const mend = page.breakPaint();
+    reply.go();
+    await opening;
+    assert.equal(page.svc.sent('/api/lab/spot-ranges').at(-1)?.body?.spotId, 'spot-1');
+    assert.equal(page.view().includes('약 3.1초'), false, page.view());
+    mend();
+  } finally { reply.go(); }
+  await page.settled();
+  assert.equal(page.view().includes('약 3.1초'), false, page.view());
+  assert.ok(page.view().includes(missedSay('LAB_NOT_FOUND')), page.view());
+});
+
 test('a push/fold start that names the solve whose trainer answer\'s read failed: while its answer is on the way, the push/fold tab still says what to do (r8 check of #445 PR-D)', async (t) => {
   const svc = viewsService();
   const base = svc.answers['/api/lab/node'];
