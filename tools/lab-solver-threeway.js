@@ -208,7 +208,7 @@ export async function createThreewayWorkers(spot, { threads, bytes = null, activ
     let next = 0;
     let running = 0;
     const lane = async () => { while (next < count && running < active) { const k = next; next += 1; running += 1; await run(k); running -= 1; } };
-    await Promise.all(Array.from({ length: Math.min(active, count) }, lane));
+    await Promise.all(Array.from({ length: count }, lane));
   }
 
   // ------------------------------------------------------------ the holders as the transport of the order

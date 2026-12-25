@@ -1,7 +1,7 @@
 // Fixtures and slow independent calculations for the tests of the three-player solver (training/solver/threeway-*.js):
 // small games, the decisions of a spot by the line that leads to them (the same for a heads-up spot, so that two
 // solves can be compared decision by decision), and strategies written into a solve.
-import { cardInt, cardStr } from '../../shared/poker-eval.js';
+import { HAND_CLASSES, cardInt, cardStr } from '../../shared/poker-eval.js';
 import { chartForKey } from '../../training/ranges/charts-v3.js';
 import { NODE } from '../../training/solver/kernel-base.js';
 import { rangeFromFrequencies, rangeHands } from '../../training/solver/ranges.js';
@@ -73,17 +73,23 @@ export function writeStrategy(spot, pages, address, strategy) {
 }
 
 /**
- * How far rounding may take two ways to the same number apart, in big blinds: a fixed amount while there is little money, and
- * a share of all of it (the pot and three stacks) from then on, because what the sums that take out shared cards err by goes
- * with the money. One formula, so there is no pot at which it jumps.
- *   solve   values and gains of a solve. Worst of the money, over random ranges that can hardly be dealt together: the sum of
- *           the three values 3.0e-12 (some 27,000 spots, 3.3 times below), the same strategies under other names of the suits
- *           1.3e-12 (36,000 comparisons, 7.7 times below).
- *   read    a value of a hand that is shown. Worst 1.55e-9 of the money (the same spots, 3.2 times below), always of a hand just
- *           above the least share it must meet (1e-7 of the others' reaches): dividing by so little makes the rounding as much
- *           larger. In the largest spot there is, 8000 big blinds, that allows 0.00004: values are shown to 0.001.
+ * The largest value there can be in a spot, in big blinds: in chips the pot and three stacks, in a tournament all the chips in it
+ * (just before the prizes staying in is worth that much, however small the pot). Worked out here from the spot: were it read from
+ * the solver, a bound that is too large there would let more rounding pass here. That the two agree is a test of its own.
  */
-const moneyOf = ({ pot, stack }) => pot + 3 * stack;
+export const moneyOf = ({ pot, stack, utility }) => (utility ? utility.starts.reduce((a, b) => a + b, 0) : pot + 3 * stack);
+/**
+ * How far rounding may take two ways to the same number apart, in big blinds: a fixed amount while there is little money, and a
+ * share of it from then on, because what the sums that take out shared cards err by goes with the values. One formula, so there
+ * is no pot at which it jumps. The largest shares seen, over random ranges that can hardly be dealt together (some 27,000 spots
+ * in chips, 10,251 in tournaments) and the spots of the reviews:
+ *   solve   values and gains of a solve. The sum of the three values 3.0e-12, the same strategies under other names of the suits
+ *           1.3e-12: 3.3 and 7.7 times below.
+ *   read    a value of a hand that is shown. 1.55e-9, 3.2 times below, always of a hand just above the least share it must meet
+ *           (1e-7 of the others' reaches): dividing by so little makes the rounding as much larger.
+ * Values are shown to 0.001. Where the true one lies next to the edge between two such steps the last digit may be one off; no
+ * larger difference passes.
+ */
 export const within = { solve: (spot) => Math.max(1e-9, 1e-11 * moneyOf(spot)), read: (spot) => Math.max(1e-6, 5e-9 * moneyOf(spot)) };
 
 /** The largest difference between two lists of numbers of the same length. */
@@ -102,16 +108,22 @@ export function random(seed) {
 
 export const boardOn = (street) => ['Ks', '9d', '4c', '7h', '2s'].slice(0, 3 + STREETS.indexOf(street));
 
-// The spots that were measured (test/fixtures/solver-threeway-measured.json): single-raised pots of the v3 charts, six-handed.
-const POTS = { co: ['co', 'btn'], utg: ['utg', 'btn'], btn: ['btn', 'sb'] };
-const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
+// The spots that were measured (test/fixtures/solver-threeway-measured.json): single-raised pots of the v3 charts.
+const POTS = { co: 'co-btn-6', utg: 'utg-btn-6', btn: 'btn-sb-6' };
+const BOARD = 'Ks9d4c7h2s';
 /**
- * The spot of a measured row { trio, street, tree, depth, icm }: who opened, called, and called in the big blind. `depth` is
- * the starting stack of a pot of 9 (2.5 each and 1.5 dead), or 'behind/pot'. In a tournament three more seats are at the table.
+ * The spot of a measured row { trio, street, tree, depth, icm }. `trio` says who opened and who called (the big blind called too), at a
+ * table of how many, as 'co-btn-6' or the short names above, with '+1' or '+2' behind it if the last one or two of the three have
+ * every hand, or 'all' if each has; and the board after an @, if it is not the one above. `depth` is the starting stack of a pot of 9 (2.5 each and 1.5 dead), or 'behind/pot'. In a tournament three more
+ * seats are at the table.
  */
 export function measuredSpec({ trio, street, tree, depth, icm }) {
-  const [opens, calls] = POTS[trio];
-  const range = (key, action) => rangeFromFrequencies(chartForKey(`6max-100bb-${key}-v3`)[action]);
+  const [named, cards = BOARD] = trio.split('@');
+  const [who, more = '0'] = named.split('+');
+  const board = cards.match(/../g).slice(0, { flop: 3, turn: 4, river: 5 }[street]);
+  const [opens, calls, seated] = (POTS[who] ?? who).split('-');
+  const every = Object.fromEntries(HAND_CLASSES.map((cls) => [cls, 1]));
+  const range = (key, action) => (who === 'all' ? every : rangeFromFrequencies(chartForKey(`${seated}max-100bb-${key}-v3`)[action]));
   const opener = range(`${opens}-rfi`, 'raise');
   const caller = range(`${calls}-vs-${opens}-open`, 'call');
   const bb = range(`bb-vs-${opens}-open`, 'call');
@@ -122,6 +134,6 @@ export function measuredSpec({ trio, street, tree, depth, icm }) {
   const paid = pot < 7.5 ? 2 : 2.5;
   const dead = Math.round((pot - 3 * paid) * 10_000) / 10_000;
   const utility = { kind: 'icm', stacks: [behind, behind, behind, 15, 32, 7], starts: [behind + paid, behind + paid, behind + paid, 15 + dead, 32, 7], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
-  return { schemaVersion: 1, kind: 'threeway', street, board: BOARD.slice(0, { flop: 3, turn: 4, river: 5 }[street]), pot, stacks: [behind, behind, behind],
-    ranges: calls === 'sb' ? [caller, bb, opener] : [bb, opener, caller], tree, line: null, observed: null, ...(icm ? { utility } : {}) };
+  return { schemaVersion: 1, kind: 'threeway', street, board, pot, stacks: [behind, behind, behind],
+    ranges: (calls === 'sb' ? [caller, bb, opener] : [bb, opener, caller]).map((one, p) => (p < 3 - Number(more) ? one : every)), tree, line: null, observed: null, ...(icm ? { utility } : {}) };
 }

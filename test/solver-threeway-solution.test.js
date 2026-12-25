@@ -150,6 +150,7 @@ async function hold(spot, solver, wanted = () => true, { cards = [] } = {}) {
     assert.deepEqual([view.kind, view.player, view.pot, view.toCall, view.commit, view.base, view.reached], ['decision', p, expected.meta.pot, expected.meta.toCall, [...expected.meta.commit], expected.meta.base, got.reached]);
     assert.deepEqual(view.alive, [0, 1, 2].map((x) => ((T.aliveAt[entry.node] >> x) & 1) === 1));
     assert.equal(view.evZero, spot.utility === null ? 'fold' : 'start');
+    assert.deepEqual(view.actions, expected.meta.actions.map(({ kind, to }, a) => ({ kind, to, supported: got.supported[a] })), what);
     if (!got.reached) { assert.deepEqual([view.overall, view.classes], [null, []]); continue; }
     assert.deepEqual(view.opponents.map(({ player, folded }) => [player, folded]), [0, 1, 2].filter((x) => x !== p).map((x) => [x, !view.alive[x]]), what);
     for (const { player, classes } of view.opponents) {
@@ -166,7 +167,7 @@ async function hold(spot, solver, wanted = () => true, { cards = [] } = {}) {
       near(row.combos, sum(mine.map((w, i) => (w > 0 ? expected.reach[p][i] : 0))), 5.1e-4, `${what} ${row.cls} combos`);
       row.freq.forEach((x, a) => near(x, sum(mine.map((w, i) => w * expected.average[a * n + i])) / sum(mine), 5.1e-5, `${what} ${row.cls} freq`));
       const withValue = mine.map((w, i) => (got.valued[i] ? w : 0));
-      row.ev.forEach((x, a) => { if (got.ev[a] === null || sum(withValue) === 0) assert.equal(x, null); else near(x, sum(withValue.map((w, i) => (w > 0 ? w * expected.ev[a][i] : 0))) / sum(withValue), 5.1e-4 + loose, `${what} ${row.cls} ev`); });
+      row.ev.forEach((x, a) => { if (got.ev[a] === null || sum(withValue) === 0) assert.equal(x, null); else near(x, sum(withValue.map((w, i) => (w > 0 ? w * expected.ev[a][i] : 0))) / sum(withValue), 5.1e-4 + within.read(spot), `${what} ${row.cls} ev`); });
     }
   }
   return seen;
@@ -335,7 +336,29 @@ test('a value that no hand can have breaks the solve, though it is within what a
   assert.throws(() => solver.iterate(), { code: 'SOLVER_INTERNAL' });
 });
 
-test('in a large pot the rounding goes with the money, and is not seen', async () => {
+test('on the bubble of a tournament the rounding goes with all its chips', async () => {
+  // Two aces that meet little more than the least share of the others' reaches (1e-7), with hundreds of big blinds' worth to win.
+  // They were read 1.2e-6 and 2.0e-6 big blinds off, next to an edge between two values as they are shown.
+  const board = ['Qc', 'Qd', '9h', '3s', 'As'];
+  const bubble = (behind, others, payouts, ranges) => makeThreeway({ street: 'river', board: ints(board), pot: 7.5, stack: behind, sizes: THREEWAY_TREES.small, hands: ranges.map((range) => rangeHands(range, ints(board))),
+    utility: { kind: 'icm', seats: [0, 1, 2], stacks: [behind, behind, behind, ...others], starts: [behind + 2.5, behind + 2.5, behind + 2.5, ...others], payouts } });
+  const few = { AA: 0.489, KK: 0.0002 };
+  const less = { AA: 0.9947, KK: 0.0001 };
+  for (const [spot, iterations, path, player] of [
+    [bubble(2.5, [1998.9867, ...Array(5).fill(1999)], [1432, ...Array(6).fill(1428)], [{ AA: 1, 22: 0.2 }, few, few]), 20, [], 0],
+    [bubble(1, Array(6).fill(1990.5296), [...Array(6).fill(1429), 1426], [less, less, { AA: 1, 22: 0.2 }]), 2, [0, 0], 2],
+  ]) {
+    const { solver } = solveOf(spot, iterations);
+    const numbers = await createThreewaySolution({ spot, solver }).numbers(path);
+    assert.equal(numbers.player, player);
+    const aces = [...spot.hands[player].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[player].c2[i]) === 'Ad');
+    const share = numbers.facing[aces] / [0, 1, 2].filter((x) => x !== player).reduce((product, x) => product * sum([...numbers.reach[x]]), 1);
+    assert.ok(numbers.valued[aces] && share < 1e-6 && numbers.ev[0][aces] > 500, `${share} ${numbers.ev[0][aces]}`);
+    assert.ok((await hold(spot, solver)).values > 20);
+  }
+});
+
+test('in a large pot the rounding goes with the money', async () => {
   // Two aces of the third player's just above the least share: a check behind wins the whole pot from kings.
   const pot = 800;
   const stack = 1600;

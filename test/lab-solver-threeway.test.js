@@ -312,6 +312,22 @@ test('nothing is read from a solve that broke or was closed after its last answe
   assert.ok(made.every((worker) => worker.gone));
 });
 
+test('a worker that says nothing is waited for as long as was said, when nobody says how long', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const worker = fakeWorker({ act: (_, type) => type === 'iterate' });
+  const solver = await createThreewayWorkers(spotRiver, { threads: 1, createWorker: () => worker });
+  const silent = assert.rejects(solver.iterate(), { code: 'SOLVER_WORKER_FAILED' });
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(threewayRoundTripMs(spotRiver) - 1);
+  assert.equal(solver.state, 'busy');
+  t.mock.timers.tick(1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([solver.state, solver.iteration], ['broken', 0]); // (before the wait for the refusal: without one it has no end)
+  await silent;
+  assert.deepEqual(await solver.close(), { confirmed: true });
+  assert.ok(worker.gone);
+});
+
 test('an answer that comes too late breaks the solve, whether or not a timer saw it', async () => {
   await breaks({ faults: [{ act: (_, type, count) => type === 'eval' && count === 2 }], use: iterate(1), options: { roundTripMs: 80 } }, 'no answer');
   // The answer is there, but the event loop was held past the deadline: the message is read before the timer runs.
