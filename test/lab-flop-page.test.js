@@ -128,6 +128,9 @@ function service({ presets = PRESETS } = {}) {
   return svc;
 }
 const statusRead = (route, body) => route === '/api/lab/solve' && body === undefined;
+// (#498) A preflop solve the service started for this page, and the form it was started from.
+const PRE_META = Object.freeze({ solveId: `preflop-${'a'.repeat(24)}`, specHash: 'f'.repeat(64), state: 'starting', phase: null, iteration: 0, maxIterations: null, elapsedMs: 0, limitMs: 60_000, code: null });
+const PRE_INPUT = Object.freeze({ seats: 2, stacksBb: [100, 100], anteBbPercent: 0, payouts: null });
 
 function buildPage() {
   const doc = createMiniDocument();
@@ -967,13 +970,23 @@ test('a flop solve or its spot heard to be gone takes the flop\'s place back to 
     }, { notice: false, pushFold: true }],
     // (#498: a preflop solve takes the place as a push/fold one does.)
     'a preflop solve of this page in its place': [stoppedFlop, async (page) => {
-      page.svc.refusals['/api/lab/preflop-solve'] = { ok: true, preflop: { solveId: `preflop-${'a'.repeat(24)}`, specHash: 'f'.repeat(64), state: 'starting', phase: null, iteration: 0, maxIterations: null, elapsedMs: 0, limitMs: 60_000, code: null } };
+      page.svc.refusals['/api/lab/preflop-solve'] = { ok: true, preflop: PRE_META };
       await page.controller.setMode('preflop');
-      await page.controller.preStart({ seats: 2, stacksBb: [100, 100], anteBbPercent: 0, payouts: null });
+      await page.controller.preStart(PRE_INPUT);
       await page.settled();
       await page.controller.setMode('spot');
       await page.settled();
     }, { notice: false, pushFold: true }],
+    // (#498: one the service started that is over before its answer came took the place all the same — it has a deadline; a hit,
+    // which has none, takes nothing: the next test.)
+    ...Object.fromEntries(['done', 'failed', 'stopped'].map((over) => [`a preflop solve of this page in its place, ${over} before its answer came`, [stoppedFlop, async (page) => {
+      page.svc.refusals['/api/lab/preflop-solve'] = { ok: true, preflop: { ...PRE_META, state: over, iteration: 150, code: over === 'done' ? null : over === 'failed' ? 'LAB_FAILED' : 'LAB_STOPPED' } };
+      await page.controller.setMode('preflop');
+      await page.controller.preStart(PRE_INPUT);
+      await page.settled();
+      await page.controller.setMode('spot');
+      await page.settled();
+    }, { notice: false }]])),
   };
   for (const [what, [from, heard, options = {}]] of Object.entries(ways)) await t.test(what, async (tt) => {
     const page = await open(tt);
@@ -983,6 +996,59 @@ test('a flop solve or its spot heard to be gone takes the flop\'s place back to 
     assert.deepEqual(page.withdrawals.slice(withdrawn).filter((kind) => kind === 'lost'), ['lost'], `${what}: put back by the one function, once`);
     await lostFlop(page, what, options);
   });
+});
+
+test('#498: a preflop start that was over before its answer came took the flop solve\'s place: the spot tab is reset, and the next start names the preflop solve', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  page.svc.refusals['/api/lab/preflop-solve'] = { ok: true, preflop: { ...PRE_META, state: 'done', iteration: 150 } };
+  await page.controller.setMode('preflop');
+  await page.controller.preStart(PRE_INPUT);
+  await page.settled();
+  assert.deepEqual([page.controller.state.spot, page.controller.state.solve], [null, null], 'the flop solve went from the page');
+  page.svc.refusals['/api/lab/preflop-solve'] = { ok: false, code: 'LAB_BUSY' };
+  await page.controller.preStart({ ...PRE_INPUT, stacksBb: [16, 16] });
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/preflop-solve').at(-1).body.replace, PRE_META.solveId);
+});
+
+test('#498: a preflop start answered with a hit (no deadline: nothing was started) takes nothing: the flop solve stays the page\'s, and the next start names it', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  page.svc.refusals['/api/lab/preflop-solve'] = { ok: true, preflop: { ...PRE_META, state: 'done', iteration: 150, elapsedMs: null, limitMs: null } };
+  await page.controller.setMode('preflop');
+  await page.controller.preStart(PRE_INPUT);
+  await page.settled();
+  await page.controller.setMode('spot');
+  await page.settled();
+  assert.equal(page.controller.state.solve?.solveId, 'solve-1', 'the flop solve stays');
+  page.svc.refusals['/api/lab/preflop-solve'] = { ok: false, code: 'LAB_BUSY' };
+  await page.controller.setMode('preflop');
+  await page.controller.preStart({ ...PRE_INPUT, stacksBb: [16, 16] });
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/preflop-solve').at(-1).body.replace, 'solve-1');
+});
+
+test('#498: the preflop tab\'s offer to replace the page\'s flop solve goes once that solve is lost, as the push/fold tab\'s does', async (t) => {
+  const page = await open(t);
+  await flopSpot(page);
+  const held = page.svc.hold('/api/lab/solve');
+  page.$('flop-solve').click();
+  await held.reached;
+  // a preflop start from the form while the flop start's answer is on its way: it names nothing, and the service refuses it
+  page.svc.refusals['/api/lab/preflop-solve'] = { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'solve-1' } };
+  void page.controller.setMode('preflop');
+  void page.controller.preStart(PRE_INPUT);
+  held.go();
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/preflop-solve').at(-1).body.replace, undefined);
+  assert.equal(page.controller.state.pre.occupied?.id, 'solve-1');
+  // another page puts its solve in that one's place: coming back to the spot tab hears it is gone
+  page.svc.solve = null;
+  await page.controller.setMode('spot');
+  await page.settled();
+  assert.equal(page.controller.state.solve, null, 'the flop solve was lost');
+  assert.equal(page.controller.state.pre.occupied, null, 'nor is it offered to be replaced from the preflop tab');
 });
 
 // What a request about the whole lab (the gate, the calculator, making a spot, the trainer record) or about something else (a

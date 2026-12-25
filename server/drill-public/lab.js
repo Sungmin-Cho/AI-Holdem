@@ -477,6 +477,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const lost = state.solve?.solveId ?? null;
     if (lost !== null && ownSolveId === lost) ownSolveId = null;
     if (lost !== null && state.pf.occupied?.id === lost) state.pf.occupied = null;
+    if (lost !== null && state.pre.occupied?.id === lost) state.pre.occupied = null;
     unwatch();
     staleRuns = 0;
     clearContent();
@@ -1379,9 +1380,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!open || period !== gatePeriod || away || restricting) return;
       opened();
       // The run that locked the page is over: the notice goes (what was on screen then stays gone).
+      const wasLocked = state.locked;
       unlock();
-      // (What the tab shows is read behind whatever is waiting, another gate check included.)
-      if (state.veiled || (isFlop() && state.mode === 'spot' && isUnseen())) { state.veiled = false; void enqueue(show); }
+      // (What the tab shows is read behind whatever is waiting, another gate check included. The preflop tab reads its solve
+      // again once a lock is over, as after a cover: the lock took its content and kept its metadata.)
+      if (state.veiled || (isFlop() && state.mode === 'spot' && isUnseen()) || (wasLocked && state.mode === 'preflop' && state.pre.solve)) { state.veiled = false; void enqueue(show); }
     });
     gateWaiting = run;
     return run;
@@ -1861,7 +1864,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // One look at the solve: its metadata; once it is done, its summary (that answer came through the gate).
   async function prePoll(id, watching) {
-    if (watching !== preWatch || state.pre.solve?.solveId !== id) return;
+    // (A poll that waited behind a stop, or behind anything else that heard the solve is over, has nothing to ask.)
+    if (watching !== preWatch || state.pre.solve?.solveId !== id || !PRE_LIVE.has(state.pre.solve.state)) return;
     const gen = preGen;
     const answer = usable(await ask(`/api/lab/preflop-solve?id=${encodeURIComponent(id)}`));
     if (answer.code === 'DISPOSED') return;

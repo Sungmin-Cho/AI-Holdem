@@ -142,16 +142,18 @@ function stillPushFold(limits = PUSHFOLD_LIMITS) {
 
 /**
  * A lab on a store of its own with a cache folder of its own. `gate.closed` says that a measurement run is open; `gate.busy` how many
- * tries more find the drill lock held (LOCKED), `gate.whileBusy()` what happens as one does.
+ * tries more find the drill lock held (LOCKED), `gate.whileBusy()` what happens as one does; `gate.before(pass)` is waited for before
+ * the pass of that number is asked.
  */
 function lab(t, { solver = {}, pushFoldLimits = PUSHFOLD_LIMITS, ...options } = {}) {
   const store = options.store ?? fresh('store');
   const cache = options.preflopCacheDir ?? fresh('cache');
   const kids = children(solver);
-  const gate = { closed: false, passed: 0, closeAfter: null, busy: 0, whileBusy: null };
+  const gate = { closed: false, passed: 0, closeAfter: null, busy: 0, whileBusy: null, before: null };
   const { pushFold, threads: pfThreads } = stillPushFold(pushFoldLimits);
   const service = createLabService({ storeDir: store, createWorker: kids.createWorker, threads: () => 2, playing: () => false, maxThreads: 8, pushFold, preflopCacheDir: cache,
     gate: async (dir, hooks) => {
+      await gate.before?.(gate.passed + 1);
       if (gate.busy > 0) { gate.busy -= 1; gate.whileBusy?.(); throw Object.assign(new Error('the drill lock is held'), { code: 'LOCKED' }); }
       if (gate.closed) throw Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' });
       const out = await labGate(dir, hooks);
@@ -296,7 +298,7 @@ test('the routes: shapes, ids of one kind on the routes of another, the place a 
 test('a child of before B1 answers the start as a request it does not know: the solve failed, nothing is cached, and once it is gone the next solve stands', async (t) => {
   const it = await served(t, { solver: { old: true } });
   const started = await it.json('POST', 'preflop-solve', HU);
-  assert.equal(started.status, 200);
+  assert.deepEqual([started.status, started.preflop.state], [200, 'starting']);
   const failed = await until(async () => { const got = await it.json('GET', `preflop-solve?id=${started.preflop.solveId}`); return got.preflop.state === 'failed' ? got : null; });
   assert.deepEqual([failed.preflop.code, failed.summary], ['LAB_FAILED', undefined]);
   // its answer, not the deadline: the child said LAB_SPEC_INVALID
@@ -306,7 +308,8 @@ test('a child of before B1 answers the start as a request it does not know: the 
   assert.deepEqual(await it.json('POST', 'preflop-node', { id: started.preflop.solveId, node: 0 }), { status: 500, ok: false, code: 'LAB_FAILED' });
   // the place is free: a river solve starts on a child of its own
   const river = (await it.service.spot(RIVER, () => {})).spotId;
-  assert.equal((await it.json('POST', 'solve', { spotId: river, iterations: 1 })).status, 200);
+  const riverStart = await it.json('POST', 'solve', { spotId: river, iterations: 1 });
+  assert.deepEqual([riverStart.status, riverStart.solve.state], [200, 'running']);
   assert.equal(it.made.length, 2);
 });
 
@@ -753,6 +756,42 @@ test('a preflop start that names a flop: a run that opens after any of its gates
   it.gate.passed = 0;
   const answer = await it.json('POST', 'preflop-solve', { ...HU, replace: it.flopId });
   assert.deepEqual([answer.status, answer.preflop.state, it.gate.passed], [200, 'starting', 5]);
+});
+
+test('a preflop start that names a flop, whose solve is over by the time its answer is said in the last gate: the answer keeps the deadline (the solve was started); a hit\'s has none', async (t) => {
+  const it = await withFlop(t);
+  it.gate.passed = 0;
+  // (the fifth pass says the answer: by then the preflop solve has ended, and its child is let go)
+  it.gate.before = async (pass) => { if (pass === 5) await until(() => it.made.length > 1 && it.made[1].terminateCalls > 0, 'the preflop solve is over', 60_000); };
+  const answer = await it.json('POST', 'preflop-solve', { ...HU, replace: it.flopId });
+  it.gate.before = null;
+  assert.deepEqual([answer.status, answer.preflop.state, answer.preflop.limitMs, it.gate.passed], [200, 'done', 60_000, 5]);
+  const hit = await it.json('POST', 'preflop-solve', HU);
+  assert.deepEqual([hit.status, hit.preflop.state, hit.preflop.limitMs], [200, 'done', null]);
+  assert.notEqual(hit.preflop.solveId, answer.preflop.solveId);
+});
+
+test('a child not confirmed gone keeps a flop start and a preflop start from making another, in either direction (LAB_STUCK); once it is gone the start stands', async (t) => {
+  // a flop solve's child: a preflop start in its place
+  const it = await withFlop(t);
+  it.made[0].unconfirmed = true;
+  assert.equal(await codeOf(it.service.preflopSolve({ ...HU, replace: it.flopId }, () => {})), 'LAB_STUCK');
+  assert.deepEqual([it.made.length, it.made[0].terminateCalls], [1, 1]);
+  it.made[0].lose();
+  const started = await it.json('POST', 'preflop-solve', HU);
+  assert.deepEqual([started.status, started.preflop.state, it.made.length], [200, 'starting', 2]);
+  // a preflop solve's child: a flop start in its place
+  const other = await withFlop(t, { solver: { preflopJob: stalled } });
+  const preId = (await other.json('POST', 'preflop-solve', { ...HU, replace: other.flopId })).preflop.solveId;
+  await until(async () => (await other.state(preId)) === 'running');
+  const child = other.made.at(-1);
+  child.unconfirmed = true;
+  assert.equal(await codeOf(other.service.solve({ spotId: other.flop, iterations: 2, replace: preId })), 'LAB_STUCK');
+  const made = other.made.length;
+  assert.equal(child.terminateCalls, 1);
+  child.lose();
+  const flopAgain = await other.json('POST', 'solve', { spotId: other.flop, iterations: 2, replace: preId });
+  assert.deepEqual([flopAgain.status, other.made.length], [200, made + 1]);
 });
 
 test('a flop start in the place of a preflop solve asks the gate before it ends it: a run that opens after its turn leaves the preflop solve as it was', async (t) => {

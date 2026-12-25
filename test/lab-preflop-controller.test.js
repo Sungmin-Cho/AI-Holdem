@@ -1093,6 +1093,66 @@ test('a stop that succeeds after the poll gave up: the poll\'s failure is no lon
   assert.deepEqual([h.state.pre.solve.state, h.state.pre.solveError, h.state.pre.stalled, h.timers.length], ['stopped', null, false, 0]);
 });
 
+test('a look that fell due while a stop was on its way, and waited its turn behind it: not sent once the stop succeeded, so nothing of a failed look is said', async () => {
+  const stop = deferred();
+  let polls = 0;
+  const h = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') },
+    'GET /api/lab/preflop-solve': () => ((polls += 1) === 1 ? { ok: true, preflop: META('running') } : { ok: false, code: 'CONNECTION' }),
+    'POST /api/lab/preflop-stop': () => stop.promise });
+  await h.controller.setMode('preflop');
+  await h.controller.preStart(INPUT);
+  await h.controller.settled();
+  await h.tick();
+  assert.equal(h.state.pre.solve.state, 'running');
+  const stopping = h.controller.preStop();
+  await sentBy(() => h.sent('POST', '/api/lab/preflop-stop').length === 1, 'the stop');
+  // the next look falls due now: it waits its turn behind the stop
+  const due = h.timers.pop();
+  h.timers.length = 0;
+  due();
+  stop.resolve({ ok: true, preflop: META('stopped', { code: 'LAB_STOPPED' }) });
+  await stopping;
+  await h.controller.settled();
+  assert.equal(h.sent('GET', '/api/lab/preflop-solve').length, 1, 'the look that waited is not sent');
+  assert.deepEqual([h.state.pre.solve.state, h.state.pre.solveError, h.state.pre.stalled, h.timers.length], ['stopped', null, false, 0]);
+});
+
+test('a measurement run that opens and closes while the tab stays on its solve: once the gate says open, a finished solve\'s result is read again, and a live one whose look heard the run is looked at again', async () => {
+  let locked = true;
+  const gate = () => (locked ? { ok: true, locked: true, code: 'GRID_LOCKED' } : GATE_OPEN);
+  const h = await solved({ '/api/lab/gate': gate });
+  await h.controller.checkGate();
+  await h.controller.settled();
+  assert.equal(h.state.locked, true);
+  assert.deepEqual([h.state.pre.summary, h.state.pre.node, h.state.pre.solve.state], [null, null, 'done']);
+  locked = false;
+  const reads = h.sent('GET', '/api/lab/preflop-solve').length;
+  await h.controller.checkGate();
+  await h.controller.settled();
+  assert.equal(h.state.locked, false);
+  assert.equal(h.sent('GET', '/api/lab/preflop-solve').length, reads + 1, 'read again');
+  assert.deepEqual([h.state.pre.summary, h.state.pre.node.index], [SUMMARY, 0]);
+  // a live one: its look hears the run and stops; once the gate says open it is looked at again
+  locked = true;
+  let looks = 0;
+  const h2 = harness({ 'POST /api/lab/preflop-solve': { ok: true, preflop: META('starting') }, '/api/lab/gate': gate,
+    'GET /api/lab/preflop-solve': () => ((looks += 1) === 2 ? { ok: false, code: 'GRID_LOCKED' } : { ok: true, preflop: META('running') }) });
+  await h2.controller.setMode('preflop');
+  await h2.controller.preStart(INPUT);
+  await h2.controller.settled();
+  await h2.tick();
+  await h2.tick();
+  assert.deepEqual([h2.state.locked, h2.state.pre.solve.state, h2.timers.length], [true, 'running', 0], 'the look heard the run: no more looks');
+  locked = false;
+  await h2.controller.checkGate();
+  await h2.controller.settled();
+  assert.equal(h2.state.locked, false);
+  assert.equal(h2.timers.length, 1, 'looked at again');
+  await h2.tick();
+  assert.equal(looks, 3);
+  assert.equal(h2.state.pre.solve.state, 'running');
+});
+
 test('a postflop start names, as its turn comes, the solve the page holds then, as on main: a preflop solve started before it, as a push/fold one', async () => {
   // (main: a postflop start queued behind a push/fold start names the push/fold solve that start made; a preflop solve is named the same)
   for (const kind of ['preflop', 'pushfold']) {

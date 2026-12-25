@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 import {
   PREFLOP_CACHE, cacheFileOf, readCachedResult, writeCachedResult,
@@ -199,23 +200,119 @@ test('a file that changes once it was looked at is read by its open descriptor a
 test('a file that fails a check is removed only while it is the one that was read: a result another service put at the address meanwhile stays, and is a hit', () => {
   const dir = freshDir();
   const file = place(dir, A.hash, envelopeOf(A.hash, B.bytes));   // (the result of another spec: it fails a check)
-  let replaced = false;
+  let wrote = null;
   const racing = {
     ...fs,
-    readSync: (...args) => {
-      const read = fs.readSync(...args);
-      // once the damaged file is open and read, another study service commits the same spec: its rename takes the address
-      if (!replaced) { replaced = true; assert.equal(writeCachedResult(A.hash, A.bytes, { dir }), true); }
-      return read;
+    closeSync: (fd) => {
+      fs.closeSync(fd);
+      // once the damaged file was read and its descriptor closed, another study service commits the same spec: its rename
+      // takes the address. (On Windows a file that is open cannot be renamed over: the window is after the close.)
+      if (wrote === null) wrote = writeCachedResult(A.hash, A.bytes, { dir });
     },
   };
   assert.equal(readCachedResult(A.hash, { dir, fsApi: racing, expect: EXPECT }), null, 'what was read failed its check');
-  assert.equal(replaced, true);
+  assert.equal(wrote, true, 'the other service wrote');
   assert.notEqual(readCachedResult(A.hash, { dir, expect: EXPECT }), null, 'the result put there meanwhile stays: a hit');
   // the control: the same damaged file, nothing put there meanwhile, is removed
   place(dir, A.hash, envelopeOf(A.hash, B.bytes));
   assert.equal(readCachedResult(A.hash, { dir, expect: EXPECT }), null);
   assert.equal(fs.existsSync(file), false);
+});
+
+test('which file was read and which is there before a removal are told by the same record, an open descriptor\'s, with the exact inode: a file put there meanwhile stays where inodes as numbers are alike, the file read goes where a path\'s record gives another device, and a file with its inode on another device stays', () => {
+  // (as numbers, inodes past 2 ** 53 — Windows file ids — may be alike for different files)
+  const alike = (stat) => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { ino: 2 ** 60 });
+  const dir = freshDir();
+  place(dir, A.hash, envelopeOf(A.hash, B.bytes));
+  let wrote = null;
+  const rounding = {
+    ...fs,
+    lstatSync: (p, options) => (options?.bigint ? fs.lstatSync(p, options) : alike(fs.lstatSync(p))),
+    fstatSync: (fd, options) => (options?.bigint ? fs.fstatSync(fd, options) : alike(fs.fstatSync(fd))),
+    closeSync: (fd) => { fs.closeSync(fd); if (wrote === null) wrote = writeCachedResult(A.hash, A.bytes, { dir }); },
+  };
+  assert.equal(readCachedResult(A.hash, { dir, fsApi: rounding, expect: EXPECT }), null);
+  assert.equal(wrote, true);
+  assert.notEqual(readCachedResult(A.hash, { dir, expect: EXPECT }), null, 'the file put there meanwhile stays: a hit');
+  // a path's record that gives another device than a descriptor's (as on Windows it may): the file read still goes
+  const other = freshDir();
+  const file = place(other, A.hash, envelopeOf(A.hash, B.bytes));
+  const pathDevice = {
+    ...fs,
+    lstatSync: (p, options) => {
+      const stat = fs.lstatSync(p, options);
+      return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: typeof stat.dev === 'bigint' ? stat.dev + 1n : stat.dev + 1 });
+    },
+  };
+  assert.equal(readCachedResult(A.hash, { dir: other, fsApi: pathDevice, expect: EXPECT }), null);
+  assert.equal(fs.existsSync(file), false, 'the file read is removed');
+  // the same inode on another device by the time of the removal (the folder mounted anew meanwhile): not the file read
+  const third = freshDir();
+  const kept = place(third, A.hash, envelopeOf(A.hash, B.bytes));
+  let looks = 0;
+  const otherDevice = {
+    ...fs,
+    fstatSync: (fd, options) => {
+      const stat = fs.fstatSync(fd, options);
+      looks += 1;
+      if (looks !== 2) return stat;
+      return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: typeof stat.dev === 'bigint' ? stat.dev + 1n : stat.dev + 1 });
+    },
+  };
+  assert.equal(readCachedResult(A.hash, { dir: third, fsApi: otherDevice, expect: EXPECT }), null);
+  assert.equal(looks, 2, 'looked at by its descriptor twice: the read, the removal');
+  assert.equal(fs.existsSync(kept), true, 'a file on another device stays');
+});
+
+test('a FIFO put at the address before the read opens it, or before a removal, or there before a write, is opened without waiting for a writer: a miss or no write, at once, and it stays', { skip: process.platform === 'win32' && 'no FIFO on Windows' }, () => {
+  // Each case swaps the file at the address for a FIFO at that moment. In a child with a time limit: an open that waits
+  // for a writer would wait for ever.
+  const before = freshDir();
+  place(before, A.hash, envelopeOf(A.hash, A.bytes));
+  const removal = freshDir();
+  const damaged = envelopeOf(A.hash, A.bytes);
+  damaged[damaged.length - 1] ^= 1;   // (its content no longer has its SHA-256: the read removes it)
+  place(removal, A.hash, damaged);
+  const child = `
+    import fs from 'node:fs';
+    import { execFileSync } from 'node:child_process';
+    const { url, before, removal, write, hash } = JSON.parse(process.env.PREFLOP_FIFO_CASE);
+    const { readCachedResult, writeCachedResult, cacheFileOf } = await import(url);
+    const swap = (file) => { fs.unlinkSync(file); execFileSync('mkfifo', [file]); };
+    const out = {};
+    {
+      const file = cacheFileOf(hash, { dir: before });
+      let done = false;
+      const fsApi = { ...fs, lstatSync: (p, options) => { const stat = fs.lstatSync(p, options); if (!done && p === file) { done = true; swap(file); } return stat; } };
+      out.before = readCachedResult(hash, { dir: before, fsApi, expect: {} });
+      out.beforeSwapped = done;
+      out.beforeStays = fs.lstatSync(file).isFIFO();
+    }
+    {
+      const file = cacheFileOf(hash, { dir: removal });
+      let done = false;
+      const fsApi = { ...fs, closeSync: (fd) => { fs.closeSync(fd); if (!done) { done = true; swap(file); } } };
+      out.removal = readCachedResult(hash, { dir: removal, fsApi, expect: {} });
+      out.removalSwapped = done;
+      out.removalStays = fs.lstatSync(file).isFIFO();
+    }
+    {
+      // a FIFO at the address of a write: not of this format, it is not replaced, at once
+      const file = cacheFileOf(hash, { dir: write });
+      fs.mkdirSync(file.slice(0, file.lastIndexOf('/')), { recursive: true });
+      execFileSync('mkfifo', [file]);
+      out.write = writeCachedResult(hash, new Uint8Array([1, 2, 3]), { dir: write });
+      out.writeStays = fs.lstatSync(file).isFIFO();
+    }
+    process.stdout.write(JSON.stringify(out));
+  `;
+  const url = new URL('../tools/preflop-cache.js', import.meta.url).href;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', child], {
+    encoding: 'utf8', timeout: 20_000, env: { ...process.env, PREFLOP_FIFO_CASE: JSON.stringify({ url, before, removal, write: freshDir(), hash: A.hash }) },
+  });
+  assert.equal(run.signal, null, `the child was not stopped for its time: it waited (${run.stderr})`);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(JSON.parse(run.stdout), { before: null, beforeSwapped: true, beforeStays: true, removal: null, removalSwapped: true, removalStays: true, write: false, writeStays: true });
 });
 
 test('a file of another format or version at the address is not replaced by a write, nor counted or removed by the pruning', () => {
@@ -276,4 +373,34 @@ test('past 24 files the ones written longest ago go, whatever folder of the cach
   assert.deepEqual(left, hashes.slice(3));
   assert.equal(fs.existsSync(cacheFileOf(A.hash, { dir })), true);
   assert.ok(new Set(hashes.map((hash) => hash.slice(0, 2))).size > 1, 'the files are in more than one folder');
+});
+
+test('the pruning removes only the file it looked at: a result another service put at the address of the oldest meanwhile stays', () => {
+  const dir = freshDir();
+  const hashes = Array.from({ length: PREFLOP_CACHE.maxFiles }, (_, i) => crypto.createHash('sha256').update(`p${i}`).digest('hex'));
+  const t0 = Date.now() / 1000 - 10_000;
+  hashes.forEach((hash, i) => fs.utimesSync(place(dir, hash, envelopeOf(hash, Buffer.from('x'))), t0 + i, t0 + i));
+  const oldest = cacheFileOf(hashes[0], { dir });
+  const newer = envelopeOf(hashes[0], Buffer.from('newer'));
+  let looks = 0;
+  const racing = {
+    ...fs,
+    openSync: (file, flags, ...rest) => {
+      // the second look at the oldest is the one before its removal: by then another service has renamed its result there
+      if (file === oldest && (looks += 1) === 2) {
+        fs.writeFileSync(`${oldest}.other.tmp`, newer);
+        fs.renameSync(`${oldest}.other.tmp`, oldest);
+      }
+      return fs.openSync(file, flags, ...rest);
+    },
+  };
+  // the write of one more makes the count 25: the oldest was to go
+  assert.equal(writeCachedResult(A.hash, A.bytes, { dir, fsApi: racing }), true);
+  assert.equal(looks, 2, 'looked at by the scan, then before the removal');
+  assert.deepEqual(fs.readFileSync(oldest), newer, 'the result put there meanwhile stays');
+  // the control: the same write with nothing put there meanwhile removes the oldest
+  const control = freshDir();
+  hashes.forEach((hash, i) => fs.utimesSync(place(control, hash, envelopeOf(hash, Buffer.from('x'))), t0 + i, t0 + i));
+  assert.equal(writeCachedResult(A.hash, A.bytes, { dir: control }), true);
+  assert.equal(fs.existsSync(cacheFileOf(hashes[0], { dir: control })), false);
 });

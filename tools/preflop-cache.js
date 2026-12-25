@@ -30,6 +30,10 @@ const MAGIC = 'PF5C';
 const HEADER = 80;
 const HASH = /^[0-9a-f]{64}$/;
 
+// Opening never waits: a FIFO put at the address meanwhile is opened at once (and is not a regular file), where a plain open
+// would wait for a writer. (O_NONBLOCK is 0 where there is none, as on Windows; on a regular file it changes nothing.)
+const READ_NOW = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+
 const hashError = () => Object.assign(new Error('a spec hash is 64 lowercase hex characters'), { code: 'PREFLOP_CACHE_HASH' });
 const rootOf = (dir) => path.join(dir, 'preflop', `v${PREFLOP_CACHE.version}`);
 
@@ -55,24 +59,41 @@ function envelope(hash, content) {
  * The bytes of the file, read by what its open descriptor says and no further: a regular file of at most `most` bytes, read to
  * the size the descriptor gave and one byte past it. A file replaced or grown after it was looked at is so read at most one byte
  * past that size, and is null (a miss), as one that shrank meanwhile is. Throws what the file system throws. `seen` is told which
- * file was read (its device and inode, as the descriptor says).
+ * file was read: its device and exact inode, as the descriptor says (bigint: as numbers, inodes past 2 ** 53 — Windows file
+ * ids — may be alike for different files).
  */
 function readBounded(file, most, fsApi, seen = {}) {
-  const fd = fsApi.openSync(file, 'r');
+  const fd = fsApi.openSync(file, READ_NOW);
   try {
-    const stat = fsApi.fstatSync(fd);
+    const stat = fsApi.fstatSync(fd, { bigint: true });
     seen.dev = stat.dev;
     seen.ino = stat.ino;
-    if (!stat.isFile() || stat.size > most) return null;
-    const bytes = Buffer.alloc(stat.size + 1);
+    const size = Number(stat.size);
+    if (!stat.isFile() || size > most) return null;
+    const bytes = Buffer.alloc(size + 1);
     let length = 0;
     while (length < bytes.length) {
       const read = fsApi.readSync(fd, bytes, length, bytes.length - length, length);
       if (read === 0) break;
       length += read;
     }
-    return length === stat.size ? bytes.subarray(0, length) : null;
+    return length === size ? bytes.subarray(0, length) : null;
   } finally { try { fsApi.closeSync(fd); } catch { /* nothing more to do */ } }
+}
+
+/**
+ * Removes the file at `file` only while it is the one `seen` was told of (its device and exact inode, by an open descriptor's
+ * record, as when it was looked at). Another study service may have put its file at the address meanwhile: that one stays.
+ * (What is left between this look and the removal is, at worst, a result removed that is solved again: the cache may be
+ * cleared at any time.) Throws nothing.
+ */
+function removeIfSame(file, seen, fsApi) {
+  try {
+    const fd = fsApi.openSync(file, READ_NOW);
+    let now;
+    try { now = fsApi.fstatSync(fd, { bigint: true }); } finally { try { fsApi.closeSync(fd); } catch { /* nothing more to do */ } }
+    if (now.dev === seen.dev && now.ino === seen.ino) fsApi.unlinkSync(file);
+  } catch { /* another service, or nothing to remove */ }
 }
 
 /**
@@ -92,16 +113,9 @@ export function readCachedResult(hash, { expect, dir = solverCacheDir(), fsApi =
   } catch { return null; }
   if (bytes === null) return null;
   if (bytes.length < 8 || bytes.toString('latin1', 0, 4) !== MAGIC || bytes.readUInt32LE(4) !== PREFLOP_CACHE.version) return null;
-  // Only the file that was read and failed is removed. Another study service may have put its result at the address meanwhile: the
-  // address is looked at again just before, and a file that is not the one read stays. (What is left between that look and the
-  // removal is, at worst, a result removed that is solved again: the cache may be cleared at any time.)
-  const drop = () => {
-    try {
-      const now = fsApi.lstatSync(file);
-      if (now.dev === seen.dev && now.ino === seen.ino) fsApi.unlinkSync(file);
-    } catch { /* another service, or nothing to remove */ }
-    return null;
-  };
+  // Only the file that was read and failed is removed: the address is looked at again just before, by the record of an open
+  // descriptor as the read was (a path's record may give another device, as on Windows).
+  const drop = () => { removeIfSame(file, seen, fsApi); return null; };
   if (bytes.length < HEADER || bytes.toString('hex', 8, 40) !== hash) return drop();
   const length = bytes.readUInt32LE(72) + bytes.readUInt32LE(76) * 2 ** 32;
   if (length !== bytes.length - HEADER) return drop();
@@ -112,17 +126,23 @@ export function readCachedResult(hash, { expect, dir = solverCacheDir(), fsApi =
   return checkResult(result, { hash, ...expect }) ? result : drop();
 }
 
-/** Whether the file there is one of this format and version (its first 8 bytes), or there is none. */
-function oursOrNone(file, fsApi) {
+/**
+ * Whether the file there is one of this format and version (its first 8 bytes), or there is none. `seen` is told which file
+ * was looked at (as readBounded tells it).
+ */
+function oursOrNone(file, fsApi, seen = {}) {
   let fd;
-  try { fd = fsApi.openSync(file, 'r'); } catch (error) { return error?.code === 'ENOENT' ? null : false; }
+  try { fd = fsApi.openSync(file, READ_NOW); } catch (error) { return error?.code === 'ENOENT' ? null : false; }
   try {
+    const stat = fsApi.fstatSync(fd, { bigint: true });
+    seen.dev = stat.dev;
+    seen.ino = stat.ino;
     const head = Buffer.alloc(8);
     return fsApi.readSync(fd, head, 0, 8, 0) === 8 && head.toString('latin1', 0, 4) === MAGIC && head.readUInt32LE(4) === PREFLOP_CACHE.version;
   } catch { return false; } finally { try { fsApi.closeSync(fd); } catch { /* nothing more to do */ } }
 }
 
-/** Every result file of this format and version in the cache with its time, oldest first. */
+/** Every result file of this format and version in the cache with its time and which file it was, oldest first. */
 function resultFiles(root, fsApi) {
   const out = [];
   let folders = [];
@@ -137,7 +157,8 @@ function resultFiles(root, fsApi) {
       let at;
       try { const stat = fsApi.lstatSync(file); if (!stat.isFile()) continue; at = stat.mtimeMs; } catch { continue; /* gone meanwhile */ }
       // (not a file of another format or version, nor one that could not be read)
-      if (oursOrNone(file, fsApi) === true) out.push({ file, at });
+      const seen = {};
+      if (oursOrNone(file, fsApi, seen) === true) out.push({ file, at, seen });
     }
   }
   return out.sort((a, b) => a.at - b.at || (a.file < b.file ? -1 : 1));
@@ -172,8 +193,7 @@ export function writeCachedResult(hash, content, { dir = solverCacheDir(), fsApi
     return false;
   }
   const files = resultFiles(rootOf(dir), fsApi);
-  for (const { file: old } of files.slice(0, Math.max(0, files.length - PREFLOP_CACHE.maxFiles))) {
-    try { fsApi.unlinkSync(old); } catch { /* another service removed it */ }
-  }
+  // (Only the file that was looked at: another service may have put a newer result at its address meanwhile.)
+  for (const { file: old, seen } of files.slice(0, Math.max(0, files.length - PREFLOP_CACHE.maxFiles))) removeIfSame(old, seen, fsApi);
   return true;
 }
