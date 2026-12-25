@@ -77,7 +77,10 @@ test("remote names normalize to the Host and Origin spellings a browser sends", 
     ["/api/app/interrupt-decision", "host"], [`/api/game/${GAME}/events`, "host"], [`/api/game/${GAME}/reveal`, "host"],
     ["/api/host/login", "login"], ["/api/host/logout", "logout"], ["/api/stop", "forbidden"], ["/api/prefill", "forbidden"],
     ["/api/study", "study"], ["/api/join", "not-found"], ["/api/p/state", "not-found"], [`/api/game/${GAME}/other`, "not-found"],
-    ["/api/app/x", "not-found"], ["/api/commands/a/b", "not-found"], ["/api/nothing", "not-found"]])
+    ["/api/app/x", "not-found"], ["/api/commands/a/b", "not-found"], ["/api/nothing", "not-found"],
+    // (#498: the lab's preflop routes are the study service's, never the remote listener's)
+    ["/api/lab/preflop-solve", "not-found"], ["/api/lab/preflop-node", "not-found"], ["/api/lab/preflop-stop", "not-found"],
+    ["/api/study/lab/preflop-solve", "not-found"]])
     assert.equal(remoteRouteOf(route), kind, route);
 });
 
@@ -210,6 +213,9 @@ test("routes are classified before authentication: forbidden, study and particip
     assert.equal(study.json.code, "STUDY_LOCAL_ONLY");
     for (const target of ["/api/join", "/api/p/state", `/api/p/game/${GAME}/snapshot`, "/api/unknown", `/api/game/${GAME}/other`])
       assert.equal((await request(port, { path: target, headers: auth })).status, 404, target);
+    // (#498) the lab's preflop routes, asked of the remote listener as the lab page asks them of the study service
+    for (const [method, target] of [["POST", "/api/lab/preflop-solve"], ["GET", "/api/lab/preflop-solve?id=preflop-x"], ["POST", "/api/lab/preflop-node"], ["POST", "/api/lab/preflop-stop"]])
+      assert.equal((await request(port, { method, path: target, headers: auth, ...(method === "POST" ? { body: {} } : {}) })).status, 404, target);
   }
   // No side effects: the service is up, nothing was prefilled, and no study service was started.
   const state = await request(port, { path: "/api/app", headers: bearer(token) });

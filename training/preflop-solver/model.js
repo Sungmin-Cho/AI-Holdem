@@ -229,6 +229,28 @@ function completePairs(C, dealt, E, W3) {
   }
 }
 
+const MODEL_PLAYERS = Object.freeze({ joint2: 2, joint3: 3, independent: 'independent' });
+const pinOk = (pin) => typeof pin === 'string' && pin.length === 64;
+
+/**
+ * The identity of a model of the committed all-in tables, from its kind ('joint2', 'joint3' or 'independent'), its
+ * class count and the tables' SHA-256 pins, without the tables (#498 PR-B1, DESIGN §11.4): the lab names a solve by
+ * its spec hash before it reads a table. The models of tables make their identity here, so the two are the same. A
+ * two-seat joint model reads the pair table only; the others read the triple one as well (an independent model of
+ * a snapshot without triple rows has no triple pin).
+ */
+export function tableModelIdentity({ kind, classes, pins }) {
+  if (!Object.hasOwn(MODEL_PLAYERS, kind)) throw invalid('a table model is joint2, joint3 or independent');
+  if (!Number.isSafeInteger(classes) || classes < 1) throw invalid('a model has a whole number of classes');
+  if (pins === null || typeof pins !== 'object' || !pinOk(pins.pair)) throw invalid('a table model has the pair table\'s pin');
+  const triple = kind === 'joint2' ? null : (pins.triple ?? null);
+  if (kind === 'joint3' && !pinOk(triple)) throw invalid('a three-seat joint model has the triple table\'s pin');
+  if (triple !== null && !pinOk(triple)) throw invalid('a pin is a SHA-256 in hex');
+  return Object.freeze({
+    kind: 'tables', players: MODEL_PLAYERS[kind], classes, builder: MODEL_VERSION, pair: pins.pair, triple,
+  });
+}
+
 /** Float64 arrays on ordinary memory, or (`shared`) on a SharedArrayBuffer that worker threads read without a copy. */
 export const float64Alloc = (shared) => (shared
   ? (length) => new Float64Array(new SharedArrayBuffer(length * 8))
@@ -259,9 +281,7 @@ export function jointModel(seats, { pair, triple = null }, tables = null, { shar
       sha: sha256Hex(canonicalJson({ seats, classes: C, pair: pair.rankVectors, triple: three === null ? null : triple.rankVectors }),
         float64LeStream(two.raw), three === null ? '' : float64LeStream(three.raw)),
     })
-    : Object.freeze({
-      kind: 'tables', players: seats, classes: C, builder: MODEL_VERSION, pair: tables.pair, triple: seats === 3 ? tables.triple : null,
-    });
+    : tableModelIdentity({ kind: seats === 2 ? 'joint2' : 'joint3', classes: C, pins: tables });
   return Object.freeze({
     kind: seats === 2 ? 'joint2' : 'joint3',
     seats,
@@ -319,9 +339,7 @@ export function independentModel(snapshot, tables = null, { shared = false } = {
       kind: 'content', players: 'independent', classes: C, builder: MODEL_VERSION,
       sha: sha256Hex(float64LeStream(weight), float64LeStream(pair), triple === null ? '' : new Uint8Array(triple.probs.buffer, triple.probs.byteOffset, triple.probs.byteLength), triple === null ? '' : float64LeStream(triple.scale)),
     })
-    : Object.freeze({
-      kind: 'tables', players: 'independent', classes: C, builder: MODEL_VERSION, pair: tables.pair, triple: tables.triple ?? null,
-    });
+    : tableModelIdentity({ kind: 'independent', classes: C, pins: tables });
   return Object.freeze({
     kind: 'independent', classes: C, identity, sampledTriple: tables !== null && triple !== null, m, pairE: E, S, Q,
   });
