@@ -16,6 +16,8 @@ import { playOut } from './helpers/solver-threeway-reference.mjs';
 const ICM = { kind: 'icm', stacks: [6.1, 6.1, 6.1, 14, 3], starts: [8.6, 8.8, 8.33, 14.5, 3], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
 const near = (a, b, tolerance, what) => assert.ok(Math.abs(a - b) <= tolerance, `${what}: ${a} for ${b}`);
 const sum = (list) => list.reduce((a, b) => a + b, 0);
+// A share that is exactly the least counts, on whichever side of it the rounding of either count leaves it.
+const counts = (share, least) => share >= least * (1 - 1e-8);
 
 /** The path of every decision (action indexes and card texts), with the players' steps on it; `cards` limits the cards dealt. */
 function pathsOf(spot, cards) {
@@ -108,7 +110,7 @@ async function hold(spot, solver, wanted = () => true, { cards = [] } = {}) {
     const share = expected.allowed > 0 ? expected.total / expected.allowed : 0;
     near(got.lineShare, share, 1e-9, `${what} lineShare`);
     assert.ok(got.lineShare >= 0 && got.lineShare <= 1, `${got.lineShare}`);
-    assert.equal(got.reached, share >= SOLUTION_LIMITS.reachShare, `${what} reached ${share}`);
+    assert.equal(got.reached, counts(share, SOLUTION_LIMITS.reachShare), `${what} reached ${share}`);
     if (!got.reached) seen.unreached += 1;
     for (let a = 0; a < actions; a += 1) near(got.overall[a], expected.overall[a], 1e-9, `${what} overall ${a}`);
     // Seen from every seat it is the same deals.
@@ -124,7 +126,7 @@ async function hold(spot, solver, wanted = () => true, { cards = [] } = {}) {
       assert.equal(got.held[i], expected.facing[i] > 0, `${what} hand ${i} held`);
       if (!holds) near(got.facing[i], expected.facing[i], 1e-9 * expected.opposing, `${what} mass ${i}`);
       near(got.weight[i], expected.joint[p][i], 1e-9 * expected.total + 1e-300, `${what} weight ${i}`);
-      const valued = expected.facing[i] > THREEWAY_VIEW.facingShare * expected.opposing;
+      const valued = expected.facing[i] > 0 && counts(expected.facing[i], THREEWAY_VIEW.facingShare * expected.opposing);
       assert.equal(got.valued[i], valued, `${what} hand ${i} valued`);
       if (got.held[i] && !valued) seen.hidden += 1;
       for (let a = 0; a < actions; a += 1) {
@@ -140,7 +142,7 @@ async function hold(spot, solver, wanted = () => true, { cards = [] } = {}) {
       const child = T.kids[T.childStart[entry.node] + a];
       const others = paths.some((other) => other.path.length > entry.path.length && JSON.stringify(other.path.slice(0, entry.path.length + 1)) === JSON.stringify([...entry.path, a])
         && spot.templateSet.templates[other.t].player[other.node] !== p) || (T.kind[child] === NODE.EXIT && spot.templateSet.templates[T.exitTemplate[T.exitIndex[child]]].decisions > 0);
-      const supported = got.reached && ((kind === 'fold' && spot.utility === null) || expected.overall[a] >= SOLUTION_LIMITS.supportShare || !others);
+      const supported = got.reached && ((kind === 'fold' && spot.utility === null) || counts(expected.overall[a], SOLUTION_LIMITS.supportShare) || !others);
       assert.equal(got.supported[a], supported, `${what} action ${a} supported`);
       assert.equal(got.ev[a] === null, !supported);
       if (got.reached && !supported) seen.unsupported += 1;
@@ -258,6 +260,80 @@ test('hands that meet hardly anything count, and are valued only where the value
   const n = whole.hands[0].c1.length;
   writeStrategy(whole, first.pages(), address, Float64Array.from({ length: n * actions.length }, (_, x) => ((x < n) === (cardStr(whole.hands[0].c1[x % n])[0] === '2') ? 1 : 0)));
   await hold(whole, first.solver);
+});
+
+// Every order of the four suits, as a function of a card's text.
+const SUITS = ['s', 'h', 'd', 'c'];
+const ORDERS = SUITS.flatMap((a) => SUITS.flatMap((b) => SUITS.flatMap((c) => SUITS.map((d) => [a, b, c, d])))).filter((order) => new Set(order).size === 4).map((order) => (card) => card[0] + order[SUITS.indexOf(card[1])]);
+test('a share that is exactly the least counts, under every name of the suits, and one a millionth of itself below it does not', async () => {
+  assert.equal(ORDERS.length, 24);
+  // How the first player plays every hand, as sums of the strategy.
+  const played = (spot, sums) => {
+    const solve = createLocalThreeway({ spot });
+    for (const page of solve.pages().sums) page.fill(1);
+    const [{ address, actions }] = decisionsOf(spot).values();
+    assert.equal(actions.length, sums.length);
+    const n = spot.hands[0].c1.length;
+    writeStrategy(spot, solve.pages(), address, Float64Array.from({ length: n * actions.length }, (_, x) => sums[Math.floor(x / n)]));
+    return createThreewaySolution({ spot, solver: solve.solver });
+  };
+  const LOW_BOARD = ['2c', '3d', '4h', '7d', '8c'];
+  const PAIRED = ['Ac', 'Ad', '9h', '3s', '8c'];
+  let below = 0;
+  for (const named of ORDERS) {
+    const river = (board, ranges) => ranged({ board: board.map(named), pot: 7.5, stack: 2.5, ranges });
+    // An all-in that the whole range takes once in 200 times has a value.
+    const even = river(LOW_BOARD, [{ AA: 1 }, { QQ: 1 }, { JJ: 1 }]);
+    const rare = await played(even, [199, 1]).node([]);
+    assert.deepEqual([rare.overall[1], rare.actions[1].supported, typeof rare.classes[0].ev[1]], [0.005, true, 'number']);
+    const rarer = await played(even, [199 * (1 + 1e-6), 1]).node([]);
+    assert.deepEqual([rarer.overall[1], rarer.actions[1].supported, rarer.classes[0].ev[1]], [0.005, false, null]);
+    // A check that is played once in a thousand times leads to a decision that is shown.
+    const line = river(LOW_BOARD, [{ AA: 1, QQ: 0.2 }, { KK: 0.7 }, { JTs: 0.2 }]);
+    const seldom = await played(line, [1, 999]).node([0]);
+    assert.deepEqual([seldom.lineShare, seldom.reached, seldom.classes.map(({ cls }) => cls)], [0.001, true, ['KK']]);
+    const less = await played(line, [1, 999 * (1 + 1e-6)]).node([0]);
+    assert.deepEqual([less.lineShare, less.reached, less.classes], [0.001, false, []]);
+    // Aces that meet queens and tens alone, 0.0006 of 1.8 on one side and 0.0006 of 2 on the other: a ten-millionth. They have a
+    // value. (No other pair of these players' hands can be dealt with them.)
+    for (const [QQ, shown] of [[0.0001, true], [0.0001 * (1 - 1e-6), false]]) {
+      const few = river(PAIRED, [{ AA: 1, KK: 1 }, { AJs: 0.8997, QQ }, { AJs: 0.9997, TT: 0.0001 }]);
+      const numbers = await played(few, [1, 1]).numbers([]);
+      const aces = Array.from(few.hands[0].c1, (_, i) => i).filter((i) => HAND_CLASSES[few.hands[0].cls[i]] === 'AA');
+      assert.equal(aces.length, 1);
+      near(numbers.facing[aces[0]] / (sum([...numbers.reach[1]]) * sum([...numbers.reach[2]])), 1e-7, 2e-13, 'the share');
+      assert.deepEqual([numbers.held[aces[0]], numbers.valued[aces[0]]], [true, shown]);
+      if (!shown) below += 1;
+    }
+  }
+  assert.equal(below, 24);
+});
+
+test('a hand that meets exactly the least has a value, on whichever side of it the sums come out', async () => {
+  // Aces that meet queens and tens alone again, among n suited and m offsuit hands with one of their aces. In ten-thousandths:
+  // 6 a of n w + 6 a on one side and 6 b of m v + 6 b on the other are a ten-millionth together, in whole numbers.
+  const sides = new Set();
+  for (const [a, b, w, v] of [[1, 1, 2997, 9999], [1, 1, 3997, 7499], [1, 1, 4797, 6249], [1, 1, 4997, 5999], [1, 1, 5997, 4999], [1, 1, 6247, 4799], [1, 1, 7497, 3999], [2, 1, 9369, 6399], [1, 3, 8997, 9997], [1, 3, 9997, 8997]]) {
+    const [n, m] = [2, 6];
+    assert.equal(36 * a * b * 1e7, (n * w + 6 * a) * (m * v + 6 * b));
+    const spot = ranged({ board: ['Ac', 'Ad', '9h', '3s', '8c'], pot: 7.5, stack: 2.5, ranges: [{ AA: 1 }, { AJs: w / 1e4, QQ: a / 1e4 }, { AKo: v / 1e4, TT: b / 1e4 }] });
+    assert.deepEqual(spot.hands.map(({ c1 }) => c1.length), [1, n + 6, m + 6]);
+    const { facing, reach, valued } = await createThreewaySolution({ spot, solver: createLocalThreeway({ spot }).solver }).numbers([]);
+    assert.deepEqual(valued, [true], `${[a, b, w, v]}`);
+    sides.add(Math.sign(facing[0] - THREEWAY_VIEW.facingShare * (sum([...reach[1]]) * sum([...reach[2]]))));
+  }
+  assert.ok(sides.has(-1) && sides.has(0), 'some come out below, and some on it');
+});
+
+test('an answer that a solve comes to on the least share is given', async () => {
+  // Every aces call and every twos fold: 0.0025 of 0.5. The aces win from jacks and tens whatever comes.
+  const spot = ranged({ board: ['Ks', '9d', '4c', '7h', '3s'], pot: 8, stack: 5.9, ranges: [{ JJ: 1 }, { AA: 0.0025, 22: 0.4975 }, { TT: 1 }] });
+  const { solver } = solveOf(spot, 20);
+  const { overall, actions, classes, toCall } = await createThreewaySolution({ spot, solver }).node([1]);
+  assert.deepEqual([toCall, overall, actions.map(({ kind, supported }) => [kind, supported])], [5.9, [0.995, 0.005], [['fold', true], ['call', true]]]);
+  const aces = classes.find(({ cls }) => cls === 'AA');
+  assert.deepEqual([aces.freq, aces.ev], [[0, 1], [0, 13.901]]);
+  assert.ok((await hold(spot, solver)).values > 20);
 });
 
 test('a board that takes a range away says that it is not reached', async () => {

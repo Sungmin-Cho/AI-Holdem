@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cardInt, scoreCards } from '../shared/poker-eval.js';
-import { createTerminals, terminalBytes, tripleMass } from '../training/solver/threeway-terminals.js';
+import { atLeast, createTerminals, terminalBytes, tripleMass } from '../training/solver/threeway-terminals.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
 import { handsOf, ints, random } from './helpers/solver-threeway-fixtures.mjs';
 
@@ -161,6 +161,14 @@ test('small masses among large ones have their digits', () => {
     }
   }
   assert.ok(small > 200, `${small}`);
+});
+
+test('a share that is exactly the least counts, and one a hundred-millionth of itself below it: rounding goes no further', () => {
+  for (const least of [1e-7, 1e-4, 0.001, 0.005, 1]) {
+    assert.deepEqual([2, 1, 1 - 1e-15, 1 - 0.9e-8].map((part) => atLeast(least * part, least)), [true, true, true, true], `${least}`);
+    assert.deepEqual([1 - 1.1e-8, 0.5, 0, NaN].map((part) => atLeast(least * part, least)), [false, false, false, false], `${least}`);
+  }
+  assert.equal(atLeast(1 - 1e-8, 1), true, 'the last that counts');
 });
 
 test('the arrays of the ends take the memory that is said, to the byte', () => {

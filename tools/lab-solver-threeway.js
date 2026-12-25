@@ -5,7 +5,7 @@
 //   await solver.iterate();          // the number of iterations done
 //   await solver.gains();            // { gains, values }: how much more each player could still have, and what each has
 //   await solver.strategies(list); await solver.valuesBelow(address, player, reaches);   // threeway-solution.js reads with these
-//   solver.setActive(1);             // how many workers compute at once, from the next request on (a game is being played)
+//   solver.setActive(1);             // how many workers compute at once, from the next traversal or question on (a game is being played)
 //   solver.check();                  // throws what broke or closed the solve
 //   const { confirmed } = await solver.close();   // may be called again: a worker whose end was not seen is ended again
 //
@@ -202,15 +202,11 @@ export async function createThreewayWorkers(spot, { threads, bytes = null, activ
       worker.on('exit', (code) => { record.ended(); if (!closing) void fail(failed(`a worker exited (${code})`)); });
     } catch (error) { throw failed(`could not watch a worker: ${textOf(error)}`); }
   }
-  // `count` tasks in order, at most `active` at a time: as the number stands when the next one starts, if it was lowered; one
-  // that was raised counts from the next request on.
+  // `count` tasks in order, at most `active` at a time: the number that stands when they begin, to their end.
   async function inTurns(count, run) {
     let next = 0;
-    let running = 0;
-    let most = active;
-    const room = () => { most = Math.min(most, active); return running < most; };
-    const lane = async () => { while (next < count && room()) { const k = next; next += 1; running += 1; await run(k); running -= 1; } };
-    await Promise.all(Array.from({ length: count }, lane));
+    const lane = async () => { while (next < count) { const k = next; next += 1; await run(k); } };
+    await Promise.all(Array.from({ length: Math.min(active, count) }, lane));
   }
 
   // ------------------------------------------------------------ the holders as the transport of the order
@@ -329,7 +325,10 @@ export async function createThreewayWorkers(spot, { threads, bytes = null, activ
       const query = valuesQuery(spot, plan, address, pl, reaches);
       return operate(() => split.valuesBelow(plan.split ? query.at.address : query.at, pl, query.reaches));
     },
-    /** How many workers compute at once, from the next request on; more than there are means all. The bytes do not depend on it. */
+    /**
+     * How many workers compute at once, from the next traversal or question on: one on its way ends with the number it began with.
+     * More than there are means all. The bytes do not depend on it.
+     */
     setActive(count) {
       if (!activeOk(count)) throw coded('SOLVER_SPEC_INVALID', 'active');
       if (ended()) throw refusal();

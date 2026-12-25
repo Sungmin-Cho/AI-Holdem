@@ -20,6 +20,13 @@ const ROW = 64;
 export const TABLE_BYTES = 18;
 /** Below this share of what it was taken from, a difference is summed again (exactMass). */
 const EXACT_BELOW = 1e-6;
+/**
+ * Whether a share worked out from these masses is at least `least`. One that is exactly the least counts, on whichever side of
+ * it rounding leaves it: a mass that is not summed again errs by some 5e-15 of a product it is at least a millionth of
+ * (EXACT_BELOW), which is 5e-15 / 1e-6 = 5e-9 of itself, rounded up to 1e-8.
+ */
+const SHARE_ROUNDING = 1e-8;
+export const atLeast = (share, least) => share >= least * (1 - SHARE_ROUNDING);
 
 /** Fixed bytes of the arrays createTerminals makes for hands of at most `maxN` a player (`general`: with `beats`). */
 export const terminalBytes = (maxN, general) => 8 * (5 * D + 2 * D * D + 2 * D * ROW) + 2 * (4 * D + D * ROW)

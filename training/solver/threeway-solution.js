@@ -25,7 +25,7 @@ import { HAND_CLASSES, cardInt, cardStr } from '../../shared/poker-eval.js';
 import { NODE } from './kernel-base.js';
 import { handCards, handIndex } from './ranges.js';
 import { SOLUTION_LIMITS } from './solution.js';
-import { createTerminals } from './threeway-terminals.js';
+import { atLeast, createTerminals } from './threeway-terminals.js';
 import { threewayModel } from './threeway-utility.js';
 import { STREETS } from './tree.js';
 
@@ -119,19 +119,19 @@ export function createThreewaySolution({ spot, solver }) {
     // (A hand that holds a dealt card has a start of 0; it can meet others all the same.)
     const held = Array.from(facing, (m, i) => m > 0 && hands[p].weight[i] > 0 && !holds(p, i, at.dealt));
     const opposing = total(reach[q]) * total(reach[r]);
-    const valued = held.map((yes, i) => yes && facing[i] > THREEWAY_VIEW.facingShare * opposing);
+    const valued = held.map((yes, i) => yes && atLeast(facing[i], THREEWAY_VIEW.facingShare * opposing));
     const weight = facing.map((m, i) => m * reach[p][i]);
     const sum = total(weight);
     const allowed = total(joint(p, start));
     const lineShare = allowed > 0 ? sum / allowed : 0;
-    const reached = lineShare >= SOLUTION_LIMITS.reachShare;
+    const reached = atLeast(lineShare, SOLUTION_LIMITS.reachShare);
     const overall = new Float64Array(actions);
     if (sum > 0) for (let a = 0; a < actions; a += 1) { let part = 0; for (let i = 0; i < n; i += 1) part += weight[i] * average[a * n + i]; overall[a] = part / sum; }
 
     // In chips a fold is worth exactly 0. An action that the range hardly takes leads to decisions of the others that the solve
     // hardly trained: it has a value when nobody else decides below it, or when it is taken often enough.
     const settled = meta.actions.map(({ kind }) => utility === null && kind === 'fold');
-    const supported = meta.actions.map((_, a) => reached && (settled[a] || overall[a] >= SOLUTION_LIMITS.supportShare
+    const supported = meta.actions.map((_, a) => reached && (settled[a] || atLeast(overall[a], SOLUTION_LIMITS.supportShare)
       || !othersDecide(at.t, T.kids[T.childStart[at.node] + a])));
     const ev = meta.actions.map(() => null);
     if (supported.some((yes, a) => yes && !settled[a]) && valued.includes(true)) {

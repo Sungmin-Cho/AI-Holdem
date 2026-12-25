@@ -399,6 +399,24 @@ test('closing refuses what is on its way and is asked again for a worker that wa
   }
 });
 
+test('an answer that comes after the solve broke asks no worker to end again', async () => {
+  // The first worker answers after the deadline, when closing has given up on it; it ends when it is asked for the third time.
+  let late = null;
+  const log = [];
+  const { made, createWorker } = fakes([{ stubborn: 2, log, change: (answer, type) => { if (type !== 'eval') return undefined; late = answer; return null; } }, {}]);
+  const solver = await createThreewayWorkers(spotTurn, { threads: 2, createWorker, roundTripMs: 200, terminateMs: 40 });
+  await assert.rejects(solver.iterate(), { code: 'SOLVER_WORKER_FAILED' });
+  const asked = () => log.filter((type) => type === 'terminate').length;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.deepEqual([asked(), made[0].gone, made[1].gone], [1, undefined, true]);
+  made[0].emit('message', late);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(asked(), 1);
+  assert.deepEqual([solver.state, solver.iteration], ['broken', 0]);
+  assert.deepEqual([await solver.close(), asked()], [{ confirmed: false }, 2]);
+  assert.deepEqual([await solver.close(), asked()], [{ confirmed: true }, 3]);
+});
+
 test('an abort closes the solve at any time', async () => {
   const gone = AbortSignal.abort();
   await assert.rejects(createThreewayWorkers(spotTurn, { threads: 2, signal: gone, createWorker: () => { throw new Error('a worker was started'); } }), { code: 'SOLVER_CLOSED' });
@@ -437,7 +455,7 @@ test('while a game is being played one worker computes, until setActive says oth
   }
 });
 
-test('setActive limits how many compute at once, from the next request on, and changes no byte', async () => {
+test('setActive says how many compute at once from the next traversal on: one on its way ends with the number it began with, and no byte changes', async () => {
   const { seen, createWorker } = counted();
   const solver = await createThreewayWorkers(spotTurn, { threads: 4, createWorker });
   const alone = createLocalThreeway({ spot: spotTurn }).solver;
@@ -448,30 +466,29 @@ test('setActive limits how many compute at once, from the next request on, and c
     alone.iterate();
     assert.equal(seen.most, expected, `active ${count}`);
   }
-  // In the middle of an evaluation too: with two at work, the third request waits for both.
-  solver.setActive(2);
-  const atWork = [];
-  seen.asked = () => { atWork.push(seen.now); if (atWork.length === 2) solver.setActive(1); };
-  await solver.iterate();
-  alone.iterate();
-  assert.deepEqual(atWork.slice(0, 5), [1, 2, 1, 1, 1]);
-  assert.equal(atWork.length, 12);
-  // Raised while the first request of an evaluation is being sent: this evaluation goes on one at a time, the next ones do not.
-  atWork.length = 0;
-  seen.asked = () => { atWork.push(seen.now); if (atWork.length === 1) solver.setActive(4); };
-  await solver.iterate();
-  alone.iterate();
-  assert.deepEqual(atWork, [1, 1, 1, 1, 1, 2, 3, 4, 1, 2, 3, 4]);
-  // Lowered to one when the first of three has its answer, and raised again when the second has: the fourth request waits for
-  // the third all the same.
-  solver.setActive(3);
-  atWork.length = 0;
-  let answers = 0;
-  seen.asked = () => { atWork.push(seen.now); };
-  seen.answered = () => { answers += 1; if (answers <= 2) solver.setActive(answers === 1 ? 1 : 3); };
-  await solver.iterate();
-  alone.iterate();
-  assert.deepEqual(atWork, [1, 2, 3, 1, 1, 2, 3, 3, 1, 2, 3, 3]);
+  // An iteration is three traversals of four requests. The number is set right after the request, or right before the answer, of
+  // the count given: the traversal on its way keeps the one it began with, the next has the new one.
+  const set = (...counts) => () => { for (const count of counts) solver.setActive(count); };
+  for (const [what, from, { asked = {}, answered = {} }, expected] of [
+    ['2, then 1 while the second request is sent', 2, { asked: { 2: set(1) } }, [1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1]],
+    ['1, then 4 while the first is sent', 1, { asked: { 1: set(4) } }, [1, 1, 1, 1, 1, 2, 3, 4, 1, 2, 3, 4]],
+    ['3, then 1 and 3 before any answer', 3, { asked: { 3: set(1, 3) } }, [1, 2, 3, 3, 1, 2, 3, 3, 1, 2, 3, 3]],
+    ['3, then 1 and 2 before any answer', 3, { asked: { 3: set(1, 2) } }, [1, 2, 3, 3, 1, 2, 2, 2, 1, 2, 2, 2]],
+    ['2, then 4 and 1 before any answer', 2, { asked: { 2: set(4, 1) } }, [1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1]],
+    ['3, then 1 at the first answer and 3 at the second', 3, { answered: { 1: set(1), 2: set(3) } }, [1, 2, 3, 3, 1, 2, 3, 3, 1, 2, 3, 3]],
+    ['3, then 1 at the first answer of the second traversal', 3, { answered: { 5: set(1) } }, [1, 2, 3, 3, 1, 2, 3, 3, 1, 1, 1, 1]],
+  ]) {
+    solver.setActive(from);
+    const atWork = [];
+    let answers = 0;
+    seen.asked = () => { atWork.push(seen.now); asked[atWork.length]?.(); };
+    seen.answered = () => { answers += 1; answered[answers]?.(); };
+    await solver.iterate();
+    alone.iterate();
+    assert.deepEqual(atWork, expected, what);
+  }
+  seen.asked = () => {};
+  seen.answered = () => {};
   assert.deepEqual(await solver.gains(), alone.gains());
   for (const wrong of [0, -1, 1.5, NaN, '2']) assert.throws(() => solver.setActive(wrong), { code: 'SOLVER_SPEC_INVALID' });
   await solver.close();

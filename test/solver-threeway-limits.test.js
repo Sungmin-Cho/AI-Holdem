@@ -227,6 +227,8 @@ const inTime = (row, tree = row.tree) => row.reached && row.converged !== null &
 
 test('what is said of a solve is no less than it took, and near it where the size was set by it', () => {
   const said = new Map();
+  // At 5 BB the names stand for one tree (above): what was measured of it counts for all three.
+  const shared = { flop: 73062, turn: 1059, river: 13 };
   for (const row of measured.solves) {
     const spot = measuredSpot(row);
     assert.deepEqual([spot.layout.ends, handsIn(spot)], [row.ends, row.hands], label(row));
@@ -238,14 +240,18 @@ test('what is said of a solve is no less than it took, and near it where the siz
     assert.equal(estimate.solveBound, inTime(row) ? 'about' : 'at-least', label(row));
     if (inTime(row)) {
       assert.ok(ratio >= 1, `${label(row)}: said ${ratio.toFixed(2)} of its time`);
-      const one = threewayClass(row);
-      if (!row.icm) said.set(one, [...(said.get(one) ?? []), ratio]);
     } else {
       assert.ok(ratio <= 1, `${label(row)}: said ${ratio.toFixed(2)} of its time, as the least`);
     }
+    // In chips, of every size that this solve was measured for: what is said of the same solve under that name.
+    if (!row.icm) for (const tree of NAMES) {
+      if (tree !== row.tree && row.ends !== shared[row.street]) continue;
+      const same = tree === row.tree ? spot : measuredSpot({ ...row, tree });
+      if (same.layout.ends !== row.ends) continue; // (at 10 BB the large tree is another)
+      const one = threewayClass({ ...row, tree });
+      if (one?.measured && inTime(row, tree)) said.set(one, [...(said.get(one) ?? []), threewayEstimate(same, { threads: row.threads }).solveMs / 1000 / row.seconds]);
+    }
   }
-  // At 5 BB the names stand for one tree (above): what was measured of it counts for all three.
-  const shared = { flop: 73062, turn: 1059, river: 13 };
   const own = (rows, street, tree) => rows.filter((row) => row.street === street && (row.tree === tree || row.ends === shared[street]));
   // What an end took one thread, per hand; in a tournament its share of the factor.
   const nanosOf = (row) => (row.perIterationMs * 1e6 / row.ends / row.hands) * (THREEWAY_SPEEDUP[row.street][row.threads - 1] ?? 1) / (row.icm ? THREEWAY_ICM_FACTOR : 1);
@@ -263,7 +269,7 @@ test('what is said of a solve is no less than it took, and near it where the siz
     assert.equal(one.nanos, Math.ceil(Math.max(...inside([...measured.solves, ...measured.iterations]).map(nanosOf)) * 1.05), name);
     // And one of its spots takes nearly what is said.
     const ratios = said.get(one) ?? [];
-    assert.ok(ratios.length === 0 || Math.min(...ratios) <= 1.3, `${name}: ${ratios.map((ratio) => ratio.toFixed(2)).join(' ')}`);
+    assert.ok(ratios.length > 0 && ratios.every((ratio) => ratio >= 1) && Math.min(...ratios) <= 1.3, `${name}: ${ratios.map((ratio) => ratio.toFixed(2)).join(' ')}`);
   });
 });
 
