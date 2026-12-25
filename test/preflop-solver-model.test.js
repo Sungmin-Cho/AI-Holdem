@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 
-import { independentModel, jointModel } from '../training/preflop-solver/model.js';
+import { independentModel, jointModel, tableModelIdentity } from '../training/preflop-solver/model.js';
 import { createPreflopSolver } from '../training/preflop-solver/solver.js';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { specHash } from '../training/preflop-solver/identity.js';
@@ -264,4 +264,47 @@ test('the independent model reads P2\'s snapshot: Float32 rows times the row sca
   assert.notEqual(other.identity.sha, model.identity.sha);
   assert.deepEqual(independentModel(snapshot, { pair: 'p'.repeat(64), triple: 't'.repeat(64) }).identity,
     { kind: 'tables', players: 'independent', classes: 5, builder: 1, pair: 'p'.repeat(64), triple: 't'.repeat(64) });
+});
+
+// #498 PR-B1 (DESIGN §11.4): the lab names a solve before it reads a table, so it makes the identity of a table model from
+// the model's kind, its class count and the committed pins alone. The models make theirs with the same function: what the
+// service hashes is what the solve hashes. The expected objects are written out here, not made by the function.
+test('B1: the identity of a table model is made from its kind, its class count and the pins, as the models carry it', () => {
+  const P = 'a'.repeat(64);
+  const T = 'b'.repeat(64);
+  assert.deepEqual(tableModelIdentity({ kind: 'joint2', classes: 169, pins: { pair: P, triple: T } }),
+    { kind: 'tables', players: 2, classes: 169, builder: 1, pair: P, triple: null });
+  assert.deepEqual(tableModelIdentity({ kind: 'joint3', classes: 169, pins: { pair: P, triple: T } }),
+    { kind: 'tables', players: 3, classes: 169, builder: 1, pair: P, triple: T });
+  assert.deepEqual(tableModelIdentity({ kind: 'independent', classes: 169, pins: { pair: P, triple: T } }),
+    { kind: 'tables', players: 'independent', classes: 169, builder: 1, pair: P, triple: T });
+  assert.deepEqual(tableModelIdentity({ kind: 'independent', classes: 5, pins: { pair: P } }),
+    { kind: 'tables', players: 'independent', classes: 5, builder: 1, pair: P, triple: null });
+  // every input is in it: one pin, the kind or the class count changed is another identity
+  const base = { kind: 'joint3', classes: 169, pins: { pair: P, triple: T } };
+  const key = (input) => JSON.stringify(tableModelIdentity(input));
+  const variants = [base, { ...base, pins: { pair: 'c'.repeat(64), triple: T } }, { ...base, pins: { pair: P, triple: 'c'.repeat(64) } },
+    { ...base, kind: 'independent' }, { ...base, classes: 168 }];
+  assert.equal(new Set(variants.map(key)).size, variants.length);
+  // what is not a model kind, a class count or a pin is refused, not named
+  for (const bad of [{ ...base, kind: 'joint4' }, { ...base, classes: 0 }, { ...base, classes: 1.5 }, { ...base, pins: { pair: 'a'.repeat(63), triple: T } }, { ...base, pins: { pair: 64, triple: T } },
+    { ...base, pins: { pair: P, triple: null } }, { kind: 'joint2', classes: 169, pins: {} }]) {
+    assert.throws(() => tableModelIdentity(bad), { code: 'PREFLOP_SPEC_INVALID' }, JSON.stringify(bad));
+  }
+});
+
+test('B1: the joint and independent models of tables carry the identity tableModelIdentity makes', () => {
+  const pair = jointModel(2, { pair: realPair }, { pair: pairSha });
+  assert.deepEqual(pair.identity, tableModelIdentity({ kind: 'joint2', classes: 169, pins: { pair: pairSha } }));
+  const real = [HAND_CLASS_INDEX.AA, HAND_CLASS_INDEX.KK, HAND_CLASS_INDEX.AKs, HAND_CLASS_INDEX['72o']];
+  const bundle = syntheticBundle(real.length, 11, {
+    pairWeight: (a, b) => disjointPairCount(real[a], real[b]),
+    tripleWeight: (a, b, c) => disjointTripleCount(real[a], real[b], real[c]),
+  });
+  const pins = { pair: 'd'.repeat(64), triple: 'e'.repeat(64) };
+  assert.deepEqual(jointModel(3, bundle, pins).identity, tableModelIdentity({ kind: 'joint3', classes: real.length, pins }));
+  const snapshot = modelSnapshot(p2IndependentModel(independentInput(5, 13)));
+  assert.deepEqual(independentModel(snapshot, pins).identity, tableModelIdentity({ kind: 'independent', classes: 5, pins }));
+  // a model of sources without pins keeps its identity by content
+  assert.equal(jointModel(3, bundle).identity.kind, 'content');
 });

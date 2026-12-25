@@ -9,7 +9,7 @@ import { readStudySummary } from './study-summary.js';
 import { playReportReader } from './play-report-store.js';
 import { KNOWN_REFERENCE_SOURCES } from '../shared/reference.js';
 import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
-import { createLabService, namesFlop } from './lab-service.js';
+import { createLabService, isPreflopId, namesFlop } from './lab-service.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_BODY = 64 * 1024;
@@ -74,7 +74,7 @@ const CLIENT_ERRORS = new Map([
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
   ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503],
   ['LAB_TIMEOUT', 504], ['LAB_ICM_INVALID', 400], ['LAB_ICM_LIMIT', 413], ['LAB_FGS_OUT_OF_RANGE', 422], ['LAB_FGS_UNREACHED', 422],
-  ['PFLAB_INVALID', 400], ['ICM_INVALID', 400], ['PAYOUTS_INVALID', 400], ['PFLAB_TOO_LARGE', 413], ['PFLAB_TABLE_MISSING', 409], ['PFLAB_TABLE_MISMATCH', 409], ['PFLAB_NOT_READY', 409], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
+  ['PFLAB_INVALID', 400], ['ICM_INVALID', 400], ['PAYOUTS_INVALID', 400], ['PREFLOP_UNSUPPORTED', 422], ['PFLAB_TOO_LARGE', 413], ['PFLAB_TABLE_MISSING', 409], ['PFLAB_TABLE_MISMATCH', 409], ['PFLAB_NOT_READY', 409], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
 ]);
@@ -128,6 +128,9 @@ const LAB_REASONS = Object.freeze({
     'equity-cost': ['needed', 'limit'],
     // A tournament spot's inputs (training/solver/presets.js, spot.js).
     depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [] }),
+  // (#498 PR-B1) what a preflop solve does not take yet, and a finished result that is no longer held or cached
+  PREFLOP_UNSUPPORTED: Object.freeze({ stacks: [], payouts: [] }),
+  LAB_NOT_FOUND: Object.freeze({ gone: [] }),
 });
 function labReason(code, error) {
   const reasons = Object.hasOwn(LAB_REASONS, code) ? LAB_REASONS[code] : {};
@@ -210,6 +213,8 @@ const cards = (min, max) => (value) => Array.isArray(value) && value.length >= m
 const labToken = (value) => typeof value === 'string' && /^[0-9a-f]{24}$/.test(value);
 // An id of a postflop spot or solve: a turn or river's as above, or a flop's, which says so.
 const labId = (value) => labToken(value) || (typeof value === 'string' && /^flop-[0-9a-f]{24}$/.test(value));
+// The solve whose place a start asks for: any solve's id, a preflop solve's (#498 PR-B1, which says so) included.
+const anySolveId = (value) => labId(value) || isPreflopId(value);
 const side = (value) => value === 0 || value === 1;
 // The largest a lab request's path and revision can be. What the lab can have waiting on its solver's channel is counted
 // from these (test/lab-solver-process.test.js, the write queue's bound): changing one changes that count.
@@ -242,7 +247,12 @@ const LAB_SETTINGS = { threads: (value) => Number.isInteger(value) && value >= 1
 const LAB_FIELDS = {
   icm: [{ stacks: labStacks, payouts: labPayouts }, ['stacks', 'payouts']],
   'pushfold-solve': [{ seats: (value) => Number.isInteger(value) && value >= 2 && value <= 9, stacksBb: labStacks, ante: (value) => typeof value === 'boolean',
-    payouts: labPayouts, replace: labId }, ['seats', 'stacksBb', 'ante', 'payouts']],
+    payouts: labPayouts, replace: anySolveId }, ['seats', 'stacksBb', 'ante', 'payouts']],
+  // A preflop solve (#498 PR-B1): the shape here, what it means in the service (training/preflop-solver/request.js).
+  'preflop-solve': [{ seats: (value) => Number.isInteger(value) && value >= 2 && value <= 9, stacksBb: labStacks, anteBbPercent: wholeNumber,
+    payouts: labPayouts, replace: anySolveId }, ['seats', 'stacksBb', 'anteBbPercent', 'payouts']],
+  'preflop-node': [{ id: isPreflopId, node: (value) => Number.isInteger(value) && value >= 0 && value < 100_000 }, ['id', 'node']],
+  'preflop-stop': [{ id: isPreflopId }, ['id']],
   // Large-field ICM and the game simulation (#472): shapes and sizes only; what the numbers mean is the modules' to say.
   'field-icm': [{ players: wholeNumber, totalChips: plainNumber, table: labObject, prizes: (value) => Array.isArray(value) && value.length <= 10000 && value.every(plainNumber),
     samples: wholeNumber, seed: wholeNumber, models: (value) => value === 'range' || value === 'one', field: labObject }, ['players', 'totalChips', 'table', 'prizes']],
@@ -262,7 +272,7 @@ const LAB_FIELDS = {
   'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
   // (`solveId`: a flop solve to go on, by its id and its new target alone.)
-  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: labId, solveId: labId, ...LAB_SETTINGS }, ['spotId']],
+  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: anySolveId, solveId: labId, ...LAB_SETTINGS }, ['spotId']],
   estimate: [{ spotId: labId, ...LAB_SETTINGS }, ['spotId']],
   stop: [{ solveId: labId }, ['solveId']],
   // (`extra`, `equity`: what the lab's views read besides the node, asked for by name; with either, `revision` is required.)
@@ -393,6 +403,11 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
               if (!labToken(id)) fail('USAGE');
               await labOf().pushfoldStatus(id, send); return;
             }
+            if (route === 'preflop-solve') {
+              const id = one('id');
+              if (!isPreflopId(id)) fail('USAGE');
+              await labOf().preflopStatus(id, send); return;
+            }
             if (route === 'hand') {
               const flop = url.searchParams.has('street');
               if (flop && one('street') !== 'flop') fail('USAGE');
@@ -425,6 +440,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // What the views read is of the revision the caller saw, and so is a flop solve's question (#445 PR-D design 2a).
           if (route === 'node' && (body.extra !== undefined || body.equity !== undefined) && body.revision === undefined) fail('USAGE');
           if (route === 'deal' && namesFlop(body.solveId) && body.revision === undefined) fail('USAGE');
+          // One stack for each seat.
+          if (route === 'preflop-solve' && body.stacksBb.length !== body.seats) fail('USAGE');
           // Three cards are a flop's board, and a flop has no line before it.
           if (route === 'spot' && body.street !== 'flop' && (body.flopLine === undefined || body.board?.length === 3)) fail('USAGE');
           const service = labOf();
@@ -434,6 +451,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           else if (route === 'pushfold-solve') tell(await service.pushfoldSolve(body, send));
           else if (route === 'pushfold-stop') send(service.pushfoldStop(body.id));
           else if (route === 'pushfold-node') await service.pushfoldNode(body, send);
+          else if (route === 'preflop-solve') tell(await service.preflopSolve(body, send));
+          else if (route === 'preflop-stop') send(service.preflopStop(body.id));
+          else if (route === 'preflop-node') await service.preflopNode(body, send);
           else if (route === 'stop') tell({ solve: await service.stop(body.solveId, send) });
           else if (route === 'spot') await service.spot(body, send);
           else if (route === 'hand-spot') await service.handSpot(body, send);
