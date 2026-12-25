@@ -39,10 +39,11 @@ class LabSolver extends Worker {
   #over = false;
   #lost = false;
   #asks = 0;
-  constructor({ file, relay, spawnModule }) {
+  constructor({ file, relay, spawnModule, protocol }) {
     const { port1: control, port2 } = new MessageChannel();
-    // No flags of the service's process (an inline script, a loader, an inspector) are the relay's.
-    super(relay, { execArgv: [], workerData: { labSolverRelay: relay === RELAY, file: String(file), spawnModule, control: port2 }, transferList: [port2] });
+    // No flags of the service's process (an inline script, a loader, an inspector) are the relay's. The protocol is the one
+    // this process loaded, not the one on disk: a child of another ends at once (tools/lab-solver-child.js).
+    super(relay, { execArgv: [], workerData: { labSolverRelay: relay === RELAY, file: String(file), spawnModule, protocol, control: port2 }, transferList: [port2] });
     this.child = { pid: null, exit: null };
     this.#control = control;
     this.#gone = new Promise((resolve) => { this.#ended = resolve; });
@@ -100,8 +101,9 @@ class LabSolver extends Worker {
 /**
  * Starts a solver child behind a relay thread. Throws when no thread could be had. `file`, the module the child runs,
  * `relay`, the thread's module (a test's, which runs this relay with a spawn of its own), and `spawnModule`, the module
- * whose `spawnChild` is that spawn, handed to the thread as it is, are seams for tests.
+ * whose `spawnChild` is that spawn, handed to the thread as it is, are seams for tests. `protocol` is what the child is
+ * told to speak: this process's CHILD_PROTOCOL (tests give another, which the child refuses by ending).
  */
-export function startLabSolver({ file = CHILD, relay = RELAY, spawnModule = null } = {}) {
-  return new LabSolver({ file, relay, spawnModule });
+export function startLabSolver({ file = CHILD, relay = RELAY, spawnModule = null, protocol = CHILD_PROTOCOL } = {}) {
+  return new LabSolver({ file, relay, spawnModule, protocol });
 }
