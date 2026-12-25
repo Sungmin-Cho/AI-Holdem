@@ -1774,3 +1774,98 @@ test('a push/fold start that names the turn or river solve on screen: what its r
   await started;
   await page.settled();
 });
+
+// The preflop tab (#498, merged in): a preflop start may name the turn or river solve on screen as the one it replaces, as a
+// push/fold start may, and the service lets that solve go before its start as well. What the views read of it goes as it does for
+// a push/fold start (design 10): the four push/fold cases above, for a preflop start.
+const PREFLOP_PRESETS = { ...VIEWS, preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: 15, max: 100 }, ante: { min: 10, max: 100 },
+  deadlines: { headsUp: 60_000, more: 480_000, graceMs: 60_000 } } };
+const PREFLOP_INPUT = { seats: 2, stacksBb: [100, 100], anteBbPercent: 0, payouts: null };
+
+test('a preflop start answered LAB_OCCUPIED by another solve than the one on screen: what the views read of it goes (the preflop tab merged into #445 PR-D)', async (t) => {
+  for (const [named, goes] of [['solve-9', true], ['solve-1', false]]) {
+    const page = await open(t, { svc: viewsService({ presets: PREFLOP_PRESETS }) });
+    await riverSolved(page);
+    page.press('에퀴티');
+    await page.settled();
+    assert.ok(page.controller.state.more?.equity);
+    page.svc.refusals['/api/lab/preflop-solve'] = { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: named, spotId: 'spot-9', street: 'river' } };
+    await page.controller.setMode('preflop');
+    await page.controller.preStart(PREFLOP_INPUT);
+    await page.settled();
+    assert.equal(page.svc.sent('/api/lab/preflop-solve').at(-1).body.replace, 'solve-1');
+    assert.equal(page.controller.state.pre.occupied?.id, named);
+    // (Of another solve in the place, the page says so in the views' place; of the one on screen, still there, the spot tab reads
+    // them again as it shows it.)
+    assert.equal(page.controller.state.more, null, named);
+    assert.equal(page.controller.viewWait(`solve-1|40|${JSON.stringify(page.controller.state.path)}|`).missed?.code ?? null, goes ? 'LAB_OCCUPIED' : null, named);
+    if (goes) continue;
+    page.$('tab-spot').click();
+    await page.settled();
+    assert.ok(page.controller.state.more?.equity?.classes, named);
+  }
+});
+
+test('a preflop start that names the turn or river solve on screen, failing after the service let that solve go: the spot tab shows none of its views without a read (the preflop tab merged into #445 PR-D)', async (t) => {
+  const svc = viewsService({ presets: PREFLOP_PRESETS });
+  const base = svc.answers['/api/lab/node'];
+  let retired = false;
+  // (As the service does: the solve named in `replace` is let go before the preflop solve starts, and that start fails. The
+  // service knows the river solve no more.)
+  svc.answers['/api/lab/node'] = (body, query) => (retired ? { ok: false, code: 'LAB_NOT_FOUND' } : base(body, query));
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  assert.equal(equityCell(page), 'AA: 승률 83%');
+  svc.answers['/api/lab/preflop-solve'] = () => { retired = true; return { ok: false, code: 'LAB_FAILED' }; };
+  await page.controller.setMode('preflop');
+  await page.controller.preStart(PREFLOP_INPUT);
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/preflop-solve').at(-1).body.replace, 'solve-1');
+  page.$('tab-spot').click();
+  await page.settled();
+  assert.equal(state.more, null);
+  assert.equal(equityCell(page), null, page.view());
+});
+
+test('a preflop start that names the turn or river solve on screen, refused before anything was let go: back on the spot tab its views are read again, and shown (the preflop tab merged into #445 PR-D)', async (t) => {
+  const page = await open(t, { svc: viewsService({ presets: PREFLOP_PRESETS }) });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  page.svc.answers['/api/lab/preflop-solve'] = () => ({ ok: false, code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' });
+  await page.controller.setMode('preflop');
+  await page.controller.preStart(PREFLOP_INPUT);
+  await page.settled();
+  const reads = page.svc.sent('/api/lab/node').filter(({ body }) => body?.equity === true).length;
+  page.$('tab-spot').click();
+  await page.settled();
+  assert.ok(page.svc.sent('/api/lab/node').filter(({ body }) => body?.equity === true).length > reads, 'its equities read again');
+  assert.ok(state.more?.equity?.classes, 'the equities of the solve that is still live');
+  assert.equal(equityCell(page), 'AA: 승률 83%', page.view());
+  assert.equal(page.view().includes(LAB_VIEWS_READING_KO), false, page.view());
+});
+
+test('a preflop start that names the turn or river solve on screen: its views go as the start is sent, before its answer (the preflop tab merged into #445 PR-D)', async (t) => {
+  const page = await open(t, { svc: viewsService({ presets: PREFLOP_PRESETS }) });
+  await riverSolved(page);
+  const { state } = page.controller;
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(state.more?.equity?.classes);
+  page.svc.answers['/api/lab/preflop-solve'] = () => ({ ok: false, code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' });
+  await page.controller.setMode('preflop');
+  const held = page.svc.hold('/api/lab/preflop-solve');
+  const started = page.controller.preStart(PREFLOP_INPUT);
+  await held.reached;
+  assert.equal(page.svc.sent('/api/lab/preflop-solve').at(-1).body.replace, 'solve-1');
+  // (Looked at while the start is held, and said once it is let go: a held request is never left behind.)
+  const early = state.more;
+  held.go();
+  await started;
+  await page.settled();
+  assert.equal(early, null);
+});

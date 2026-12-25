@@ -2231,6 +2231,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return enqueue(async () => {
       try {
         if (watching !== preWatch) return;
+        // Asked to replace the turn or river solve on screen: what the lab's views read of it goes as the request goes, as it does
+        // for a push/fold start — the service may let that solve go whatever its answer says (design 10).
+        if (old && old === state.solve?.solveId) { dropViews(); emit(); }
         // (It may take its turn behind a solve that is being asked for, as a push/fold start does.)
         const answer = usable(await ask('/api/lab/preflop-solve', { method: 'POST', ...patience('river', { queued: true }), body: { ...input, ...(old ? { replace: old } : {}) } }));
         if (answer.code === 'DISPOSED') return;
@@ -2238,6 +2241,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
           // (A table the start needs is not there, or not the committed one: the refusal says which, and the tab words it from the
           // refusal alone. The push/fold tab's table status is the push/fold tab's: nothing of the preflop tab changes it.)
           if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && watching === preWatch) state.pre.occupied = { id: answer.solve.solveId, input };
+          // (A postflop solve this page showed is not the one in the place: what the views read of it goes — design 10.)
+          if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && answer.solve.solveId !== state.solve?.solveId) dropViews(answer);
           preFail(answer.code, gen, answer);
           return;
         }
