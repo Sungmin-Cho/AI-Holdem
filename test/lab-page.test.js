@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
-import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, botLabel, labError } from '../server/drill-public/lab-format.js';
+import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, botLabel, botNodeLine, labError } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -1801,6 +1801,55 @@ test('#487 a solve against a bot: picked on the form, named by every request to 
   await until(() => page.view().includes('고른 행동'), 'its feedback');
   assert.deepEqual([page.sent.includes('POST /api/lab/answer'), page.sent.includes('POST /api/lab/grade')], [false, true]);
   assert.match(page.view(), /이 창의 연습: 문제 0개 · 견줄 수 있었던 답 0개 · 고정한 상대로 답한 1개는 이 평균과 따로입니다/);
+});
+
+// The river form against the calling station, sitting first (side 0).
+function pickBot(page, side = '0') {
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  page.$('f-bot').value = 'calling-station-v3';
+  page.$('f-bot').dispatch('change');
+  page.$('f-bot-side').value = side;
+}
+
+test('#487 a solve against a bot opened in the trainer: what it found comes with its first question, before any node is read', async (t) => {
+  const page = await open(t);
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  page.click('tab-trainer');
+  await until(() => page.$('tab-trainer').getAttribute('aria-pressed') === 'true', 'the trainer tab is open');
+  pickBot(page);
+  page.$('spot-form').dispatch('submit');
+  await until(() => choices().length > 1, 'a question', 120_000);
+  assert.equal(page.sent.includes('POST /api/lab/node'), false, 'no node was read');
+  assert.ok(page.sent.includes('POST /api/lab/deal'));
+  assert.match(page.view(), /봇 공략 결과/);
+  assert.match(page.view(), /최적 대응 값: 쌍당 -?[0-9.]+BB ± /);
+  assert.match(page.view(), /봇의 레이즈를 트리 크기로 옮긴 것: [0-9,]+건/);
+});
+
+test('#487 a bot\'s decision says how its raises were moved; a second spot against a bot shows nothing of what the first one found', async (t) => {
+  const page = await open(t);
+  const SIZES = { mapped: 2, unmapped: 1, p50: 0.05, p90: 0.1, max: 0.125 };
+  // The node as the service answers it, with the moving of its raises said (as a bot's decision with moved raises is).
+  page.faults.push({ keep: true, match: (p) => p === '/api/lab/node', answer: (body) => (body.node?.locked ? { ...body, node: { ...body.node, sizes: SIZES } } : body) });
+  pickBot(page);
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.has('.lab-matrix'), 'the solution is on screen', 120_000);
+  const caption = botNodeLine({ locked: true, sizes: SIZES });
+  assert.match(caption, /이 결정에서 옮긴 레이즈: 2건, 옮기지 못한 것 1건 · 오차\(팟 대비\) 중앙 /);
+  assert.ok(page.view().includes(caption), 'the root, the bot\'s decision, says how its raises were moved');
+  assert.match(page.view(), /봇 공략 결과/);
+  // Another spot against the bot (its other seat), whose solve stands still in its conversion: nothing the first one found
+  // is on the screen.
+  page.faults.push({ keep: true, match: (p, init) => p === '/api/lab/solve' && init.method === 'POST',
+    answer: (body) => (body.ok ? { ...body, solve: { ...body.solve, state: 'done', running: false, stopped: 'deadline', exploit: { ...body.solve.exploit, phase: 'convert' } } } : body) });
+  page.$('f-bot-side').value = '1';
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.shown('solve-more') && page.controller.state.spot?.exploit?.side === 1, 'the second solve stands still');
+  await bounded(page.settled(), 'the queue is through');
+  assert.match(page.view(), /최적 대응까지 끝나야 내용을 보입니다/);
+  assert.equal(page.view().includes('봇 공략 결과'), false, 'what the first solve found is gone');
+  assert.equal(page.view().includes('최적 대응 값'), false);
 });
 
 test('#487 a service that offers no bots: the field for one is not on the form on any street, and a solve names none', async (t) => {

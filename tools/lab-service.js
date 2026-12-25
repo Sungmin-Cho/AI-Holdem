@@ -25,7 +25,7 @@ import { startLabSolver } from './lab-solver-process.js';
 import { createPushFoldLab } from './pushfold-lab-service.js';
 import { pushFoldTablesStatus } from './pushfold-tables.js';
 import { icmCalculator } from '../training/pushfold/pf-lab-icm.js';
-import { admitLab } from './lab-solver-job.js';
+import { admitExploit, admitLab } from './lab-solver-job.js';
 import { LAB_MEMORY_BOUNDS_MB } from '../training/pushfold/pf-lab-job.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 import { PUSHFOLD_LIMITS } from './pushfold-lab-service.js';
@@ -500,6 +500,17 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const request = { policyId: exploit.policyId, side: exploit.side, seeds, blocks, replay: replayOf(context) };
     const nodes = prepared.tree.decisions.filter((node) => node.player === exploit.side).length;
     return Object.freeze({ policyId: exploit.policyId, side: exploit.side, seeds, nodes, request: frozenCopy(request), hash: exploitRequestHash(request) });
+  }
+  /**
+   * Whether a solve against a bot fits in memory in each of its phases, asked as the child asks it (admitExploit, the same
+   * limit; tools/lab-solver-job.js makeExploit): one that does not is refused before what is in its place goes, as a flop's
+   * is, and not by the child once it has. Whether it fits does not depend on the threads (the most that fit are taken, down
+   * to one), so the bytes said are those of one thread: the least it needs.
+   */
+  function fitsBot(spec, bot) {
+    const limit = memory();
+    const { fits, bytes } = admitExploit(prepareSpot(spec), kernelSpotOf(spec), { side: bot.side, plan: { seeds: bot.request.seeds, blocks: bot.request.blocks }, threads: 1, limit });
+    if (!fits) throw reasoned('LAB_TOO_LARGE', 'memory', { needed: Math.max(bytes.convert, bytes.solve), limit });
   }
 
   function randomBoard(count) {
@@ -1216,6 +1227,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
           if (goesOn(live, target)) await goOn(live, target);
           return progress(live);
         }
+        // (One against a bot that would not fit ends nothing.)
+        if (bot) fitsBot(entry.spec, bot);
         await clearPlace(replace, send);
         // (The flop's solver took its time to be gone.)
         if (forFlop) await passes(send, () => {});
