@@ -40,10 +40,10 @@ const pin = (name) => fs.readFileSync(new URL(`../training/data/${name}`, import
 const PINS = { pair: pin('allin2-v1.sha256'), triple: pin('allin3-v1.sha256') };
 const hashOf = (body, gainTarget = 0.009) => labSpecOf(preflopLabRequest(body), { pins: PINS, gainTarget }).hash;
 const tableBytes = (table) => HEADER_BYTES + tableSpec(table).cells * tableSpec(table).recordBytes;
-/** What a solve of `body` on `threads` threads is let have: twice its estimate. */
+/** What a solve of `body` on `threads` threads is let have: 1.7 times its estimate (#498 PR-B2a, DESIGN §12.5). */
 function allowanceOf(body, threads) {
   const { spec, tables } = labSpecOf(preflopLabRequest(body), { pins: PINS });
-  return Math.ceil(2 * estimatePreflopBytes(spec, tables, labDescriptor(body.seats, { pair: tableBytes(2), triple: tableBytes(3) }), { threads }).total);
+  return Math.ceil(1.7 * estimatePreflopBytes(spec, tables, labDescriptor(body.seats, { pair: tableBytes(2), triple: tableBytes(3) }), { threads }).total);
 }
 /** The bytes of a finished heads-up result of `body` (solved here, in this thread). */
 function resultBytes(body) {
@@ -248,7 +248,6 @@ test('a heads-up solve: started with metadata, over with a summary and nodes thr
 test('what is not taken yet is refused before anything else, with its reason; an invalid request as such; nothing is made', async (t) => {
   const it = await served(t);
   const cases = [
-    [{ ...HU, stacksBb: [15, 20] }, 422, { code: 'PREFLOP_UNSUPPORTED', reason: 'stacks' }],
     [{ ...HU, payouts: 'sng-50-30-20', seats: 3, stacksBb: [15, 15, 15] }, 422, { code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' }],
     [{ ...HU, payouts: [6000, 4000] }, 422, { code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' }],
     [{ ...HU, stacksBb: [15.001, 15.001] }, 400, { code: 'LAB_SPEC_INVALID' }],
@@ -262,9 +261,38 @@ test('what is not taken yet is refused before anything else, with its reason; an
   const wta = await it.json('POST', 'preflop-solve', { ...HU, payouts: 'winner-take-all' });
   assert.equal(wta.preflop.specHash, hashOf(HU));
   assert.equal(it.made.length, 1);
-  // the stacks are refused before the payouts, and before a table is looked for
-  assert.deepEqual(await it.json('POST', 'preflop-solve', { seats: 3, stacksBb: [15, 20, 20], anteBbPercent: 0, payouts: 'sng-50-30-20' }), { status: 422, ok: false, code: 'PREFLOP_UNSUPPORTED', reason: 'stacks' });
+  // (#498 PR-B2a) stacks that differ are taken: prizes are refused for the prizes, before a table is looked for
+  assert.deepEqual(await it.json('POST', 'preflop-solve', { seats: 3, stacksBb: [15, 20, 20], anteBbPercent: 0, payouts: 'sng-50-30-20' }), { status: 422, ok: false, code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' });
   assert.equal(it.made.length, 1);
+});
+
+test('B2a: a heads-up solve of two stacks: told to the child seat by seat, over with the summary of its stacks, cached under its own spec', async (t) => {
+  // #498 PR-B2a (DESIGN §12.2, §12.8 S7): 100 and 15 BB. The short stack's call of a raise it cannot match puts it all
+  // in: an all-in end whose pots are two (the tree v1 called it a flop end and could not settle it)
+  const it = await served(t);
+  const body = { ...HU, stacksBb: [100, 15] };
+  const hashes = [hashOf(body), hashOf({ ...HU, stacksBb: [15, 100] }), hashOf({ ...HU, stacksBb: [100, 100] }), hashOf(HU)];
+  assert.equal(new Set(hashes).size, 4, 'the stacks and their seats are in the spec hash');
+  const started = await it.json('POST', 'preflop-solve', body);
+  assert.equal(started.status, 200);
+  assert.equal(started.preflop.specHash, hashes[0]);
+  const [start] = it.made[0].posted;
+  assert.deepEqual(start.request, { seats: 2, stacks: [10000, 1500], ante: 0, gainTarget: 0.009 });
+  assert.equal(start.maxBytes, allowanceOf(body, 2));
+  await it.over(started.preflop.solveId);
+  const done = await it.json('GET', `preflop-solve?id=${started.preflop.solveId}`);
+  assert.equal(done.preflop.state, 'done', JSON.stringify(done.preflop));
+  assert.deepEqual([done.summary.seats, done.summary.stacksBb, done.summary.positions], [2, [100, 15], ['SB', 'BB']]);
+  assert.equal(done.summary.specHash, hashes[0]);
+  assert.ok(done.summary.abstraction.includes('tree-v2'), JSON.stringify(done.summary.abstraction));
+  assert.ok(Math.abs(done.summary.ev[0] + done.summary.ev[1]) <= 1e-9, 'chip EV adds up to zero');
+  assert.equal(cacheFiles(it.cache).length, 1);
+  const root = await it.json('POST', 'preflop-node', { id: started.preflop.solveId, node: 0 });
+  assert.deepEqual([root.status, root.node.position], [200, 'SB']);
+  // the equal stacks of the deep seat are another solve
+  const deep = await it.json('POST', 'preflop-solve', { ...HU, stacksBb: [100, 100] });
+  assert.notEqual(deep.preflop.state, 'done');
+  assert.equal(it.made.length, 2);
 });
 
 test('the routes: shapes, ids of one kind on the routes of another, the place a start asks for', async (t) => {
