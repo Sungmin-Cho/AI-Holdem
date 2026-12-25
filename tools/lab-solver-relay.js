@@ -16,8 +16,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parentPort, workerData } from 'node:worker_threads';
 import { childSpawnOptions } from '../shared/child-spawn-options.js';
-import { CHILD_FLAG, CHILD_PROTOCOL, PARENT_PIPE } from './lab-solver-process.js';
+import { CHILD_FLAG, PARENT_PIPE } from './lab-solver-process.js';
 
+// The protocol every study service before #498 PR-B1 speaks: such a service starts this relay without saying which (its
+// workerData has no `protocol`). Not this file's CHILD_PROTOCOL: that is the one on disk, which the child reads too.
+export const LEGACY_PROTOCOL = '2';
 // A write that failed because the child's end of the channel is gone: its end is on its way.
 const GONE = new Set(['EPIPE', 'ECONNRESET', 'ERR_IPC_CHANNEL_CLOSED']);
 // Options of the service's process that are not the child's: flags it was started with, and what would have the child
@@ -81,10 +84,12 @@ export function relayChild({ child, forward, report = () => {}, quit }) {
 }
 
 /**
- * Runs the relay in this thread. `file` is the child's module; `spawnChild` stands in for `spawn`: tests give their own,
+ * Runs the relay in this thread. `file` is the child's module; `protocol` the CHILD_PROTOCOL of the study service that
+ * started it (LEGACY_PROTOCOL when a service of before #498 PR-B1 gives none), which the child is told to speak: a child
+ * on disk of another one ends at once, and the solve fails. `spawnChild` stands in for `spawn`: tests give their own,
  * from a thread module of theirs that calls this (test/helpers/lab-relay-entry.mjs).
  */
-export async function relayThread({ file, control, spawnChild = spawn }) {
+export async function relayThread({ file, control, protocol, spawnChild = spawn }) {
   // Whatever goes wrong here ends the child, and this thread with it once its end is seen. (A thread that ended first
   // would leave the child running: its pipe stays open until the process ends.)
   let relay = null;
@@ -99,7 +104,7 @@ export async function relayThread({ file, control, spawnChild = spawn }) {
   let child;
   try {
     // gc(): a solve that failed lets go of what it was made of, and asks for the garbage to go (tools/lab-solver-job.js).
-    child = spawnChild(process.execPath, ['--expose-gc', entry, CHILD_FLAG, CHILD_PROTOCOL], childSpawnOptions({
+    child = spawnChild(process.execPath, ['--expose-gc', entry, CHILD_FLAG, typeof protocol === 'string' ? protocol : LEGACY_PROTOCOL], childSpawnOptions({
       // Not the store: on Windows a process holds on to the directory it runs in.
       cwd: path.dirname(entry), env,
       // Structured clones, as between threads: JSON would lose a -0 and an undefined.
