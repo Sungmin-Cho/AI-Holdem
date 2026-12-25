@@ -44,8 +44,33 @@ export const B5_CASES = {
   }),
 };
 
+// (#498 PR-B2a raised the tree version: the header's spec and tree hashes and the label `tree-v2` changed these, and only
+// the header — B5_BLOCKS keeps the blocks as the tree v1 gave them)
 export const B5_PINNED = {
-  'two seats 15 BB on the real pair table': 'b0e4e4229904c9a4397a9d18ea52836849affecce90b6932bdce1bb3d7f3f2ce',
-  'three seats synthetic': '5a05a26612a12ae5bc076d8105d1043a6a15b377d1a28d42cd0d56cb3f4b9821',
-  'six seats synthetic with an ante': '1b982eadb1c5e4bb1bcadf5e384cd05834b79ca4f212cd0c62501d8359c9985d',
+  'two seats 15 BB on the real pair table': '13031fafdf4cd6428355804c7fe1229c3cd08c346763253de388c07514d00955',
+  'three seats synthetic': '86814501a457e74f1125aa8750569e05b2cc6233edad065e934b47c9cfa55661',
+  'six seats synthetic with an ante': 'f20a84e37fb480e8539f024a2fe9081aa2a7bdd74f00b0eed676f53a866e0936',
+};
+
+/** The SHA-256 of a result's blocks (every byte after the header), pinned when the tree was v1 (#498 PR-A): the numbers. */
+export const B5_BLOCKS = {
+  'two seats 15 BB on the real pair table': '95901c49e8e8a5d034e368c006c3ac4b6e2867e25b40debc609f280f8848793c',
+  'three seats synthetic': 'f680f54716e0e37d06ed31506faeb8bdc213c0ccc72f91a5365c23668a0d55ad',
+  'six seats synthetic with an ante': '3e3038ae79c19127e816c273a97f9df05fc1404e65b59f6d15136575fc7ee933',
+};
+/** The blocks of a result's bytes: what follows the 12-byte prefix and the header it gives the length of. */
+export const blocksOf = (bytes) => bytes.subarray(12 + new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(8, true));
+/** The header of a result's bytes without what the tree version names (the spec and tree hashes, the label `tree-v…`), as JSON:
+ * its EVs, gains, iterations and the other hashes. */
+export function headerRestOf(bytes) {
+  const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(8, true);
+  const header = JSON.parse(new TextDecoder().decode(bytes.subarray(12, 12 + length)));
+  const { hashes: { spec, tree, ...hashes }, abstraction, ...rest } = header;
+  return JSON.stringify({ ...rest, hashes, abstraction: abstraction.filter((label) => !/^tree-v/.test(label)) });
+}
+/** The SHA-256 of headerRestOf, pinned when the tree was v1 (#498 PR-A). */
+export const B5_HEADER_REST = {
+  'two seats 15 BB on the real pair table': 'b63f98779c475bc1b22a78646ccc20df7d9d925679ee2e2a3f821e80862af240',
+  'three seats synthetic': '11ea098533cf493276f6bd8a053df0077ce2797a15f485c4e5d777d9ea4af835',
+  'six seats synthetic with an ante': '1fab6466cc774a258dca4b9d4518793f8ac0675cb2c1d3fcbf41d3139907ca10',
 };

@@ -141,12 +141,11 @@ export function resolveSpec(input, { eqrTable, capsTable } = {}) {
   const seats = wholeIn(input.seats, 2, 9, 'seats');
   if (!Array.isArray(input.stacks) || input.stacks.length !== seats) throw invalid('stacks has one entry per seat');
   input.stacks.forEach((chips) => wholeIn(chips, MIN_STACK, MAX_STACK, 'a stack in chips'));
-  if (input.stacks.some((chips) => chips !== input.stacks[0])) throw invalid('every seat has the same stack (per-seat stacks come with PR-B)');
   const ante = input.ante === undefined ? 0 : input.ante;
   if (ante !== 0) wholeIn(ante, 10, 100, 'the ante in chips');
   const utility = input.utility === undefined ? { kind: 'chip' } : input.utility;
   onlyKeys(utility, ['kind'], 'utility');
-  if (utility.kind !== 'chip') throw invalid('utility is chip EV (ICM comes with PR-B)');
+  if (utility.kind !== 'chip') throw invalid('utility is chip EV (ICM comes with PR-B2b)');
   const treeInput = input.tree === undefined ? {} : input.tree;
   onlyKeys(treeInput, TREE_KEYS, 'tree');
   const sizes = treeInput.sizes === undefined ? 'v1' : treeInput.sizes;

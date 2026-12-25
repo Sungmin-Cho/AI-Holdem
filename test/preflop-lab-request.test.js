@@ -1,7 +1,7 @@
-// #498 PR-B1 (DESIGN §11.1, §11.4): what the lab's preflop tab may ask for, read before anything else is looked at, and
-// the spec hash the lab names a solve by before it reads a table. B1 solves chip EV with every seat on the same stack: a
-// table of other stacks, or prizes that are not winner-take-all, is a request B1 does not take yet (PREFLOP_UNSUPPORTED,
-// with the reason), not an invalid one.
+// #498 PR-B1 (DESIGN §11.1, §11.4) and PR-B2a (§12.1, §12.2): what the lab's preflop tab may ask for, read before
+// anything else is looked at, and the spec hash the lab names a solve by before it reads a table. Chip EV with a stack
+// per seat; prizes that are not winner-take-all are a request not taken yet (PREFLOP_UNSUPPORTED, with the reason
+// 'payouts'), not an invalid one.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -40,18 +40,55 @@ test('a request in range is read into chips: stacks of 15 to 100 big blinds with
   }
 });
 
-test('stacks that differ, or prizes that are not winner-take-all, are not taken yet: PREFLOP_UNSUPPORTED with the reason', () => {
-  assert.deepEqual(reasonOf(() => preflopLabRequest(ask({ stacksBb: [100, 99.99] }))), ['PREFLOP_UNSUPPORTED', 'stacks']);
+test('B2a: a stack per seat is taken; prizes that are not winner-take-all are not taken yet: PREFLOP_UNSUPPORTED payouts', () => {
+  // #498 PR-B2a (DESIGN §12.1, §12.2): stacks that differ are a request like any other, read seat by seat
+  assert.deepEqual(preflopLabRequest(ask({ stacksBb: [100, 99.99] })), {
+    seats: 2, stacks: [10000, 9999], ante: 0, stacksBb: [100, 99.99], anteBbPercent: 0,
+  });
+  assert.deepEqual(preflopLabRequest(ask({ seats: 4, stacksBb: [100, 100, 100, 15], anteBbPercent: 100 })).stacks, [10000, 10000, 10000, 1500]);
   assert.deepEqual(reasonOf(() => preflopLabRequest(ask({ seats: 3, stacksBb: [40, 40, 40], payouts: 'sng-50-30-20' }))), ['PREFLOP_UNSUPPORTED', 'payouts']);
   assert.deepEqual(reasonOf(() => preflopLabRequest(ask({ payouts: [7000, 3000] }))), ['PREFLOP_UNSUPPORTED', 'payouts']);
-  // both: the stacks are told first
-  assert.deepEqual(reasonOf(() => preflopLabRequest(ask({ seats: 3, stacksBb: [40, 40, 30], payouts: 'sng-50-30-20' }))), ['PREFLOP_UNSUPPORTED', 'stacks']);
-  // an invalid request is invalid before it is unsupported
+  // the reason 'stacks' is no longer told: stacks that differ with prizes are refused for the prizes
+  assert.deepEqual(reasonOf(() => preflopLabRequest(ask({ seats: 3, stacksBb: [40, 40, 30], payouts: 'sng-50-30-20' }))), ['PREFLOP_UNSUPPORTED', 'payouts']);
+  // an invalid request is invalid before it is unsupported; every seat is still from 15 to 100 BB with two decimals
   assert.equal(codeOf(() => preflopLabRequest(ask({ stacksBb: [100, 101] }))), 'PREFLOP_SPEC_INVALID');
+  assert.equal(codeOf(() => preflopLabRequest(ask({ stacksBb: [100, 14.99] }))), 'PREFLOP_SPEC_INVALID');
+  assert.equal(codeOf(() => preflopLabRequest(ask({ stacksBb: [100, 20.005] }))), 'PREFLOP_SPEC_INVALID');
   assert.equal(codeOf(() => preflopLabRequest(ask({ stacksBb: [100, 90], payouts: [6000, 5000] }))), 'PAYOUTS_INVALID');
   // winner-take-all is chip EV (P2's usesIcm rule): taken, and the same request as no prizes at all
   for (const payouts of ['winner-take-all', [10000], { presetId: 'winner-take-all', shares: [10000] }]) {
     assert.deepEqual(preflopLabRequest(ask({ payouts })), preflopLabRequest(ask()), JSON.stringify(payouts));
+    assert.deepEqual(preflopLabRequest(ask({ stacksBb: [100, 15], payouts })), preflopLabRequest(ask({ stacksBb: [100, 15] })), JSON.stringify(payouts));
+  }
+});
+
+test('B2a: the lab spec of a stack per seat names the stacks and their order in its hash', () => {
+  const hashOf = (stacksBb) => labSpecOf(preflopLabRequest(ask({ seats: stacksBb.length, stacksBb })), { pins: PINS }).hash;
+  const hashes = [[100, 15], [15, 100], [100, 100], [15, 15]].map(hashOf);
+  assert.equal(new Set(hashes).size, 4);
+});
+
+test('B2a: the stacks in big blinds are the chips the request names, so a stack given with float noise is the stack it is', () => {
+  const noisy = preflopLabRequest(ask({ stacksBb: [15.1 + 0.2, 15.3] }));
+  assert.notEqual(15.1 + 0.2, 15.3, 'the noise is there');
+  assert.deepEqual(noisy.stacks, [1530, 1530]);
+  assert.deepEqual(noisy.stacksBb, [15.3, 15.3]);
+  assert.deepEqual(noisy, preflopLabRequest(ask({ stacksBb: [15.3, 15.3] })));
+  assert.equal(labSpecOf(noisy, { pins: PINS }).hash, labSpecOf(preflopLabRequest(ask({ stacksBb: [15.3, 15.3] })), { pins: PINS }).hash);
+});
+
+test('B2a: the same request of equal stacks has another spec hash than B1 gave it (the tree version is in it), so no B1 result answers it', () => {
+  const pins = { pair: 'a'.repeat(64), triple: 'b'.repeat(64) };
+  const hashOf = (seats, stacksBb, anteBbPercent) => labSpecOf(preflopLabRequest({ seats, stacksBb, anteBbPercent, payouts: null }), { pins }).hash;
+  // the hashes B1 (main e7aa9e44, tree v1) gave these two requests, and the ones of tree v2
+  const cases = [
+    [[2, [20, 20], 0], 'd863c5239407272eb84dd1eea2cf8f60a0e3d681a06ed9bd9954d5f091f4c6e5', '7f6db55437ac6ef1a91bfa1030e572d8d36bd5defc4c067be4e65c3c5f3b3615'],
+    [[6, [100, 100, 100, 100, 100, 100], 100], 'e67568092a68a447df096be4a62b137564ab4e1a965dccc2f1c17a5be475c0eb', '793a38d19421fca2385e08680a73c9ee65a02c34364303cd4b151b21b80141fb'],
+  ];
+  for (const [args, b1, b2a] of cases) {
+    const hash = hashOf(...args);
+    assert.notEqual(hash, b1, JSON.stringify(args));
+    assert.equal(hash, b2a, JSON.stringify(args));
   }
 });
 
