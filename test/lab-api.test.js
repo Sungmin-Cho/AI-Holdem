@@ -137,6 +137,8 @@ test('error codes keep their HTTP statuses, and another tab\'s solve is named in
     [await call('POST', '/api/lab/spot', { ...RIVER, seated: 2, opener: 'SB', defender: 'BB' }), 400, 'LAB_SPEC_INVALID'],
     [await call('GET', '/api/lab/nothing'), 404, 'NOT_FOUND'],
     [await call('POST', '/api/lab/nothing', {}), 404, 'NOT_FOUND'],
+    // The solver child can solve against a bot (#487), but no route asks it to yet.
+    [await call('POST', '/api/lab/exploit', { spotId: first.spotId, policyId: 'tag-v3', side: 0 }), 404, 'NOT_FOUND'],
     [await call('GET', '/api/lab/solve'), 400, 'USAGE'],
     [await call('GET', '/api/lab/solve?id=x'), 400, 'USAGE'],
     [await call('GET', '/api/lab/hand?game=x&hand=0'), 400, 'USAGE'],
@@ -155,7 +157,8 @@ test('error codes keep their HTTP statuses, and another tab\'s solve is named in
     ['grade', { solveId: a.solveId, path: [], side: 0, hand: ['Ah', 'Kh'] }], ['deal', { solveId: a.solveId, side: 'x' }], ['stop', {}],
     // An answer without the revision of its question is not graded against whatever the solve has become.
     ['grade', { solveId: a.solveId, path: [], side: 0, hand: ['Ah', 'Kh'], action: 0 }],
-    ['hand-spot', { gameId: 'g', handNo: 0, decisionId: 'd' }]]) {
+    ['hand-spot', { gameId: 'g', handNo: 0, decisionId: 'd' }],
+    ['solve', { spotId: first.spotId, exploit: { policyId: 'tag-v3', side: 0 } }], ['spot', { ...RIVER, exploit: { policyId: 'tag-v3', side: 0 } }]]) {
     const answer = await call('POST', `/api/lab/${route}`, body);
     assert.deepEqual([answer.status, answer.code], [400, 'USAGE'], `${route} ${JSON.stringify(body)}`);
   }
