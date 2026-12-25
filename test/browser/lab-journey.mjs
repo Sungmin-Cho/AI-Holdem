@@ -1,8 +1,8 @@
 // Solver lab journey: a turn spot is made and solved by the real study server and its real worker thread, solved
 // further, and walked through down to a river decision in a real browser; then a flop of the smallest tree, started once
-// what it takes was shown, and read down to a turn decision; then the preflop tab (#498): the two refusals of what it does
-// not take yet in their own words, a heads-up solve of the real service and child from an empty result cache, read down an
-// action, and the same request to a new service, answered from the cache on disk.
+// what it takes was shown, and read down to a turn decision; then the preflop tab (#498): the refusal of what it does not
+// take yet in its own words, a heads-up solve of two stacks (PR-B2a) by the real service and child from an empty result
+// cache, read down an action, and the same request to a new service, answered from the cache on disk.
 import { finishJourney, selfTestJourney, cleanupJourney } from './journey-exit.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -25,9 +25,9 @@ export const requiredJourneyChecks = Object.freeze([
   'flop-estimate-shown',
   'flop-solve-finishes',
   'flop-turn-decision-shown',
-  'preflop-stacks-refused-in-its-words',
   'preflop-payouts-refused-in-its-words',
   'preflop-solve-finishes',
+  'preflop-stacks-per-seat-said',
   'preflop-node-after-an-action',
   'preflop-result-cached',
   'preflop-cache-hit-from-disk',
@@ -174,29 +174,28 @@ export async function runLabJourney(outDir) {
     // The preflop tab: what it does not take yet is said in its own words, through the real form and the real service.
     await browser(['click', '#tab-preflop']);
     await waitPre((value) => value.form, 'the preflop form');
-    await evaluate(PRE_SUBMIT(2, [15, 20], 'chips'));
-    const stacks = await waitPre((value) => value.view.includes('이 판은 아직 프리플랍 풀이가 받지 않습니다.'), 'the refusal of stacks that differ');
-    assert.match(stacks.view, /좌석마다 스택이 다릅니다\. 다음 단계에서 지원합니다\./);
-    check('preflop-stacks-refused-in-its-words', { view: stacks.view });
-    await evaluate(PRE_SUBMIT(3, [15, 15, 15], 'sng-50-30-20'));
+    await evaluate(PRE_SUBMIT(3, [15, 20, 15], 'sng-50-30-20'));
     const payouts = await waitPre((value) => value.view.includes('상금 구조의 ICM 은 아직 풀지 않습니다.'), 'the refusal of a prize structure');
     assert.match(payouts.view, /이 판은 아직 프리플랍 풀이가 받지 않습니다\. 상금 구조의 ICM 은 아직 풀지 않습니다\. 다음 단계에서 지원합니다\./);
     assert.doesNotMatch(payouts.view, /좌석마다/);
     check('preflop-payouts-refused-in-its-words', { view: payouts.view });
-    // A heads-up solve from an empty cache: its summary, its simplifications and the first decision's grid; down an action.
+    // A heads-up solve of two stacks (20 and 15 BB, #498 PR-B2a) from an empty cache: its summary with each seat's stack, its
+    // simplifications with the tree v2's showdown rule and the first decision's grid; down an action.
     // (An ante percentage out of its range, left in its field once the ante is turned off: the browser's own check of the form
     // must not stop the submission, as it would for a field it checks that is hidden.)
     assert.deepEqual(cacheFiles(cacheSpace.root), [], 'the cache folder is empty');
     assert.equal(await evaluate(`(() => { const box = document.querySelector('#pre-ante'); box.checked = true; box.dispatchEvent(new Event('change'));
       document.querySelector('#pre-ante-pct').value = '9'; box.checked = false; box.dispatchEvent(new Event('change'));
       return document.querySelector('#pre-ante-pct').disabled; })()`), true);
-    await evaluate(PRE_SUBMIT(2, [15, 15], 'chips'));
+    await evaluate(PRE_SUBMIT(2, [20, 15], 'chips'));
     const preSolved = await waitPre((value) => value.cells === 169 && value.actions.length > 1 && value.seats.length === 3, 'the preflop solve and its first decision', SOLVE_MS);
     assert.match(preSolved.line, /^풀이 완료 · 반복 \d+ · [^·]+ 경과$/, 'solved here, not read');
-    assert.match(preSolved.view, /2인 · 스택 15BB\(모든 좌석 같음\) · 앤티 없음 · 칩 EV/);
     assert.ok(preSolved.abstraction.length > 0 && preSolved.abstraction.every((line) => !line.startsWith('단순화: ')), 'every simplification is said in words');
     assert.match(preSolved.head, /^첫 행동 · SB의 결정$/);
     check('preflop-solve-finishes', { line: preSolved.line, claim: preSolved.claim, seats: preSolved.seats, abstraction: preSolved.abstraction, actions: preSolved.actions });
+    assert.match(preSolved.view, /2인 · 스택 SB 20 · BB 15BB · 앤티 없음 · 칩 EV/);
+    assert.ok(preSolved.abstraction.some((line) => /팟에 두 좌석 이상이 남은 채 한 좌석이라도 칩을 다 넣고 베팅이 끝나면/.test(line)), 'the tree v2\'s showdown rule is said');
+    check('preflop-stacks-per-seat-said', { abstraction: preSolved.abstraction });
     const down = preSolved.actions.findIndex(([, way]) => way === 'down');
     assert.ok(down >= 0 && preSolved.actions.some(([, way]) => way === 'ends'), 'an action with a decision after it and one that ends the hand');
     assert.equal(await evaluate(`(() => { const item = document.querySelectorAll('#lab-view .lab-actions .lab-action')[${down}]; item?.querySelector('button')?.click(); return Boolean(item); })()`), true);
@@ -216,13 +215,20 @@ export async function runLabJourney(outDir) {
     await waitUi((value) => value.form, 'the form of the new service');
     await browser(['click', '#tab-preflop']);
     await waitPre((value) => value.form, 'the preflop form of the new service');
-    await evaluate(PRE_SUBMIT(2, [15, 15], 'chips'));
+    await evaluate(PRE_SUBMIT(2, [20, 15], 'chips'));
     const hit = await waitPre((value) => value.cells === 169 && value.seats.length === 3, 'the cached result', 60_000);
     assert.match(hit.line, /^풀이 완료 · 반복 \d+$/, 'read, not solved: no time was spent');
     assert.equal(hit.line, preSolved.line.replace(/ · [^·]+ 경과$/, ''), 'the same iterations');
     assert.deepEqual([hit.seats, hit.abstraction, hit.head], [preSolved.seats, preSolved.abstraction, preSolved.head]);
     assert.deepEqual(cacheFiles(cacheSpace.root), [cached]);
     assert.ok(fs.readFileSync(cached).equals(written.bytes) && fs.statSync(cached).mtimeMs === written.mtimeMs, 'the cached file was not written again');
+    // the cached result says the stacks it solved, seat by seat; the form edited without a solve does not change what it says
+    assert.match(hit.view, /2인 · 스택 SB 20 · BB 15BB · 앤티 없음 · 칩 EV/);
+    assert.equal(await evaluate(`(() => { const inputs = [...document.querySelectorAll('#pre-stacks input')];
+      inputs.forEach((input) => { input.value = '30'; input.dispatchEvent(new Event('input')); input.dispatchEvent(new Event('change')); }); return inputs.length; })()`), 2);
+    const edited = await waitPre((value) => value.cells === 169, 'the result after the form was edited');
+    assert.match(edited.view, /2인 · 스택 SB 20 · BB 15BB · 앤티 없음 · 칩 EV/);
+    assert.doesNotMatch(edited.view, /스택 30BB|SB 30/);
     check('preflop-cache-hit-from-disk', { line: hit.line });
 
     const errors = await browser(['errors']);

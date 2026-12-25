@@ -13,7 +13,8 @@ const SUMMARY = { specHash: 'f'.repeat(64), seats: 2, stacksBb: [37.5, 37.5], an
 
 test('what is not taken yet, in its own words, for each reason; a result that is gone; the memory a solve would need', () => {
   assert.equal(PREFLOP_UNSUPPORTED_KO, '이 판은 아직 프리플랍 풀이가 받지 않습니다.');
-  assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'PREFLOP_UNSUPPORTED', reason: 'stacks' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 좌석마다 스택이 다릅니다. 다음 단계에서 지원합니다.');
+  // (only a study service of before B2a says 'stacks')
+  assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'PREFLOP_UNSUPPORTED', reason: 'stacks' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 좌석마다 스택이 다릅니다 — 지금 떠 있는 학습 서비스가 이전 판입니다. 학습 서비스를 다시 띄운 뒤 푸세요.');
   assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 상금 구조의 ICM 은 아직 풀지 않습니다. 다음 단계에서 지원합니다.');
   assert.equal(preflopError('PREFLOP_UNSUPPORTED'), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 다음 단계에서 지원합니다.');
   // (the reason is the refusal's own: an answer of another code says nothing of it)
@@ -63,6 +64,13 @@ test('the summary: the claim only for a converged solve with every gain inside 0
   assert.equal(three.exploitability, null, 'no exploitability above two seats, whatever is sent');
   assert.equal(three.claim, PREFLOP_CLAIM_KO);
   assert.equal(preflopSetupLabel({ ...SUMMARY, anteBbPercent: 0 }), '2인 · 스택 37.5BB(모든 좌석 같음) · 앤티 없음 · 칩 EV');
+  // (#498 PR-B2a) a stack per seat: every seat's stack by its position, in the solver's order
+  assert.equal(preflopSetupLabel({
+    ...SUMMARY, seats: 4, stacksBb: [100, 100, 100, 15], anteBbPercent: 100, positions: ['CO', 'BTN', 'SB', 'BB'],
+  }), '4인 · 스택 CO 100 · BTN 100 · SB 100 · BB 15BB · BB 앤티 100% · 칩 EV');
+  assert.equal(preflopSetupLabel({ ...SUMMARY, stacksBb: [37.5, 20.25], anteBbPercent: 0 }), '2인 · 스택 SB 37.5 · BB 20.25BB · 앤티 없음 · 칩 EV');
+  // equal in chips: an older service's summary may carry the stack as sent (15.1 + 0.2), and it is the same stack as 15.3
+  assert.equal(preflopSetupLabel({ ...SUMMARY, stacksBb: [15.1 + 0.2, 15.3], anteBbPercent: 0 }), '2인 · 스택 15.3BB(모든 좌석 같음) · 앤티 없음 · 칩 EV');
 });
 
 test('the form names its seats as the result does: the preflop solver\'s positions, for every number of seats', () => {
@@ -71,13 +79,21 @@ test('the form names its seats as the result does: the preflop solver\'s positio
 });
 
 test('every simplification label has its own sentence, and one the page does not know is still said', () => {
-  const labels = ['tree-v1', 'caps-3322', 'independent-seats', 'triple-table-sampled', 'three-way-rank-16', 'three-seat-flop-pair-equity', 'eqr-v1-uncalibrated', 'eqr-v2-calibrated',
+  const labels = ['tree-v1', 'tree-v2', 'caps-3322', 'independent-seats', 'triple-table-sampled', 'three-way-rank-16', 'three-seat-flop-pair-equity', 'eqr-v1-uncalibrated', 'eqr-v2-calibrated',
     'eqr-three-additive', 'icm-outcome-v1', 'no-equilibrium-guarantee'];
   const lines = labels.map(abstractionLine);
   assert.equal(new Set(lines).size, labels.length, 'one sentence each');
   for (const line of lines) assert.doesNotMatch(line, /^단순화: /);
   assert.match(abstractionLine('caps-3322'), /3\/3\/2\/2명/);
   assert.match(abstractionLine('tree-v1'), /크기 표 v1/);
+  // (#498 PR-B2a, DESIGN §12.3, §12.6) the tree v2: the rules of v1, and the mixed end with its limit said by an example;
+  // the sentence of v1 stays for an old service's result
+  assert.match(abstractionLine('tree-v2'), /크기 표 v1/);
+  assert.match(abstractionLine('tree-v2'), /올인 레이즈 뒤에는 레이즈가 없습니다/);
+  assert.match(abstractionLine('tree-v2'), /짧은 스택이 콜로 올인한 뒤에도 남은 좌석은 레이즈할 수 있고/);
+  assert.match(abstractionLine('tree-v2'), /팟에 두 좌석 이상이 남은 채 한 좌석이라도 칩을 다 넣고 베팅이 끝나면.+바로 쇼다운합니다/);
+  assert.match(abstractionLine('tree-v2'), /100·100·100·15BB\(앤티 100%\)에서 두 좌석이 30\.36BB씩 넣은 뒤 15BB인 BB가 콜로 올인해 베팅이 끝나면, 두 좌석은 69\.64BB씩 남긴 채 쇼다운합니다/);
+  assert.doesNotMatch(abstractionLine('tree-v1'), /칩을 다 넣은 채/);
   // (J4) what the caps change, with what was not measured
   assert.match(abstractionLine('caps-3322'), /6인 100BB에서 최대 0\.018BB, 9인 100BB에서 최대 0\.032BB.+재지 않았습니다/);
   // (B9 of PR-A, the product model on the committed tables: both families' errors and the least decomposed shares)
