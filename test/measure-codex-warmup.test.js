@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readFinishedJsonl } from './helpers/jsonl-log.js';
 import {
   MODES,
   WARMUP_CONCURRENCY_CRITERIA,
@@ -40,8 +41,7 @@ function fixture(t, script = {}) {
   const tmpRoot = path.join(dir, 'tmp');
   fs.mkdirSync(tmpRoot);
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const calls = () => (fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '')
-    .split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((record) => record.argv);
+  const calls = () => readFinishedJsonl(logPath).filter((record) => record.argv);
   return {
     tmpRoot,
     calls,
