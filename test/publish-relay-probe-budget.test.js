@@ -279,6 +279,7 @@ test('a lock.json that changes while the listener probe is out retires nothing',
     ['unreadable', 'not json', 'RELAY_BINDING_UNVERIFIED', 'lock-unreadable'],
     ['not an object', 'null', 'RELAY_BINDING_CHANGED', 'mismatch'],
     ['another port', JSON.stringify({ ...lock, port: lock.port - 1 }), 'RELAY_BINDING_CHANGED', 'mismatch'],
+    ['no token', JSON.stringify({ ...lock, sessionToken: undefined }), 'RELAY_BINDING_CHANGED', 'mismatch'],
   ];
   for (const [label, lockText, code, reason] of cases) {
     restoreLock();
