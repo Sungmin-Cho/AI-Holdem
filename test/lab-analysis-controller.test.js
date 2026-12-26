@@ -571,3 +571,129 @@ test('two windows: an analysis the other one stopped is told here as the user st
     assert.equal(page.an().run, null, code);
   }
 });
+
+test('a look the busy service cannot answer keeps the minute as it was: only what came through the gate begins a new one', async (t) => {
+  const page = await running(t, { svc: recorded() });
+  await page.read();
+  const minutes = page.minutes();
+  for (let k = 0; k < 3; k += 1) {
+    page.svc.refusals['/api/lab/analysis-run'] = { ok: false, code: 'LOCKED' };
+    await page.poll();
+  }
+  assert.equal(page.minutes(), minutes, 'nothing new may be shown for longer');
+  assert.deepEqual([page.an().record.gameId, page.live().length], [A, 1]);
+  page.endMinute();
+  assert.equal(page.an().record, null);
+});
+
+// The push/fold and the preflop solve this page holds, as their own tabs start them.
+const PF_LIVE = { ok: true, pushfold: { id: 'pf-held', phase: 'running', iterations: 3, maxIterations: 500, converged: false, done: false } };
+const PRE_META = (state, extra = {}) => ({ solveId: `preflop-${'a'.repeat(24)}`, specHash: 'f'.repeat(64), state, phase: state === 'running' ? 'iterating' : null, iteration: 3, maxIterations: state === 'running' ? 3000 : null, elapsedMs: 40, limitMs: 60_000, code: null, ...extra });
+const PRE_SUMMARY = { specHash: 'f'.repeat(64), seats: 2, stacksBb: [100, 100], anteBbPercent: 0, iterations: 150, converged: true, stopReason: 'converged', gainTarget: 0.009, gains: [0.004, 0.003], exploitability: 0.0035, ev: [-0.12, 0.12],
+  claim: true, abstraction: ['tree-v1', 'eqr-v1-uncalibrated'], positions: ['SB', 'BB'], root: 0 };
+const PRE_NODE = { index: 0, seat: 0, position: 'SB', history: '', actions: [{ code: 'f', label: '폴드', child: null }, { code: 'l', label: '림프', child: 1 }], classes: { AA: { mass: 1, strategy: [0, 1], value: 3.2 } } };
+const WITH_PREFLOP = { ...PRESETS, preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: 15, max: 100 }, ante: { min: 10, max: 100 }, deadlines: { headsUp: 60_000, more: 480_000, graceMs: 60_000 } } };
+
+test('the push/fold or preflop solve of this page that an analysis takes the place of is gone from its own tab, and not named by what is started next', async (t) => {
+  for (const [mode, route, live, held] of [
+    ['pushfold', '/api/lab/pushfold-solve', PF_LIVE, (state) => state.pf.solve],
+    ['preflop', '/api/lab/preflop-solve', { ok: true, preflop: PRE_META('running') }, (state) => state.pre.solve],
+  ]) {
+    const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: { [route]: () => live } }) });
+    await page.controller.setMode(mode);
+    await page.settled();
+    page.$(mode === 'pushfold' ? 'pf-form' : 'pre-form').dispatch('submit');
+    await page.settled();
+    const { state } = page.controller;
+    assert.ok(held(state), `${mode}: it runs`);
+    const id = held(state).id ?? held(state).solveId;
+    page.svc.an.holder = { solveId: id };
+    await page.controller.setMode('analysis');
+    await page.settled();
+    page.$('an-start').click();
+    await page.settled();
+    assert.deepEqual([state.an.occupied.id, (held(state).id ?? held(state).solveId)], [id, id], `${mode}: not closed unasked`);
+    page.press('그 풀이를 닫고 분석 시작');
+    await page.settled();
+    assert.equal(page.svc.sent('/api/lab/analysis-start').at(-1).body.replace, id, mode);
+    assert.deepEqual([held(state), state.an.run.id], [null, 'flop-run-1'], mode);
+    assert.equal(page.live().length, 1, `${mode}: the run alone is looked at`);
+    // A postflop start names nothing it holds: the service says what goes on.
+    await page.controller.setMode('spot');
+    page.pick('f-street', 'river');
+    page.$('spot-form').dispatch('submit');
+    await page.settled();
+    assert.equal(page.svc.sent('/api/lab/solve', 'POST').at(-1).body.replace, undefined, mode);
+  }
+});
+
+test('a preflop result that was there takes nothing: the analysis goes on, and is this page’s still', async (t) => {
+  const page = await running(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: {
+    '/api/lab/preflop-solve': (body) => ({ ok: true, preflop: PRE_META('done', { elapsedMs: null, limitMs: null }), ...(body === undefined ? { summary: PRE_SUMMARY } : {}) }), '/api/lab/preflop-node': () => ({ ok: true, node: PRE_NODE }) } }) });
+  await page.controller.setMode('preflop');
+  await page.settled();
+  page.$('pre-form').dispatch('submit');
+  await page.settled();
+  assert.deepEqual([page.controller.state.pre.summary?.converged, page.controller.state.pre.node?.index], [true, 0]);
+  assert.equal(page.an().run.id, 'flop-run-1');
+  page.svc.an.at(7);
+  await page.controller.setMode('analysis');
+  await page.settled();
+  assert.match(page.runLine(), /7\/10개/);
+});
+
+test('an analysis found by a reading, or as the holder of the place: what the views read of the solve it closed is not shown again', async (t) => {
+  const answers = { '/api/lab/node': (body, query, _svc, base) => { const said = base(body, query); return said.ok ? { ...said, ...(body.extra ? { extra: { classes: [{ cls: 'AA', value: 1.5 }], categories: { made: [], draws: [] } } } : {}), ...(body.equity ? { equity: { classes: [{ cls: 'AA', value: 0.8276 }] } } : {}) } : said; } };
+  for (const id of ['an-read', 'an-start']) {
+    const svc = analysisService({ presets: { ...PRESETS, labViews: 1 }, answers });
+    svc.an.records = { [A]: recordOf(A, rows(1.5)) };
+    const page = await open(t, { svc });
+    await riverThenFlopForm(page);
+    page.press('에퀴티');
+    await page.settled();
+    assert.ok(page.controller.state.more?.equity, id);
+    svc.an.begin(A);   // (another window's start: it closed the solve on this page)
+    await page.controller.setMode('analysis');
+    await page.settled();
+    page.$(id).click();
+    await page.settled();
+    assert.deepEqual([page.controller.state.more, page.controller.state.an.run?.id], [null, 'flop-run-1'], id);
+  }
+});
+
+test('a push/fold or preflop box left on screen by a paint that failed replaces the solve it was drawn for, not the analysis that came since', async (t) => {
+  for (const [mode, form, route] of [['pushfold', 'pf-form', '/api/lab/pushfold-solve'], ['preflop', 'pre-form', '/api/lab/preflop-solve']]) {
+    const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: { [route]: (_body, _query, { an }) => ({ ok: false, code: 'LAB_OCCUPIED', solve: an.holder }) } }) });
+    page.svc.an.holder = { solveId: 'other-1' };
+    await page.controller.setMode(mode);
+    await page.settled();
+    page.$(form).dispatch('submit');
+    await page.settled();
+    const box = [...page.$('lab-view').querySelectorAll('button')].find((node) => node.textContent === '그 풀이를 닫고 풀기');
+    assert.ok(box, mode);
+    const mend = page.breakPaint();
+    page.svc.an.begin(A);
+    page.$(form).dispatch('submit');
+    await page.settled();
+    assert.equal((mode === 'pushfold' ? page.controller.state.pf : page.controller.state.pre).occupied.id, 'flop-run-1', mode);
+    box.click();
+    await page.settled();
+    assert.equal(page.svc.sent(route, 'POST').at(-1).body.replace, 'other-1', `${mode}: nobody was asked about the analysis`);
+    mend();
+  }
+});
+
+test('a refused authorization heard by a look at the run: nothing of it stays, and nothing more is asked; a restarted service is not asked about it either', async (t) => {
+  const page = await running(t, { svc: recorded() });
+  await page.read();
+  page.svc.refusals['/api/lab/analysis-run'] = { ok: false, code: 'UNAUTHORIZED' };
+  await page.poll();
+  assert.deepEqual([page.an().run, page.an().record, page.an().games, page.live().length], [null, null, null, 0]);
+  assert.doesNotMatch(page.view(), /BB/);
+  const asked = page.svc.requests.length;
+  page.hide();
+  page.back();
+  await page.settled();
+  assert.equal(page.svc.asked().filter((route) => route.startsWith('analysis-run')).length, 2, 'the looks before it, and no other');
+  assert.ok(page.svc.requests.length - asked <= 1, 'the gate at most');
+});
