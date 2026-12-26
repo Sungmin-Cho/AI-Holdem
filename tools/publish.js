@@ -478,10 +478,11 @@ function attemptPath(gameDir) {
 // Residual OS TOCTOU, accepted as in tools/relay-access.js: between the listener observation and
 // the connect the verified relay may give up its port and another process bind it. The start-time
 // read refuses a relay that exited and was reaped, but not one that released the port while
-// running, nor, on POSIX, one not reaped yet; and since POSIX start times count in seconds, it
-// cannot tell apart a successor that got the pid within the second the relay started. No OS
-// observation closes this window, and the longer probe budget lets the observation be up to 5s,
-// plus the start-time read, old.
+// running, nor, on POSIX, one not reaped yet. POSIX start times are wall-clock seconds, so it also
+// cannot tell apart a successor that reports the relay's start second (its pid came back within
+// that second, or the clock was stepped back). No OS observation closes this window, and with the
+// longer probe budget the listener observation can be older when the POST connects: the probe may
+// take up to 5s and the start-time read follows it.
 
 // The budget of the listener probe: the one the game loop gives its own check of the same relay
 // (tools/game-loop.js `osVerifyMs`). With the library's 1s default this process could refuse what

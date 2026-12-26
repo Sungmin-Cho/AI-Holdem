@@ -147,7 +147,8 @@ async function foreignListener(t) {
   let out = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => { out += chunk; });
-  while (!out.includes('\n')) await once(child.stdout, 'data', { signal: AbortSignal.timeout(10_000) });
+  const ready = AbortSignal.timeout(10_000);
+  while (!out.includes('\n')) await once(child.stdout, 'data', { signal: ready });
   const port = Number(out.split('\n')[0]);
   return { pid: child.pid, port, requests: () => out.split('\n').filter((line) => line === 'request').length };
 }
@@ -349,6 +350,7 @@ test('when several readings refuse at once, the start time decides before the li
     ['no longer there, probe broken', { identity: 'gone', breakProbe: 'all' }, binding.port, 'RELAY_BINDING_UNVERIFIED', 'identity-unavailable'],
     ['no longer there, another listener', { identity: 'gone' }, foreign.port, 'RELAY_BINDING_UNVERIFIED', 'identity-unavailable'],
     ['probe broken, lock.json changed', { lockText: moved, breakProbe: 'all' }, binding.port, 'RELAY_BINDING_UNVERIFIED', 'probe-failed'],
+    ['another listener, lock.json unreadable', { lockText: 'not json' }, foreign.port, 'RELAY_BINDING_CHANGED', 'mismatch'],
   ];
   for (const [label, faults, port, code, reason] of cases) {
     restoreLock();
@@ -358,6 +360,9 @@ test('when several readings refuse at once, the start time decides before the li
     const reply = await runPublisher(dir, ['--from', envelope, ...retireArgs(record, { ...binding, port })],
       { ...faults, relayPid: binding.pid, probeLog });
 
+    if (faults.lockText !== undefined) {
+      assert.equal(fs.readFileSync(path.join(dir, 'lock.json'), 'utf8'), faults.lockText, `${label}: lock.json changed during the check`);
+    }
     assert.equal(posts(probeLog).length, 0, `${label}: nothing was sent`);
     assertRefused(reply, code, reason, label);
     untouched(label);
