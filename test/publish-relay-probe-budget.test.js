@@ -7,6 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -146,7 +147,7 @@ async function foreignListener(t) {
   let out = '';
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => { out += chunk; });
-  while (!out.includes('\n')) await new Promise((resolve) => child.stdout.once('data', resolve));
+  while (!out.includes('\n')) await once(child.stdout, 'data', { signal: AbortSignal.timeout(10_000) });
   const port = Number(out.split('\n')[0]);
   return { pid: child.pid, port, requests: () => out.split('\n').filter((line) => line === 'request').length };
 }
@@ -335,6 +336,33 @@ test('a relay restarted while the listener probe is out retires nothing', async 
     assertRefused(reply, code, reason, label);
     untouched(label);
   }
+});
+
+// When more than one reading refuses, the start time decides first, then the listener, then the
+// reread of lock.json: the precedence the check had before the probe moved ahead of the start time.
+test('when several readings refuse at once, the start time decides before the listener and lock.json', async (t) => {
+  const { dir, envelope, record, lock, binding, untouched, restoreLock } = await recordedRefusal(t);
+  const foreign = await foreignListener(t);
+  const moved = JSON.stringify({ ...lock, serverPid: lock.serverPid + 1 });
+  const cases = [
+    ['another start time, probe broken', { identity: 'changed', breakProbe: 'all' }, binding.port, 'RELAY_BINDING_CHANGED', 'mismatch'],
+    ['no longer there, probe broken', { identity: 'gone', breakProbe: 'all' }, binding.port, 'RELAY_BINDING_UNVERIFIED', 'identity-unavailable'],
+    ['no longer there, another listener', { identity: 'gone' }, foreign.port, 'RELAY_BINDING_UNVERIFIED', 'identity-unavailable'],
+    ['probe broken, lock.json changed', { lockText: moved, breakProbe: 'all' }, binding.port, 'RELAY_BINDING_UNVERIFIED', 'probe-failed'],
+  ];
+  for (const [label, faults, port, code, reason] of cases) {
+    restoreLock();
+    if (port !== binding.port) writeJson(path.join(dir, 'lock.json'), { ...lock, port });
+    const probeLog = path.join(dir, `probes-${label.replaceAll(/[ ,]+/g, '-')}.log`);
+
+    const reply = await runPublisher(dir, ['--from', envelope, ...retireArgs(record, { ...binding, port })],
+      { ...faults, relayPid: binding.pid, probeLog });
+
+    assert.equal(posts(probeLog).length, 0, `${label}: nothing was sent`);
+    assertRefused(reply, code, reason, label);
+    untouched(label);
+  }
+  assert.equal(foreign.requests(), 0, 'nothing was sent to the other listener');
 });
 
 test('a lock.json that changes during the check after the reply keeps the attempt and the refusal', async (t) => {
