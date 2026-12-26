@@ -4,7 +4,8 @@
 //   child that first waits HOLDEM_TEST_PROBE_DELAY_MS and then runs the original command with the
 //   same arguments, so the probe's own timeout covers the whole wait, exactly as for a slow tool,
 //   and the answer itself is the real one;
-// - HOLDEM_TEST_PROBE_BREAK ("all", or the number of one probe) makes that probe fail at once;
+// - HOLDEM_TEST_PROBE_BREAK ("all", or the number of one probe) makes that probe's commands fail,
+//   each at once or after HOLDEM_TEST_PROBE_DELAY_MS;
 // - when the HOLDEM_TEST_AFTER_PROBE-th probe (default 1) has its answer, lock.json
 //   (HOLDEM_TEST_LOCK_FILE) is overwritten with HOLDEM_TEST_LOCK_TEXT, and/or the start time read
 //   for HOLDEM_TEST_RELAY_PID from then on is another one (HOLDEM_TEST_RELAY_IDENTITY=changed) or
@@ -35,7 +36,10 @@ setTimeout(() => {
   const done = require('node:child_process').spawnSync(exe, args, { stdio: 'inherit', windowsHide: true });
   process.exit(done.status ?? 1);
 }, Number(ms));`;
-const FAIL_NOW = 'process.stderr.write("probe broken by the test"); process.exit(2);';
+const WAIT_THEN_FAIL = `setTimeout(() => {
+  process.stderr.write('probe broken by the test');
+  process.exit(2);
+}, Number(process.argv[1]));`;
 const commandName = (file) => path.basename(String(file)).toLowerCase();
 // Another reading of the same shape: the tens digit of the seconds moves on by one.
 const otherTime = (text) => String(text).replace(/(\d\d:\d\d:)(\d)/, (whole, head, tens) => `${head}${(Number(tens) + 1) % 6}`);
@@ -53,7 +57,7 @@ childProcess.execFile = function execFileInjected(file, args, ...rest) {
   const [options, callback] = rest;
   note(`probe ${name} ${options?.timeout}`);
   const broken = breakProbe === 'all' || Number(breakProbe) === probe;
-  const [run, runArgs] = broken ? [process.execPath, ['-e', FAIL_NOW]]
+  const [run, runArgs] = broken ? [process.execPath, ['-e', WAIT_THEN_FAIL, '--', String(delayMs)]]
     : delayMs > 0 ? [process.execPath, ['-e', WAIT_THEN_RUN, '--', String(delayMs), String(file), ...args]]
       : [file, args];
   return execFile.call(this, run, runArgs, options, (...reply) => {
