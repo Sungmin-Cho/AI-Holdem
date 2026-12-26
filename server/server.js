@@ -1951,6 +1951,17 @@ if (isDirectRun) {
     console.error('usage: node server/server.js --game-dir game --port 8877 --token <t>');
     process.exit(2);
   }
-  const { port } = await startServer(opts);
-  process.stdout.write(`listening 127.0.0.1:${port}\n`);
+  // In a function, not awaited at the top level: ending a worker thread while V8 starts a module that has a top-level await, or runs the body of
+  // one that imports it, can take the whole process down (nodejs/node#67550), and the tests end a relay's worker there (#508).
+  const main = async () => {
+    const { port } = await startServer(opts);
+    process.stdout.write(`listening 127.0.0.1:${port}\n`);
+  };
+  // The error of a start that fails is thrown again outside the promise: by default Node then reports it and ends the process with code 1, as it
+  // did when the start was awaited there. Left a rejection, it would follow --unhandled-rejections, which a relay inherits in NODE_OPTIONS, and
+  // could end with 0. The code is set first for a listener loaded the same way: where that takes the error and does no more, 1 is what is left.
+  main().catch((error) => {
+    process.exitCode = 1;
+    queueMicrotask(() => { throw error; });
+  });
 }
