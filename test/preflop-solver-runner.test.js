@@ -354,6 +354,28 @@ test('B11: the admission starts when the allowance is the estimate and reads, bu
   await solver.close();
 });
 
+// #498 PR-B2a (DESIGN §12.5): what building the model used and let go stays in the process (measured on macOS: its
+// allocator keeps the freed blocks), so the phases after the build count it again; the phases themselves are as they were
+test('B2a: the estimate\'s resident bytes are the build\'s peak less what the model keeps, and the total counts them after the build', () => {
+  const cases = [
+    ['two seats, the tables', resolveSpec({ schema: 1, seats: 2, stacks: [10000, 1500], ante: 0 }),
+      { kind: 'joint2', classes: 169, source: 'tables', triple: false, tableBytes: { pair: 114_952, triple: 0 } }, 5],
+    ['three seats, the tables', resolveSpec({ schema: 1, seats: 3, stacks: [10000, 10000, 1500], ante: 100 }),
+      { kind: 'joint3', classes: 169, source: 'tables', triple: true, tableBytes: { pair: 114_952, triple: 19_651_352 } }, 1],
+    ['six seats, content', six, descriptorOf(sixModel(false)), 2],
+  ];
+  for (const [label, { spec, tables }, descriptor, threads] of cases) {
+    const estimate = estimatePreflopBytes(spec, tables, descriptor, { threads });
+    const model = modelBytes(descriptor);
+    assert.equal(estimate.resident, model.peak - model.kept, `${label}: resident`);
+    assert.ok(estimate.resident > 0, `${label}: the build lets go of bytes`);
+    const { prepare, decompose, run, result } = estimate.phases;
+    assert.equal(prepare, BASE_BYTES.process + model.peak + estimate.arrays.eqr, `${label}: the prepare phase as it was`);
+    assert.equal(estimate.total, Math.max(prepare, decompose + estimate.resident, run + estimate.resident, result + estimate.resident), `${label}: total`);
+    assert.ok(estimate.total > Math.max(...Object.values(estimate.phases)), `${label}: the total is above every phase alone`);
+  }
+});
+
 test('B11: an input that cannot be solved is refused as invalid before the admission and the cancel, and nothing starts', async () => {
   // DESIGN §4.9: the inputs are checked before the memory is admitted. Each input below passes the estimate (which reads
   // the model's descriptor, not the model) and fails the check that comes first (decompositionOf), so it is reported as

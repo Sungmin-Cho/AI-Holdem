@@ -111,7 +111,14 @@ test('the tab is there only when the service offers it; its honesty line and hel
   assert.equal(page.$('spot-form').hidden, true);
   assert.equal(page.$('solve-panel').hidden, true);
   assert.equal(page.$('lab-honesty').textContent, PREFLOP_HONESTY_KO);
+  // (#498 PR-B2a) the tab says it takes a stack per seat, in its own words (not only as the constant it imports)
+  assert.match(page.$('lab-honesty').textContent, /^프리플랍 풀이는 좌석마다 15~100BB인 판을 칩 EV로/);
+  assert.doesNotMatch(page.$('lab-honesty').textContent, /모든 좌석의 스택이 같은/);
   assert.equal(page.$('help-pre').hidden, false);
+  const helpPre = /<li id="help-pre"[^>]*>(.*?)<\/li>/s.exec(fs.readFileSync(new URL('../server/drill-public/lab.html', import.meta.url), 'utf8'))[1];
+  assert.match(helpPre, /2~9인, 좌석마다 15~100BB\(좌석마다 달라도 됩니다 — 앱을 업데이트했다면 프리플랍 풀이 전에 학습 서비스를 다시 띄우세요\)/);
+  assert.match(helpPre, /상금 구조의 ICM은 아직 풀지 않습니다/);
+  assert.doesNotMatch(helpPre, /모든 좌석의 스택이 같은|좌석마다 다른 스택/);
   for (const id of POSTFLOP_HELP) assert.equal(page.$(id).hidden, true, id);
   assert.equal(page.$('help-pf').hidden, true);
   assert.equal(page.$('pre-stacks').querySelectorAll('input').length, 2);
@@ -147,7 +154,9 @@ test('the form sends what it says; stacks that differ and prizes come back in th
   page.$('pre-form').dispatch('submit');
   await until(() => page.view().includes('좌석마다'), 'the stacks refusal');
   assert.deepEqual(page.posts('/api/lab/preflop-solve')[0].body, { seats: 2, stacksBb: [100, 90], anteBbPercent: 0, payouts: null });
-  assert.match(page.view(), /이 판은 아직 프리플랍 풀이가 받지 않습니다\. 좌석마다 스택이 다릅니다\. 다음 단계에서 지원합니다\./);
+  // (a study service of before B2a, under this page: it says 'stacks', and the page says to start it again before solving)
+  assert.match(page.view(), /이 판은 아직 프리플랍 풀이가 받지 않습니다\. 좌석마다 스택이 다릅니다 — 지금 떠 있는 학습 서비스가 이전 판입니다\. 학습 서비스를 다시 띄운 뒤 푸세요\./);
+  assert.doesNotMatch(page.view(), /다음 단계에서 지원합니다/);
   page.$('pre-seats').value = '3'; page.$('pre-seats').dispatch('change');
   assert.equal(inputs().length, 3);
   page.$('pre-equal').click();

@@ -241,9 +241,14 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
     run,
     result: run + pages + 2 * arrays + encoding,
   };
+  // (#498 PR-B2a, DESIGN §12.5) what building the model used and let go of — its peak less what it keeps, the table files'
+  // bytes included — stays in the process for the phases after the build: on macOS the allocator keeps the freed blocks
+  // (a full GC frees the arrays and mostly leaves the RSS where it was). Measured there only; elsewhere it may be less.
+  const resident = model.peak - model.kept;
   return {
-    total: Math.max(...Object.values(phases)),
+    total: Math.max(phases.prepare, phases.decompose + resident, phases.run + resident, phases.result + resident),
     phases,
+    resident,
     holders: perHolder.map((x) => x.bytes + x.base),
     typed: perHolder.map((x) => x.typed), // the typed arrays each holder allocates itself (exact; kernel.js bytes())
     objects: perHolder.map((x) => x.objects), // each holder's tree and part objects (the whole tree in every holder)
