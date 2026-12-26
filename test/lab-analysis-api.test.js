@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { labGate } from '../tools/drill-cli.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { createLabService } from '../tools/lab-service.js';
@@ -99,6 +100,24 @@ test('while a measurement run is open every one of them says so, whatever it ask
   }
   assert.ok(fs.readFileSync(file).equals(kept));
   assert.equal(fs.existsSync(path.join(storeDir, '.training', 'grid-exposure-log.json')), false);
+});
+
+test('a stop that comes while a measurement run is open is told so and is done all the same', async (t) => {
+  // A solver that never says anything: the run goes on until it is ended.
+  const threads = [];
+  const silent = () => { const thread = Object.assign(new EventEmitter(), { terminated: 0, postMessage() {}, unref() {}, terminate() { thread.terminated += 1; return Promise.resolve(); } }); threads.push(thread); return thread; };
+  const { gameId, call, storeDir } = await serve(t, { server: (store) => {
+    const library = createReplayLibrary(store);
+    return { labService: createLabService({ storeDir: store, makeAnalysisThread: silent, readGame: (game, { signal }) => library.readReportGame(game, { budget: { used: 0, limit: library.reportReadBytes }, signal }) }) };
+  } });
+  const { run } = await call('POST', 'analysis-start', { gameId });
+  for (let k = 0; threads.length === 0; k += 1) { assert.ok(k < 3000, 'the solve begins'); await sleep(10); }
+  measuring(storeDir);
+  assert.deepEqual(await call('POST', 'analysis-stop', { solveId: run.id }), { status: 409, ok: false, code: 'GRID_LOCKED' });
+  fs.rmSync(path.join(storeDir, '.training', 'drill-session.json'));
+  const { run: after } = await call('GET', `analysis-run?id=${run.id}`);
+  assert.deepEqual([after.state, after.code, threads.length], ['stopped', 'USER', 1]);
+  assert.ok(threads[0].terminated > 0, 'and its solver is ended');
 });
 
 test('a game that is not a finished tournament is refused, and without the replay library there is none', async (t) => {
