@@ -68,7 +68,15 @@ export const NAMED = {
   // 25.2 / 32.0 without. That filled loop-b (36.1 / 39.2 on Node 20 over the #514 runs), so #514 moved participant-api to
   // loop-c. lab-page (2.2 / 2.7, hashed) and server-security-gates (1.8 / 2.5, from recovery) came here into the room left.
   'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'policy-v3-gates.test.js',
-    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js'],
+    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js',
+    // the three-player solver (#521): 1.3 / 1.1 min together on Windows Node 20 / 22 and 1.8 / 0.9 on Linux in its PR's run
+    // 51868292976, no file over 0.4. Unnamed, all nine go to Linux rest, which took 37.2 test minutes with them on Node 20 in that
+    // run. Over it, the last run of PR 530 (51861937442) and five of main (51855278731, 51837799504, 51705426740, 51642946115,
+    // 51549346557) loop-b has the lowest Windows max with them, 29.1 / 27.7, and Linux mixed 24.2 / 24.1; Linux rest is at 36.4 / 34.4
+    // without them and at 38.2 / 35.2 with them.
+    'lab-solver-threeway.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
+    'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
+    'solver-threeway-terminals.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',

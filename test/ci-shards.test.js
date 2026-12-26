@@ -92,7 +92,10 @@ test('#206 named partitions reserve headroom for Windows recovery', () => {
   assert.deepEqual(new Set(Object.keys(NAMED)), new Set(['study-a', 'study-b', 'study-c', 'learning-a', 'learning-b', 'loop', 'loop-b', 'loop-c', 'recovery']));
   assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js']);
   assert.deepEqual(NAMED['loop-b'], ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'policy-v3-gates.test.js',
-    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js']);
+    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js',
+    'lab-solver-threeway.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
+    'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
+    'solver-threeway-terminals.test.js']);
   assert.deepEqual(NAMED['loop-c'], ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
     'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
     'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
