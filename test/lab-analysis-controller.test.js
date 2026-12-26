@@ -1,0 +1,573 @@
+// The tab of a tournament's analysis on the solver lab page (#545 PR-B): what it asks the service, when, and what of the answers it
+// keeps. The page is the real one on a small DOM (test/helpers/lab-page-harness.mjs), against a scripted service whose answers have the
+// shapes of tools/lab-service.js. What the screen says of a record is test/lab-analysis-page.test.js.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { ANALYSIS_FOUND_KO, ANALYSIS_LIVE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNKNOWN_KO, ANALYSIS_UNSEEN_KO, ANALYSIS_UNSURE_KO } from '../server/drill-public/lab-format.js';
+import { GAMES, allOf, analysisService, analysisTab, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
+import { PRESETS, open, riverThenFlopForm, stoppedFlop } from './helpers/lab-page-harness.mjs';
+import { solvedRow } from './helpers/lab-analysis-rows.mjs';
+
+const [A, B, C] = GAMES;
+const rows = (...losses) => losses.map((loss, k) => solvedRow({ hand: k + 1, at: k + 1, loss, best: 'bet' }));
+/** A service with records of the first two games, told apart by their sums (1.5 and 2.5). */
+const recorded = (options) => { const svc = analysisService(options); svc.an.records = { [A]: recordOf(A, rows(1.5)), [B]: recordOf(B, rows(2.5)) }; svc.an.all = allOf(rows(1.5, 2.5), [{ gameId: A }, { gameId: B }]); return svc; };
+const HELD = { ok: false, code: 'CONNECTION' };
+
+test('whether the service analyses tournaments is asked once, of a service with a play record only, and a service that does not say so has no such tab', async (t) => {
+  const page = await analysisTab(t, { tab: false });
+  assert.deepEqual(page.svc.requests.map(({ route }) => route), ['/api/lab/presets', '/api/health']);
+  assert.equal(page.$('tab-analysis').hidden, false);
+  for (const options of [{ capabilities: undefined }, { capabilities: { labAnalysis: 7 } }, { capabilities: { solverLab: 1 } }, { answers: { '/api/health': () => ({ ok: false, code: 'CONNECTION' }) } }]) {
+    const svc = analysisService(options);
+    if (options.capabilities === undefined && !options.answers) svc.answers['/api/health'] = () => ({ ok: true });
+    const other = await analysisTab(t, { svc, tab: false });
+    assert.deepEqual([other.$('tab-analysis').hidden, other.svc.requests.length, other.status()], [true, 2, ''], JSON.stringify(options));
+  }
+  const bare = await analysisTab(t, { svc: analysisService({ presets: { ...PRESETS, replay: false } }), tab: false });
+  assert.deepEqual([bare.svc.requests.map(({ route }) => route), bare.$('tab-analysis').hidden], [['/api/lab/presets'], true]);
+  const refused = await analysisTab(t, { svc: analysisService({ answers: { '/api/health': () => ({ ok: false, code: 'UNAUTHORIZED' }) } }), tab: false });
+  assert.deepEqual([refused.$('tab-analysis').hidden, refused.controller.state.error], [true, 'UNAUTHORIZED']);
+});
+
+test('opening the tab lists the finished tournaments and asks nothing of the lab: no value is read and nothing is started', async (t) => {
+  const svc = recorded();
+  svc.an.games = [gameRow('99999999-9999-4999-8999-999999999999', { status: 'active' }), gameRow(A), gameRow('88888888-8888-4888-8888-888888888888', { mode: 'cash' }), gameRow(B),
+    { ...gameRow('77777777-7777-4777-8777-777777777777'), mode: null, status: 'unavailable', unavailableCode: 'REPLAY_UNAVAILABLE' }];
+  const page = await analysisTab(t, { svc });
+  assert.deepEqual(page.an().games.map(({ gameId }) => gameId), [A, B]);
+  assert.deepEqual([page.an().gameId, page.$('an-games').value, page.$('an-more').hidden], [A, A, true]);
+  assert.deepEqual(svc.asked(), []);
+  assert.equal(page.minutes(), 0, 'the list is not the lab’s: no minute of its own');
+  // The list stays as the tab is left and opened again; it is not read again.
+  await page.controller.setMode('spot');
+  await page.controller.setMode('analysis');
+  await page.settled();
+  assert.deepEqual([svc.sent('/api/replays/games').length, svc.asked()], [1, []]);
+});
+
+test('a longer list is read page by page, each game once; a page that cannot be read is asked for again, of half as many games where they were too much', async (t) => {
+  const svc = analysisService();
+  const id = (k) => `${String(k).padStart(8, '0')}-0000-4000-8000-000000000000`;
+  svc.an.games = Array.from({ length: 60 }, (_, k) => gameRow(id(k), k < 25 ? { mode: 'cash' } : {}));
+  const page = await analysisTab(t, { svc });
+  assert.deepEqual([page.an().games, page.an().gameId, page.$('an-more').hidden, page.$('an-start').disabled], [[], null, false, true]);
+  assert.match(page.$('an-list').textContent, /여기까지는 끝난 토너먼트가 없습니다/);
+  // (A game finished meanwhile moves the rest down: the last one of the page before comes again.)
+  await page.controller.anMoreGames();
+  svc.an.games.unshift(gameRow(id(99), { mode: 'cash' }));
+  svc.refusals['/api/replays/games'] = { ok: false, code: 'REPLAY_LIMIT_EXCEEDED' };
+  page.$('an-more').click();
+  await page.settled();
+  assert.deepEqual([page.an().games.length, page.an().listError, page.$('an-more').textContent], [25, 'REPLAY_LIMIT_EXCEEDED', '줄여서 다시 읽기']);
+  page.$('an-more').click();
+  await page.settled();
+  assert.deepEqual(svc.sent('/api/replays/games').map(({ search }) => search), ['offset=0&limit=25', 'offset=25&limit=25', 'offset=50&limit=25', 'offset=50&limit=12']);
+  assert.deepEqual([page.an().games.length, new Set(page.an().games.map(({ gameId }) => gameId)).size, page.an().next, page.$('an-more').hidden], [35, 35, null, true]);
+  const asked = svc.requests.length;
+  await page.controller.anMoreGames();
+  assert.equal(svc.requests.length, asked, 'there is no more');
+  // A connection that is lost: said beside the list, and the list can be asked for again.
+  const lost = await analysisTab(t, { svc: analysisService({ answers: { '/api/replays/games': (_b, _q, s, base) => { s.lists = (s.lists ?? 0) + 1; return s.lists === 1 ? HELD : { ok: true, games: s.an.games, nextOffset: null }; } } }) });
+  assert.deepEqual([lost.an().games, lost.$('an-more').textContent], [null, '목록 다시 읽기']);
+  assert.notEqual(lost.$('an-list').textContent, '');
+  lost.$('an-more').click();
+  await lost.settled();
+  assert.deepEqual([lost.an().games.length, lost.$('an-list').textContent], [3, '']);
+});
+
+test('an analysis is started once, looked at every second and told as it goes; its end is told and no value is read for it', async (t) => {
+  const page = await analysisTab(t, { svc: recorded() });
+  const { svc } = page;
+  await page.start();
+  assert.deepEqual(svc.sent('/api/lab/analysis-start').map(({ body }) => body), [{ gameId: A }]);
+  assert.match(page.runLine(), /^게임 11111111|^2026/);
+  assert.match(page.runLine(), /분석 중 · 결정 0\/10개/);
+  assert.deepEqual([page.$('an-start').disabled, page.$('an-stop').hidden, page.$('an-stop').disabled], [true, false, false]);
+  await page.controller.anStart(B);
+  assert.equal(svc.sent('/api/lab/analysis-start').length, 1, 'there is one at a time');
+  svc.an.at(4, { current: { hand: 7, street: 'turn' } });
+  const minutes = page.minutes();
+  await page.poll();
+  assert.match(page.runLine(), /결정 4\/10개 · 지금 핸드 7의 턴/);
+  assert.equal(page.minutes(), minutes + 1, 'what the gate let through may be shown for a minute');
+  svc.an.end('done', null, { done: 10 });
+  await page.poll();
+  assert.match(page.runLine(), /분석이 끝났습니다\. 결정 10\/10개까지/);
+  assert.deepEqual([page.live().length, page.$('an-stop').hidden, page.$('an-start').disabled], [0, true, false]);
+  assert.equal(svc.values(), 0);
+  // How it ended stays until something else is started; what was read of it is beside it.
+  await page.read();
+  assert.match(page.runLine(), /분석이 끝났습니다/);
+  assert.equal(page.an().record.gameId, A);
+  await page.start();
+  assert.match(page.runLine(), /분석 중/);
+  assert.equal(page.an().record.gameId, A, 'the values on screen stay as another run of it begins');
+});
+
+test('what was read comes off with the minute, a lock, a hidden page and another tab, and none of it is read again unasked', async (t) => {
+  for (const [name, off, on] of [
+    ['minute', (page) => page.endMinute(), (page) => page.checkGate()],
+    ['hidden', (page) => page.hide(), (page) => page.back()],
+    ['lock', async (page) => { page.svc.locked = 'GRID_LOCKED'; page.checkGate(); await page.settled(); }, (page) => { page.svc.locked = null; page.checkGate(); }],
+    ['tab', (page) => page.controller.setMode('spot'), (page) => page.controller.setMode('analysis')],
+  ]) {
+    for (const what of ['record', 'all']) {
+      const page = await analysisTab(t, { svc: recorded() });
+      await page.start();
+      page.$(what === 'record' ? 'an-read' : 'an-all').click();
+      await page.settled();
+      assert.ok(page.an()[what], `${name}: ${what} was read`);
+      assert.match(page.view(), what === 'record' ? /1\.5BB/ : /4BB/);
+      const values = page.svc.values();
+      const looks = page.svc.sent('/api/lab/analysis-run').length;
+      await off(page);
+      assert.deepEqual([page.an().record, page.an().all, page.an().ended, page.an().run.seen], [null, null, null, null], name);
+      assert.doesNotMatch(page.view(), /BB/, name);
+      assert.equal(page.live().length, 0, `${name}: nothing is looked at meanwhile`);
+      assert.doesNotMatch(page.runLine(), /\d\/\d/, name);
+      await page.settled();
+      await on(page);
+      await page.settled();
+      assert.deepEqual([page.an().record, page.an().all, page.svc.values()], [null, null, values], `${name}: no value is read by the page itself`);
+      assert.equal(page.svc.sent('/api/lab/analysis-run').length, looks + 1, `${name}: where the run stands is asked once`);
+      assert.match(page.runLine(), /분석 중 · 결정 0\/10개/, name);
+      assert.equal(page.live().length, 1, name);
+    }
+  }
+});
+
+test('an answer that comes after its content was taken off is not shown: a hidden page, another tab, another game, a later reading', async (t) => {
+  const cases = [
+    ['hidden', (page) => page.hide()],
+    ['tab', (page) => page.controller.setMode('spot')],
+    ['game', (page) => page.pick('an-games', B)],
+    ['reading', (page) => { assert.equal(page.$('an-all').disabled, true); return page.controller.anReadAll(); }],
+  ];
+  for (const [name, change] of cases) {
+    const page = await analysisTab(t, { svc: recorded() });
+    const hold = page.svc.hold('/api/lab/analysis');
+    page.$('an-read').click();
+    await hold.reached;
+    void change(page);
+    hold.go();
+    await page.settled();
+    assert.equal(page.an().record, null, name);
+    assert.doesNotMatch(page.views.join('\n'), /1\.5BB/, `${name}: it was never on screen`);
+    if (name === 'reading') assert.match(page.view(), /4BB/, 'the later one is');
+    if (name === 'game') assert.deepEqual([page.an().gameId, page.an().reading], [B, false]);
+  }
+  // The same of a look at a run.
+  const page = await running(t);
+  const hold = page.svc.hold('/api/lab/analysis-run');
+  page.svc.an.at(8);
+  await page.poll({ wait: false });
+  await hold.reached;
+  page.hide();
+  hold.go();
+  await page.settled();
+  assert.equal(page.an().run.seen, null);
+  assert.equal(page.runLine(), ANALYSIS_UNSEEN_KO);
+  assert.equal(page.live().length, 0);
+});
+
+test('an answer that says an analysis of the game goes on makes it this page’s to stop, even where its values may not be shown any more', async (t) => {
+  for (const late of [false, true]) {
+    const svc = recorded();
+    svc.an.begin(A);
+    const page = await analysisTab(t, { svc });
+    assert.equal(page.an().run, null, 'the page does not know of it');
+    const hold = svc.hold('/api/lab/analysis');
+    page.$('an-read').click();
+    await hold.reached;
+    if (late) page.pick('an-games', B);
+    hold.go();
+    await page.settled();
+    assert.equal(page.an().run.id, svc.an.run.id);
+    assert.equal(page.an().record === null, late);
+    assert.match(page.runLine(), /분석 중/);
+    page.$('an-stop').click();
+    await page.settled();
+    assert.deepEqual(svc.sent('/api/lab/analysis-stop').map(({ body }) => body), [{ solveId: 'flop-run-1' }]);
+    assert.match(page.runLine(), /중단/);
+    assert.equal(page.an().run, null);
+  }
+});
+
+test('a start that finds another solve in its place says so and starts nothing; the user’s word names that solve and that game', async (t) => {
+  const svc = recorded();
+  svc.an.holder = { solveId: 'pf-7' };
+  const page = await analysisTab(t, { svc });
+  await page.start();
+  assert.deepEqual(page.an().occupied, { id: 'pf-7', gameId: A });
+  assert.equal(page.an().run, null);
+  assert.match(page.view(), /열려 있는 풀이가 있습니다/);
+  // (Another game chosen: the offer was for the first one.)
+  page.pick('an-games', B);
+  assert.equal(page.an().occupied, null);
+  assert.doesNotMatch(page.view(), /열려 있는 풀이/);
+  await page.start();
+  page.press('그 풀이를 닫고 분석 시작');
+  await page.settled();
+  assert.deepEqual(svc.sent('/api/lab/analysis-start').map(({ body }) => body), [{ gameId: A }, { gameId: B }, { gameId: B, replace: 'pf-7' }]);
+  assert.match(page.runLine(), /분석 중/);
+  assert.equal(page.an().occupied, null);
+});
+
+test('a start that finds an analysis going on takes that one up: it is told, looked at and can be stopped, and no second one is started', async (t) => {
+  const svc = recorded();
+  svc.an.begin(C);
+  const page = await analysisTab(t, { svc });
+  await page.start();
+  assert.deepEqual([page.an().run.id, page.an().run.gameId, page.an().occupied], ['flop-run-1', C, null]);
+  assert.match(page.view(), new RegExp(ANALYSIS_FOUND_KO));
+  assert.match(page.runLine(), /분석 중/);
+  assert.equal(page.svc.sent('/api/lab/analysis-start').length, 1);
+  // Its end takes the notice off with it.
+  svc.an.end('done', null, { done: 10 });
+  await page.poll();
+  assert.doesNotMatch(page.view(), new RegExp(ANALYSIS_FOUND_KO));
+});
+
+test('a start whose answer never came is told as not known; asked again, the one that did start is found', async (t) => {
+  const page = await analysisTab(t, { svc: recorded() });
+  const { svc } = page;
+  svc.answerWith = HELD;
+  const hold = svc.hold('/api/lab/analysis-start');
+  page.$('an-start').click();
+  await hold.reached;
+  hold.go();
+  await page.settled();
+  assert.match(page.view(), new RegExp(ANALYSIS_UNSURE_KO));
+  assert.deepEqual([page.an().run, page.an().starting, svc.an.run.state], [null, false, 'running']);
+  await page.start();
+  assert.equal(page.an().run.id, svc.an.run.id);
+  assert.match(page.view(), new RegExp(ANALYSIS_FOUND_KO));
+});
+
+test('a refusal is said in its own words, and one that came through the gate comes off with the content', async (t) => {
+  for (const [code, text, content] of [['LAB_ANALYSIS_TOO_LARGE', /2,000개/, true], ['LAB_ANALYSIS_NEWER', /더 새 버전/, true], ['REPLAY_NOT_FOUND', /기록을 찾을 수 없습니다/, true], ['LOCKED', /./, false], ['LAB_BUSY', /./, false]]) {
+    for (const route of ['/api/lab/analysis-start', '/api/lab/analysis']) {
+      const page = await analysisTab(t, { svc: recorded() });
+      page.svc.refusals[route] = { ok: false, code };
+      const minutes = page.minutes();
+      if (route.endsWith('start')) await page.start(); else await page.read();
+      assert.deepEqual([page.an().error, page.an().run, page.an().record], [code, null, null]);
+      assert.match(page.view(), text, code);
+      assert.equal(page.minutes(), minutes + (content ? 1 : 0), `${code}: a minute for what the gate let through`);
+      page.hide();
+      assert.equal(page.an().error, null, code);
+    }
+  }
+});
+
+test('a measurement run that is open: whatever the tab asks, nothing of it is shown, and the values that were go', async (t) => {
+  for (const id of ['an-read', 'an-all', 'an-start']) {
+    const page = await analysisTab(t, { svc: recorded() });
+    await page.read();
+    assert.match(page.view(), /1\.5BB/);
+    page.svc.locked = 'GRID_LOCKED';
+    page.$(id).click();
+    await page.settled();
+    assert.deepEqual([page.controller.state.locked, page.an().record, page.an().all, page.an().run, page.an().error], [true, null, null, null, null], id);
+    assert.doesNotMatch(page.view(), /BB/, id);
+    assert.deepEqual([page.$('an-read').disabled, page.$('an-all').disabled, page.$('an-start').disabled], [true, true, true], id);
+    const asked = page.svc.asked().length;
+    page.svc.locked = null;
+    page.checkGate();
+    await page.settled();
+    assert.deepEqual([page.controller.state.locked, page.svc.asked().length, page.$('an-read').disabled], [false, asked, false], `${id}: nothing is asked again by itself`);
+  }
+});
+
+test('an analysis that started is this page’s to stop and holds the place, however late the page hears of it', async (t) => {
+  for (const [name, change] of [['tab', (page) => page.controller.setMode('spot')], ['hidden', (page) => page.hide()]]) {
+    const page = await analysisTab(t, { svc: recorded() });
+    const hold = page.svc.hold('/api/lab/analysis-start');
+    page.$('an-start').click();
+    await hold.reached;
+    void change(page);
+    hold.go();
+    await page.settled();
+    assert.deepEqual([page.an().run.id, page.an().run.seen, page.live().length], ['flop-run-1', null, 0], name);
+    if (name === 'hidden') { assert.equal(page.runLine(), ANALYSIS_UNSEEN_KO); page.back(); } else await page.controller.setMode('analysis');
+    await page.settled();
+    assert.match(page.runLine(), /분석 중/, name);
+  }
+});
+
+test('the place an analysis takes was another solve’s of this page: that one is gone from its own tab, with its values', async (t) => {
+  for (const make of [riverThenFlopForm, stoppedFlop]) {
+    const page = await open(t, { svc: analysisService() });
+    await make(page);
+    const { solveId } = page.controller.state.solve;
+    page.svc.an.holder = { solveId };
+    await page.controller.setMode('analysis');
+    await page.settled();
+    page.$('an-start').click();
+    await page.settled();
+    assert.equal(page.controller.state.an.occupied.id, solveId, 'the page’s own solve is not closed unasked');
+    assert.equal(page.controller.state.solve.solveId, solveId);
+    page.press('그 풀이를 닫고 분석 시작');
+    await page.settled();
+    assert.deepEqual([page.controller.state.solve, page.controller.state.detail, page.controller.state.an.run.id], [null, null, 'flop-run-1']);
+    const asked = page.svc.requests.length;
+    await page.controller.setMode('spot');
+    await page.settled();
+    assert.equal(page.$('lab-view').querySelectorAll('.lab-node').length, 0, 'no node of it on screen');
+    assert.equal(page.svc.requests.slice(asked).filter(({ route }) => route === '/api/lab/node').length, 0);
+  }
+});
+
+test('a stop names the run its button was drawn for, works through a lock and a cover, and is told once it may be', async (t) => {
+  for (const [name, off, on] of [
+    ['lock', async (page) => { page.svc.locked = 'GRID_LOCKED'; page.checkGate(); await page.settled(); }, (page) => { page.svc.locked = null; page.checkGate(); }],
+    ['hidden', (page) => page.hide(), (page) => page.back()],
+  ]) {
+    const page = await running(t);
+    await off(page);
+    assert.deepEqual([page.$('an-stop').hidden, page.$('an-stop').disabled, page.runLine()], [false, false, ANALYSIS_UNSEEN_KO], name);
+    page.$('an-stop').click();
+    await page.settled();
+    assert.equal(page.svc.an.run.state, 'stopped', name);
+    assert.deepEqual([page.runLine(), page.live().length], [ANALYSIS_STOP_SENT_KO, 0], name);
+    assert.equal(page.svc.sent('/api/lab/analysis-run').length, 1, `${name}: where it stands is not asked while it may not be shown`);
+    await on(page);
+    await page.settled();
+    assert.match(page.runLine(), /결정 3\/10개까지/, name);
+    assert.deepEqual([page.an().run, page.live().length], [null, 0], name);
+    assert.equal(page.svc.sent('/api/lab/analysis-run').length, 2, name);
+  }
+});
+
+test('a stop the service could not answer: busy, it is looked at again; the measurement run it met takes the content off; lost, it can be asked again', async (t) => {
+  const busy = await running(t);
+  busy.svc.refusals['/api/lab/analysis-stop'] = { ok: false, code: 'LOCKED' };
+  busy.svc.an.end('stopped', 'USER');
+  busy.$('an-stop').click();
+  await busy.settled();
+  assert.equal(busy.runLine(), ANALYSIS_STOP_SENT_KO);
+  await busy.poll();
+  assert.match(busy.runLine(), /결정 3\/10개까지/, 'the look that was due says how it ended');
+  assert.equal(busy.an().run, null);
+
+  // Busy, and the tab is left as it is said: nothing is looked at from there, and once as the tab is back.
+  const left = await running(t);
+  left.svc.refusals['/api/lab/analysis-stop'] = { ok: false, code: 'LOCKED' };
+  const hold = left.svc.hold('/api/lab/analysis-stop');
+  left.$('an-stop').click();
+  await hold.reached;
+  const gone = left.controller.setMode('spot');
+  hold.go();
+  await gone;
+  await left.settled();
+  assert.deepEqual([left.an().run.stopSent, left.live().length, left.svc.sent('/api/lab/analysis-run').length], [true, 0, 1]);
+  await left.controller.setMode('analysis');
+  await left.settled();
+  assert.equal(left.svc.sent('/api/lab/analysis-run').length, 2);
+  assert.equal(left.svc.values(), 0);
+
+  const locked = await running(t, { svc: recorded() });
+  await locked.read();
+  locked.svc.locked = 'GRID_LOCKED';
+  locked.$('an-stop').click();
+  await locked.settled();
+  assert.deepEqual([locked.an().record, locked.controller.state.locked, locked.runLine()], [null, true, ANALYSIS_STOP_SENT_KO]);
+  assert.doesNotMatch(locked.view(), /BB/);
+
+  const lost = await running(t);
+  lost.svc.refusals['/api/lab/analysis-stop'] = HELD;
+  lost.$('an-stop').click();
+  await lost.settled();
+  assert.deepEqual([lost.an().run.stopSent, lost.$('an-stop').disabled, lost.svc.an.run.state], [false, false, 'running'], 'nothing is said to have been asked');
+  lost.$('an-stop').click();
+  await lost.settled();
+  assert.equal(lost.svc.an.run.state, 'stopped');
+});
+
+test('a run the service no longer knows is told as such, once; a lost connection stops the looks until the user asks', async (t) => {
+  const unknown = await running(t);
+  unknown.svc.an.run = null;
+  await unknown.poll();
+  assert.match(unknown.runLine(), new RegExp(ANALYSIS_UNKNOWN_KO));
+  assert.deepEqual([unknown.an().run, unknown.live().length, unknown.svc.values()], [null, 0, 0]);
+
+  const lost = await running(t);
+  lost.svc.refusals['/api/lab/analysis-run'] = HELD;
+  await lost.poll();
+  assert.equal(lost.live().length, 0);
+  assert.equal(lost.an().stalled, true);
+  assert.equal(lost.$('an-recheck').hidden, false);
+  lost.svc.an.at(6);
+  lost.$('an-recheck').click();
+  await lost.settled();
+  assert.match(lost.runLine(), /6\/10개/);
+  assert.deepEqual([lost.live().length, lost.$('an-recheck').hidden], [1, true]);
+
+  // A run not yet heard of, and no connection: what is said is that it could not be looked at.
+  const unseen = await running(t);
+  unseen.hide();
+  unseen.svc.refusals['/api/lab/analysis-run'] = HELD;
+  unseen.back();
+  await unseen.settled();
+  assert.equal(unseen.runLine(), ANALYSIS_STALLED_KO);
+
+  // Busy: it is asked again by itself.
+  const busy = await running(t);
+  busy.svc.refusals['/api/lab/analysis-run'] = { ok: false, code: 'LOCKED' };
+  await busy.poll();
+  assert.match(busy.runLine(), /3\/10개/);
+  busy.svc.an.at(5);
+  await busy.poll();
+  assert.match(busy.runLine(), /5\/10개/);
+});
+
+test('what is asked of a run that is over says nothing of the one that followed it', async (t) => {
+  // A look at the first is on its way while a second is found.
+  for (const answered of [true, false]) {
+    const page = await running(t, { svc: recorded() });
+    const { svc } = page;
+    const look = svc.hold('/api/lab/analysis-run', { answered });
+    await page.poll({ wait: false });
+    await look.reached;
+    svc.an.end('done', null, { done: 10 });
+    svc.an.begin(B);
+    svc.an.at(2);
+    page.pick('an-games', B);
+    page.$('an-read').click();
+    look.go();
+    await page.settled();
+    assert.deepEqual([page.an().run?.id, page.an().record?.gameId], ['flop-run-2', B], `answered ${answered}`);
+    assert.match(page.runLine(), /2\/10개/);
+    assert.equal(page.live().length, 1, 'one look is due');
+    // A stop of the first one's button does nothing to the second.
+    await page.controller.anStop('flop-run-1');
+    assert.equal(svc.sent('/api/lab/analysis-stop').length, 0);
+  }
+});
+
+test('a button left on screen by a paint that failed stops the run it was drawn for and no other', async (t) => {
+  const page = await running(t, { svc: recorded() });
+  const { svc } = page;
+  const mend = page.breakPaint('solve-line');
+  svc.an.end('done', null, { done: 10 });
+  svc.an.begin(B);
+  await page.poll();
+  await page.controller.anRead(B);
+  await page.settled();
+  assert.equal(page.an().run.id, 'flop-run-2');
+  assert.equal(page.$('an-stop').dataset.run, 'flop-run-1', 'the paint did fail');
+  page.$('an-stop').click();
+  await page.settled();
+  assert.deepEqual([svc.sent('/api/lab/analysis-stop').length, svc.an.run.state], [0, 'running']);
+  mend();
+  page.$('an-stop').click();
+  await page.settled();
+  assert.deepEqual(svc.sent('/api/lab/analysis-stop').map(({ body }) => body), [{ solveId: 'flop-run-2' }]);
+});
+
+test('a refused authorization empties the tab, the list of games too, and nothing more is asked', async (t) => {
+  for (const [route, act] of [['/api/lab/analysis', (page) => page.$('an-read').click()], ['/api/lab/analyses', (page) => page.$('an-all').click()], ['/api/lab/analysis-stop', (page) => page.$('an-stop').click()],
+    ['/api/lab/analysis-run', (page) => page.poll()], ['/api/replays/games', (page) => { page.an().next = 25; return page.controller.anMoreGames(); }]]) {
+    const page = await running(t, { svc: recorded() });
+    await page.read();
+    page.svc.refusals[route] = { ok: false, code: 'UNAUTHORIZED' };
+    await act(page);
+    await page.settled();
+    const an = page.an();
+    assert.deepEqual([an.record, an.games, an.gameId, an.run, an.ended, an.error, page.live().length], [null, null, null, null, null, null, 0], route);
+    assert.doesNotMatch(page.view(), /BB/, route);
+    assert.deepEqual([page.$('an-games').children.length, page.runLine(), page.$('an-stop').hidden], [0, '', true], route);
+    const asked = page.svc.requests.length;
+    page.$('an-read').click(); page.$('an-all').click(); page.$('an-start').click();
+    await page.controller.anRead(A);
+    await page.controller.anStart(A);
+    await page.settled();
+    assert.equal(page.svc.requests.length, asked, `${route}: nothing more is asked`);
+  }
+});
+
+test('a page that is left asks nothing more and keeps nothing', async (t) => {
+  const page = await running(t, { svc: recorded() });
+  await page.read();
+  const hold = page.svc.hold('/api/lab/analysis-run');
+  await page.poll({ wait: false });
+  await hold.reached;
+  page.doc.defaultView.fire('pagehide', { persisted: false });
+  hold.go();
+  await page.settled();
+  assert.deepEqual([page.an().record, page.an().run, page.an().games, page.live().length], [null, null, null, 0]);
+});
+
+test('an analysis in the place of a postflop, a push/fold or a preflop solve: the box says what goes on, its button names that run, and its end takes the box off', async (t) => {
+  const presets = { ...PRESETS, preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: 15, max: 100 }, ante: { min: 10, max: 100 }, deadlines: { headsUp: 60_000, more: 480_000, graceMs: 60_000 } } };
+  const holding = (_body, _query, { an }) => ({ ok: false, code: 'LAB_OCCUPIED', solve: an.holder });
+  const answers = { '/api/lab/pushfold-solve': holding, '/api/lab/preflop-solve': holding, '/api/lab/solve': (body, query, s, base) => (body !== undefined && s.an.holder && body.replace !== s.an.holder.solveId ? holding(body, query, s) : base(body, query)) };
+  const tabs = [
+    ['spot', async (page) => { page.pick('f-street', 'river'); page.$('spot-form').dispatch('submit'); await page.settled(); }, (page) => page.controller.state.occupied?.solveId, '/api/lab/solve'],
+    ['pushfold', async (page) => { page.$('pf-form').dispatch('submit'); await page.settled(); }, (page) => page.controller.state.pf.occupied?.id, '/api/lab/pushfold-solve'],
+    ['preflop', async (page) => { page.$('pre-form').dispatch('submit'); await page.settled(); }, (page) => page.controller.state.pre.occupied?.id, '/api/lab/preflop-solve'],
+  ];
+  for (const [mode, ask, held, route] of tabs) {
+    const page = await running(t, { svc: analysisService({ presets, answers }) });
+    await page.controller.setMode(mode);
+    await page.settled();
+    await ask(page);
+    assert.equal(held(page), 'flop-run-1', mode);
+    const said = mode === 'spot' ? page.$('occupied-text').textContent : page.view();
+    assert.ok(said.includes(ANALYSIS_LIVE_KO), mode);
+    assert.doesNotMatch(said, /다른 창에서 연 풀이|열려 있는 풀이가 있습니다/, mode);
+    const press = () => { if (mode === 'spot') page.$('occupied-replace').click(); else page.press('분석을 멈추고 풀기'); };
+    if (mode === 'spot') assert.equal(page.$('occupied-replace').textContent, '분석을 멈추고 풀기');
+    press();
+    await page.settled();
+    assert.equal(page.svc.sent(route, 'POST').at(-1).body.replace, 'flop-run-1', mode);
+
+    // Its end, heard of on its own tab, takes the offer off this one.
+    const over = await running(t, { svc: analysisService({ presets, answers }) });
+    await over.controller.setMode(mode);
+    await over.settled();
+    await ask(over);
+    assert.equal(held(over), 'flop-run-1', mode);
+    over.svc.an.end('done', null, { done: 10 });
+    const kept = mode === 'spot';
+    await over.controller.setMode('analysis');
+    await over.settled();
+    if (kept) assert.equal(held(over), undefined, `${mode}: nobody holds the place`);
+    assert.equal(over.an().run, null);
+    await over.controller.setMode(mode);
+    await over.settled();
+    assert.equal(held(over), undefined, mode);
+  }
+});
+
+test('the box of a postflop start left on screen by a paint that failed names the solve it was drawn for', async (t) => {
+  const page = await open(t, { svc: analysisService({ answers: { '/api/lab/solve': (body, query, s, base) => (body !== undefined && s.an.holder && body.replace !== s.an.holder.solveId ? { ok: false, code: 'LAB_OCCUPIED', solve: s.an.holder } : base(body, query)) } }) });
+  const { svc } = page;
+  svc.an.holder = { solveId: 'pf-1' };
+  page.pick('f-street', 'river');
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.deepEqual([page.controller.state.occupied.solveId, page.$('occupied').hidden, page.$('occupied-replace').textContent], ['pf-1', false, '그 풀이를 닫고 풀기']);
+  const mend = page.breakPaint('solve-line');
+  svc.an.begin(A);
+  await page.controller.solve();
+  await page.settled();
+  assert.equal(page.controller.state.occupied.solveId, 'flop-run-1');
+  page.$('occupied-replace').click();
+  await page.settled();
+  assert.equal(svc.sent('/api/lab/solve', 'POST').at(-1).body.replace, 'pf-1', 'not the analysis: nobody was asked about it');
+  assert.equal(svc.an.run.state, 'running');
+  mend();
+  assert.equal(page.$('occupied-replace').dataset.solve, 'flop-run-1');
+});
+
+test('two windows: an analysis the other one stopped is told here as the user stopped it, and one it replaced as replaced', async (t) => {
+  for (const [state, code, text] of [['stopped', 'USER', /중단/], ['stopped', 'REPLACED', /다른 풀이|새 풀이|바뀌/], ['failed', 'LAB_ANALYSIS_UNWRITTEN', /./]]) {
+    const page = await running(t);
+    page.svc.an.end(state, code);
+    await page.poll();
+    assert.match(page.runLine(), text, code);
+    assert.equal(page.an().run, null, code);
+  }
+});

@@ -1287,6 +1287,8 @@ export const ANALYSIS_FOUND_KO = '이미 돌고 있는 분석이 있어 새로 �
 export const ANALYSIS_UNSURE_KO = '분석이 시작됐는지 알 수 없습니다. 다시 누르면 도는 분석을 찾고, 돌고 있지 않으면 이어서 시작합니다.';
 export const ANALYSIS_STOP_SENT_KO = '중단을 요청했습니다. 상태는 연구실 내용을 다시 볼 수 있을 때 보입니다.';
 export const ANALYSIS_UNKNOWN_KO = '서비스가 이 분석의 상태를 더 알지 못합니다. 기록된 데까지는 "결과 보기"로 볼 수 있습니다.';
+/** What the box says where another solve holds the place of the one asked for (an analysis: ANALYSIS_LIVE_KO). */
+export const LAB_OCCUPIED_KO = '다른 창에서 연 풀이가 있습니다. 풀이는 한 번에 하나만 열 수 있어, 계속하면 그 풀이는 닫힙니다.';
 /** What the page knows of a run while it may not say, or has not heard, how it stands. */
 export const ANALYSIS_UNSEEN_KO = '이 창이 아는 분석이 있습니다. 지금 상태는 확인할 수 없습니다.';
 export const ANALYSIS_STALLED_KO = '분석의 상태를 확인하지 못해 읽기를 멈췄습니다.';
@@ -1310,6 +1312,8 @@ const ANALYSIS_ERRORS = {
   LAB_OCCUPIED: '열려 있는 풀이가 있습니다. 풀이는 한 번에 하나만 열 수 있어, 계속하면 그 풀이는 닫힙니다.',
   LAB_FAILED: '분석이 실패했습니다. 다시 시도해 주세요.',
   LAB_NOT_FOUND: ANALYSIS_UNKNOWN_KO,
+  ANALYSIS_FOUND: ANALYSIS_FOUND_KO,
+  ANALYSIS_UNSURE: ANALYSIS_UNSURE_KO,
   REPLAY_NOT_FOUND: '그 토너먼트의 기록을 찾을 수 없습니다.',
   REPLAY_UNAVAILABLE: '그 토너먼트의 기록을 확인할 수 없습니다.',
   REPLAY_UNSUPPORTED: '지원하지 않는 형식의 기록이라 분석하지 않습니다.',
@@ -1335,6 +1339,7 @@ const RUN_ENDS = {
 /** How far a run got, or how it ended. It holds no value. */
 export function analysisRunLine(run) {
   if (!run) return '';
+  if (run.state === 'unknown') return ANALYSIS_UNKNOWN_KO;
   const far = `${run.done}/${run.total}개`;
   if (run.state === 'running') {
     const at = run.current ? ` · 지금 핸드 ${run.current.hand}의 ${STREETS_ALL[run.current.street] ?? '결정'}을 풀고 있습니다` : '';

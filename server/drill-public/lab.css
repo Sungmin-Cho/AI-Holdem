@@ -129,3 +129,9 @@
 .lab-pre-freq { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-1); font-variant-numeric: tabular-nums; }
 .lab-gray { color: var(--c-text-2); }
 #fi-form textarea { width: 100%; font-family: inherit; }
+/* The analysis of a tournament: the axis of its sums, and one decision under its row. */
+.lab-an-axes { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.lab-an-axes [aria-pressed="true"] { border-color: var(--c-focus); font-weight: 600; }
+.lab-an-wide { overflow-x: auto; }
+.lab-an-loss { font-weight: 600; }
+.lab-an-decision { display: grid; gap: var(--sp-1); padding: var(--sp-3); }
