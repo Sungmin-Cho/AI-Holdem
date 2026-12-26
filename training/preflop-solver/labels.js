@@ -1,5 +1,6 @@
 // The simplification labels of a result (DESIGN §4.7), pure. They are made from what was solved: the model, the mode,
 // the tables, and the kinds of end states the parts computed; never from the spec alone.
+import { TREE_VERSION } from './versions.js';
 
 /**
  * The kinds of end states in `ends` ([{ kind: 'allin' | 'flop' | 'fold', k: seats in the pot }]) for a model `mode`:
@@ -43,7 +44,7 @@ export function abstractionOf(descriptor, usage) {
     seats, shape, caps, mode, sampledTriple, exact, rank, eqr,
   } = descriptor;
   const labels = [];
-  if (shape === 'full') labels.push('tree-v1');
+  if (shape === 'full') labels.push(`tree-v${TREE_VERSION}`);
   if (caps.some((cap) => cap < seats)) labels.push(`caps-${caps.join('')}`);
   if (mode === 'independent') labels.push('independent-seats');
   if (sampledTriple && usage.triple) labels.push('triple-table-sampled');

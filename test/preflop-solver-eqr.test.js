@@ -158,7 +158,8 @@ test('the spec refuses what is outside the supported range', () => {
   const bad = [
     { ...base(), extra: 1 },
     base({ seats: 10, stacks: new Array(10).fill(10000) }),
-    base({ stacks: [10000, 10000, 10000, 10000, 10000, 9000] }),
+    base({ stacks: [10000, 10000, 10000, 10000, 10000, 1400] }), // (B2a: a stack per seat, each 15-100 BB)
+    base({ stacks: [10000, 10000, 10000, 10000, 10000, 10001] }),
     base({ stacks: new Array(6).fill(1400) }),
     base({ ante: 5 }),
     base({ utility: { kind: 'icm', prizes: [1] } }),
@@ -171,4 +172,8 @@ test('the spec refuses what is outside the supported range', () => {
     base({ eqr: 'v2' }),
   ];
   for (const input of bad) assert.throws(() => resolveSpec(input), { code: 'PREFLOP_SPEC_INVALID' }, JSON.stringify(input));
+  // (#498 PR-B2a, DESIGN §12.2) stacks that differ seat by seat are in range: taken, under their own hash
+  const perSeat = resolveSpec(base({ stacks: [10000, 10000, 10000, 10000, 10000, 9000] }));
+  assert.deepEqual(perSeat.spec.stacks, [10000, 10000, 10000, 10000, 10000, 9000]);
+  assert.notEqual(hashOf(perSeat), hashOf(resolveSpec(base())));
 });

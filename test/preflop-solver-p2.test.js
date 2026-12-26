@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 
 import { resolveSpec } from '../training/preflop-solver/spec.js';
-import { createPreflopSolver } from '../training/preflop-solver/solver.js';
+import { createPreflopSolver, familiesOf } from '../training/preflop-solver/solver.js';
 import { independentModel, jointModel } from '../training/preflop-solver/model.js';
 import { createSolver } from '../training/pushfold/pf-solver.js';
 import { createIndependentSolver } from '../training/pushfold/pf-indep.js';
@@ -40,12 +40,14 @@ const pairSha = createHash('sha256').update(pairBytes).digest('hex');
 const realPair = pairSource(openAllin2(pairBytes, pairSha));
 
 // `gainTarget` left out is both solvers' default (0.009): they stop at the first check that reaches it
-const specOf = ({ seats, stack, ante = 0, cap, maxIterations, gainTarget }) => resolveSpec({
-  schema: 1, seats, stacks: new Array(seats).fill(stack), ante, tree: { shape: 'pushfold', caps: new Array(4).fill(cap ?? Math.min(seats, 3)) }, maxIterations,
+// `stacks` (a stack per seat, #498 PR-B2a) or `stack` (every seat)
+const stacksOf = ({ seats, stack, stacks }) => (stacks === undefined ? new Array(seats).fill(stack) : [...stacks]);
+const specOf = ({ seats, stack, stacks, ante = 0, cap, maxIterations, gainTarget }) => resolveSpec({
+  schema: 1, seats, stacks: stacksOf({ seats, stack, stacks }), ante, tree: { shape: 'pushfold', caps: new Array(4).fill(cap ?? Math.min(seats, 3)) }, maxIterations,
   ...(gainTarget === undefined ? {} : { gainTarget }),
 });
-const p2SpecOf = ({ seats, stack, ante = 0, maxIterations, gainTarget }, extra = {}) => ({
-  players: seats, sb: 50, bb: 100, ante, stacks: new Array(seats).fill(stack), maxIterations, ...(gainTarget === undefined ? {} : { gainTarget }), ...extra,
+const p2SpecOf = ({ seats, stack, stacks, ante = 0, maxIterations, gainTarget }, extra = {}) => ({
+  players: seats, sb: 50, bb: 100, ante, stacks: stacksOf({ seats, stack, stacks }), maxIterations, ...(gainTarget === undefined ? {} : { gainTarget }), ...extra,
 });
 
 function assertTight(label, run) {
@@ -243,6 +245,69 @@ test('B1 tight: three seats on a synthetic bundle (Q differs from e, an all-in a
     assert.ok(createPreflopSolver(spec, tables, model).tree.terminals.some((t) => t.kind === 'allin' && t.inSeats.length === 2), `${stack} ante ${ante}: one folded, two all-in`);
     assertFixture(`synthetic 3 seats ${stack / 100} BB ante ${ante}`, {
       shape: { seats: 3, stack, ante }, count, model, makeP2: (s) => createSolver(s, bundle.triple), makeNudged: (s) => createSolver(s, nudged(bundle.triple)), C,
+    });
+  }
+});
+
+// --- #498 PR-B2a (DESIGN §12.4): a stack per seat. P2 takes a stack per seat; the pushfold shape of the tree v2 is
+// its game, and three seats of different stacks make side pots of two seats (the family Q) at equal stacks never seen.
+
+test('B2a tight: two seats of different stacks on the real pair table agree with P2 to 1e-9', () => {
+  const model = jointModel(2, { pair: realPair }, { pair: pairSha });
+  const makeP2 = (s) => createSolver(s, realPair);
+  const makeNudged = (s) => createSolver(s, nudged(realPair));
+  // [stacks, ante, count]: self, p5 at the count (first past 1e-9); default stops 25, 25
+  for (const [stacks, ante, count] of [
+    [[1500, 2500], 0, 500], // self 7.3e-14 (never), p5 7.4e-14 (never)
+    [[2500, 1600], 100, 500], // self 9.7e-14 (never), p5 2.2e-14 (never)
+  ]) {
+    assertFixture(`2 seats ${stacks.map((x) => x / 100).join('/')} BB ante ${ante}`, {
+      shape: { seats: 2, stacks, ante }, count, model, makeP2, makeNudged, C: 169,
+    });
+  }
+});
+
+test('B2a tight: three seats of different stacks on a synthetic bundle (side pots of two seats: Q) agree with P2 to 1e-9', () => {
+  const bundle = syntheticBundle(5, 33);
+  const model = jointModel(3, bundle);
+  // [stacks, ante, count]: self, p5 at the count (first past 1e-9); default stops 25, 25
+  for (const [stacks, ante, count] of [
+    [[1600, 2500, 1500], 0, 500], // self 1.6e-14 (never), p5 5.4e-14 (never)
+    [[2500, 1500, 2000], 100, 500], // self 2.6e-22 (never), p5 4.2e-22 (never)
+  ]) {
+    const { spec, tables } = specOf({ seats: 3, stacks, ante, maxIterations: 1 });
+    const tree = createPreflopSolver(spec, tables, model).tree;
+    // an all-in of three with a side pot of two: three seats in, their live contributions not all equal (the family Q)
+    assert.ok(tree.terminals.some((t) => t.kind === 'allin' && t.inSeats.length === 3 && new Set(t.inSeats.map((seat) => t.live[seat])).size > 1),
+      `${stacks}: a three-seat all-in with a side pot`);
+    assert.deepEqual(familiesOf(tree), { S: true, Q: true }, `${stacks}: the main pot of three and the side pot of two`);
+    assertFixture(`synthetic 3 seats ${stacks.map((x) => x / 100).join('/')} BB ante ${ante}`, {
+      shape: { seats: 3, stacks, ante }, count, model, makeP2: (s) => createSolver(s, bundle.triple), makeNudged: (s) => createSolver(s, nudged(bundle.triple)), C: 5,
+    });
+  }
+});
+
+test('B2a tight: four, six and nine seats of different stacks on the independent model agree with P2 (maxIn = caps) to 1e-9', () => {
+  const input = independentInput(4, 41);
+  const p2Model = p2IndependentModel(input);
+  const p2Nudged = p2IndependentModel(nudgedInput(input));
+  const model = independentModel(modelSnapshot(p2Model));
+  // [stacks, cap, ante, count]: self, p5 at the count (first past 1e-9); default stops 25, 25, 50
+  for (const [stacks, cap, ante, count] of [
+    [[2500, 1500, 2000, 1800], 3, 100, 500], // self 1.3e-13 (never), p5 1.8e-13 (never)
+    [[1500, 2500, 1700, 2500, 2000, 1600], 3, 0, 500], // self 1.6e-15 (never), p5 2.3e-15 (never)
+    [[2000, 1500, 2500, 1600, 2500, 1800, 1500, 2200, 1900], 2, 100, 200], // self 8.4e-14 (never), p5 1.8e-14 (never)
+  ]) {
+    assertFixture(`${stacks.length} seats ${stacks.map((x) => x / 100).join('/')} BB cap ${cap} ante ${ante}`, {
+      shape: {
+        seats: stacks.length, stacks, ante, cap,
+      },
+      count,
+      model,
+      makeP2: (s) => createIndependentSolver(s, p2Model),
+      makeNudged: (s) => createIndependentSolver(s, p2Nudged),
+      C: 4,
+      p2Extra: { maxIn: cap },
     });
   }
 });

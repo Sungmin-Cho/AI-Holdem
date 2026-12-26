@@ -132,10 +132,11 @@ export const LAB_LIMITS = Object.freeze({
   // seats on a second model.
   analysis: Object.freeze({ gridMs: 300_000 }),
 });
-/** The memory a preflop solve is let have: twice what is estimated (DESIGN §11.9). It is checked against the limit before the start,
- * and it is an estimate, not a bound on the child's RSS: PR-A's B10 in a thread measured up to 1.8 times the estimate, and B1's B10
- * through the service and the child up to 2.19 times (8 of 57 runs above the allowance, at most 1.095 times it). */
-export const PREFLOP_ALLOWANCE = 2;
+/** The memory a preflop solve is let have: 1.7 times what is estimated (DESIGN §11.9, §12.5). It is checked against the limit before
+ * the start, and it is an estimate, not a bound on the child's RSS. The estimate counts what building the model let go of as still
+ * held after the build (#498 PR-B2a: measured on macOS); with it B1's 57 runs through the service and the child and 20 more measured
+ * at most 1.39 times the estimate, so 1.7 leaves 15% over that (B1's factor 2 on the estimate without it was passed by up to 2.19). */
+export const PREFLOP_ALLOWANCE = 1.7;
 // Solver errors as the lab's client errors.
 // What the lab's solves may take of this machine at most, in bytes, beside a large-field computation (design 15.4): the larger of
 // the CFR solve's budget (the lab's own, `memory()`, which a start passes unless a flop solve is asked to take a larger share of
@@ -1398,7 +1399,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
       } finally { fs.closeSync(fd); }
     },
   };
-  // What the solve is let have (twice its estimate), on the most threads it fits on: from those there are, one at a time down to one.
+  // What the solve is let have (PREFLOP_ALLOWANCE times its estimate), on the most threads it fits on: from those there are, one at a
+  // time down to one.
   function preflopAdmit(parsed) {
     const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) });
     const limit = memory();
