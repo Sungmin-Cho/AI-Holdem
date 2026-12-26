@@ -268,6 +268,25 @@ test('one long read of a solve goes to its solver at a time: the next waits in t
   await Promise.all([long, short]);
 });
 
+test('a grade and a question are short reads as well: with every place of their solve taken by long reads, each goes to the solver beside them and is answered', async (t) => {
+  const { service, spot, solved, made } = lab(t, { limits: undefined });
+  const spotId = await spot(RIVER);
+  const { solveId, revision } = await solved(spotId, { iterations: 4 });
+  const worker = made[0];
+  const release = worker.hold();
+  // As many long reads as a solve has places: one out at the solver, the others waiting in the service.
+  const long = [];
+  for (let k = 0; k < LAB_LIMITS.pending; k += 1) long.push(service.node({ solveId, path: [], revision, equity: true }, () => {}).then(() => 'ok', (error) => error.code));
+  await until(() => postedOf(worker, 'node').filter((message) => message.equity).length === 1, 'the first long read is out');
+  const grade = service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0 }, () => {}).then(() => 'ok', (error) => error.code);
+  const question = service.deal({ solveId, revision }, () => {}).then(() => 'ok', (error) => error.code);
+  await until(() => postedOf(worker, 'grade').length === 1 && postedOf(worker, 'deal').length === 1, 'the grade and the question are out beside the long read');
+  assert.equal(postedOf(worker, 'node').filter((message) => message.equity).length, 1, 'the long reads still wait their turns');
+  release();
+  assert.deepEqual(await Promise.all([grade, question]), ['ok', 'ok']);
+  assert.deepEqual(await Promise.all(long), Array(LAB_LIMITS.pending).fill('ok'));
+});
+
 test('a flop read that waited behind another asks the gate as its turn comes: a run opened meanwhile keeps it from the solver, GRID_LOCKED', async (t) => {
   let gates = 0;
   const { store, json, spot, solved, made } = await served(t, { gate: (dir, hooks) => { gates += 1; return labGate(dir, hooks); } });
