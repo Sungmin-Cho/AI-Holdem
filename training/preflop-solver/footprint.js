@@ -7,13 +7,22 @@
 // counts of a solve are taken from the same tree run once with one class (its caches fill as a real pass fills them,
 // key for key; a real pass with a class of no reach allocates no more). JS objects (the tree, the end states, the
 // prepared nodes) and each thread's base are constants per element, measured on this machine and rounded up.
+//
+// An ICM spec (#498 PR-B2b, DESIGN §13.6) adds, only then: the model's win and tie rows (and the three-seat joint model's
+// ordering and tie tensors, the independent model without its Q), the ordering families' factors in place of Q's, the
+// clipping lists counted at their bound (CLIP_CELLS_MAX cells for every key of the tree: the lists are made from the
+// tables, after the estimate), each thread's value table and pair matrices, each part's V - B rows and scratch, and the
+// result header's utility and clipping figures. A chip spec's estimate is the estimate of PR-B2a.
 import { BB } from './spec.js';
 import { buildTree } from './tree.js';
 import { createPart, prepareShared } from './kernel.js';
-import { familiesOf } from './solver.js';
+import { familiesOf, icmFamiliesOf } from './solver.js';
 import { planSplit } from './split.js';
 import { invalid } from './errors.js';
-import { LOWRANK_TERMS } from './versions.js';
+import { LOWRANK_ICM_VERSION, LOWRANK_TERMS } from './versions.js';
+import {
+  CLIP_CELLS_MAX, CLIP_WIDTH, clipKeysOf, clipLists,
+} from './icm-prep.js';
 import { HASH_CHUNK_BYTES, canonicalJson } from './identity.js';
 
 export const BASE_BYTES = Object.freeze({ process: 64 * 1024 ** 2, worker: 24 * 1024 ** 2 });
@@ -24,6 +33,11 @@ export const OBJECT_BYTES = Object.freeze({
 });
 const TRIPLE_ORDERINGS = 13;
 const PAIR_ORDERINGS = 3;
+// (ICM) the matrices and value vectors of the five ordering families' factors (icm-prep.js decomposeIcm)
+const ICM_FAMILY_MATRICES = 8;
+const ICM_FAMILY_VALUES = 5;
+// (ICM) a bound on the result header's utility, clipping totals and ICM factor hash, and on each clipping key's entry
+export const ICM_HEADER = Object.freeze({ base: 512, perKey: 128 });
 
 /** The bytes of a part's typed arrays from its footprint counts (kernel.js createPart footprint). */
 export function partBytes(fp, C, r) {
@@ -36,6 +50,9 @@ export function partBytes(fp, C, r) {
   b += 3 * f8 * fp.nodes * C; // ownReach, cfMass, classValue
   b += 2 * 4 * C + 2 * f8 * C + f8; // supA, supB, tmpV, tmpB, tmpS
   b += fp.proj * f8 * C * r + fp.cross * (f8 * C * r + C) + fp.pool * f8 * C * C;
+  // (ICM) the end states' V - B rows, the pass's scratch (six vectors of C, two of the seats, two of the 13 orderings
+  // and nine numbers) and the three clipping figures
+  if (fp.icm !== undefined) b += f8 * fp.icm.coef + f8 * (6 * C + 2 * fp.n + 2 * TRIPLE_ORDERINGS + 9) + 3 * f8;
   return b;
 }
 
@@ -45,6 +62,10 @@ export function sharedBytes(fp, C) {
   if (fp.weight2) b += 2 * 8 * C * C;
   b += fp.matrices * 2 * 8 * C * C + fp.pairShare3 * 8 * C * C;
   if (fp.ownSsym) b += 8 * C * C * C;
+  // (ICM) the value table (V and the baselines of every end), the two-seat win and tie matrices, a list made here
+  if (fp.icm !== undefined) {
+    b += 8 * fp.icm.seats * (fp.icm.outcomes + fp.icm.ends) + (fp.icm.pairs ? 4 * 8 * C * C : 0) + 8 * CLIP_WIDTH * fp.icm.clipCells;
+  }
   return b;
 }
 
@@ -60,17 +81,35 @@ export function objectBytes(tree, {
   return own + nodes * B.partNode + terminals * B.partTerminal + forced * B.partForced + parts * B.part;
 }
 
-/** A one-class model of `kind` (the same arrays, length 1) to count a tree's caches with. */
-function oneClassModel(kind) {
+/** A one-class model of `kind` (the same arrays, length 1) to count a tree's caches with; `icm`: made for ICM. */
+function oneClassModel(kind, icm = false) {
   const of = (x) => Float64Array.of(x);
-  if (kind === 'joint2') return { kind, seats: 2, classes: 1, pairW: of(1), pairE: of(0.5) };
+  const rows = icm ? { pairWin: of(0.5), pairTie: of(0) } : {};
+  if (kind === 'joint2') {
+    return {
+      kind, seats: 2, classes: 1, pairW: of(1), pairE: of(0.5), ...rows,
+    };
+  }
   if (kind === 'joint3') {
     return {
-      kind, seats: 3, classes: 1, pairW: of(1), pairE: of(0.5), W3: of(1), WS: [of(1 / 3), of(1 / 3), of(1 / 3)], WQ01: of(0.5), WQ02: of(0.5), WQ12: of(0.5),
+      kind,
+      seats: 3,
+      classes: 1,
+      pairW: of(1),
+      pairE: of(0.5),
+      W3: of(1),
+      WS: [of(1 / 3), of(1 / 3), of(1 / 3)],
+      WQ01: of(0.5),
+      WQ02: of(0.5),
+      WQ12: of(0.5),
+      ...rows,
+      ...(icm ? {
+        orders: Array.from({ length: TRIPLE_ORDERINGS - 1 }, () => of(1 / TRIPLE_ORDERINGS)), WT01: of(0), WT02: of(0), WT12: of(0),
+      } : {}),
     };
   }
   return {
-    kind, classes: 1, m: of(1), pairE: of(0.5), S: of(1 / 3), Q: of(0.5),
+    kind, classes: 1, m: of(1), pairE: of(0.5), S: of(1 / 3), Q: icm ? null : of(0.5), ...rows,
   };
 }
 
@@ -78,20 +117,35 @@ function oneClassModel(kind) {
  * The footprints of every holder of a split: the coordinator (the root part, and every unit when it holds them) and
  * each worker. A one-class solve runs one iteration and one best-response pass, each holder with its own shared arrays.
  */
-function holderFootprints(spec, tables, kind, { threads, lowrank }) {
+function holderFootprints(spec, tables, kind, { threads, lowrank, icm }) {
   const tree = buildTree(spec, tables);
-  const model = oneClassModel(kind);
+  const model = oneClassModel(kind, icm);
   const eqr = tables.eqr === null ? null : { ...tables.eqr, classes: 1, R: new Float64Array(tables.eqr.R.length / tables.eqr.classes).fill(1) };
-  const families = familiesOf(tree);
+  const families = icm ? icmFamiliesOf(tree) : familiesOf(tree);
+  // (ICM) the five ordering families' one-class factors, and the ordering rows an exact solve reads
+  const icmFactors = icm ? {
+    icm: families.orders ? {
+      version: LOWRANK_ICM_VERSION,
+      mats: Array.from({ length: ICM_FAMILY_MATRICES }, () => Float64Array.of(1)),
+      vals: Array.from({ length: ICM_FAMILY_VALUES }, () => Float64Array.of(1 / TRIPLE_ORDERINGS)),
+    } : null,
+  } : {};
   const factors = lowrank ? {
-    r: 1, classes: 1, U: families.S ? Float64Array.of(1) : null, lam: families.S ? Float64Array.of(1 / 3) : null, P: families.Q ? Float64Array.of(1) : null, Qr: families.Q ? Float64Array.of(1) : null, sig: families.Q ? Float64Array.of(0.5) : null,
+    r: 1, classes: 1, U: families.S ? Float64Array.of(1) : null, lam: families.S ? Float64Array.of(1 / 3) : null, P: families.Q ? Float64Array.of(1) : null, Qr: families.Q ? Float64Array.of(1) : null, sig: families.Q ? Float64Array.of(0.5) : null, ...icmFactors,
   } : null;
+  // (ICM) what the caller of prepareShared gives every holder, as prepareSolve does: the clipping lists and the exact
+  // mode's ordering rows (the lists are counted at their bound, once: estimatePreflopBytes)
+  const given = icm ? {
+    clip: families.S ? clipLists(tree, { ...tables, eqr }, model) : null,
+    orderRows: kind === 'independent' && !lowrank && families.orders
+      ? { probs: new Float32Array(TRIPLE_ORDERINGS).fill(1 / TRIPLE_ORDERINGS), scale: Float64Array.of(1) } : null,
+  } : {};
   const plan = planSplit(tree, { threads });
   const lists = threads === 0 ? [tree.units.map((_, u) => u)] : [[], ...plan.assignment];
   // one shared per holder, its parts; the coordinator (first) also holds the root part
   const holders = lists.map((units, h) => {
     const shared = prepareShared({
-      tree, tables: { ...tables, eqr }, model, exact: !lowrank, factors, Ssym: kind === 'independent' && !lowrank ? Float64Array.of(1 / 3) : null,
+      tree, tables: { ...tables, eqr }, model, exact: !lowrank, factors, Ssym: kind === 'independent' && !lowrank ? Float64Array.of(1 / 3) : null, ...given,
     });
     return {
       shared, root: h === 0 ? createPart(shared, -1) : null, parts: units.map((u) => createPart(shared, u)), units,
@@ -124,9 +178,14 @@ function holderFootprints(spec, tables, kind, { threads, lowrank }) {
   return { tree, plan, holders };
 }
 
-/** The model's bytes as kept, and the peak while it is built, for a descriptor (DESIGN §4.9 phase 1). */
+/**
+ * The model's bytes as kept, and the peak while it is built, for a descriptor (DESIGN §4.9 phase 1). `icm`: a model made
+ * for ICM (DESIGN §13.4.0): the pair win and tie rows; joint3's twelve ordering and three tie tensors; independent no Q,
+ * and the snapshot's ordering rows, which the model keeps (they are the snapshot's own arrays, not a copy) until the solve
+ * lets them go once it is prepared: counted as kept all the same, since the freed blocks stay resident (§12.5).
+ */
 export function modelBytes({
-  kind, classes: C, source, triple, tableBytes = {},
+  kind, classes: C, source, triple, tableBytes = {}, icm = false,
 }) {
   const C2 = C * C;
   const C3 = C2 * C;
@@ -135,40 +194,54 @@ export function modelBytes({
   const hashing = source === 'content' ? HASH_CHUNK_BYTES : 0;
   // the pair source's dealt cells (one byte each) live while a joint model is built
   const dealt = C2;
+  const rows = icm ? 2 * 8 * C2 : 0;
   if (kind === 'joint2') {
-    const kept = 2 * 8 * C2;
+    const kept = 2 * 8 * C2 + rows;
     return { kept, shared: 0, peak: files + kept + dealt + (source === 'content' ? 4 * 8 * C2 + hashing : 0) };
   }
   if (kind === 'joint3') {
-    const tensors = 7 * 8 * C3;
-    const kept = 2 * 8 * C2 + tensors;
+    const tensors = (7 + (icm ? TRIPLE_ORDERINGS - 1 + 3 : 0)) * 8 * C3;
+    const kept = 2 * 8 * C2 + rows + tensors;
     const building = dealt + TRIPLE_ORDERINGS * 8 * C3 + (source === 'content' ? (1 + TRIPLE_ORDERINGS) * 8 * C3 + 4 * 8 * C2 + hashing : 0);
     return { kept, shared: tensors, peak: files + kept + building };
   }
   // independent: P2's model, its snapshot (P2's is let go once it is made), then this model from the snapshot; P2
   // keeps two class vectors (the marginal and the weights as given)
   const p2 = (triple ? TRIPLE_ORDERINGS * 4 * C3 + 8 * C3 : 0) + PAIR_ORDERINGS * 8 * C2 + 2 * 8 * C;
-  const families = triple ? 2 * 8 * C3 : 0;
-  const kept = families + 8 * C2 + 8 * C;
-  return { kept, shared: families, peak: files + Math.max(2 * p2, p2 + kept + hashing) };
+  const families = triple ? (icm ? 1 : 2) * 8 * C3 : 0;
+  const orderRows = icm && triple ? orderRowBytes(C) : 0;
+  const kept = families + 8 * C2 + 8 * C + rows + orderRows;
+  return { kept, shared: families, peak: files + Math.max(2 * p2, p2 + kept - orderRows + hashing) };
 }
 
 /**
  * The bytes of a solve, phase by phase, and their largest (`total`). `descriptor`: what is known before any table is
  * read: { kind: 'joint2' | 'joint3' | 'independent', classes, source: 'tables' | 'content', triple (independent: the
- * model has a three-seat table), tableBytes: { pair, triple } (the files the caller reads) }. `threads` as planSplit.
+ * model has a three-seat table), tableBytes: { pair, triple } (the files the caller reads), icm (made for ICM: the spec's
+ * utility is ICM) }. `threads` as planSplit.
  */
 export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, exact = false, rank = null } = {}) {
   const { kind, classes: C } = descriptor;
   if (!['joint2', 'joint3', 'independent'].includes(kind) || !Number.isInteger(C) || C < 1) throw invalid('a model descriptor');
+  const icm = spec.utility?.kind === 'icm';
+  if (icm !== (descriptor.icm === true)) throw invalid('a model descriptor made for another utility than the spec\'s');
   const r = rank === null ? Math.min(LOWRANK_TERMS, C) : rank;
-  const families = familiesOf(buildTree(spec, tables));
-  const three = families.S || families.Q;
+  const shapeTree = buildTree(spec, tables);
+  const families = icm ? icmFamiliesOf(shapeTree) : familiesOf(shapeTree);
+  const three = families.S || families.Q || (icm && families.orders);
   const lowrank = kind === 'independent' && !exact && three;
-  const { tree, holders } = holderFootprints(spec, tables, kind, { threads, lowrank });
+  const { tree, holders } = holderFootprints(spec, tables, kind, { threads, lowrank, icm });
   const model = modelBytes(descriptor);
-  const factorBytes = lowrank ? ((families.S ? 1 : 0) + 2 * (families.Q ? 1 : 0)) * 8 * C * C * r + ((families.S ? 1 : 0) + (families.Q ? 1 : 0)) * 8 * C * r : 0;
+  // the chip families' factors (S, Q), and the ICM ordering families' in place of Q's (DESIGN §13.6)
+  const icmFactorBytes = lowrank && icm && families.orders ? ICM_FAMILY_MATRICES * 8 * C * C * r + ICM_FAMILY_VALUES * 8 * C * r : 0;
+  const factorBytes = lowrank
+    ? ((families.S ? 1 : 0) + 2 * (families.Q ? 1 : 0)) * 8 * C * C * r + ((families.S ? 1 : 0) + (families.Q ? 1 : 0)) * 8 * C * r + icmFactorBytes : 0;
+  // (ICM) the clipping lists at their bound: CLIP_CELLS_MAX cells of every key the tree's three-seat flop ends reach
+  const clipKeys = icm && families.S ? clipKeysOf(tree, tables).length : 0;
+  const clipBytes = clipKeys * CLIP_CELLS_MAX * CLIP_WIDTH * 8;
   const ssymBytes = kind === 'independent' && families.S && !lowrank ? 8 * C * C * C : 0;
+  // (ICM) the exact mode's ordering rows, copied once onto shared memory for the workers (solver.js prepareSolve)
+  const rowsBytes = icm && kind === 'independent' && families.orders && !lowrank && threads > 0 ? orderRowBytes(C) : 0;
   const n = active(C);
   // one owner's decomposition at a time (lowrank.js topSingular, the larger of the two): its n x n matrix; the block
   // and A^T times the block (2 x p vectors of n); the packed input and output of the blocked products (2 x n x p) and
@@ -176,8 +249,9 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
   // right vectors kept (2 x r of n), their values (r) and one product (n); the owner lists (2 x C)
   const vectors = Math.min(n, r + 8);
   const kept = Math.min(r, n);
+  // (ICM) the ordering families' matrix of one owner beside the S family's, which may not be collected yet
   const decomposing = lowrank
-    ? 8 * n * n + 8 * (4 * n * vectors + 2 * vectors + 3 * vectors ** 2 + 2 * kept * n + kept + n) + 2 * 8 * C : 0;
+    ? 8 * n * n + 8 * (4 * n * vectors + 2 * vectors + 3 * vectors ** 2 + 2 * kept * n + kept + n) + 2 * 8 * C + (icm && families.orders ? 8 * n * n : 0) : 0;
   const eqrBytes = tables.eqr === null ? 0 : tables.eqr.R.byteLength;
   // the run: the model's (shared) arrays, factors and Ssym once; each holder its base, objects, shared and parts
   const width = kind === 'independent' ? C + 1 : C;
@@ -201,14 +275,15 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
     const answers = holder.parts.reduce((s, p) => s + 2 * answerBytes(p.footprint(), C), 0);
     bytes += inputs + answers;
     // a worker's copies of what is not on shared memory (DESIGN §4.9): the EQR grid and the model's small arrays (the
-    // pair W and e of a joint model; the marginal and the pair e of an independent one)
-    const copies = h > 0 ? eqrBytes + (kind === 'independent' ? 8 * C * C + 8 * C : 2 * 8 * C * C) : 0;
+    // pair W and e of a joint model; the marginal and the pair e of an independent one); with ICM the pair win and tie rows
+    const icmCopies = icm ? 2 * 8 * C * C : 0;
+    const copies = h > 0 ? eqrBytes + (kind === 'independent' ? 8 * C * C + 8 * C : 2 * 8 * C * C) + icmCopies : 0;
     bytes += copies;
     return {
       bytes, typed, base: h === 0 ? BASE_BYTES.process : BASE_BYTES.worker, inputs, answers, objects, copies,
     };
   });
-  const sharedOnce = model.kept + factorBytes + ssymBytes + eqrBytes;
+  const sharedOnce = model.kept + factorBytes + ssymBytes + eqrBytes + clipBytes + rowsBytes;
   // with workers, the coordinator also holds every request's inputs and every answer as it arrives
   const coordinatorMessages = holders.length > 1
     ? tree.units.reduce((s, unit) => s + 8 * unit.entryLasts.filter((e) => e >= 0).length * width, 0)
@@ -228,7 +303,8 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
   // bytes take); the rest (hashes, gains, the other labels) is under HEADER_REST bytes. encodeResult holds it three
   // times at once (the string, its UTF-8 bytes and their copy in the output) beside the blocks.
   const eqrLabel = tables.eqr === null ? 0 : 3 * canonicalJson(`eqr-${tables.eqr.id}-${tables.eqr.status}`).length;
-  const header = canonicalJson(tree.nodes.map((node) => ({ seat: node.seat, history: node.history, actions: [...node.actions] }))).length + eqrLabel + HEADER_REST;
+  const icmHeader = icm ? ICM_HEADER.base + ICM_HEADER.perKey * clipKeys : 0;
+  const header = canonicalJson(tree.nodes.map((node) => ({ seat: node.seat, history: node.history, actions: [...node.actions] }))).length + eqrLabel + HEADER_REST + icmHeader;
   const encoding = 12 + 3 * header + arrays;
   // the decomposition and the symmetrized S: in the coordinator, before any worker starts (DESIGN §4.9), with the EQR
   // table and its tree
@@ -237,7 +313,7 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
   });
   const phases = {
     prepare: BASE_BYTES.process + model.peak + eqrBytes,
-    decompose: BASE_BYTES.process + model.kept + eqrBytes + treeObjects + factorBytes + ssymBytes + decomposing,
+    decompose: BASE_BYTES.process + model.kept + eqrBytes + treeObjects + factorBytes + ssymBytes + decomposing + clipBytes + rowsBytes,
     run,
     result: run + pages + 2 * arrays + encoding,
   };
@@ -255,6 +331,9 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
     copies: perHolder.map((x) => x.copies), // what a worker receives as a copy, not on shared memory
     arrays: {
       model: model.kept, factors: factorBytes, Ssym: ssymBytes, eqr: eqrBytes, treeObjects, result: arrays, pages, decomposing, coordinator, header, eqrLabel, encoding,
+      ...(icm ? {
+        icmFactors: icmFactorBytes, clip: clipBytes, orderRows: rowsBytes, icmHeader,
+      } : {}),
     },
     // what each holder's requests carry in and its answers carry out, as they pass (B11 compares them with the replies)
     messages: perHolder.map((x) => ({ inputs: x.inputs, answers: x.answers })),
@@ -268,3 +347,6 @@ export const HEADER_REST = 4096;
 
 /** The number of classes a decomposition works over (every class may be dealt in the estimate). */
 const active = (C) => C;
+
+/** (ICM) The bytes of P2's ordering rows of C classes: 13 Float32 per cell and its scale. */
+const orderRowBytes = (C) => C * C * C * (TRIPLE_ORDERINGS * 4 + 8);

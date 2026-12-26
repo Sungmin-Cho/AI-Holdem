@@ -27,6 +27,7 @@ import {
 import { encodeResult } from '../training/preflop-solver/result.js';
 import { usageOfEnds } from '../training/preflop-solver/labels.js';
 import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
+import { releaseOrderRows } from '../training/preflop-solver/model.js';
 import { PROTOCOL, ROLE } from './lab-solver-preflop-thread.js';
 
 const WORKER_URL = new URL('./lab-solver-preflop-thread.js', import.meta.url);
@@ -48,7 +49,7 @@ export const preflopWorkerOptions = () => ({
 });
 export const defaultCreateWorker = () => new Worker(WORKER_URL, preflopWorkerOptions());
 
-/** The descriptor of a built model (what estimatePreflopBytes reads). */
+/** The descriptor of a built model (what estimatePreflopBytes reads); `icm` only for a model made for ICM. */
 export function descriptorOf(model, tableBytes = {}) {
   return {
     kind: model.kind,
@@ -56,6 +57,7 @@ export function descriptorOf(model, tableBytes = {}) {
     source: model.identity.kind,
     triple: model.kind === 'independent' ? model.S !== null : model.kind === 'joint3',
     tableBytes,
+    ...(model.pairWin !== undefined ? { icm: true } : {}),
   };
 }
 
@@ -71,9 +73,13 @@ export async function startPreflopSolve({
   const estimate = estimatePreflopBytes(spec, tables, descriptor, { threads, exact, rank });
   if (!(estimate.total <= maxBytes)) throw coded('PREFLOP_TOO_LARGE', `the solve needs ${estimate.total} bytes, more than ${maxBytes}`);
   const model = await loadModel();
-  return createPreflopWorkerSolver({
+  const solver = await createPreflopWorkerSolver({
     spec, tables, model, threads, exact, rank, estimate, ...options,
   });
+  // (ICM, #498 PR-B2b DESIGN §13.6) the model it loaded lets go of its ordering rows: the decomposition has read them,
+  // and an exact solve keeps the rows it reads (or their shared copy)
+  releaseOrderRows(model);
+  return solver;
 }
 
 /**
@@ -83,7 +89,9 @@ export async function startPreflopSolve({
 function modelOnSharedMemory(model) {
   const big = [];
   if (model.kind === 'joint3') big.push(model.W3, ...model.WS, model.WQ01, model.WQ02, model.WQ12);
-  if (model.kind === 'independent' && model.S !== null) big.push(model.S, model.Q);
+  // (ICM) the joint model's ordering and tie tensors; an independent model made for ICM has no Q
+  if (model.kind === 'joint3' && model.orders) big.push(...model.orders, model.WT01, model.WT02, model.WT12);
+  if (model.kind === 'independent' && model.S !== null) big.push(model.S, ...(model.Q === null ? [] : [model.Q]));
   return big.every((x) => x.buffer instanceof SharedArrayBuffer);
 }
 
@@ -434,10 +442,12 @@ async function workerSolver({
     for (let h = 0; h < lists.length && !failure; h += 1) startWorker(h);
     if (ended()) throw refusal();
     const { model, factors, Ssym } = prep;
+    // (ICM) the clipping lists and the exact mode's ordering rows, on shared memory as the factors (solver.js prepareSolve)
+    const icm = prep.spec.utility?.kind === 'icm' ? { clip: prep.clip, orderRows: prep.orderRows } : {};
     const answers = new Array(records.length);
     await inTurns(records.length, async (h) => {
       answers[h] = await request(records[h], 'init', 'ready', {
-        spec: prep.spec, tables: prep.tables, model, factors, Ssym, exact: prep.exact, units: lists[h], treeHash: tree.hash,
+        spec: prep.spec, tables: prep.tables, model, factors, Ssym, exact: prep.exact, units: lists[h], treeHash: tree.hash, ...icm,
       });
     });
     answers.forEach(({ answer }, h) => {

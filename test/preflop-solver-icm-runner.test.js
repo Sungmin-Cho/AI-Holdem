@@ -1,0 +1,359 @@
+// #498 PR-B2b (DESIGN §13.5, §13.6, §13.10 O10 and O18): ICM solves with the thread runner. Any number of workers gives
+// the bytes of the solve in this thread, clipping lists and exact ordering rows included; the workers read the ICM arrays
+// in place; the estimate counts every typed array each holder allocates, byte for byte, the ordering families' factors,
+// the clipping lists at their bound, the joint model's ordering tensors and the ordering rows; a chip estimate is B2a's.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+
+import { resolveSpec } from '../training/preflop-solver/spec.js';
+import { independentModel, jointModel, orderRowsOf } from '../training/preflop-solver/model.js';
+import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
+import { encodeResult } from '../training/preflop-solver/result.js';
+import { BASE_BYTES, estimatePreflopBytes, modelBytes } from '../training/preflop-solver/footprint.js';
+import { CLIP_CELLS_MAX, CLIP_WIDTH } from '../training/preflop-solver/icm-prep.js';
+import { labDescriptor } from '../training/preflop-solver/request.js';
+import { buildEqrTable } from '../training/preflop-solver/eqr.js';
+import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
+import { createPreflopWorkerSolver, descriptorOf, startPreflopSolve } from '../tools/lab-solver-preflop.js';
+import { createPreflopWorkerHandler, PROTOCOL } from '../tools/lab-solver-preflop-thread.js';
+import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
+import { fakeWorkerFactory } from './helpers/preflop-workers.mjs';
+import { allocationsOf } from './helpers/preflop-allocations.mjs';
+import { icmSpec, syntheticEqr } from './helpers/preflop-icm.mjs';
+
+const PRIZES = [5000, 3000, 2000];
+const C3 = 3;
+const snapshotOf = (C, seed, extra = {}) => modelSnapshot(p2IndependentModel(independentInput(C, seed, extra)));
+const tilted = syntheticBundle(C3, 29, { tilt: 30 });
+const snapTilted = snapshotOf(C3, 13, { tilt: 30 });
+const snapPlain = snapshotOf(4, 41);
+
+// Each case: its spec and tables, a model maker (`shared`: on shared memory, for workers) and the exact modes it runs.
+const CASES = {
+  'two seats [1500, 2500], prizes [6000, 4000]': () => ({
+    ...icmSpec({ stacks: [1500, 2500], prizes: [6000, 4000], maxIterations: 30 }),
+    model: (shared) => jointModel(2, { pair: syntheticBundle(4, 21).pair }, null, { shared, icm: true }),
+    modes: [false],
+  }),
+  'three seats [1500, 2200, 1800], an EQR whose three-seat shares clip': () => ({
+    ...icmSpec({ stacks: [1500, 2200, 1800], prizes: PRIZES, eqr: syntheticEqr(C3, 5, { clip: true }), maxIterations: 30 }),
+    model: (shared) => jointModel(3, tilted, null, { shared, icm: true }),
+    modes: [false],
+    clips: true,
+  }),
+  'four seats [1500, 1700, 1500, 1500], independent seats, clipping': () => ({
+    ...icmSpec({ stacks: [1500, 1700, 1500, 1500], prizes: PRIZES, eqr: syntheticEqr(C3, 4, { clip: true }), maxIterations: 30 }),
+    model: (shared) => independentModel(snapTilted, null, { shared, icm: true }),
+    modes: [false, true],
+    clips: true,
+  }),
+  'four seats [1500, 2000, 2500, 1800], independent seats, no EQR: lists that hold no cell': () => ({
+    ...icmSpec({ stacks: [1500, 2000, 2500, 1800], prizes: PRIZES, maxIterations: 30 }),
+    model: (shared) => independentModel(snapPlain, null, { shared, icm: true }),
+    modes: [false, true],
+    clips: false,
+  }),
+};
+
+async function solveWith(options) {
+  const solver = await createPreflopWorkerSolver(options);
+  try {
+    await solver.step(options.spec.maxIterations);
+    const result = await solver.result();
+    return { bytes: encodeResult(result), result };
+  } finally {
+    await solver.close();
+  }
+}
+
+const typedBytes = (values) => values.flatMap((x) => (ArrayBuffer.isView(x) ? [x] : Array.isArray(x) ? x.filter((y) => ArrayBuffer.isView(y)) : []))
+  .reduce((s, x) => s + x.byteLength, 0);
+const rowsBytes = (rows) => (rows === null ? 0 : rows.probs.byteLength + rows.scale.byteLength);
+const factorBytes = (f) => (f === null ? 0 : ['U', 'lam', 'P', 'Qr', 'sig'].reduce((s, name) => s + (f[name]?.byteLength ?? 0), 0) + icmFactorBytes(f));
+const icmFactorBytes = (f) => (f?.icm ? [...f.icm.mats, ...f.icm.vals].reduce((s, x) => s + x.byteLength, 0) : 0);
+
+test('O10 runner: one to three workers give the ICM bytes of the solve in this thread, clipping lists and exact ordering rows included', async () => {
+  for (const [name, make] of Object.entries(CASES)) {
+    const { spec, tables, model, modes, clips } = make();
+    for (const exact of modes) {
+      const local = createPreflopSolver(spec, tables, model(false), { exact });
+      local.step(spec.maxIterations);
+      const result = local.result();
+      const bytes = encodeResult(result);
+      assert.equal(result.utility.kind, 'icm', name);
+      if (clips !== undefined) {
+        assert.ok(result.icmClip.keys.length > 0, `${name}: three-seat flop ends`);
+        assert.equal(result.icmClip.cells > 0, clips, `${name}: ${result.icmClip.cells} clipped cells`);
+        assert.ok(Number.isInteger(result.icmClip.cells), `${name}: a whole number of cells`);
+      }
+      for (const threads of [0, 1, 2, 3]) {
+        const run = await solveWith({
+          spec, tables, model: model(threads > 0), threads, exact, createWorker: fakeWorkerFactory(),
+        });
+        assert.deepEqual(run.bytes, bytes, `${name}, exact ${exact}: ${threads} threads`);
+      }
+    }
+  }
+});
+
+// The bytes of the two ICM fixtures of O10 (DESIGN §13.10): three seats joint, clipping; four seats independent, 3 terms
+// (every class), clipping; side pots and three-seat flop ends in both.
+const PINNED = {
+  'three seats [1500, 2200, 1800], an EQR whose three-seat shares clip': 'e26175a73307582cf9124e4a9589b29e6cf7ef82110426fac3447ba480cc01ee',
+  'four seats [1500, 1700, 1500, 1500], independent seats, clipping': '56b0fdad6042a508ec56b0ca112faabb2b8741275465fbb6e5f7e5c524d3274e',
+};
+
+test('O10 runner: real worker threads 1 to 3 and active 1 give the ICM bytes of the solve in this thread (pinned); workers read the ICM arrays in place', async () => {
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  for (const name of Object.keys(PINNED)) {
+    const { spec, tables, model } = CASES[name]();
+    const local = createPreflopSolver(spec, tables, model(false));
+    local.step(spec.maxIterations);
+    const expected = encodeResult(local.result());
+    for (const [threads, active] of [[1, Infinity], [2, Infinity], [3, Infinity], [3, 1]]) {
+      const solver = await createPreflopWorkerSolver({
+        spec, tables, model: model(true), threads, active,
+      });
+      try {
+        await solver.step(spec.maxIterations);
+        assert.deepEqual(encodeResult(await solver.result()), expected, `${name}: ${threads} threads, active ${active}`);
+        assert.deepEqual(solver.sharedInputs(), new Array(solver.threads).fill(true), 'every worker reads the ICM arrays without a copy');
+      } finally {
+        await solver.close();
+      }
+    }
+    assert.equal(sha(expected), PINNED[name], `${name}: the pinned bytes`);
+  }
+});
+
+// the init message of B2a's runner (tools/lab-solver-preflop.js at 310fa48), with the protocol's own fields
+const B2A_INIT = ['Ssym', 'exact', 'factors', 'model', 'protocol', 'seq', 'spec', 'tables', 'treeHash', 'type', 'units'];
+
+test('a chip solve\'s init message is B2a\'s (no ICM field); a worker given the ICM fields with a chip spec ignores them: the same bytes', async () => {
+  const { spec, tables } = resolveSpec({
+    schema: 1, seats: 4, stacks: [1500, 2000, 2500, 1800], ante: 100, eqr: 'none', maxIterations: 30, gainTarget: 1e-12,
+  });
+  const model = (shared) => independentModel(snapPlain, null, { shared });
+  const local = createPreflopSolver(spec, tables, model(false));
+  local.step(spec.maxIterations);
+  const expected = encodeResult(local.result());
+  const inits = [];
+  const plain = await solveWith({
+    spec, tables, model: model(true), threads: 2, createWorker: fakeWorkerFactory({ onRequest: (m) => { if (m.type === 'init') inits.push(Object.keys(m).sort()); } }),
+  });
+  assert.deepEqual(plain.bytes, expected);
+  assert.deepEqual(inits, [B2A_INIT, B2A_INIT], 'what an old worker is sent is what it was sent');
+  // the ICM fields given anyway, values no solve could read: a chip solve does not look at them
+  const given = await solveWith({
+    spec,
+    tables,
+    model: model(true),
+    threads: 2,
+    createWorker: fakeWorkerFactory({
+      onRequest: (m) => {
+        if (m.type !== 'init') return;
+        Object.assign(m, { clip: { cells: new Float64Array([NaN]), keys: 'none' }, orderRows: { probs: 'none', scale: null } });
+      },
+    }),
+  });
+  assert.deepEqual(given.bytes, expected);
+  // an ICM solve's init message adds exactly the two fields
+  const icmInits = [];
+  const { spec: icmSpecOf, tables: icmTables, model: icmModel } = CASES['four seats [1500, 1700, 1500, 1500], independent seats, clipping']();
+  await solveWith({
+    spec: icmSpecOf, tables: icmTables, model: icmModel(true), threads: 1, createWorker: fakeWorkerFactory({ onRequest: (m) => { if (m.type === 'init') icmInits.push(Object.keys(m).sort()); } }),
+  });
+  assert.deepEqual(icmInits, [[...B2A_INIT, 'clip', 'orderRows'].sort()]);
+});
+
+test('O18: the typed arrays each holder allocates are the estimate, byte for byte; the model, factors, clipping lists and ordering rows too', async () => {
+  for (const [name, make] of Object.entries(CASES)) {
+    const { spec, tables, model, modes } = make();
+    for (const exact of modes) {
+      for (const threads of [0, 2]) {
+        const solver = await createPreflopWorkerSolver({
+          spec, tables, model: model(threads > 0), threads, exact, createWorker: fakeWorkerFactory(),
+        });
+        await solver.step(spec.maxIterations);
+        const actual = [solver.coordinatorBytes(), ...(threads > 0 ? await solver.workerBytes() : [])];
+        assert.deepEqual(actual, solver.estimate.typed, `${name}, exact ${exact}, ${threads} threads`);
+        await solver.close();
+        // what the solve prepares once, beside the holders
+        const built = model(threads > 0);
+        const prep = prepareSolve(spec, tables, built, { exact, shared: threads > 0 });
+        const estimate = estimatePreflopBytes(spec, tables, descriptorOf(built), { threads, exact });
+        const label = `${name}, exact ${exact}, ${threads} threads`;
+        assert.equal(estimate.arrays.factors, factorBytes(prep.factors), `${label}: the factors`);
+        assert.equal(estimate.arrays.icmFactors, icmFactorBytes(prep.factors), `${label}: the ordering families' factors`);
+        if (built.kind === 'independent' && !exact) assert.ok(estimate.arrays.icmFactors > 0, `${label}: decomposed`);
+        const keys = prep.clip === null ? 0 : prep.clip.keys.length;
+        assert.equal(estimate.arrays.clip, keys * CLIP_CELLS_MAX * CLIP_WIDTH * 8, `${label}: the clipping lists at their bound`);
+        assert.ok(prep.clip === null || prep.clip.cells.byteLength <= estimate.arrays.clip, `${label}: the lists within it`);
+        const copied = threads > 0 && prep.orderRows !== null && prep.orderRows !== orderRowsOf(built);
+        assert.equal(estimate.arrays.orderRows, copied ? rowsBytes(prep.orderRows) : 0, `${label}: the shared copy of the ordering rows`);
+        if (built.kind === 'independent' && exact && threads > 0) {
+          assert.ok(copied, `${label}: an exact threaded solve copies the rows`);
+          assert.ok(prep.orderRows.probs.buffer instanceof SharedArrayBuffer && prep.orderRows.scale.buffer instanceof SharedArrayBuffer, `${label}: on shared memory`);
+        }
+        assert.equal(estimate.shared, estimate.arrays.model + estimate.arrays.factors + estimate.arrays.Ssym + estimate.arrays.eqr + estimate.arrays.clip + estimate.arrays.orderRows, `${label}: what is held once`);
+      }
+    }
+    // the model as kept: its typed arrays, and the ordering rows it keeps beside them
+    const built = model(false);
+    assert.equal(modelBytes(descriptorOf(built)).kept, typedBytes(Object.values(built)) + rowsBytes(orderRowsOf(built)), `${name}: the model's arrays`);
+  }
+});
+
+test('O18: building an ICM model allocates its estimated peak; the clipping lists and the joint tensors are in the estimate', () => {
+  for (const C of [4, 9]) {
+    const bundle = syntheticBundle(C, 33);
+    for (const seats of [2, 3]) {
+      const { value: built, bytes } = allocationsOf(() => jointModel(seats, seats === 2 ? { pair: bundle.pair } : bundle, null, { icm: true }));
+      assert.equal(modelBytes(descriptorOf(built)).peak, bytes, `${seats} seats, C=${C}: what building the model allocates`);
+      const chip = jointModel(seats, seats === 2 ? { pair: bundle.pair } : bundle);
+      const more = modelBytes(descriptorOf(built)).kept - modelBytes(descriptorOf(chip)).kept;
+      // the win and tie rows, and with three seats the twelve ordering and three tie tensors
+      assert.equal(more, 2 * 8 * C * C + (seats === 3 ? 15 * 8 * C ** 3 : 0), `${seats} seats, C=${C}: the ICM arrays`);
+    }
+    // an independent model: P2's model and its snapshot, then (P2's let go) this model from the snapshot, whose ordering
+    // rows it keeps (not a copy)
+    const input = independentInput(C, 41);
+    const p2 = allocationsOf(() => p2IndependentModel(input));
+    const snap = allocationsOf(() => modelSnapshot(p2.value));
+    const mine = allocationsOf(() => independentModel(snap.value, null, { icm: true }));
+    assert.equal(orderRowsOf(mine.value).probs, snap.value.triple.probs, 'the snapshot\'s own rows');
+    assert.equal(modelBytes(descriptorOf(mine.value)).peak, Math.max(p2.bytes + snap.bytes, snap.bytes + mine.bytes), `C=${C}: an independent model`);
+  }
+  // the bound of the clipping lists is in every phase from the decomposition on: one list per key, CLIP_CELLS_MAX cells
+  const { spec, tables } = icmSpec({ stacks: [1500, 1700, 1500, 1500], prizes: PRIZES, eqr: syntheticEqr(C3, 4, { clip: true }) });
+  const built = independentModel(snapTilted, null, { icm: true });
+  const estimate = estimatePreflopBytes(spec, tables, descriptorOf(built), { threads: 2 });
+  const keys = prepareSolve(spec, tables, independentModel(snapTilted, null, { icm: true })).clip.keys.length;
+  assert.ok(keys > 0);
+  assert.equal(estimate.arrays.clip, keys * CLIP_CELLS_MAX * CLIP_WIDTH * 8);
+  const { arrays } = estimate;
+  assert.equal(estimate.phases.decompose, BASE_BYTES.process + arrays.model + arrays.eqr + arrays.treeObjects + arrays.factors + arrays.Ssym
+    + arrays.decomposing + arrays.clip + arrays.orderRows, 'the decomposition phase holds the lists');
+});
+
+test('O18: an estimate is refused for a model made for another utility than the spec\'s; the lab descriptor says ICM only for ICM', () => {
+  const icm = icmSpec({ stacks: [1500, 2500], prizes: [6000, 4000] });
+  const chip = resolveSpec({
+    schema: 1, seats: 2, stacks: [1500, 2500], ante: 100, eqr: 'none', maxIterations: 30, gainTarget: 1e-12,
+  });
+  const icmModel = jointModel(2, { pair: syntheticBundle(4, 21).pair }, null, { icm: true });
+  const chipModel = jointModel(2, { pair: syntheticBundle(4, 21).pair });
+  assert.throws(() => estimatePreflopBytes(icm.spec, icm.tables, descriptorOf(chipModel)), { code: 'PREFLOP_SPEC_INVALID' });
+  assert.throws(() => estimatePreflopBytes(chip.spec, chip.tables, descriptorOf(icmModel)), { code: 'PREFLOP_SPEC_INVALID' });
+  assert.doesNotThrow(() => estimatePreflopBytes(icm.spec, icm.tables, descriptorOf(icmModel)));
+  assert.equal(descriptorOf(chipModel).icm, undefined);
+  assert.equal(descriptorOf(icmModel).icm, true);
+  assert.deepEqual(labDescriptor(6, { pair: 10, triple: 20 }, { icm: true }), { ...labDescriptor(6, { pair: 10, triple: 20 }), icm: true });
+  assert.equal(Object.hasOwn(labDescriptor(6, { pair: 10, triple: 20 }), 'icm'), false, 'a chip descriptor is what it was');
+});
+
+test('O18 runner: a threaded ICM solve reads the ordering tensors from shared memory; the workers say whether every ICM array reached them in place', async () => {
+  const { spec, tables } = icmSpec({ stacks: [1500, 2200, 1800], prizes: PRIZES, eqr: syntheticEqr(C3, 5, { clip: true }) });
+  const shared = jointModel(3, tilted, null, { shared: true, icm: true });
+  // the chip tensors on shared memory, the ordering tensors not: refused before any worker starts
+  const halfway = { ...shared, orders: shared.orders.map((x) => x.slice()) };
+  const factory = fakeWorkerFactory();
+  await assert.rejects(createPreflopWorkerSolver({
+    spec, tables, model: halfway, threads: 2, createWorker: factory,
+  }), { code: 'PREFLOP_SPEC_INVALID' });
+  assert.equal(factory.workers.length, 0);
+  // a worker told the arrays of an independent model's solve: in place, or one of them copied
+  const four = icmSpec({ stacks: [1500, 1700, 1500, 1500], prizes: PRIZES, eqr: syntheticEqr(C3, 4, { clip: true }) });
+  for (const exact of [false, true]) {
+    const prep = prepareSolve(four.spec, four.tables, independentModel(snapTilted, null, { shared: true, icm: true }), { exact, shared: true });
+    const init = (change = (x) => x) => {
+      let answer = null;
+      const handle = createPreflopWorkerHandler((message) => { answer = message; });
+      handle(change({
+        protocol: PROTOCOL, seq: 1, type: 'init', spec: prep.spec, tables: prep.tables, model: prep.model, factors: prep.factors, Ssym: prep.Ssym, exact: prep.exact, units: [0], treeHash: prep.tree.hash, clip: prep.clip, orderRows: prep.orderRows,
+      }));
+      assert.equal(answer.type, 'ready', JSON.stringify(answer.message ?? ''));
+      return answer.sharedInputs;
+    };
+    assert.equal(init(), true, `exact ${exact}: every array in place`);
+    assert.equal(init((m) => ({ ...m, clip: { ...m.clip, cells: m.clip.cells.slice() } })), false, `exact ${exact}: the clipping cells copied`);
+    if (exact) {
+      assert.equal(init((m) => ({ ...m, orderRows: { ...m.orderRows, probs: m.orderRows.probs.slice() } })), false, 'the ordering rows copied');
+    } else {
+      const mats = [...prep.factors.icm.mats];
+      mats[3] = mats[3].slice();
+      assert.equal(init((m) => ({ ...m, factors: { ...m.factors, icm: { ...m.factors.icm, mats } } })), false, 'an ordering family\'s factor copied');
+    }
+  }
+});
+
+test('O18 runner: the admission lets go of the model\'s ordering rows once the solve is prepared; the solve keeps what it reads', async () => {
+  const { spec, tables } = icmSpec({ stacks: [1500, 1700, 1500, 1500], prizes: PRIZES, eqr: syntheticEqr(C3, 4, { clip: true }), maxIterations: 30 });
+  const expected = (exact) => {
+    const solver = createPreflopSolver(spec, tables, independentModel(snapTilted, null, { icm: true }), { exact });
+    solver.step(spec.maxIterations);
+    return encodeResult(solver.result());
+  };
+  for (const exact of [false, true]) {
+    for (const threads of [0, 2]) {
+      let model = null;
+      const solver = await startPreflopSolve({
+        spec,
+        tables,
+        descriptor: labDescriptor(4, { pair: 0, triple: 0 }, { icm: true }),
+        maxBytes: 2 ** 40,
+        threads,
+        exact,
+        createWorker: fakeWorkerFactory(),
+        loadModel: () => {
+          model = independentModel(snapTilted, null, { shared: threads > 0, icm: true });
+          return model;
+        },
+      });
+      assert.equal(orderRowsOf(model), null, `exact ${exact}, ${threads} threads: let go of`);
+      await solver.step(spec.maxIterations);
+      assert.deepEqual(encodeResult(await solver.result()), expected(exact), `exact ${exact}, ${threads} threads`);
+      await solver.close();
+    }
+  }
+});
+
+// The chip estimates of B2a (#498 PR-B2a, main 310fa48): a set of specs, models, workers and modes, hashed. A chip spec's
+// estimate does not change with ICM.
+const CHIP_ESTIMATES = 'c707bd774c6e5ad003366d4d12a69416ad29d7d18074372053f90b8c6ab88d6f';
+
+test('O18: a chip estimate is B2a\'s, byte for byte (estimates, the lab descriptors and the model bytes, pinned)', () => {
+  const eqr = buildEqrTable({
+    id: 'e', status: 'test', position: 0.1, classes: 5, playByClass: [0, 0.1, -0.1, 0.2, 0.05],
+  });
+  const out = {};
+  const specOf = (seats, stacks, ante, withEqr) => resolveSpec({
+    schema: 1, seats, stacks, ante, eqr: withEqr ? { id: eqr.id, hash: eqr.hash } : 'none', maxIterations: 50, gainTarget: 1e-12,
+  }, withEqr ? { eqrTable: eqr } : {});
+  const models = {
+    joint2: () => jointModel(2, { pair: syntheticBundle(5, 21).pair }),
+    joint3: () => jointModel(3, syntheticBundle(5, 33)),
+    independent: () => independentModel(modelSnapshot(p2IndependentModel(independentInput(5, 41)))),
+  };
+  const cases = [
+    ['joint2', [1500, 2500], 100], ['joint2', [10000, 10000], 0],
+    ['joint3', [3000, 3000, 3000], 100], ['joint3', [1500, 2200, 1800], 50],
+    ['independent', [1500, 2000, 2500, 1800], 100], ['independent', new Array(6).fill(1500), 100], ['independent', new Array(9).fill(10000), 100],
+  ];
+  for (const [kind, stacks, ante] of cases) {
+    for (const withEqr of [false, true]) {
+      const { spec, tables } = specOf(stacks.length, stacks, ante, withEqr);
+      const model = models[kind]();
+      for (const threads of [0, 2, 5]) {
+        for (const exact of [false, true]) {
+          out[`${kind} ${stacks} ${ante} eqr ${withEqr} t${threads} exact ${exact}`] = estimatePreflopBytes(spec, tables, descriptorOf(model), { threads, exact });
+        }
+      }
+    }
+  }
+  for (const seats of [2, 3, 6, 9]) out[`lab descriptor ${seats}`] = labDescriptor(seats, { pair: 1000, triple: 2000 });
+  for (const kind of ['joint2', 'joint3', 'independent']) out[`modelBytes ${kind}`] = modelBytes(descriptorOf(models[kind]()));
+  assert.equal(Object.keys(out).length, 91);
+  assert.equal(createHash('sha256').update(JSON.stringify(out)).digest('hex'), CHIP_ESTIMATES);
+});

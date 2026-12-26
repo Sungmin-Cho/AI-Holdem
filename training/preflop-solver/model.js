@@ -16,6 +16,13 @@
 //                of a cell and the pairwise share Q(a,b|c) of the first seat against the second. The other seats'
 //                shares are the same numbers at the permuted cell (the invariants below), so only these two are kept.
 //
+// For an ICM spec (#498 PR-B2b, DESIGN §13.4.0; `icm: true`) a model keeps more, for the spec's outcomes: every model
+// the pair win and tie rows apart (pairWin, pairTie: a two-seat all-in end has three outcomes); joint3 the twelve
+// ordering tensors W x P(ordering o) in WEAK_ORDERINGS order (`orders`; the thirteenth is W less them) and the
+// pair-tie tensors WT01, WT02, WT12 (W x P(the two seats tie)); independent no Q (ICM reads the orderings) and P2's
+// ordering rows outside the model object (orderRowsOf), for the preparation only: a model goes to the worker threads
+// as data, and the rows are let go once the decomposition is made (releaseOrderRows). A chip model is what it was.
+//
 // A synthetic model is a bundle of sources of the same shape as P2's ({ players, classes, rankVectors, weight(),
 // outcomes() }): a pair source, and a triple source for three seats. Its identity hashes every cell's weight and
 // outcome row of every source in the bundle, so two bundles that differ only in a row have different identities.
@@ -122,10 +129,12 @@ function sharesOfRow(probs, offset, scale, shares) {
  * weight is positive: a weight whose normalized share is below the smallest double is still dealt and still has its
  * equity); also the raw rows for hashing.
  */
-function pairArrays(source, hashing) {
+function pairArrays(source, hashing, icm = false) {
   const C = source.classes;
   const W = new Float64Array(C * C);
   const E = new Float64Array(C * C);
+  const win = icm ? new Float64Array(C * C) : null;
+  const tie = icm ? new Float64Array(C * C) : null;
   const dealt = new Uint8Array(C * C);
   const raw = hashing ? new Float64Array(C * C * (1 + PAIR_ORDERINGS)) : null;
   let total = 0;
@@ -141,6 +150,7 @@ function pairArrays(source, hashing) {
       W[cell] = w;
       dealt[cell] = 1;
       E[cell] = probs[0] + 0.5 * probs[1];
+      if (win !== null) { win[cell] = probs[0]; tie[cell] = probs[1]; }
       if (raw !== null) for (let o = 0; o < PAIR_ORDERINGS; o += 1) raw[cell * 4 + 1 + o] = probs[o];
       total += w;
     }
@@ -149,7 +159,7 @@ function pairArrays(source, hashing) {
   if (!Number.isFinite(total)) throw invalid('the pair weights add up to more than a double holds');
   for (let cell = 0; cell < C * C; cell += 1) W[cell] /= total;
   return {
-    W, E, dealt, raw,
+    W, E, dealt, raw, win, tie,
   };
 }
 
@@ -157,7 +167,7 @@ function pairArrays(source, hashing) {
  * The triple arrays of a triple source: W and the weighted shares WS0..WS2, WQ01, WQ02, WQ12 per ordered class cell,
  * and a reader of the unweighted shares of a dealt cell (for the invariants).
  */
-function tripleArrays(source, hashing, alloc) {
+function tripleArrays(source, hashing, alloc, icm = false) {
   const C = source.classes;
   const cells = C * C * C;
   const W = alloc(cells);
@@ -166,6 +176,11 @@ function tripleArrays(source, hashing, alloc) {
   const WQ02 = alloc(cells);
   const WQ12 = alloc(cells);
   const rows = new Float64Array(cells * TRIPLE_ORDERINGS);
+  // ICM: the source's orderings in WEAK_ORDERINGS order, and the tensors of the twelve first ones and of the pair ties
+  const weakOf = icm ? source.rankVectors.map(weakIndex) : null;
+  if (weakOf !== null && new Set(weakOf).size !== TRIPLE_ORDERINGS) throw invalid('a triple source lists every weak ordering once');
+  const orders = icm ? Array.from({ length: TRIPLE_ORDERINGS - 1 }, () => alloc(cells)) : null;
+  const ties = icm ? [alloc(cells), alloc(cells), alloc(cells)] : null;
   const raw = hashing ? new Float64Array(cells * (1 + TRIPLE_ORDERINGS)) : null;
   const shares = source.rankVectors.map(sharesOfOrdering);
   let total = 0;
@@ -198,10 +213,29 @@ function tripleArrays(source, hashing, alloc) {
     const v = shareAt(cell);
     WS[0][cell] = w * v.s0; WS[1][cell] = w * v.s1; WS[2][cell] = w * v.s2;
     WQ01[cell] = w * v.q01; WQ02[cell] = w * v.q02; WQ12[cell] = w * v.q12;
+    if (orders === null) continue;
+    let t01 = 0; let t02 = 0; let t12 = 0;
+    for (let o = 0; o < TRIPLE_ORDERINGS; o += 1) {
+      const p = rows[cell * TRIPLE_ORDERINGS + o];
+      const k = weakOf[o];
+      if (k < TRIPLE_ORDERINGS - 1) orders[k][cell] = w * p;
+      const ranks = WEAK_ORDERINGS[k];
+      if (ranks[0] === ranks[1]) t01 += p;
+      if (ranks[0] === ranks[2]) t02 += p;
+      if (ranks[1] === ranks[2]) t12 += p;
+    }
+    ties[0][cell] = w * t01; ties[1][cell] = w * t02; ties[2][cell] = w * t12;
   }
   return {
-    W, WS, WQ01, WQ02, WQ12, raw, shareAt,
+    W, WS, WQ01, WQ02, WQ12, raw, shareAt, orders, ties,
   };
+}
+
+/** The WEAK_ORDERINGS index of a rank vector of three seats (ranks 0 best, dense); refused when it is none. */
+function weakIndex(ranks) {
+  const index = WEAK_ORDERINGS.findIndex((w) => Array.isArray(ranks) && ranks.length === 3 && w.every((r, i) => r === ranks[i]));
+  if (index < 0) throw invalid(`a triple source's rank vector ${JSON.stringify(ranks)} is no weak ordering`);
+  return index;
 }
 
 /**
@@ -209,13 +243,15 @@ function tripleArrays(source, hashing, alloc) {
  * triple. A pair the pair source deals only the other way round takes the complement of that equity (an undealt cell
  * of the pair source is never read for outcomes and its equity is 0); a pair it deals neither way is refused.
  */
-function completePairs(C, dealt, E, W3) {
+function completePairs(C, dealt, E, W3, win = null, tie = null) {
   const need = (a, b) => {
     const ab = a * C + b;
     if (dealt[ab] === 1) return;
     const ba = b * C + a;
     if (dealt[ba] !== 1) throw invalid(`classes ${a} and ${b} are dealt together by the triple source but not by the pair source`);
     E[ab] = 1 - E[ba];
+    // (ICM) the win of (a, b) is the loss of (b, a); the tie is the same tie
+    if (win !== null) { win[ab] = 1 - win[ba] - tie[ba]; tie[ab] = tie[ba]; }
   };
   for (let a = 0; a < C; a += 1) {
     for (let b = 0; b < C; b += 1) {
@@ -260,9 +296,9 @@ export const float64Alloc = (shared) => (shared
  * A joint model of two or three seats from a bundle of sources: { pair } for two seats, { pair, triple } for three.
  * `tables`: { pair: sha256, triple: sha256 } when the sources are the committed all-in tables (identity by table
  * SHA, kind 'tables'); omitted for a synthetic bundle (identity by content, kind 'content'). `shared`: the three-seat
- * tensors on shared memory (a threaded solve reads them from every worker).
+ * tensors on shared memory (a threaded solve reads them from every worker). `icm`: the arrays of an ICM spec as well.
  */
-export function jointModel(seats, { pair, triple = null }, tables = null, { shared = false } = {}) {
+export function jointModel(seats, { pair, triple = null }, tables = null, { shared = false, icm = false } = {}) {
   if (seats !== 2 && seats !== 3) throw invalid('a joint model has two or three seats');
   checkSource(pair, 2);
   if (seats === 3) {
@@ -270,11 +306,11 @@ export function jointModel(seats, { pair, triple = null }, tables = null, { shar
     if (triple.classes !== pair.classes) throw invalid('the sources of a bundle have the same classes');
   }
   const hashing = tables === null;
-  const two = pairArrays(pair, hashing);
-  const three = seats === 3 ? tripleArrays(triple, hashing, float64Alloc(shared)) : null;
+  const two = pairArrays(pair, hashing, icm === true);
+  const three = seats === 3 ? tripleArrays(triple, hashing, float64Alloc(shared), icm === true) : null;
   const C = pair.classes;
   checkShares(C, two.E, three === null ? null : three.shareAt, (cell) => two.dealt[cell] === 1, (cell) => three.W[cell] > 0);
-  if (three !== null) completePairs(C, two.dealt, two.E, three.W);
+  if (three !== null) completePairs(C, two.dealt, two.E, three.W, two.win, two.tie);
   const identity = tables === null
     ? Object.freeze({
       kind: 'content', players: seats, classes: C, builder: MODEL_VERSION,
@@ -295,8 +331,25 @@ export function jointModel(seats, { pair, triple = null }, tables = null, { shar
     WQ01: three === null ? null : three.WQ01,
     WQ02: three === null ? null : three.WQ02,
     WQ12: three === null ? null : three.WQ12,
+    ...(icm === true ? {
+      pairWin: two.win,
+      pairTie: two.tie,
+      orders: three === null ? null : Object.freeze(three.orders),
+      WT01: three === null ? null : three.ties[0],
+      WT02: three === null ? null : three.ties[1],
+      WT12: three === null ? null : three.ties[2],
+    } : {}),
   });
 }
+
+// An ICM independent model's ordering rows (P2's snapshot: Float32 entries and the row scales), kept beside the model
+// and not in it: a model is sent to the worker threads as data, and the rows (C^3 x 13 entries) are for the preparation
+// only (the decomposition of the ordering families and the exact mode).
+const ORDER_ROWS = new WeakMap();
+/** The ordering rows { probs, scale } of an ICM independent model, or null (a chip model, or rows let go). */
+export const orderRowsOf = (model) => ORDER_ROWS.get(model) ?? null;
+/** Let go of a model's ordering rows (a solve that keeps no exact mode, once it is prepared). */
+export const releaseOrderRows = (model) => { ORDER_ROWS.delete(model); };
 
 /** The marginal of every class, a copy of the given weights normalized to sum 1 (an independent model's weight). */
 function normalized(weights) {
@@ -309,15 +362,18 @@ function normalized(weights) {
 /**
  * An independent-seats model from P2's model snapshot ({ weight, pair, triple: { probs, scale } | null }), with the
  * identity of its tables ({ pair: sha256, triple: sha256 | null }) or of its content (a synthetic snapshot).
- * `shared`: S and Q on shared memory.
+ * `shared`: S and Q on shared memory. `icm`: the pair win and tie rows, no Q, and the ordering rows kept beside it.
  */
-export function independentModel(snapshot, tables = null, { shared = false } = {}) {
+export function independentModel(snapshot, tables = null, { shared = false, icm = false } = {}) {
   const { weight, pair, triple } = snapshot;
   const C = weight.length;
   if (!(pair instanceof Float64Array) || pair.length !== C * C * 3) throw invalid('the snapshot pair table has classes^2 x 3 numbers');
   const m = normalized(weight);
   const E = new Float64Array(C * C);
   for (let cell = 0; cell < C * C; cell += 1) E[cell] = pair[cell * 3] + 0.5 * pair[cell * 3 + 1];
+  const win = icm === true ? new Float64Array(C * C) : null;
+  const tie = icm === true ? new Float64Array(C * C) : null;
+  if (win !== null) for (let cell = 0; cell < C * C; cell += 1) { win[cell] = pair[cell * 3]; tie[cell] = pair[cell * 3 + 1]; }
   let S = null;
   let Q = null;
   let shareAt = null;
@@ -326,11 +382,11 @@ export function independentModel(snapshot, tables = null, { shared = false } = {
     shareAt = (cell) => sharesOfRow(triple.probs, cell * TRIPLE_ORDERINGS, triple.scale[cell], WEAK_SHARES); // P2's reading
     const alloc = float64Alloc(shared);
     S = alloc(cells);
-    Q = alloc(cells);
+    Q = icm === true ? null : alloc(cells);
     for (let cell = 0; cell < cells; cell += 1) {
       const v = shareAt(cell);
       S[cell] = v.s0;
-      Q[cell] = v.q01;
+      if (Q !== null) Q[cell] = v.q01;
     }
   }
   checkShares(C, E, shareAt, () => true, () => true);
@@ -340,7 +396,10 @@ export function independentModel(snapshot, tables = null, { shared = false } = {
       sha: sha256Hex(float64LeStream(weight), float64LeStream(pair), triple === null ? '' : new Uint8Array(triple.probs.buffer, triple.probs.byteOffset, triple.probs.byteLength), triple === null ? '' : float64LeStream(triple.scale)),
     })
     : tableModelIdentity({ kind: 'independent', classes: C, pins: tables });
-  return Object.freeze({
+  const model = Object.freeze({
     kind: 'independent', classes: C, identity, sampledTriple: tables !== null && triple !== null, m, pairE: E, S, Q,
+    ...(icm === true ? { pairWin: win, pairTie: tie } : {}),
   });
+  if (icm === true && triple !== null) ORDER_ROWS.set(model, Object.freeze({ probs: triple.probs, scale: triple.scale }));
+  return model;
 }

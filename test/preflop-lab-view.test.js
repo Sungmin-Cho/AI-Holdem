@@ -55,7 +55,9 @@ test('a whole result of the spec, model and table asked for passes; each way of 
 
 test('the summary: the request it was solved for, the gains, the EV, the claim only for a converged solve within 0.01 BB, the positions', () => {
   const summary = summaryOf(RESULT, REQUEST);
-  assert.deepEqual(Object.keys(summary).sort(), ['abstraction', 'anteBbPercent', 'claim', 'converged', 'ev', 'exploitability', 'gainTarget', 'gains', 'iterations', 'positions', 'root', 'seats', 'specHash', 'stacksBb', 'stopReason']);
+  // (#498 PR-B2b: and the utility, chip EV here)
+  assert.deepEqual(Object.keys(summary).sort(), ['abstraction', 'anteBbPercent', 'claim', 'converged', 'ev', 'exploitability', 'gainTarget', 'gains', 'iterations', 'positions', 'root', 'seats', 'specHash', 'stacksBb', 'stopReason', 'utility']);
+  assert.deepEqual(summary.utility, { kind: 'chip' });
   assert.equal(summary.specHash, RESULT.hashes.spec);
   assert.deepEqual([summary.seats, summary.stacksBb, summary.anteBbPercent], [2, [20, 20], 0]);
   assert.deepEqual([summary.gains, summary.ev], [RESULT.gains, RESULT.ev]);

@@ -16,11 +16,19 @@
 // brought into T); values for places outside the part go to its `out` buffer: a unit's outside slots in the tree's
 // list order (vector slots: C values then a Ts entry; scalar slots: 1), or the root part's per-seat root vectors
 // (C + 1 each) and root scalars V0 (1 each).
+//
+// An ICM spec (#498 PR-B2b, DESIGN §13.4; the tree's `utility`) values its end states with kernel-icm.js: fold edges
+// and forced folds write nothing, and every end state writes the value of each seat, in the pot or folded. The chip
+// path below is the same code, byte for byte, as without ICM.
 import { internal } from './errors.js';
 import { endState } from './endstate.js';
 import { twoShare } from './eqr.js';
 import { SLOT_EDGE, SLOT_ROOT_SCALAR, SLOT_ROOT_VECTOR } from './tree.js';
 import { usageOfEnds } from './labels.js';
+import { valueTable } from './icm-ends.js';
+import { CLIP_WIDTH, clipLists, icmEndsOf } from './icm-prep.js';
+import { ICM_KIND_BASE, createIcmTerms, icmTermOf } from './kernel-icm.js';
+import { orderRowsOf } from './model.js';
 
 const DEST_EDGE = 0;
 const DEST_VECTOR = 1;
@@ -81,7 +89,7 @@ function supportOf(x, xo, C, out) {
  * the EQR rows. `factors` are the decomposition of lowrank.js (independent model, not exact), or null.
  */
 export function prepareShared({
-  tree, tables, model, exact, factors, Ssym: givenSsym = null,
+  tree, tables, model, exact, factors, Ssym: givenSsym = null, clip: givenClip = null, orderRows: givenRows = undefined,
 }) {
   const C = model.classes;
   const n = tree.seats;
@@ -180,6 +188,9 @@ export function prepareShared({
       }
     }
   }
+  const icm = tree.utility?.kind === 'icm' ? prepareIcm({
+    tree, tables, model, exact, factors, mode, mu, C, givenClip, givenRows,
+  }) : null;
   // the depth of every edge (the number of decisions before its node): the key of the per-(seat, depth) caches
   const depth = new Int32Array(tree.edges);
   let maxDepth = 0;
@@ -196,6 +207,7 @@ export function prepareShared({
     matrices: matrices.size,
     pairShare3: pairShare3.size,
     ownSsym: Ssym !== null && Ssym !== givenSsym,
+    ...(icm === null ? {} : { icm: icm.footprint(givenClip) }),
   });
   /** The bytes of every typed array allocated here (the model's and the factors' are the caller's). */
   const bytes = () => {
@@ -204,11 +216,79 @@ export function prepareShared({
     for (const x of matrices.values()) b += x.lo.byteLength + x.hi.byteLength;
     for (const x of pairShare3.values()) b += x.byteLength;
     if (Ssym !== null && Ssym !== givenSsym) b += Ssym.byteLength;
+    if (icm !== null) b += icm.bytes(givenClip);
     return b;
   };
   return {
     tree, tables, model, exact, factors, C, n, mode, mu, ones, ends, rowOfR, allInPair, flopPair, weight2, flopShare3, Ssym, depth, maxDepth,
-    footprint, bytes,
+    icm, footprint, bytes,
+  };
+}
+
+/**
+ * What an ICM solve's parts share (DESIGN §13.4.0): the value table of every end state, the two-seat win and tie
+ * matrices, the clipping lists of the three-seat flop ends (given by the caller of a threaded solve, as Ssym) and the
+ * ordering rows of the independent model's exact mode (given likewise; the model's own otherwise).
+ */
+function prepareIcm({
+  tree, tables, model, exact, factors, mode, mu, C, givenClip, givenRows,
+}) {
+  const values = valueTable(tree, tree.utility.prizes);
+  if (model.pairWin === undefined || model.pairWin === null) throw internal('an ICM solve reads a model made for ICM');
+  const win = model.pairWin;
+  const tie = model.pairTie;
+  // [other][own], times the marginal of the own class (independent) or the joint weight (joint2); the lower seat's win
+  // and tie, laid out for each seat (the higher seat's value is written against the lower seat's outcome)
+  let pairs = null;
+  const pair = () => {
+    if (pairs !== null) return pairs;
+    const loW = new Float64Array(C * C);
+    const loT = new Float64Array(C * C);
+    const hiW = new Float64Array(C * C);
+    const hiT = new Float64Array(C * C);
+    for (let a = 0; a < C; a += 1) {
+      for (let b = 0; b < C; b += 1) {
+        const cell = a * C + b;
+        const wLo = mode === 'joint2' ? model.pairW[cell] : mu[a];
+        const wHi = mode === 'joint2' ? model.pairW[cell] : mu[b];
+        loW[b * C + a] = wLo * win[cell];
+        loT[b * C + a] = wLo * tie[cell];
+        hiW[cell] = wHi * win[cell];
+        hiT[cell] = wHi * tie[cell];
+      }
+    }
+    pairs = {
+      loW, loT, hiW, hiT,
+    };
+    return pairs;
+  };
+  const { flop3, allin3 } = icmEndsOf(tree);
+  let clip = givenClip;
+  if (clip === null && flop3) clip = clipLists(tree, tables, model);
+  const lists = new Map();
+  if (clip !== null) for (const list of clip.keys) lists.set(list.key, list);
+  const exactRows = mode === 'independent' && allin3 && (exact || factors === null);
+  const orderRows = exactRows ? (givenRows === undefined ? orderRowsOf(model) : givenRows) : null;
+  if (exactRows && orderRows === null) throw internal('an exact ICM solve of three seats all-in reads the ordering rows');
+  if (mode === 'independent' && allin3 && !exactRows && (factors.icm === null || factors.icm === undefined)) {
+    throw internal('a decomposed ICM solve of three seats all-in reads the ordering families');
+  }
+  const footprint = (given) => ({
+    seats: tree.seats,
+    ends: values.length,
+    outcomes: values.reduce((x, v) => x + v.O, 0),
+    pairs: pairs !== null,
+    clipCells: clip === null || clip === given ? 0 : clip.cells.length / CLIP_WIDTH,
+  });
+  const bytes = (given) => {
+    let b = 0;
+    for (const v of values) b += v.V.byteLength + v.B.byteLength;
+    if (pairs !== null) b += 4 * pairs.loW.byteLength;
+    if (clip !== null && clip !== given) b += clip.cells.byteLength;
+    return b;
+  };
+  return {
+    values, pair, clip, lists, clipCells: clip === null ? null : clip.cells, orderRows, footprint, bytes,
   };
 }
 
@@ -388,9 +468,12 @@ export function createPart(shared, unitIndex) {
       flopKey = end.flop;
       if (shared.tables.eqr !== null) R3 = end.flop.rels.map((rel) => shared.rowOfR(k, end.flop.potType, end.flop.band, rel));
     }
-    return {
+    const prepared = {
       t, kind: t.kind, inSeats, k, rowsOf, dests, folded, solo, main, pairs: shared2, debits: end.debits, flop: flopKey, R: R3,
     };
+    // ICM: the value table of the end and where each folded seat's value goes (its last edge, or its root scalar)
+    if (shared.icm !== null) prepared.icm = icmTermOf(shared, ti, end, prepared, folded.map((f) => destOf(f, t.lasts[f], true)));
+    return prepared;
   });
 
   // which kinds of end states this part computes (for the labels)
@@ -481,7 +564,9 @@ export function createPart(shared, unitIndex) {
   const Dkeys = shared.maxDepth + 3;
   const projCache = new Map();
   let projGen = 0;
-  const projection = (family, seat, row) => { // family 0: S (U), 1: Q left (P), 2: Q right (Qr)
+  // family 0: S (U), 1: Q left (P), 2: Q right (Qr); from ICM_KIND_BASE the ICM families' factors (icm-prep.js)
+  const matOf = (family) => (family === 0 ? F.U : family === 1 ? F.P : family === 2 ? F.Qr : F.icm.mats[family - ICM_KIND_BASE]);
+  const projection = (family, seat, row) => {
     const key = (family * n + seat) * Dkeys + rowDepth(seat, row);
     let slot = projCache.get(key);
     if (slot === undefined) {
@@ -490,7 +575,7 @@ export function createPart(shared, unitIndex) {
     }
     if (slot.row !== row || slot.gen !== projGen) {
       slot.Y.fill(0);
-      const M = family === 0 ? F.U : family === 1 ? F.P : F.Qr;
+      const M = matOf(family);
       const ns = supportOf(wv, row * C, C, supA);
       axpyRows(slot.Y, 0, CR, M, 0, wv, row * C, supA, ns, 1);
       slot.row = row;
@@ -501,7 +586,7 @@ export function createPart(shared, unitIndex) {
   const crossCache = new Map();
   const flushCross = (slot) => {
     if (slot.dest === null) return;
-    const M = slot.family === 0 ? F.U : F.P;
+    const M = slot.family === 0 ? F.U : slot.family < ICM_KIND_BASE ? F.P : matOf(slot.family);
     let nb = 0;
     for (let b = 0; b < C; b += 1) {
       if (slot.hit[b] !== 0) {
@@ -594,6 +679,13 @@ export function createPart(shared, unitIndex) {
     if (name === 'Q01') return model.WQ01;
     if (name === 'Q02') return model.WQ02;
     if (name === 'Q12') return model.WQ12;
+    if (name === 'T01') return model.WT01;
+    if (name === 'T02') return model.WT02;
+    if (name === 'T12') return model.WT12;
+    if (name[0] === 'O' && model.orders !== undefined && model.orders !== null) {
+      const tensor = model.orders[Number(name.slice(1))];
+      if (tensor !== undefined) return tensor;
+    }
     throw internal(`no tensor ${name}`);
   };
   /** X over the two seats other than z (seat order): sum over z's class c of tensor * own_z[c] * (Rz[c]). */
@@ -632,6 +724,40 @@ export function createPart(shared, unitIndex) {
           const xo = x0 * C;
           for (let x2 = 0; x2 < C; x2 += 1) X[xo + x2] += f * Tn[at + x2];
         }
+      }
+    }
+    contracted.set(key, X);
+    return X;
+  };
+  /**
+   * (ICM, a flop end of two seats after a fold) W contracted over the lower seat `lo` of the pot times its share
+   * against the higher seat `hi`: X over the two seats other than lo (seat order) = sum over lo's class c of own_lo[c]
+   * * Fm[c][class of hi] * W. `fkey` names the share matrix (the cache key has it: two flop ends of the same seats and
+   * rows with other shares are two contractions).
+   */
+  const contractShare = (Fm, fkey, lo, row, hi) => {
+    const key = `share|${fkey}|${lo}|${row}|${hi}`;
+    let X = contracted.get(key);
+    if (X !== undefined) return X;
+    X = pool.pop() ?? new Float64Array(C * C);
+    X.fill(0);
+    const W = model.W3;
+    const ns = supportOf(own, row * C, C, supA);
+    const o = row * C;
+    const stride = [C * C, C, 1];
+    const [u, v] = [0, 1, 2].filter((seat) => seat !== lo);
+    const su = stride[u];
+    const sv = stride[v];
+    const hiIsU = hi === u;
+    for (let q = 0; q < ns; q += 1) {
+      const c = supA[q];
+      const f = own[o + c];
+      const base = c * stride[lo];
+      const share = c * C;
+      for (let x = 0; x < C; x += 1) {
+        const xo = base + x * su;
+        const at = x * C;
+        for (let y = 0; y < C; y += 1) X[at + y] += f * Fm[share + (hiIsU ? x : y)] * W[xo + y * sv];
       }
     }
     contracted.set(key, X);
@@ -721,6 +847,7 @@ export function createPart(shared, unitIndex) {
   }
 
   function foldsAndForced() {
+    if (shared.icm !== null) return; // ICM: the end states write every folded seat's value (DESIGN §13.4.1)
     for (const p of preparedNodes) {
       if (p.foldAt < 0) continue;
       target({ type: DEST_EDGE, idx: p.foldAt });
@@ -995,6 +1122,14 @@ export function createPart(shared, unitIndex) {
     }
   }
 
+  // ---- ICM end states (kernel-icm.js); clipStats: the three-seat flop ends' mass, clipped mass and correction of
+  // the last pass (DESIGN §13.4.6)
+  const clipStats = new Float64Array(3);
+  const icmTerms = shared.icm === null ? null : createIcmTerms({
+    shared, C, n, mode, mu, own, wv, mass, tg, target, settle, supA, supB, supportOf, axpyRows, dot3, clipStats,
+    projection, cross, contract, apply, applyShare, contractShare, weightInto,
+  });
+
   function leaves() {
     T.fill(0);
     Ts.fill(0);
@@ -1002,8 +1137,9 @@ export function createPart(shared, unitIndex) {
     B.fill(0); // the best response's excess: units add theirs (addSlots) before measure() reads them
     outB.fill(0);
     projGen += 1;
+    clipStats.fill(0);
     foldsAndForced();
-    const term = mode === 'independent' ? termIndependent : mode === 'joint2' ? termJoint2 : termJoint3;
+    const term = icmTerms !== null ? icmTerms.term : mode === 'independent' ? termIndependent : mode === 'joint2' ? termJoint2 : termJoint3;
     for (const p of preparedTerms) term(p);
     if (F !== null) flushAllCross();
     releaseContractions();
@@ -1142,12 +1278,15 @@ export function createPart(shared, unitIndex) {
     proj: projCache.size,
     cross: crossCache.size,
     pool: pool.length + contracted.size,
+    // (ICM) the numbers of the end states' V - B rows (C-independent); the pass's scratch is sized by C and the seats
+    ...(icmTerms === null ? {} : { icm: { coef: preparedTerms.reduce((x, p) => x + p.icm.coef.length, 0) } }),
   });
   /** The bytes of every typed array this part holds, by their own lengths. */
   const bytes = () => {
     let b = 0;
     for (const x of [localOf, inputRow, slotOfRootVector, slotOfRootScalar, R, S, sigma, average, own, mass, T, Ts, B, out, outB,
       nodeOutputs.ownReach, nodeOutputs.cfMass, nodeOutputs.classValue, supA, supB, tmpV, tmpS, tmpB]) b += x.byteLength;
+    if (icmTerms !== null) b += clipStats.byteLength + icmTerms.scratchBytes() + preparedTerms.reduce((x, p) => x + p.icm.coef.byteLength, 0);
     if (wv !== own) b += wv.byteLength;
     for (const slot of projCache.values()) b += slot.Y.byteLength;
     for (const slot of crossCache.values()) b += slot.Z.byteLength + slot.hit.byteLength;
@@ -1159,6 +1298,8 @@ export function createPart(shared, unitIndex) {
   return {
     unitIndex, isRoot, L, I, edgeList, nodeList, preparedNodes, outSize, usage,
     R, S, sigma, average, own, mass, T, Ts, B, out, outB, nodeOutputs,
-    forward, inputsFor, leaves, update, refreshAverage, measure, addSlots, footprint, bytes,
+    forward, inputsFor, leaves, update, refreshAverage, measure, addSlots, footprint, bytes, clipStats,
+    // (tests, O16) the ICM contraction of a two-seat flop end after a fold, with its cache
+    contractShare,
   };
 }

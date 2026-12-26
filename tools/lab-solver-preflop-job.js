@@ -3,8 +3,9 @@
 // its first message is a `preflopStart` (tools/lab-solver-child.js) and loads it then; a child of a postflop solve never
 // loads it. Like the postflop job it reads and writes no file and answers only what the service asks:
 //
-//   preflopStart { request: { seats, stacks, ante, gainTarget }, specHash, tables: { pair: { bytes, sha256 }, triple? },
-//                  deadlineMs, workers, active, maxBytes }
+//   preflopStart { request: { seats, stacks, ante, gainTarget, utility? }, specHash, tables: { pair: { bytes, sha256 },
+//                  triple? }, deadlineMs, workers, active, maxBytes }
+//                  (utility: the ICM spec utility of a request with prizes, #498 PR-B2b; none for chip EV)
 //                → { status } once the solve is prepared; a second one: LAB_BUSY
 //   result       → { bytes } (the result's encoding) once the solve is done; before: LAB_NOT_READY. Once that answer
 //                  was written, `measured` (below) is said once
@@ -38,12 +39,15 @@ const codeOf = (error) => {
   return KEPT.has(error?.code) ? error.code : 'LAB_FAILED';
 };
 
-/** The model a solve of `seats` reads, built from the opened tables (on shared memory when workers read it). */
-function modelOf(seats, { pairTable, tripleTable, pins }, shared) {
+/**
+ * The model a solve of `seats` reads, built from the opened tables (on shared memory when workers read it; made for ICM
+ * when the spec's utility is ICM).
+ */
+function modelOf(seats, { pairTable, tripleTable, pins }, shared, icm) {
   const kind = labModelKind(seats);
-  if (kind === 'joint2') return jointModel(2, { pair: pairSource(pairTable) }, { pair: pins.pair });
-  if (kind === 'joint3') return jointModel(3, { pair: pairSource(pairTable), triple: tripleSource(tripleTable) }, pins, { shared });
-  return independentModel(modelSnapshot(buildIndependentModel({ pairTable, tripleTable }), true), pins, { shared });
+  if (kind === 'joint2') return jointModel(2, { pair: pairSource(pairTable) }, { pair: pins.pair }, { icm });
+  if (kind === 'joint3') return jointModel(3, { pair: pairSource(pairTable), triple: tripleSource(tripleTable) }, pins, { shared, icm });
+  return independentModel(modelSnapshot(buildIndependentModel({ pairTable, tripleTable }), true), pins, { shared, icm });
 }
 
 /**
@@ -107,12 +111,14 @@ export function createPreflopJob({
       if (kind !== 'joint2' && tripleTable === null) throw coded('PFLAB_TABLE_MISMATCH', 'a solve of three seats or more reads the triple table');
       const { spec, tables: resolved } = resolveSpec({
         schema: SPEC_SCHEMA, seats: request.seats, stacks: request.stacks, ante: request.ante, gainTarget: request.gainTarget,
+        ...(request.utility === undefined ? {} : { utility: request.utility }),
       });
       state.maxIterations = spec.maxIterations;
-      const descriptor = labDescriptor(request.seats, { pair: tables.pair.bytes.length, triple: tables.triple ? tables.triple.bytes.length : 0 });
+      const icm = spec.utility?.kind === 'icm';
+      const descriptor = labDescriptor(request.seats, { pair: tables.pair.bytes.length, triple: tables.triple ? tables.triple.bytes.length : 0 }, { icm });
       const made = await start({
         spec, tables: resolved, descriptor, maxBytes, threads: workers, ...(active !== null ? { active } : {}),
-        roundTripMs: deadlineMs, loadModel: () => modelOf(request.seats, { pairTable, tripleTable, pins }, workers > 0),
+        roundTripMs: deadlineMs, loadModel: () => modelOf(request.seats, { pairTable, tripleTable, pins }, workers > 0, icm),
         ...(createWorker ? { createWorker } : {}),
       });
       solver = made;

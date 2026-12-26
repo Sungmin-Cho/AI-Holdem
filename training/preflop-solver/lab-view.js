@@ -1,7 +1,8 @@
 // What the lab shows of a finished preflop solve (#498 PR-B1, DESIGN §11.7–§11.8), pure: the check a result passes before
 // it is kept or read back from the cache, its summary and one decision node. Values are big blinds; the EV of a seat is
-// its change from the starting stack (DESIGN §4.7). Nothing here is a proof of a GTO answer: it is the approximate
-// equilibrium of the simplified game the labels name.
+// its change from the starting stack (DESIGN §4.7), or with ICM (PR-B2b, §13.2) the change of its expected prize value in
+// chips (prize-equivalent big blinds): the summary's `utility` says which. Nothing here is a proof of a GTO answer: it is
+// the approximate equilibrium of the simplified game the labels name.
 import { HAND_CLASSES } from '../../shared/poker-eval.js';
 import { PREFLOP_ORDERS_V3 } from '../../shared/preflop-key.js';
 import { BLOCKS } from './result.js';
@@ -11,6 +12,37 @@ import { BB } from './spec.js';
 export const CLAIM_GAIN_BB = 0.01;
 const STOP_REASONS = new Set(['converged', 'maxIterations']);
 const finite = (values) => values.every((value) => typeof value === 'number' && Number.isFinite(value));
+
+const CHIP = Object.freeze({ kind: 'chip' });
+const CLIP_KEYS = ['cells', 'clippedMass', 'clippedShare', 'correction', 'flopMass', 'keys'];
+
+/** Whether `value` is an object with exactly `keys` (sorted). */
+const exactly = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
+  && Object.keys(value).sort().join(',') === keys.join(',');
+
+/** Whether an ICM utility is the one asked for: kind, prizes and outcome, no other field. */
+function sameUtility(a, b) {
+  if (!exactly(a, ['kind', 'outcome', 'prizes']) || a.kind !== 'icm' || a.outcome !== b.outcome || !Array.isArray(a.prizes)) return false;
+  return a.prizes.length === b.prizes.length && a.prizes.every((x, i) => x === b.prizes[i]);
+}
+
+/**
+ * Whether the clipping figures of an ICM result are whole (solver.js icmClipOf): whole counts, one list per key whose
+ * cells add up to the count, finite masses, and the share of the clipped mass (null exactly when no flop mass).
+ */
+function clipFiguresOk(clip) {
+  if (!exactly(clip, CLIP_KEYS) || !Number.isSafeInteger(clip.cells) || clip.cells < 0 || !Array.isArray(clip.keys)) return false;
+  let cells = 0;
+  for (const list of clip.keys) {
+    if (!exactly(list, ['cells', 'key', 'weight']) || typeof list.key !== 'string' || !Number.isSafeInteger(list.cells) || list.cells < 0) return false;
+    if (!finite([list.weight])) return false;
+    cells += list.cells;
+  }
+  if (cells !== clip.cells || !finite([clip.flopMass, clip.clippedMass, clip.correction])) return false;
+  if (clip.flopMass < 0 || clip.clippedMass < 0) return false;
+  if (clip.flopMass === 0) return clip.clippedShare === null;
+  return clip.clippedShare === clip.clippedMass / clip.flopMass && clip.clippedShare <= 1 + 1e-9;
+}
 
 function sameIdentity(a, b) {
   if (a === null || typeof a !== 'object' || b === null || typeof b !== 'object') return false;
@@ -29,11 +61,17 @@ function edgeStarts(nodes) {
 /**
  * Whether a decoded result is whole and the one asked for: the spec hash `hash`, the model `identity` (the same fields and
  * values), `seats` seats; nodes of a seat, a history and actions; blocks as long as the tree says; every number finite.
- * The commit of a solve and a read from the cache both ask this (DESIGN §11.5, §11.7).
+ * The commit of a solve and a read from the cache both ask this (DESIGN §11.5, §11.7). `utility`: the spec's utility
+ * (#498 PR-B2b): an ICM result carries it and its clipping figures; chip EV (none, or { kind: 'chip' }): neither.
  */
-export function checkResult(result, { hash, identity, seats }) {
+export function checkResult(result, {
+  hash, identity, seats, utility = undefined,
+}) {
   if (result === null || typeof result !== 'object' || result.hashes === null || typeof result.hashes !== 'object') return false;
   if (result.hashes.spec !== hash || !sameIdentity(result.hashes.model, identity)) return false;
+  if (utility === undefined || utility === null || utility.kind === 'chip') {
+    if (Object.hasOwn(result, 'utility') || Object.hasOwn(result, 'icmClip')) return false;
+  } else if (utility.kind !== 'icm' || !sameUtility(result.utility, utility) || !clipFiguresOk(result.icmClip)) return false;
   const C = identity.classes;
   if (!Number.isSafeInteger(C) || C < 1 || !Array.isArray(result.nodes) || result.nodes.length < 1) return false;
   for (const node of result.nodes) {
@@ -59,10 +97,13 @@ export const positionsOf = (seats) => [...PREFLOP_ORDERS_V3[seats]];
 
 /**
  * The summary of a checked result and the request it was solved for (`request`: the lab request as read, whose stacks
- * and ante the result's header does not carry).
+ * and ante the result's header does not carry). `utility` is the result's (chip EV for a result without one: B1, B2a);
+ * an ICM summary adds the clipping figures without the lists (DESIGN §13.8).
  */
 export function summaryOf(result, request) {
   const gains = [...result.gains];
+  const icm = result.utility?.kind === 'icm';
+  const clip = icm ? result.icmClip : null;
   return {
     specHash: result.hashes.spec,
     seats: request.seats,
@@ -80,6 +121,12 @@ export function summaryOf(result, request) {
     abstraction: [...result.abstraction],
     positions: positionsOf(request.seats),
     root: 0,
+    utility: icm ? { kind: 'icm', prizes: [...result.utility.prizes], outcome: result.utility.outcome } : { ...CHIP },
+    ...(icm ? {
+      icmClip: {
+        cells: clip.cells, flopMass: clip.flopMass, clippedMass: clip.clippedMass, clippedShare: clip.clippedShare, correction: clip.correction,
+      },
+    } : {}),
   };
 }
 
