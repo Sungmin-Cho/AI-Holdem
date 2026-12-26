@@ -227,3 +227,14 @@ test('about how long an iteration lasts: by the cells, and less on more threads'
   assert.equal(perIterationMs(1e9, 64), perIterationMs(1e9, 5), 'what was not measured is not promised');
   assert.equal(perIterationMs(2e9, 1), 2 * one);
 });
+
+test('a tournament spot\'s iteration is twice the rounded chip number (#445 PR-D design 6): not twice the unrounded one', () => {
+  // 12.5 ns a cell on one thread: 1e9 cells are 12,500 ms, and so twice that in a tournament spot.
+  assert.equal(perIterationMs(1e9, 1), 12_500);
+  assert.equal(perIterationMs(1e9, 1, 'icm'), 25_000);
+  for (let threads = 1; threads <= 6; threads += 1) assert.equal(perIterationMs(7e8, threads, 'icm'), 2 * perIterationMs(7e8, threads, 'chip'));
+  // A rounding boundary: 1.6e5 cells are 2 ms on one thread exactly (12.5 × 1.6e5 = 2e6 ns), so twice is 4; 1.2e5 are 1.5 ms,
+  // rounded up to 2 ms, and twice that is 4 (twice the unrounded 1.5 would be 3); 1.19e5 are 1.4875 ms, 1 ms, twice 2.
+  assert.deepEqual([1.6e5, 1.2e5, 1.19e5].map((cells) => [perIterationMs(cells, 1), perIterationMs(cells, 1, 'icm')]), [[2, 4], [2, 4], [1, 2]]);
+  assert.equal(perIterationMs(1e9, 1, 'chip'), perIterationMs(1e9, 1), 'chips are what they were');
+});

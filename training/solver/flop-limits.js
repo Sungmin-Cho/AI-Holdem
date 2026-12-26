@@ -48,8 +48,22 @@ export function flopActions({ pot, stack, tree }) {
  */
 export function flopShape({ pot, stack, tree, depth }) {
   const actions = flopActions({ pot, stack, tree });
-  const maxActions = depth >= FLOP_DEEP_FROM ? Math.min(FLOP_MAX_ACTIONS, flopActions({ pot, stack, tree: { ...TREE_PRESETS.standard } }) - 1) : FLOP_MAX_ACTIONS;
+  const maxActions = flopMaxActions({ pot, stack, depth });
   return { actions: Number.isFinite(actions) ? actions : null, maxActions, taken: actions <= maxActions };
+}
+/** The most actions a flop spot of this pot and stack may have, its players having started with `depth` big blinds. */
+export function flopMaxActions({ pot, stack, depth }) {
+  return depth >= FLOP_DEEP_FROM ? Math.min(FLOP_MAX_ACTIONS, flopActions({ pot, stack, tree: { ...TREE_PRESETS.standard } }) - 1) : FLOP_MAX_ACTIONS;
+}
+/**
+ * flopShape of a flop spot as the kernel prepared it (kernel-tree.js prepareKernelSpot): the actions of its own templates,
+ * which a played decision's line and the size it took are part of (#445 PR-D; counted without them, its tree would be
+ * taken for smaller than it is). The same rule of how many it may have.
+ */
+export function kernelShape(kernelSpot, depth) {
+  const actions = layoutOf(kernelSpot.templateSet, [1, 1]).cells;
+  const maxActions = flopMaxActions({ pot: kernelSpot.pot, stack: kernelSpot.stack, depth });
+  return { actions, maxActions, taken: actions <= maxActions };
 }
 
 /**
@@ -105,8 +119,15 @@ export function admitFlop(kernelSpot, { threads, limit }) {
 // thread 10.3 to 17.1 ns a cell, on five 2.2 to 3.2. (A tree of ten million cells takes twice as long a cell.)
 const NS_PER_CELL = 12.5;
 const SPEEDUP = Object.freeze([1, 2, 2.9, 3.6, 4.4]);
-/** About how long one iteration over `cells` cells lasts on `threads` threads, in ms: an order of magnitude, not a promise. */
-export function perIterationMs(cells, threads) {
+// A tournament spot's terminals are valued by its prize model and its kernel runs without lanes: about twice as long an
+// iteration as in chips (#445 PR-D, the ruling of the measurement that confirms it). A rougher number than the chips'.
+export const ICM_FACTOR = 2;
+/**
+ * About how long one iteration over `cells` cells lasts on `threads` threads, in ms: an order of magnitude, not a promise.
+ * `utility` 'icm' is a tournament spot's: the rounded number in chips, ICM_FACTOR times.
+ */
+export function perIterationMs(cells, threads, utility = 'chip') {
   const at = Math.min(threads, SPEEDUP.length) - 1;
-  return Math.round(cells * NS_PER_CELL / SPEEDUP[at] / 1e6);
+  const chips = Math.round(cells * NS_PER_CELL / SPEEDUP[at] / 1e6);
+  return utility === 'icm' ? chips * ICM_FACTOR : chips;
 }

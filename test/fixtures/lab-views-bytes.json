@@ -1,0 +1,628 @@
+{
+  "steps": {
+    "turn light spot": {
+      "sha256": "cd631277a7ec88452cca5c94d88e5971c458628e273d9708b3bf10c3ba6b8329",
+      "bytes": 3289
+    },
+    "turn light solve": {
+      "sha256": "25fc2a2ca5957d59029339912edf21ae96472e7b90fe12f90d26838d8ee50e76",
+      "bytes": 316
+    },
+    "turn light root before": {
+      "sha256": "bbd77a20c8d8d23209f06dce0ac5177aa7a297961f0a6c467d5808f4ed4f09c1",
+      "bytes": 13503
+    },
+    "turn light root after": {
+      "sha256": "bbd77a20c8d8d23209f06dce0ac5177aa7a297961f0a6c467d5808f4ed4f09c1",
+      "bytes": 13503
+    },
+    "turn light detail before": {
+      "sha256": "ed2184ebf14658d9833c235d95ed6919129bdbb722387057c36b6e0aed23f063",
+      "bytes": 14078
+    },
+    "turn light detail after": {
+      "sha256": "ed2184ebf14658d9833c235d95ed6919129bdbb722387057c36b6e0aed23f063",
+      "bytes": 14078
+    },
+    "turn light hand before": {
+      "sha256": "4ccace034a362a79ebb5dadb1df3d8c7d578bbb2b02d1a39d6f60f4036dfd910",
+      "bytes": 13604
+    },
+    "turn light hand after": {
+      "sha256": "4ccace034a362a79ebb5dadb1df3d8c7d578bbb2b02d1a39d6f60f4036dfd910",
+      "bytes": 13604
+    },
+    "turn light [0] after the views": {
+      "sha256": "29b172b20bdfb668e0f45c9274ff67b162cb0f113ccb3b789de1a32e02540c42",
+      "bytes": 12303
+    },
+    "turn light [0] again": {
+      "sha256": "29b172b20bdfb668e0f45c9274ff67b162cb0f113ccb3b789de1a32e02540c42",
+      "bytes": 12303
+    },
+    "turn light [1] after the views": {
+      "sha256": "dbda7d1d3c14d699048bd9fe9b8082218ba4da7f0c49f024688e75a92e2de763",
+      "bytes": 13403
+    },
+    "turn light [1] again": {
+      "sha256": "dbda7d1d3c14d699048bd9fe9b8082218ba4da7f0c49f024688e75a92e2de763",
+      "bytes": 13403
+    },
+    "turn light [0,0] after the views": {
+      "sha256": "48d49ace4b162e55c79866cdc21341294237eea80bcb6d4d61d29ffc904e9b77",
+      "bytes": 664
+    },
+    "turn light [0,0] again": {
+      "sha256": "48d49ace4b162e55c79866cdc21341294237eea80bcb6d4d61d29ffc904e9b77",
+      "bytes": 664
+    },
+    "turn light deal": {
+      "sha256": "df0d799d114fca111d7bd7270c6ee16c585c203b706201d171e402bcf58d6f35",
+      "bytes": 677
+    },
+    "turn light grade": {
+      "sha256": "f3fb175a978b49cd9f048afda16d08cf3ec377a98c3e1ad54cca0aa6d9963679",
+      "bytes": 12570
+    },
+    "turn light answer": {
+      "sha256": "885e152125a68ea83ba2449606a39c04c77724c8267330b2ddb9bee64cc43a4f",
+      "bytes": 12586
+    },
+    "turn light answer again": {
+      "sha256": "885e152125a68ea83ba2449606a39c04c77724c8267330b2ddb9bee64cc43a4f",
+      "bytes": 12586
+    },
+    "turn light answer another": {
+      "sha256": "14d1ffbcc3ef698c10a102c07bc09abf8f9923c2723a9dbde0ef4377329b569c",
+      "bytes": 34
+    },
+    "turn light trainer record": {
+      "sha256": "8a77f641ea738eb887d2a8ad88d35ac2e6c2ab03452f26466ffa795fded0abb7",
+      "bytes": 1174
+    },
+    "turn light chart views": {
+      "sha256": "f57a7fdcb6b2c904b0ba8a2cb32c7bbf91cc930a36f368c000dc8762d98a6ccf",
+      "bytes": 643
+    },
+    "turn standard spot": {
+      "sha256": "58733c2e5fa946f85d981c75dda95972de531e886aa44bb718eb35ec86555132",
+      "bytes": 3298
+    },
+    "turn standard solve": {
+      "sha256": "ff62a03ddc83d976eaf6b3f7e5e137406fa8d56363fa6267f6758401460780b8",
+      "bytes": 316
+    },
+    "turn standard root before": {
+      "sha256": "92be6c03a7eaa92a025c8c4381c6524f1af5d79210133fa045fed67683741c23",
+      "bytes": 15190
+    },
+    "turn standard root after": {
+      "sha256": "92be6c03a7eaa92a025c8c4381c6524f1af5d79210133fa045fed67683741c23",
+      "bytes": 15190
+    },
+    "turn standard detail before": {
+      "sha256": "b5b36eb885ef603bd4ea2a599a75387e832683d5626ca629f085ae15373a0342",
+      "bytes": 15857
+    },
+    "turn standard detail after": {
+      "sha256": "b5b36eb885ef603bd4ea2a599a75387e832683d5626ca629f085ae15373a0342",
+      "bytes": 15857
+    },
+    "turn standard hand before": {
+      "sha256": "eb38c81e9f711ae24103e1ba561d6633375004af79478dd15a29984866b4f580",
+      "bytes": 15307
+    },
+    "turn standard hand after": {
+      "sha256": "eb38c81e9f711ae24103e1ba561d6633375004af79478dd15a29984866b4f580",
+      "bytes": 15307
+    },
+    "turn standard [0] after the views": {
+      "sha256": "a3db2b0fefec047fdfbed097631f8aa6e0b04bbc9e4600be70333bc2232d8283",
+      "bytes": 13823
+    },
+    "turn standard [0] again": {
+      "sha256": "a3db2b0fefec047fdfbed097631f8aa6e0b04bbc9e4600be70333bc2232d8283",
+      "bytes": 13823
+    },
+    "turn standard [1] after the views": {
+      "sha256": "ab866a4689d6c025918fb13fa537488f461c52b834d6792d7949bc85e66c380e",
+      "bytes": 13488
+    },
+    "turn standard [1] again": {
+      "sha256": "ab866a4689d6c025918fb13fa537488f461c52b834d6792d7949bc85e66c380e",
+      "bytes": 13488
+    },
+    "turn standard [0,0] after the views": {
+      "sha256": "74cdd9d2d0492926aadde28e89cbb6dfa742ecba933d51ec63b79f5d93f18826",
+      "bytes": 662
+    },
+    "turn standard [0,0] again": {
+      "sha256": "74cdd9d2d0492926aadde28e89cbb6dfa742ecba933d51ec63b79f5d93f18826",
+      "bytes": 662
+    },
+    "turn standard deal": {
+      "sha256": "aa32260035b6c5a8c6617e65af97813a2b2456b5b4cc89c6a3803e3f56ace95f",
+      "bytes": 873
+    },
+    "turn standard grade": {
+      "sha256": "d759853a487a6a876a39439e1a418ba32b8f9e2d6f96b88c04ff27851a63eef8",
+      "bytes": 11959
+    },
+    "turn standard answer": {
+      "sha256": "dc486bf53e849739576b4b42e5f6894587521c68f611d1d118268af19c260286",
+      "bytes": 11975
+    },
+    "turn standard answer again": {
+      "sha256": "dc486bf53e849739576b4b42e5f6894587521c68f611d1d118268af19c260286",
+      "bytes": 11975
+    },
+    "turn standard answer another": {
+      "sha256": "14d1ffbcc3ef698c10a102c07bc09abf8f9923c2723a9dbde0ef4377329b569c",
+      "bytes": 34
+    },
+    "turn standard trainer record": {
+      "sha256": "c13190e46301b443b259199d13ba9a9595e06ab3a1a4d84a49760861b7d663ce",
+      "bytes": 2250
+    },
+    "turn standard chart views": {
+      "sha256": "f57a7fdcb6b2c904b0ba8a2cb32c7bbf91cc930a36f368c000dc8762d98a6ccf",
+      "bytes": 643
+    },
+    "turn big spot": {
+      "sha256": "10058e78b77f17c597f4f625d3960eebc7a345661b7302195d2557a77ae9b33c",
+      "bytes": 3298
+    },
+    "turn big solve": {
+      "sha256": "1574bf26362e6760aae067076bd88f5f0dbb2ca948a0af5c1b441914360841e9",
+      "bytes": 316
+    },
+    "turn big root before": {
+      "sha256": "db43b14e2d07243aba594448eced07bad6fe1ff0a1d909529a58adfd684d9624",
+      "bytes": 16786
+    },
+    "turn big root after": {
+      "sha256": "db43b14e2d07243aba594448eced07bad6fe1ff0a1d909529a58adfd684d9624",
+      "bytes": 16786
+    },
+    "turn big detail before": {
+      "sha256": "2069d1870620e132e39740b05fb419f6c002f9ec186ec868b2b591a7edc0d46e",
+      "bytes": 17533
+    },
+    "turn big detail after": {
+      "sha256": "2069d1870620e132e39740b05fb419f6c002f9ec186ec868b2b591a7edc0d46e",
+      "bytes": 17533
+    },
+    "turn big hand before": {
+      "sha256": "675ef51db93f0b244f5489e3313c1b91a31d5e6ed25d6fa09c66587d64a89072",
+      "bytes": 16912
+    },
+    "turn big hand after": {
+      "sha256": "675ef51db93f0b244f5489e3313c1b91a31d5e6ed25d6fa09c66587d64a89072",
+      "bytes": 16912
+    },
+    "turn big [0] after the views": {
+      "sha256": "314add162d3622c4a922fb522908d19bcdf78864cef8babcffc5179df0dffb44",
+      "bytes": 15425
+    },
+    "turn big [0] again": {
+      "sha256": "314add162d3622c4a922fb522908d19bcdf78864cef8babcffc5179df0dffb44",
+      "bytes": 15425
+    },
+    "turn big [1] after the views": {
+      "sha256": "f1d309f697eadc3fc43ee19ce40e772bf9ed669210bc6bf0feb76974df3be504",
+      "bytes": 13451
+    },
+    "turn big [1] again": {
+      "sha256": "f1d309f697eadc3fc43ee19ce40e772bf9ed669210bc6bf0feb76974df3be504",
+      "bytes": 13451
+    },
+    "turn big [0,0] after the views": {
+      "sha256": "981a4f1c0e0511d96a8426c33222ce34b793e4166dc7dacd6a0e075ac9a20d0a",
+      "bytes": 665
+    },
+    "turn big [0,0] again": {
+      "sha256": "981a4f1c0e0511d96a8426c33222ce34b793e4166dc7dacd6a0e075ac9a20d0a",
+      "bytes": 665
+    },
+    "turn big deal": {
+      "sha256": "672646e3f26f6f3ed8691ec62817f2e54967b13a58f5d5f2a3c4cafba0328e56",
+      "bytes": 716
+    },
+    "turn big grade": {
+      "sha256": "27e0dc2c6ebe8f762f5c8752380c77956f7cc5af800b958bdbeeb1a705d4f8bb",
+      "bytes": 13736
+    },
+    "turn big answer": {
+      "sha256": "72eb48b8d94c351999b7bf5314721d269f73b4175398f07ffc2f3c77382f0e05",
+      "bytes": 13752
+    },
+    "turn big answer again": {
+      "sha256": "72eb48b8d94c351999b7bf5314721d269f73b4175398f07ffc2f3c77382f0e05",
+      "bytes": 13752
+    },
+    "turn big answer another": {
+      "sha256": "14d1ffbcc3ef698c10a102c07bc09abf8f9923c2723a9dbde0ef4377329b569c",
+      "bytes": 34
+    },
+    "turn big trainer record": {
+      "sha256": "6b81954080a6032f7d5f1888b671bea33ba97240d99ecd69101672a3536d3816",
+      "bytes": 3329
+    },
+    "turn big chart views": {
+      "sha256": "f57a7fdcb6b2c904b0ba8a2cb32c7bbf91cc930a36f368c000dc8762d98a6ccf",
+      "bytes": 643
+    },
+    "river light spot": {
+      "sha256": "f2d154a146764b208292928b41fef560ca7e447acd2311221e0f1c8e99a7ae3b",
+      "bytes": 3343
+    },
+    "river light solve": {
+      "sha256": "80ef6f7946b8d7bae7d293086edb356ca31c106ba0e1d0403611818a09d565b3",
+      "bytes": 313
+    },
+    "river light root before": {
+      "sha256": "7a5c67c136a457699a3085a40d74adf9209fdb78a8860a879afd797f69ccef83",
+      "bytes": 13591
+    },
+    "river light root after": {
+      "sha256": "7a5c67c136a457699a3085a40d74adf9209fdb78a8860a879afd797f69ccef83",
+      "bytes": 13591
+    },
+    "river light detail before": {
+      "sha256": "826946f89103b72a34645b7ec9b5aec3f70e061e6a99b48a836bf2ce32b9a739",
+      "bytes": 14162
+    },
+    "river light detail after": {
+      "sha256": "826946f89103b72a34645b7ec9b5aec3f70e061e6a99b48a836bf2ce32b9a739",
+      "bytes": 14162
+    },
+    "river light hand before": {
+      "sha256": "6e739d027b8ff5bffe2e086e9c675580da0a6126a9f14eb0c54b6804b9e47bc8",
+      "bytes": 13692
+    },
+    "river light hand after": {
+      "sha256": "6e739d027b8ff5bffe2e086e9c675580da0a6126a9f14eb0c54b6804b9e47bc8",
+      "bytes": 13692
+    },
+    "river light [0] after the views": {
+      "sha256": "8103b4ddb8d4710476e354f90c1949abcea1a7c5d29dbfd0a0aaf40cd3c8cbcd",
+      "bytes": 12476
+    },
+    "river light [0] again": {
+      "sha256": "8103b4ddb8d4710476e354f90c1949abcea1a7c5d29dbfd0a0aaf40cd3c8cbcd",
+      "bytes": 12476
+    },
+    "river light [1] after the views": {
+      "sha256": "31bfab4807f36cf19c66e9f62568858575063aa712ecaba71bc032065b610096",
+      "bytes": 13379
+    },
+    "river light [1] again": {
+      "sha256": "31bfab4807f36cf19c66e9f62568858575063aa712ecaba71bc032065b610096",
+      "bytes": 13379
+    },
+    "river light [0,0] after the views": {
+      "sha256": "e23d7db2bea3dc54fadb50c33598f63a780ec8cfd8a4866b43767d4efe906ed7",
+      "bytes": 403
+    },
+    "river light [0,0] again": {
+      "sha256": "e23d7db2bea3dc54fadb50c33598f63a780ec8cfd8a4866b43767d4efe906ed7",
+      "bytes": 403
+    },
+    "river light deal": {
+      "sha256": "e9f63a7d7d776c5dd98dd2065afc4c9e06e169825a9e91d433c6ada6723f3d34",
+      "bytes": 682
+    },
+    "river light grade": {
+      "sha256": "0b5d63e5dcd1e8094e037e0935d2462c8ad7f47cdfe46f5791ac102bd17e4d70",
+      "bytes": 12750
+    },
+    "river light answer": {
+      "sha256": "32432e5f4652be39ad053b00b8cdaa98a97ec01e43ab41d4c5cfc951973f86a8",
+      "bytes": 12766
+    },
+    "river light answer again": {
+      "sha256": "32432e5f4652be39ad053b00b8cdaa98a97ec01e43ab41d4c5cfc951973f86a8",
+      "bytes": 12766
+    },
+    "river light answer another": {
+      "sha256": "14d1ffbcc3ef698c10a102c07bc09abf8f9923c2723a9dbde0ef4377329b569c",
+      "bytes": 34
+    },
+    "river light trainer record": {
+      "sha256": "363f32280ce70e8fbae14540cf710dbfd5c2534a2c569f1118fc5ddc529214b3",
+      "bytes": 4433
+    },
+    "river light chart views": {
+      "sha256": "f57a7fdcb6b2c904b0ba8a2cb32c7bbf91cc930a36f368c000dc8762d98a6ccf",
+      "bytes": 643
+    },
+    "river standard spot": {
+      "sha256": "87afbf6dae3e3b88a64aa805b12e3c6f040b9cc18a35bdea0137c163c7324386",
+      "bytes": 3352
+    },
+    "river standard solve": {
+      "sha256": "6fbbc351162cdd0e4397f72df50d2ca4f5dd221aaa00ea07b5ca0af06e2e4c85",
+      "bytes": 314
+    },
+    "river standard root before": {
+      "sha256": "5f79454662dd437929e53bbde8b7d26e61f07307f88808ca2c21c8c10932c625",
+      "bytes": 15158
+    },
+    "river standard root after": {
+      "sha256": "5f79454662dd437929e53bbde8b7d26e61f07307f88808ca2c21c8c10932c625",
+      "bytes": 15158
+    },
+    "river standard detail before": {
+      "sha256": "d0590543afc1a16fdd495dadf6088a63206b6a302b01e33ae44f75e45802e42c",
+      "bytes": 15822
+    },
+    "river standard detail after": {
+      "sha256": "d0590543afc1a16fdd495dadf6088a63206b6a302b01e33ae44f75e45802e42c",
+      "bytes": 15822
+    },
+    "river standard hand before": {
+      "sha256": "540ddca91d13f4113471e81929229d32bb06ceea871ba296cc53f25c3796cbfa",
+      "bytes": 15272
+    },
+    "river standard hand after": {
+      "sha256": "540ddca91d13f4113471e81929229d32bb06ceea871ba296cc53f25c3796cbfa",
+      "bytes": 15272
+    },
+    "river standard [0] after the views": {
+      "sha256": "069cfa7506ecdc2d128772aff2ee31668367f6d24ec2855f888041e22ab7d8cb",
+      "bytes": 13677
+    },
+    "river standard [0] again": {
+      "sha256": "069cfa7506ecdc2d128772aff2ee31668367f6d24ec2855f888041e22ab7d8cb",
+      "bytes": 13677
+    },
+    "river standard [1] after the views": {
+      "sha256": "95b7ee342a386f49ea1a85eaddc0a494f78b01974800e6b9a86af0861be3768b",
+      "bytes": 13459
+    },
+    "river standard [1] again": {
+      "sha256": "95b7ee342a386f49ea1a85eaddc0a494f78b01974800e6b9a86af0861be3768b",
+      "bytes": 13459
+    },
+    "river standard [0,0] after the views": {
+      "sha256": "29b825467b391ed2f0f53b95f9c70c10f1acd2ec153b599ac0f626fa36996baa",
+      "bytes": 402
+    },
+    "river standard [0,0] again": {
+      "sha256": "29b825467b391ed2f0f53b95f9c70c10f1acd2ec153b599ac0f626fa36996baa",
+      "bytes": 402
+    },
+    "river standard deal": {
+      "sha256": "917058f9a768c5d5b51e9d3f77cd62d00dcff511149fd006e3c141bdf0428108",
+      "bytes": 708
+    },
+    "river standard grade": {
+      "sha256": "25da5e23a865264e606f6e3bf5c6dd4cb838f1f56b4684eb1d2752c93d334508",
+      "bytes": 13957
+    },
+    "river standard answer": {
+      "sha256": "923e59c74681471e024c6b71ea34be892bfd3c427a929c31f2520e9190d98ce4",
+      "bytes": 13973
+    },
+    "river standard answer again": {
+      "sha256": "923e59c74681471e024c6b71ea34be892bfd3c427a929c31f2520e9190d98ce4",
+      "bytes": 13973
+    },
+    "river standard answer another": {
+      "sha256": "14d1ffbcc3ef698c10a102c07bc09abf8f9923c2723a9dbde0ef4377329b569c",
+      "bytes": 34
+    },
+    "river standard trainer record": {
+      "sha256": "ad6031a7ed9f77261d908975c341f016cc4c370fd74d4fcf06997eb82119f427",
+      "bytes": 5526
+    },
+    "river standard chart views": {
+      "sha256": "f57a7fdcb6b2c904b0ba8a2cb32c7bbf91cc930a36f368c000dc8762d98a6ccf",
+      "bytes": 643
+    },
+    "river big spot": {
+      "sha256": "2583a6f011d1ace70e131f5cdc9b0b2c1220c4404258dc9ebb04fcb8bd110186",
+      "bytes": 3352
+    },
+    "river big solve": {
+      "sha256": "050c1be8fee816a66a76bb82e9cdfed6068cb79ac37b45db7207d663e608f999",
+      "bytes": 314
+    },
+    "river big root before": {
+      "sha256": "15eb92d03b4ea63a3271305c2387cd40172d93cdd9fc9c553b2017ea1ebf9042",
+      "bytes": 16663
+    },
+    "river big root after": {
+      "sha256": "15eb92d03b4ea63a3271305c2387cd40172d93cdd9fc9c553b2017ea1ebf9042",
+      "bytes": 16663
+    },
+    "river big detail before": {
+      "sha256": "530e755aa53f863e9efdb98445d0ebdda52a43cba13df8e59545e26d31a6167e",
+      "bytes": 17390
+    },
+    "river big detail after": {
+      "sha256": "530e755aa53f863e9efdb98445d0ebdda52a43cba13df8e59545e26d31a6167e",
+      "bytes": 17390
+    },
+    "river big hand before": {
+      "sha256": "8b3d4b09f34636c40a591569e28428c91edb75d6b3672cb32e67e172c49b21a4",
+      "bytes": 16789
+    },
+    "river big hand after": {
+      "sha256": "8b3d4b09f34636c40a591569e28428c91edb75d6b3672cb32e67e172c49b21a4",
+      "bytes": 16789
+    },
+    "river big [0] after the views": {
+      "sha256": "c43fc669a60c8865986b38c985ff8dec096cdc17832e905033c3ce95e1ab529f",
+      "bytes": 14978
+    },
+    "river big [0] again": {
+      "sha256": "c43fc669a60c8865986b38c985ff8dec096cdc17832e905033c3ce95e1ab529f",
+      "bytes": 14978
+    },
+    "river big [1] after the views": {
+      "sha256": "10cec0753e3793fc3ce77104850c485d44087175b9fef8983c0e5fba91ff6b6a",
+      "bytes": 13426
+    },
+    "river big [1] again": {
+      "sha256": "10cec0753e3793fc3ce77104850c485d44087175b9fef8983c0e5fba91ff6b6a",
+      "bytes": 13426
+    },
+    "river big [0,0] after the views": {
+      "sha256": "2e8506ba0300488be1c970ae2a0f2618d0fd82451b8849e05fdf00b066401692",
+      "bytes": 404
+    },
+    "river big [0,0] again": {
+      "sha256": "2e8506ba0300488be1c970ae2a0f2618d0fd82451b8849e05fdf00b066401692",
+      "bytes": 404
+    },
+    "river big deal": {
+      "sha256": "d514624e5cc9e68619eaedd794a18d3723a5c72894a02d37694f4b0ad26521db",
+      "bytes": 736
+    },
+    "river big grade": {
+      "sha256": "34977400a70f172622e1de777714d36316468b8eda5679c34f2fb392a31d8ddc",
+      "bytes": 15270
+    },
+    "river big answer": {
+      "sha256": "d56e281f1fd8b85da8cea6ce0572d7cb90e26dd7cf8aa50baed0cb4691914f70",
+      "bytes": 15286
+    },
+    "river big answer again": {
+      "sha256": "d56e281f1fd8b85da8cea6ce0572d7cb90e26dd7cf8aa50baed0cb4691914f70",
+      "bytes": 15286
+    },
+    "river big answer another": {
+      "sha256": "14d1ffbcc3ef698c10a102c07bc09abf8f9923c2723a9dbde0ef4377329b569c",
+      "bytes": 34
+    },
+    "river big trainer record": {
+      "sha256": "76ba0bdf47d2fa2d3a2bbea23c827f0fda7b59a553b767a6934b6600a0495978",
+      "bytes": 6621
+    },
+    "river big chart views": {
+      "sha256": "f57a7fdcb6b2c904b0ba8a2cb32c7bbf91cc930a36f368c000dc8762d98a6ccf",
+      "bytes": 643
+    },
+    "trends": {
+      "sha256": "3131d20e6efbe0c9c16f894764c39ed86e287aeec37d43b27029d60459dcb20c",
+      "bytes": 4185
+    },
+    "trends 7d": {
+      "sha256": "6a05f70bf86ae26cea5b9b1b37ca2038ac8706ba458aaabd7dd818f389636b57",
+      "bytes": 2183
+    },
+    "icm turn spot": {
+      "sha256": "0efe1d8fe31ed31360c486cbe0d7a66e5f199271761c7fe0f7f64a8670ca94fa",
+      "bytes": 3545
+    },
+    "icm turn solve": {
+      "sha256": "8c4905a1aef55022ee21f54a3bb198b10242c8f9673ae3d099d76bb10ce24b22",
+      "bytes": 404
+    },
+    "icm turn root before": {
+      "sha256": "182bbf749a76bd9b93245a8cd9fc205bb9324c39540a7a7f79ab1288c79cae8f",
+      "bytes": 15233
+    },
+    "icm turn root after": {
+      "sha256": "182bbf749a76bd9b93245a8cd9fc205bb9324c39540a7a7f79ab1288c79cae8f",
+      "bytes": 15233
+    },
+    "icm turn deal": {
+      "sha256": "c50ba0c79b5d157863c53c6e99f2251c9cbb6256412fedaa324825d9f74bff66",
+      "bytes": 786
+    },
+    "icm turn grade": {
+      "sha256": "36c0fa5520e9edc18db65885623c1c44bec31a8d9cfe6946fb71becba75b844d",
+      "bytes": 15513
+    },
+    "icm turn deal with a revision": {
+      "sha256": "5c7443e5e989ad5c8fbaad883527bd47aee718a6759b7e5e4e0ffdbccbf9aec9",
+      "bytes": 824
+    },
+    "icm river spot": {
+      "sha256": "37563be7c61633b8c1afb628aa407aa42023e8e1ce5e33a0862db8e5f25282f1",
+      "bytes": 3602
+    },
+    "icm river solve": {
+      "sha256": "3dbd9165432b3645901a950048e96ae1a33ea074419fc2ed4e71263b6d5e0a31",
+      "bytes": 402
+    },
+    "icm river root before": {
+      "sha256": "973ca296c5ca252ed6f0805d428c825f1bb5c37b8a2559d75e249679adf126f7",
+      "bytes": 13724
+    },
+    "icm river root after": {
+      "sha256": "973ca296c5ca252ed6f0805d428c825f1bb5c37b8a2559d75e249679adf126f7",
+      "bytes": 13724
+    },
+    "icm river deal": {
+      "sha256": "344373349153f01edae1bf83d87ec518a7e961241f8b0247e881ce3da8d9ab87",
+      "bytes": 764
+    },
+    "icm river grade": {
+      "sha256": "de5ec8f23a2eb57c74b3e36a618c89220eb5ea4c2ee389220f3883ebd60424cf",
+      "bytes": 13993
+    },
+    "icm river deal with a revision": {
+      "sha256": "dfac60db75b47fec0afedb6929e1e3c486a7c851e89563b8d4ce2868e20d5acc",
+      "bytes": 834
+    },
+    "icm trainer record": {
+      "sha256": "140bedbf9c3f6d56a9846d2ba7088798683f4da0c248231336e6a05679e4fdfe",
+      "bytes": 4
+    },
+    "icm trends": {
+      "sha256": "ae148a3969faa556d54320f1a4575a140047d8a2dbae3906cfa685fe6c2c5a9d",
+      "bytes": 4155
+    },
+    "hand list": {
+      "sha256": "9df0551e0e620919c52dad02c1ec50f47a2cc2f7d3052f698806b577a4c6715a",
+      "bytes": 416
+    },
+    "hand-spot flop": {
+      "sha256": "6ac10b8504e08fcc98d0e1005264280fa8657b91ab0ab05899cc9399480be86b",
+      "bytes": 46
+    },
+    "hand-spot turn wrong tree": {
+      "sha256": "8d680aec068c02858b1b2be8c0e5712b82d13be2a50917f1cc7622c1f73944ae",
+      "bytes": 38
+    },
+    "hand-spot turn": {
+      "sha256": "194815642707410befba36bc48de3e911881352c6f6625505ecfd51edacf09aa",
+      "bytes": 3552
+    },
+    "hand list named flop": {
+      "sha256": "7cfbb67010aedd6145f7d5dbf28850986931960cd9bc8e56dd2a817c301e6125",
+      "bytes": 429
+    },
+    "hand-spot named flop": {
+      "sha256": "57fd98dc07dba7d9d62e75a03ae519d061ec59c961017508690795828511d5c7",
+      "bytes": 48
+    },
+    "hand-spot named river": {
+      "sha256": "57fd98dc07dba7d9d62e75a03ae519d061ec59c961017508690795828511d5c7",
+      "bytes": 48
+    },
+    "hand list in a run": {
+      "sha256": "9df0551e0e620919c52dad02c1ec50f47a2cc2f7d3052f698806b577a4c6715a",
+      "bytes": 416
+    },
+    "hand-spot flop in a run": {
+      "sha256": "6ac10b8504e08fcc98d0e1005264280fa8657b91ab0ab05899cc9399480be86b",
+      "bytes": 46
+    },
+    "hand-spot turn wrong tree in a run": {
+      "sha256": "8d680aec068c02858b1b2be8c0e5712b82d13be2a50917f1cc7622c1f73944ae",
+      "bytes": 38
+    },
+    "hand-spot named flop in a run": {
+      "sha256": "57fd98dc07dba7d9d62e75a03ae519d061ec59c961017508690795828511d5c7",
+      "bytes": 48
+    },
+    "hand-spot named river in a run": {
+      "sha256": "57fd98dc07dba7d9d62e75a03ae519d061ec59c961017508690795828511d5c7",
+      "bytes": 48
+    }
+  }
+}

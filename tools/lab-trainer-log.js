@@ -1,4 +1,7 @@
 // The solver lab's trainer record: one row per answer to a trainer question, kept in `<store>/.training/lab-trainer.json`.
+// The answers to the questions of a flop spot or of a tournament spot are kept apart, in `lab-trainer-flop-icm.json`
+// (#445 PR-D): the same envelope of another kind, written and kept by the same code, never read by the trends of the
+// first (a build that knows only the first never sees them, and its trends and what it keeps are the same).
 //
 // Only the lab reads, sums up and writes this file (tools/lab-service.js is the one module that imports this one). It is
 // a tally of its own: no score, goal, spaced review, learning-effect evaluation or play report reads it, and it is not
@@ -27,6 +30,21 @@ export const TRAINER_SCHEMA_VERSION = 1;
 export const TRAINER_LIMITS = Object.freeze({ rows: 2000, bytes: 2 * 1024 * 1024, readBytes: 4 * 1024 * 1024 });
 export const TRAINER_PERIODS = Object.freeze(['7d', '30d', 'all']);
 const KIND = 'lab-trainer';
+/** The record kept apart: the answers to the questions of a flop spot or of a tournament spot (apartRow). */
+export const APART_FILE = 'lab-trainer-flop-icm.json';
+export const APART_KIND = 'lab-trainer-flop-icm';
+// What a record is: its file, its kind (in the envelope), and the name a damaged one is kept aside under
+// (`<stem>.corrupt-<time>.json`). Everything else of a record — how it is read, written, cut and looked at again — is
+// the same code for both.
+const DOCUMENTS = new Map([KIND, APART_KIND].map((kind, at) => {
+  const file = at === 0 ? TRAINER_FILE : APART_FILE;
+  return [kind, Object.freeze({ file, kind, stem: file.slice(0, -'.json'.length) })];
+}));
+function documentOf(kind) {
+  const found = typeof kind === 'string' ? DOCUMENTS.get(kind) : undefined;
+  if (!found) throw coded('TRAINER_BAD_KIND', 'no record of that kind');
+  return found;
+}
 const DAY_TABLE = Object.freeze({ '7d': 7, '30d': 30, all: 30 });
 const REASONS = new Set(['line-not-reached', 'hand-not-possible', 'action-not-supported']);
 const ACTION_KINDS = new Set(['fold', 'check', 'call', 'bet', 'raise', 'allin']);
@@ -54,16 +72,16 @@ const card = (value) => typeof value === 'string' && cardInt(value) >= 0;
 
 // ---- the file ----------------------------------------------------------------------------------------------------
 
-function documentOk(doc) {
+function documentOk(doc, record) {
   return keysAre(doc, ['schemaVersion', 'kind', 'createdAt', 'dropped', 'lastDroppedAt', 'rows']) && doc.schemaVersion === TRAINER_SCHEMA_VERSION
-    && doc.kind === KIND && isoOk(doc.createdAt) && int(doc.dropped, 0) && (doc.lastDroppedAt === null || isoOk(doc.lastDroppedAt)) && Array.isArray(doc.rows);
+    && doc.kind === record.kind && isoOk(doc.createdAt) && int(doc.dropped, 0) && (doc.lastDroppedAt === null || isoOk(doc.lastDroppedAt)) && Array.isArray(doc.rows);
 }
 
 // The file's bytes and what they are (the bytes go with every outcome that has them: a corrupt file is kept as it was
 // read, and a write first makes sure the file is still those bytes).
-function readRaw(root, limits) {
+function readRaw(root, limits, record) {
   let bytes;
-  try { bytes = openContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes }); } catch (error) {
+  try { bytes = openContained(root, [record.file], { maxBytes: limits.readBytes }); } catch (error) {
     if (error?.code === 'ENOENT') return { status: 'absent' };
     return { status: 'unavailable', code: typeof error?.code === 'string' ? error.code : 'READ_FAILED' };
   }
@@ -74,7 +92,7 @@ function readRaw(root, limits) {
   try { doc = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { return { status: 'corrupt', code: 'BAD_JSON', bytes }; }
   // The version before anything else: a later format is left to the build that knows it.
   if (plain(doc) && typeof doc.schemaVersion === 'number' && doc.schemaVersion > TRAINER_SCHEMA_VERSION) return { status: 'newer', bytes };
-  if (!documentOk(doc)) return { status: 'corrupt', code: 'BAD_SHAPE', bytes };
+  if (!documentOk(doc, record)) return { status: 'corrupt', code: 'BAD_SHAPE', bytes };
   return { status: 'ok', doc, bytes };
 }
 
@@ -82,13 +100,14 @@ function readRaw(root, limits) {
  * The file as it is, one of five ways: `absent`; `ok` (with `doc`); `newer` (a later format, never read as this one);
  * `corrupt` (read within the bound, but not UTF-8 JSON or not this shape); `unavailable` (too large, an unsafe path,
  * an input error). Reading changes nothing. No copy is kept between calls: every caller sees the bytes on disk.
+ * `kind` names the record (APART_KIND: the one kept apart).
  */
-export function readTrainerLog(root, { limits = TRAINER_LIMITS } = {}) {
-  const { bytes: _bytes, ...read } = readRaw(root, limits);
+export function readTrainerLog(root, { limits = TRAINER_LIMITS, kind = KIND } = {}) {
+  const { bytes: _bytes, ...read } = readRaw(root, limits, documentOf(kind));
   return read;
 }
 
-const fresh = (at) => ({ schemaVersion: TRAINER_SCHEMA_VERSION, kind: KIND, createdAt: at, dropped: 0, lastDroppedAt: null, rows: [] });
+const fresh = (at, record) => ({ schemaVersion: TRAINER_SCHEMA_VERSION, kind: record.kind, createdAt: at, dropped: 0, lastDroppedAt: null, rows: [] });
 
 // A kept row as it is written again. One that JSON cannot write back as it was read — a number it cannot hold (1e400
 // reads as Infinity and would be written as null), a nesting too deep to write — is written as a marker no format
@@ -107,7 +126,7 @@ function keptText(row) {
 
 // The document with the oldest rows cut off, all at once, until it is within both bounds; the row just added always
 // stays. Rows keep the order they arrived in, whatever their times say (a clock set back does not move them).
-function bounded(doc, added, limits) {
+function bounded(doc, added, limits, record) {
   const texts = [...doc.rows.map(keptText), JSON.stringify(added)];
   const rows = [...doc.rows, added];
   const n = texts.length;
@@ -118,7 +137,7 @@ function bounded(doc, added, limits) {
   lastAt[0] = doc.lastDroppedAt;
   for (let i = 0; i < n; i += 1) lastAt[i + 1] = isoOk(rows[i]?.at) ? rows[i].at : lastAt[i];
   const lastDropped = (start) => lastAt[start];
-  const head = (start) => `{"schemaVersion":${TRAINER_SCHEMA_VERSION},"kind":"${KIND}","createdAt":${JSON.stringify(doc.createdAt)},`
+  const head = (start) => `{"schemaVersion":${TRAINER_SCHEMA_VERSION},"kind":${JSON.stringify(record.kind)},"createdAt":${JSON.stringify(doc.createdAt)},`
     + `"dropped":${doc.dropped + start},"lastDroppedAt":${JSON.stringify(start ? lastDropped(start) : doc.lastDroppedAt)},"rows":[`;
   const size = (start) => Buffer.byteLength(head(start)) + suffix[start] + Math.max(0, n - start - 1) + 2;
   let start = Math.max(0, n - limits.rows);
@@ -129,8 +148,8 @@ function bounded(doc, added, limits) {
 }
 
 // The record's name as it is now, not followed if it is a link: null when nothing is there.
-function nameNow(root) {
-  try { return lstatExact(path.join(root, TRAINER_FILE)); } catch (error) {
+function nameNow(root, record) {
+  try { return lstatExact(path.join(root, record.file)); } catch (error) {
     if (error?.code === 'ENOENT') return null;
     throw error;
   }
@@ -145,9 +164,9 @@ const changed = (message, cause) => coded('TRAINER_CHANGED', message, cause);
 // the read had the old one open, a directory swapped under the read, a second name made meanwhile: all seen). The
 // name is looked at the second time while the file read is still open, so that its identity cannot have passed to
 // another file meanwhile.
-function lastLook(root, current, limits) {
+function lastLook(root, current, limits, record) {
   let before;
-  try { before = nameNow(root); } catch (error) { throw changed('the record could not be looked at again', error); }
+  try { before = nameNow(root, record); } catch (error) { throw changed('the record could not be looked at again', error); }
   if (current.status === 'absent') {
     if (before) throw changed('a record appeared while the row was being added');
     return;
@@ -155,8 +174,8 @@ function lastLook(root, current, limits) {
   let now;
   let after;
   let afterError = null;
-  const lookAgain = () => { try { after = nameNow(root); } catch (error) { afterError = error; } };
-  try { now = readContained(root, [TRAINER_FILE], { maxBytes: limits.readBytes, whileOpen: lookAgain }); } catch (error) {
+  const lookAgain = () => { try { after = nameNow(root, record); } catch (error) { afterError = error; } };
+  try { now = readContained(root, [record.file], { maxBytes: limits.readBytes, whileOpen: lookAgain }); } catch (error) {
     throw changed('the record changed while the row was being added', error);
   }
   if (afterError) throw changed('the record could not be looked at again', afterError);
@@ -227,44 +246,46 @@ function report(options, row, steps) {
  * (the staged file made, written, synced and read back), `look` (the last look), `publish` (the staged file looked
  * at once more, renamed into place and closed) and, when the last look refuses the write, `cleanup` (the staged file
  * removed). A write that fails has the steps it began, the failing one included; a staging or a publication that
- * fails removes the staged file within its own step. The test seams run between steps and are not timed.
+ * fails removes the staged file within its own step. The test seams run between steps and are not timed. `kind` names
+ * the record (APART_KIND: the one kept apart; a damaged one is kept aside under its own name).
  */
 export function appendTrainerRow(root, row, options = {}) {
-  const { at, limits = TRAINER_LIMITS, afterRead, beforePublish } = options;
+  const { at, limits = TRAINER_LIMITS, afterRead, beforePublish, kind = KIND } = options;
+  const record = documentOf(kind);
   const steps = {};
   const clock = stopwatch(steps);
-  try { return appendRow(root, row, { at, limits, afterRead, beforePublish }, clock); } finally {
+  try { return appendRow(root, row, { at, limits, afterRead, beforePublish }, clock, record); } finally {
     clock.stop();
     if (!clock.failed()) report(options, row, steps);
   }
 }
-function appendRow(root, row, { at, limits, afterRead, beforePublish }, clock) {
+function appendRow(root, row, { at, limits, afterRead, beforePublish }, clock, record) {
   if (!isoOk(at)) throw coded('TRAINER_BAD_TIME', 'the record time must be a canonical ISO string');
   clock.start('read');
-  const current = readRaw(root, limits);
+  const current = readRaw(root, limits, record);
   clock.stop();
   afterRead?.();
   let doc;
   if (current.status === 'ok') doc = current.doc;
-  else if (current.status === 'absent') doc = fresh(at);
+  else if (current.status === 'absent') doc = fresh(at, record);
   else if (current.status === 'corrupt') {
-    const preservedAs = `lab-trainer.corrupt-${at.replace(/[:.]/g, '-')}.json`;
+    const preservedAs = `${record.stem}.corrupt-${at.replace(/[:.]/g, '-')}.json`;
     clock.start('keep');
     try { writeContained(root, [preservedAs], current.bytes, { mode: 'create' }); } catch (error) {
       throw coded('TRAINER_PRESERVE_FAILED', 'the record is damaged and could not be kept aside', error);
     }
-    doc = fresh(at);
+    doc = fresh(at, record);
   } else throw coded(current.status === 'newer' ? 'TRAINER_NEWER' : 'TRAINER_UNAVAILABLE', `the record is ${current.status}`);
   // A document of its own: what was read is not what is written, and nothing is kept once this returns.
   clock.start('build');
-  const next = bounded(doc, row, limits);
+  const next = bounded(doc, row, limits, record);
   clock.start('stage');
-  writeContained(root, [TRAINER_FILE], next.bytes, { mode: 'replace', beforeRename: () => {
+  writeContained(root, [record.file], next.bytes, { mode: 'replace', beforeRename: () => {
     clock.stop();
     try {
       beforePublish?.();
       clock.start('look');
-      lastLook(root, current, limits);
+      lastLook(root, current, limits, record);
     } catch (error) {
       // Refused: what follows, until the refusal comes back, is the staged file's removal.
       clock.start('cleanup');
@@ -309,6 +330,18 @@ export function trainerRow({ at, entry, question, grade, status, chartOf }) {
   };
 }
 
+/**
+ * The row of one graded answer kept apart (APART_KIND): trainerRow's, the spot saying besides what it was solved as —
+ * `utility` ('chip' or 'icm'), `depth` (the big blinds the hand started with) and `ante` ('bb' or null). Its `street` is
+ * the street the spot starts on, the question's its own.
+ */
+export function apartRow(fields) {
+  const row = trainerRow(fields);
+  const { spec, context } = fields.entry;
+  row.spot = { ...row.spot, utility: spec.utility === undefined ? 'chip' : 'icm', depth: context.depth ?? 100, ante: context.ante ?? null };
+  return row;
+}
+
 const sizes = (value, least) => Array.isArray(value) && value.length >= least && value.every((size) => typeof size === 'number' && Number.isFinite(size) && size > 0);
 // A normalized tree configuration as v1 writes it (normalizeTreeConfig's shape): the five keys and their types.
 function treeOk(tree) {
@@ -350,6 +383,51 @@ function formatOk(row) {
   if (grade.alternatives !== null && !int(grade.alternatives, 0)) return false;
   if (grade.gapShare !== null && !share(grade.gapShare, 100)) return false;
   return true;
+}
+
+const STARTS = Object.freeze(['flop', 'turn', 'river']);
+const anyShare = (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+/**
+ * Whether a row of the record kept apart is one of its format (apartRow): the keys and types of a row of the first, a
+ * spot that says its utility, depth and ante, and streets from the flop on. A share has no upper bound here: what a
+ * tournament spot's pot is worth to a short stack can be a small part of the gap (a share of hundreds is a true one).
+ * Nothing reads these rows for a trend: they are counted.
+ */
+export function apartRowOk(row) {
+  try {
+    if (!keysAre(row, ['at', 'spot', 'versions', 'solve', 'question', 'answer', 'grade']) || !isoOk(row.at)) return false;
+    const { spot, versions, solve, question, answer, grade } = row;
+    if (!keysAre(spot, ['street', 'potType', 'seated', 'opener', 'positions', 'lines', 'tree', 'edited', 'utility', 'depth', 'ante'])) return false;
+    if (!STARTS.includes(spot.street) || !text(spot.potType) || !int(spot.seated, 0) || !text(spot.opener) || !text(spot.tree)) return false;
+    if (spot.utility !== 'chip' && spot.utility !== 'icm') return false;
+    if (typeof spot.depth !== 'number' || !Number.isFinite(spot.depth) || spot.depth <= 0 || (spot.ante !== null && spot.ante !== 'bb')) return false;
+    if (!Array.isArray(spot.positions) || spot.positions.length !== 2 || !spot.positions.every(text)) return false;
+    const before = STARTS.slice(0, STARTS.indexOf(spot.street));
+    if (!Array.isArray(spot.lines) || spot.lines.length !== before.length
+      || !spot.lines.every((line, at) => keysAre(line, ['street', 'line']) && line.street === before[at] && text(line.line))) return false;
+    if (!Array.isArray(spot.edited) || spot.edited.length !== 2 || !spot.edited.every((value) => typeof value === 'boolean')) return false;
+    if (!keysAre(versions, ['charts', 'method', 'tree', 'rules']) || !text(versions.rules) || !treeOk(versions.tree)) return false;
+    if (!Array.isArray(versions.charts) || !versions.charts.every((chart) => keysAre(chart, ['spotKey', 'id', 'version', 'contentSha256'])
+      && text(chart.spotKey) && text(chart.id) && text(chart.version) && text(chart.contentSha256))) return false;
+    if (!keysAre(versions.method, ['id', 'version']) || !text(versions.method.id) || !int(versions.method.version, 0)) return false;
+    if (!keysAre(solve, ['exploitabilityShare', 'iteration']) || !anyShare(solve.exploitabilityShare) || !int(solve.iteration, 1)) return false;
+    if (!keysAre(question, ['street', 'side', 'position', 'inPosition', 'hand', 'cls', 'depth'])) return false;
+    if (!STARTS.slice(STARTS.indexOf(spot.street)).includes(question.street) || (question.side !== 0 && question.side !== 1) || !text(question.position)
+      || typeof question.inPosition !== 'boolean' || question.cls !== classOfCards(question.hand) || !int(question.depth, 0)) return false;
+    if (!Array.isArray(question.hand) || question.hand.length !== 2 || !question.hand.every(card) || cardInt(question.hand[0]) === cardInt(question.hand[1])) return false;
+    if (!keysAre(answer, ['action', 'kind', 'frequency']) || !int(answer.action, 0) || !ACTION_KINDS.has(answer.kind)) return false;
+    if (answer.frequency !== null && !share(answer.frequency, 1)) return false;
+    if (!keysAre(grade, ['comparable', 'reason', 'outside', 'alternatives', 'gapShare'])) return false;
+    if (typeof grade.comparable !== 'boolean' || typeof grade.outside !== 'boolean') return false;
+    if (grade.reason !== null && !text(grade.reason)) return false;
+    if (grade.alternatives !== null && !int(grade.alternatives, 0)) return false;
+    return grade.gapShare === null || anyShare(grade.gapShare);
+  } catch { return false; }
+}
+/** How many rows of the record kept apart are of its format (`read` is readTrainerLog's answer of APART_KIND). */
+export function countApart(read) {
+  if (read?.status !== 'ok') return 0;
+  return read.doc.rows.filter((row) => apartRowOk(row)).length;
 }
 
 // 3–4. What the row says under the rules of this build: a spot a preset makes, the sides in the order the tree puts

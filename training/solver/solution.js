@@ -13,6 +13,7 @@
 import { HAND_CLASSES, cardInt, cardStr, scoreCards } from '../../shared/poker-eval.js';
 import { handCards, handIndex } from './ranges.js';
 import { icmKey } from './icm-table.js';
+import { classMixValues, rangeCategories } from './views.js';
 
 export const SOLUTION_LIMITS = Object.freeze({
   maxPath: 24,
@@ -260,10 +261,12 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     return { possible, ev: (child, folds, offset) => (folds ? 0 : value(child, at.reach[1 - p], at.dealt) / facing + offset) };
   }
 
-  function nodeView(at, { side = null, hand = null, detail = null } = {}) {
+  function nodeView(at, options) { return viewParts(at, options).view; }
+  // The node as an answer says it (`view`), and at a decision the numbers it was read from.
+  function viewParts(at, { side = null, hand = null, detail = null } = {}) {
     const base = { board: boardOf(at.dealt) };
-    if (at.node.type === 'chance') return { ...base, kind: 'chance', street: at.node.street, cards: at.node.cards.map((card) => cardStr(card)) };
-    if (at.node.type !== 'decision') return { ...base, kind: at.node.type };
+    if (at.node.type === 'chance') return { view: { ...base, kind: 'chance', street: at.node.street, cards: at.node.cards.map((card) => cardStr(card)) }, numbers: null };
+    if (at.node.type !== 'decision') return { view: { ...base, kind: at.node.type }, numbers: null };
     const numbers = decisionNumbers(at);
     const { p, n, actions, average, weight, total, reached, overall, supported, possible, ev } = numbers;
     const out = {
@@ -331,7 +334,49 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
       out.detail = [];
       for (let i = 0; i < n; i += 1) if (hands[p].cls[i] === k) out.detail.push(handNumbers(numbers, at.reach, i));
     }
-    return out;
+    return { view: out, numbers };
+  }
+
+  /**
+   * What the lab's views read of a node besides its strategy (#445 PR-D design 3–5), asked for by name and never part of
+   * the node as `node` says it (`node` is that, byte for byte):
+   *   extra    { classes: [{ cls, value }] the value of the mix each reached class plays, categories: { made, draws },
+   *            potValue (a tournament spot's: what the pot is worth to the acting player at this node), and of the hands
+   *            of `detail` and of `hand` the same, one by one }
+   *   equity   what the equity of the node is computed from, once the answer stands (views.js equitySteps): the acting
+   *            player, both reaches and the node's board, whether or not the line is shown (its reaches are its own); null
+   *            where there is nothing to compute (not a decision)
+   * Returns { node, extra (or null), equity (or null) }.
+   */
+  function nodeMore(path, { side = null, hand = null, detail = null, extra = false, equity = false } = {}) {
+    const at = locate(path);
+    const { view, numbers } = viewParts(at, { side, hand, detail });
+    if (!numbers) return { node: view, extra: extra ? {} : null, equity: null };
+    const { p, n } = numbers;
+    const board = [...rootBoard, ...at.dealt];
+    // The hands one by one: those of the detail's class, in its order, and the hand asked about when it is in the range.
+    const listed = [];
+    if (detail !== null) { const k = HAND_CLASSES.indexOf(detail); for (let i = 0; i < n; i += 1) if (hands[p].cls[i] === k) listed.push(i); }
+    const own = hand !== null ? handIndex(hands[p], hand) : -1;
+    const indexes = new Set([...listed, ...(own >= 0 ? [own] : [])]);
+    let more = null;
+    if (extra) {
+      // (A line the strategy display leaves out — played too rarely to show — still has its reaches: its hands' categories
+      // and equities are theirs. What a class's mix is worth needs values, which a line that rare does not have.)
+      const mix = view.reached ? classMixValues(numbers, hands, { indexes }) : { classes: [], combos: new Map() };
+      const kinds = rangeCategories(numbers, hands, board, { indexes });
+      const one = (i) => ({ value: mix.combos.get(i) ?? null, ...(kinds.combos.get(i) ?? { made: null, draws: [] }) });
+      more = { classes: mix.classes, categories: { made: kinds.made, draws: kinds.draws },
+        ...(utility === null ? {} : { potValue: round(utility.potValue(p, at.node.commit), 6) }) };
+      if (detail !== null) more.detail = listed.map(one);
+      // A hand outside the range has nothing here: no mix of its own, and no category (the views say nothing of a hand the
+      // spot's range does not hold, design 4). Its hypothetical values are the node's, as before.
+      if (hand !== null) more.hand = own >= 0 ? one(own) : { value: null, made: null, draws: [] };
+    }
+    // The equity is the node's reaches' whatever the display does with the line (design 3.2: none only where no opponent hand
+    // can be met).
+    const input = equity ? { p, reach: [Float64Array.from(at.reach[0]), Float64Array.from(at.reach[1])], board, listed, own } : null;
+    return { node: view, extra: more, equity: input };
   }
 
   function outsideHand(at, numbers, hand) {
@@ -407,7 +452,17 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
    * history, node } with no strategy in `node`, or null when the tries ran out.
    * A locked decision is played through and not asked about.
    */
-  function sampleQuestion({ side = null, uniform }) {
+  function sampleQuestion(options) {
+    const steps = questionSteps(options);
+    for (let step = steps.next(); ; step = steps.next(solver.averageStrategy(step.value))) if (step.done) return step.value;
+  }
+  /**
+   * sampleQuestion as a generator: it yields each decision whose average strategy it needs, and is given that strategy (as
+   * solver.averageStrategy returns it) to go on. So a caller that fetches strategies one at a time (a flop solve's, from its
+   * workers) draws the very question sampleQuestion draws from the same strategies and the same `uniform`, which is called
+   * in the same order. Returns the question, or null when the tries ran out.
+   */
+  function* questionSteps({ side = null, uniform }) {
     const want = side === 0 || side === 1 ? side : asked.length === 1 ? asked[0] : (uniform() < 0.5 ? 0 : 1);
     for (let attempt = 0; attempt < SOLUTION_LIMITS.maxSampleTries; attempt += 1) {
       const pair = samplePair(uniform);
@@ -429,7 +484,7 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
         const p = node.player;
         if (p === want && !node.lock) met.push({ path: [...path], history: history.map((entry) => ({ ...entry })), node, dealt: [...dealt] });
         const n = size[p];
-        const average = solver.averageStrategy(node);
+        const average = yield node;
         const index = pair.index[p];
         let pick = uniform();
         let a = 0;
@@ -488,5 +543,5 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     return a !== c && a !== d && b !== c && b !== d;
   }
 
-  return { locate, node, grade, sampleQuestion };
+  return { locate, node, nodeMore, grade, sampleQuestion, questionSteps };
 }

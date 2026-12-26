@@ -20,6 +20,8 @@ import { createKernelView } from '../training/solver/kernel-view.js';
 import { icmModel } from '../training/solver/icm-table.js';
 import { LOCK_LIMITS, checkBlocking, checkStrategy, lockDigest, packLocks } from '../training/solver/locks.js';
 import { CONVERGED_SHARE, createSolution, nodeAt } from '../training/solver/solution.js';
+import { computeEquity, equityView } from '../training/solver/views.js';
+import { handIndex } from '../training/solver/ranges.js';
 import { xorshift32 } from '../shared/poker-eval.js';
 import {
   EXPLOIT_FIELDS, EXPLOIT_POLICY_IDS, distinctBlocks, exploitRequestHash, exploitSummary, lockBytes, lockedCellsHash, policyCalls, seedPlan, sizeSummary,
@@ -39,6 +41,8 @@ const NONE = new Float32Array(0);
 export const CHILD_BYTES = 128 * 1024 ** 2;
 /** How many nodes the tree of a flop solve may have made before the next question starts another (they are not let go of one by one). */
 export const FLOP_LAZY_NODES = 200_000;
+/** How long a flop solve's question may take to be drawn, in ms: past it no strategy more is fetched, and none came up. */
+export const FLOP_SAMPLE_MS = 2000;
 
 function coded(code, message) {
   const error = new Error(message);
@@ -239,7 +243,7 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
     if (asked.length === 1 && players[hero] === 0) {
       const { storage, locks: lockBytes } = estimateKernelBytes(kernelSpot, { threads: 0, locks });
       const { solver, ...solve } = bestResponseSolve({ tree, board, hands, hero, bytes: storage + lockBytes, maxBytes, makeSolver });
-      return { tree, bytes, size, ...solve, solution: createSolution({ spec, tree, solver, hands, exact: hero, asked }), locked: lockedOf(tree, paths) };
+      return { tree, bytes, size, hands, ...solve, solution: createSolution({ spec, tree, solver, hands, exact: hero, asked }), locked: lockedOf(tree, paths) };
     }
     held = { locks: { count: strategies.size, players }, locked: lockedOf(tree, paths) };
   }
@@ -265,7 +269,8 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
  *   decisions  how many the whole tree has (there is no tree to count them in)
  *   live       the answers come from the kernel's workers: there is no copy to lay or to let go of
  *   nodes      how many nodes of the tree are held now
- *   solution   `node` alone, and what it returns is a promise
+ *   solution   `node`, `nodeMore` and `grade`, each of which returns a promise, and `sampling` (a question drawn one
+ *              strategy at a time: the steps of solution.js questionSteps, and how a strategy is fetched)
  * The service admitted it (tools/lab-service.js, with the same admitFlop) and says on how many workers; one that is not
  * admitted here on as many is a defect.
  */
@@ -287,12 +292,22 @@ async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, 
     return { lazy, answer, solution: createSolution({ spec, tree: lazy, solver: view, hands: kernelSpot.hands, structure: lazy.structure, utility }), size: view.size };
   };
   let reader = read();
-  return { decisions: kernelSpot.layout.decisionInstances, bytes, size: reader.size, kernel, live: true, get nodes() { return reader.lazy.nodes; }, settle: async () => {}, unsettle: () => {},
-    solution: { node(path, options) {
-      if (reader.lazy.nodes > lazyNodes) reader = read();
-      const { answer, solution } = reader;
-      return answer(() => solution.node(path, options));
-    } } };
+  // Before each of them, the tree is let go of when it grew past its limit.
+  const fresh = () => { if (reader.lazy.nodes > lazyNodes) reader = read(); return reader; };
+  const answered = (ask) => { const { answer, solution } = fresh(); return answer(() => ask(solution)); };
+  return { decisions: kernelSpot.layout.decisionInstances, bytes, size: reader.size, hands: kernelSpot.hands, kernel, live: true, get nodes() { return reader.lazy.nodes; },
+    settle: async () => {}, unsettle: () => {},
+    solution: {
+      node: (path, options) => answered((solution) => solution.node(path, options)),
+      nodeMore: (path, options) => answered((solution) => solution.nodeMore(path, options)),
+      grade: (path, options) => answered((solution) => solution.grade(path, options)),
+      // Not through `answer`: its passes would draw the question again, each from other placeholders. Every strategy the
+      // steps ask for is fetched as it is asked for, and only it is held.
+      sampling(options) {
+        const { lazy, solution } = fresh();
+        return { steps: solution.questionSteps(options), strategy: async (node) => (await kernel.strategies([lazy.addressOf(node)]))[0] };
+      },
+    } };
 }
 
 // Ends what `closing` ends (a promise of its end): { confirmed } once it has ended, not confirmed when it fails or takes
@@ -313,7 +328,7 @@ function ended(closing) {
  *   convert(options)         makes the conversion of a bot's policy, as lab-solver-policy.js createConversion does
  */
 export function createLabJob({ post, now = Date.now, pause = () => new Promise((resolve) => setImmediate(resolve)), makeSolve = createLabSolve,
-  convert = createConversion, collect = globalThis.gc }) {
+  convert = createConversion, collect = globalThis.gc, yieldTurn = () => new Promise((resolve) => setImmediate(resolve)) }) {
   let job = null;
   let starting = false;
   // While an iteration, a measurement or the copy is under way, what comes waits: for the pause between two iterations,
@@ -633,32 +648,92 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     if (job.cache.has(key)) return job.cache.get(key);
     return keep(key, make());
   }
-  // A node of a flop solve: kept once it is whole, and told only of a solve that still stands.
-  async function liveNode(key, path, options) {
-    let node;
-    try { node = await job.solution.node(path, options); } catch (error) {
-      if (job.lost || job.failed) throw coded('LAB_FAILED', 'the solve failed');
+  // A flop solve's answers are of the hands of its ranges: the value of one outside them would read the whole tree below
+  // the node (more than one answer may read of its workers). Asked of one, it says so.
+  function inRange(side, hand) {
+    if (!job.live || hand === null || hand === undefined) return;
+    if ((side !== 0 && side !== 1) || handIndex(job.hands[side], hand) < 0) throw Object.assign(coded('LAB_SPEC_INVALID', 'flop-hand'), { reason: 'flop-hand' });
+  }
+  // Whether the solve still stands: checked as a long read goes on and before what it read is told.
+  function standing() {
+    if (job.lost || job.failed) throw coded('LAB_FAILED', 'the solve failed');
+  }
+  // What a flop solve's workers answer, told only of a solve that still stands.
+  async function fromWorkers(ask) {
+    let made;
+    try { made = await ask(); } catch (error) {
+      standing();
       throw error;
     }
-    if (job.lost || job.failed) throw coded('LAB_FAILED', 'the solve failed');
+    standing();
+    return made;
+  }
+  // A node of a flop solve: kept once it is whole.
+  async function liveNode(key, path, options) {
+    const node = await fromWorkers(() => job.solution.node(path, options));
     return { node: keep(key, node), status: snapshot() };
+  }
+  async function liveGrade(key, path, options) {
+    const grade = await fromWorkers(() => job.solution.grade(path, options));
+    return { grade: keep(key, grade), status: snapshot() };
+  }
+  // A node with what the lab's views read besides (training/solver/views.js): never kept, and nothing kept is read. Its
+  // equity is computed once the node's answer stands, in slices between which the event loop turns and the solve is
+  // looked at; nothing of it is told unless it all was.
+  async function views(path, { side, hand, detail, extra, equity }) {
+    const options = { side, hand, detail, extra, equity };
+    const made = job.live ? await fromWorkers(() => job.solution.nodeMore(path, options)) : job.solution.nodeMore(path, options);
+    let worth = null;
+    if (equity && made.equity !== null) {
+      const { listed, own, ...input } = made.equity;
+      // (The hands asked about one by one are valued whatever their own reach: views.js equitySteps `asked`.)
+      const asked = [...listed, ...(own >= 0 ? [own] : [])];
+      const computed = await computeEquity({ hands: job.hands, ...input, asked }, { now, pause: yieldTurn, check: standing });
+      const shown = equityView(computed, { indexes: new Set([...listed, ...(own >= 0 ? [own] : [])]) });
+      worth = { classes: shown.classes, ...(detail === null ? {} : { detail: listed.map((i) => shown.combos.get(i)) }),
+        ...(hand === null ? {} : { hand: own >= 0 ? shown.combos.get(own) : null }) };
+    }
+    standing();
+    // (The node is the one a read without the views gives: a bot's decision says how its raises were moved, `sized`.)
+    return { node: sized(path, made.node), ...(extra ? { extra: made.extra } : {}), ...(equity ? { equity: worth } : {}), ...lockFacts(), status: snapshot() };
+  }
+  // A flop solve's question: drawn as solution.js sampleQuestion draws it, from the strategies fetched one at a time.
+  async function liveDeal(side, uniform) {
+    const { steps, strategy } = job.solution.sampling({ side, uniform });
+    const until = now() + FLOP_SAMPLE_MS;
+    let step = steps.next();
+    while (!step.done) {
+      if (now() > until) { step = { done: true, value: null }; break; }
+      const average = await fromWorkers(() => strategy(step.value));
+      step = steps.next(average);
+    }
+    // (A draw done by a strategy that came back past the time is past it too: the time is the question's, not the reads'.)
+    if (step.value && now() > until) step = { done: true, value: null };
+    standing();
+    if (!step.value) throw coded('LAB_NO_QUESTION', 'no decision came up for that side');
+    return { question: step.value, status: snapshot() };
   }
 
   const handlers = {
     more,
     stop() { need(); if (job.running) { job.halt = true; job.bot?.wake?.(); } return { status: snapshot() }; },
     status() { need(); return { status: snapshot() }; },
-    node({ path, side = null, hand = null, detail = null, revision = null }) {
+    node({ path, side = null, hand = null, detail = null, revision = null, extra = false, equity = false }) {
       ready(revision);
+      inRange(side, hand);
+      if (extra || equity) return views(path, { side, hand, detail, extra, equity });
       const key = JSON.stringify(['node', path, side, hand, detail]);
       if (job.live && !job.cache.has(key)) return liveNode(key, path, { side, hand, detail });
       return { node: cached(key, () => sized(path, job.solution.node(path, { side, hand, detail }))), ...lockFacts(), status: snapshot() };
     },
     grade({ path, side, hand, action, revision = null }) {
       ready(revision);
+      inRange(side, hand);
       if ((job.locked || job.bot) && nodeAt(job.tree, path).lock) throw coded('LAB_SPEC_INVALID', 'a strategy that was set is not graded');
       const converged = (job.icm ? job.icm.share : job.gap / job.spec.pot) <= CONVERGED_SHARE;
-      return { grade: cached(JSON.stringify(['grade', path, side, hand, action]), () => job.solution.grade(path, { side, hand, action, converged })), ...lockFacts(), status: snapshot() };
+      const key = JSON.stringify(['grade', path, side, hand, action]);
+      if (job.live && !job.cache.has(key)) return liveGrade(key, path, { side, hand, action, converged });
+      return { grade: cached(key, () => job.solution.grade(path, { side, hand, action, converged })), ...lockFacts(), status: snapshot() };
     },
     deal({ side = null, seed = null, revision = null }) {
       ready(revision);
@@ -667,6 +742,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       let uniform;
       if (seed === null) uniform = () => randomInt(0x100000000) / 0x100000000;
       else { const next = xorshift32(seed); uniform = () => next() / 0x100000000; }
+      if (job.live) return liveDeal(side, uniform);
       const question = job.solution.sampleQuestion({ side, uniform });
       // The sampler gave up (its tries are bounded): not a state of the solve, and asking again may well succeed.
       if (!question) throw coded('LAB_NO_QUESTION', 'no decision came up for that side');
@@ -677,7 +753,10 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   function take(message) {
     const { id, type, ...body } = message ?? {};
     const answer = (result) => post({ id, ok: true, result, notices });
-    const refuse = (error) => post({ id, ok: false, code: typeof error.code === 'string' ? error.code : 'LAB_FAILED', notices });
+    // An equity that would take too long says how long, and its limit; a hand a flop solve does not value says that it is
+    // one (the only refusals that say more than their code).
+    const refuse = (error) => post({ id, ok: false, code: typeof error.code === 'string' ? error.code : 'LAB_FAILED',
+      ...(error?.reason === 'equity-cost' ? { reason: error.reason, needed: error.needed, limit: error.limit } : error?.reason === 'flop-hand' ? { reason: error.reason } : {}), notices });
     try {
       if (type === 'start') { start(body, answer, refuse); return; }
       if (!Object.hasOwn(handlers, type)) throw coded('LAB_SPEC_INVALID', 'unknown request');

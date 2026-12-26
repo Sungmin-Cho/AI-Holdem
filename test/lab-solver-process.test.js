@@ -21,7 +21,7 @@ import { createOutbox, SEND_LIMITS } from '../tools/lab-solver-child.js';
 import { CHILD_FLAG, CHILD_PROTOCOL, END_ASKS, PARENT_PIPE, startLabSolver } from '../tools/lab-solver-process.js';
 import { relayChild } from '../tools/lab-solver-relay.js';
 import { presetOptions } from '../training/solver/presets.js';
-import { normalizeSpec } from '../training/solver/spot.js';
+import { normalizeSpec, normalizeSpotFields, SOLVED_STREETS } from '../training/solver/spot.js';
 import { childSpawnOptions } from '../shared/child-spawn-options.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { presetSpec } from './helpers/solver-kernel-fixtures.mjs';
@@ -1309,8 +1309,10 @@ test('a child that was never made: the relay ends at once and signals nothing; a
 // counts them). Past `replyMs` without an answer the solve is retired. So: start + pending × (request + notice) + notice.
 // A flop solve (#445 PR-B2) takes two requests more than its places: a stop, one at a time however many ask, and another when
 // it was told to go on in between (askToStop; test/lab-flop-service.test.js). Its notices are no more: past `pending` unheard none is sent, and one from its timer
-// waits, as one from progress does, until the last was heard. Its start is smaller (no line, no observed step).
-test('the relay\'s write queue to a child that reads nothing holds at most 5,685 + 8 × (379 + 35) + 35 = 9,032 bytes, a flop\'s two stops (34 each) more', async () => {
+// waits, as one from progress does, until the last was heard. Its start is smaller: a preset spot's has no line and no
+// observed step; a played hand's (#445 PR-D) has them, on a preset tree and in chips. The largest request is a node with the
+// lab's views asked for besides (#445 PR-D: `extra` and `equity`).
+test('the relay\'s write queue to a child that reads nothing holds at most 5,685 + 8 × (391 + 35) + 35 = 9,128 bytes, a flop\'s two stops (34 each) more', async () => {
   const across = (value) => new Promise((resolve) => {
     const { port1, port2 } = new MessageChannel();
     port2.once('message', (got) => { port1.close(); port2.close(); resolve(got); });
@@ -1333,15 +1335,17 @@ test('the relay\'s write queue to a child that reads nothing holds at most 5,685
     { id, type: 'grade', path: path24, side: -0, hand: ['Ah', 'Kd'], action: -0, revision },
     { id, type: 'node', path: path24, side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision },
     { id, type: 'node', path: Array.from({ length: pathSteps }, () => 'Ah'), side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision },
+    { id, type: 'node', path: path24, side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision, extra: true, equity: true },
+    { id, type: 'node', path: Array.from({ length: pathSteps }, () => 'Ah'), side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision, extra: true, equity: true },
     { id, type: 'deal', side: -0, seed: 0xffffffff, revision },
     { id, type: 'more', target: 1e9, deadlineMs: 1e12 },
     { id, type: 'stop' },
     { id, type: 'status' },
   ].map(frame));
   const notice = await frame({ type: 'threads', active: 64 });
-  assert.deepEqual([start, Math.max(...requests), notice], [5685, 379, 35], 'the largest of each kind, in bytes');
+  assert.deepEqual([start, Math.max(...requests), notice], [5685, 391, 35], 'the largest of each kind, in bytes');
   assert.deepEqual([LAB_LIMITS.pending, LAB_LIMITS.replyMs], [8, 30_000]);
-  assert.equal(5685 + LAB_LIMITS.pending * (379 + 35) + 35, 9032);
+  assert.equal(5685 + LAB_LIMITS.pending * (391 + 35) + 35, 9128);
   // The flop's: its largest start (three cards, the largest tree one may make), and the stops beside its places.
   const { custom } = presetOptions();
   const sizes = Array.from({ length: custom.maxSizes }, (_, k) => 1.2345 + k / 10);
@@ -1349,6 +1353,12 @@ test('the relay\'s write queue to a child that reads nothing holds at most 5,685
     tree: { bet: sizes, raise: sizes, maxRaises: custom.maxRaises }, utility: nine });
   const flopStart = await frame({ id, type: 'start', spec: flop, target: 1e9, goal: 0.123456789, deadlineMs: 1e12, workers: 64, active: 64, maxBytes: 2 ** 38 });
   assert.ok(flopStart <= 5685, `${flopStart}`);
+  // A played hand's flop decision: its line and observed step, on the largest preset tree (that is all a played spot may
+  // have), in chips (a tournament hand's is solved in chips).
+  const played = normalizeSpotFields({ ...presetSpec('river', 'big'), street: 'flop', board: ['Ks', '9d', '4c'], ranges: [full, full],
+    line: Array.from({ length: 8 }, (_, k) => step(k % 2)), observed: step(0) }, SOLVED_STREETS);
+  const playedStart = await frame({ id, type: 'start', spec: played, target: 1e9, goal: 0.123456789, deadlineMs: 1e12, workers: 64, active: 64, maxBytes: 2 ** 38 });
+  assert.ok(playedStart <= 5685, `${playedStart}`);
   assert.equal(await frame({ id, type: 'stop' }), 34);
 });
 

@@ -9,7 +9,7 @@ import { createLabService } from '../tools/lab-service.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { startLabSolver } from '../tools/lab-solver-process.js';
 import { labGate } from '../tools/drill-cli.js';
-import { flopBytes } from '../training/solver/flop-limits.js';
+import { flopBytes, perIterationMs } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { normalizeSpec, specDigest } from '../training/solver/spot.js';
 import { expectedAt, solveIcm } from './helpers/icm-oracle.mjs';
@@ -113,12 +113,16 @@ test('the lab\'s child solves a tournament river, turn and flop, and answers in 
   for (const where of ['river inside', 'river outside', 'turn inside', 'turn outside']) assert.ok(seen.graded[where] >= 2, `${where}: ${JSON.stringify(seen.graded)}`);
 });
 
-test('a tournament flop has no time estimate until its own is measured; the same flop in chips has the one it had', async (t) => {
+test('a tournament flop\'s time estimate is twice the rounded chip one (#445 PR-D design 6); the same flop in chips has the one it had', async (t) => {
   const { service } = lab(t, { threads: () => 1 });
   const icm = await service.spot({ ...FLOP, depth: 10, icm: ICM }, () => {});
   const chips = await service.spot({ ...FLOP, depth: 10 }, () => {});
-  assert.equal(icm.estimate.perIterationMs, null);
   assert.equal(typeof chips.estimate.perIterationMs, 'number');
+  assert.equal(chips.estimate.perIterationMs, perIterationMs(chips.estimate.cells, chips.estimate.threads));
+  assert.equal(icm.estimate.perIterationMs, 2 * chips.estimate.perIterationMs);
+  // And asked again (the estimate route), the same.
+  const again = await service.estimate({ spotId: icm.spotId }, () => {});
+  assert.equal(again.estimate.perIterationMs, icm.estimate.perIterationMs);
   assert.equal(icm.estimate.cells, chips.estimate.cells);
   // Its memory is counted with its own utility (general), the chip spot's in chips: the two differ.
   for (const [made, utility] of [[icm, 'general'], [chips, 'chip']]) {
