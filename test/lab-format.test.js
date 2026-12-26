@@ -4257,4 +4257,12 @@ test('#487 a solve against a bot in words: its phase, what it found, its decisio
     '이 창의 연습: 문제 2개 · 견줄 수 있었던 답 2개 · 그 답들의 평균 차이 팟의 3.0% · 고정한 상대로 답한 1개는 이 평균과 따로입니다');
   assert.equal(sessionSummary([{ comparable: true, converged: true, gapShare: 0.25, locked: true }, { comparable: true, converged: true, gapShare: 0, locked: false }]),
     '이 창의 연습: 문제 1개 · 견줄 수 있었던 답 1개 · 그 답들의 평균 차이 팟의 0.0% · 고정한 상대로 답한 1개는 이 평균과 따로입니다');
+  // Beside answers of a tournament spot (#445 PR-D: chips and prizes each summed on its own), an answer against a bot is in
+  // neither sum and is said apart, after the loose ones.
+  const both = [{ comparable: true, converged: true, gapShare: 0.02 }, { comparable: true, converged: true, gapShare: 0.5, icm: true },
+    { comparable: true, converged: false, gapShare: 0.9, icm: true }];
+  assert.equal(sessionSummary([...both, { comparable: true, converged: true, gapShare: 0.25, locked: true }]),
+    '이 창의 연습: 문제 3개 · 칩 EV 문제 1개(견줄 수 있었던 답 1개, 평균 차이 팟의 2.0%) · 토너먼트($EV) 문제 2개(견줄 수 있었던 답 1개, 평균 차이 각자 몫의 팟 값의 50.0%) · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다 · 고정한 상대로 답한 1개는 이 평균과 따로입니다');
+  assert.equal(sessionSummary(both),
+    '이 창의 연습: 문제 3개 · 칩 EV 문제 1개(견줄 수 있었던 답 1개, 평균 차이 팟의 2.0%) · 토너먼트($EV) 문제 2개(견줄 수 있었던 답 1개, 평균 차이 각자 몫의 팟 값의 50.0%) · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
 });
