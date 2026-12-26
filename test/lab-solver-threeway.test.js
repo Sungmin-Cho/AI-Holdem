@@ -174,8 +174,9 @@ test('a worker that fails, dies, leaves or answers wrongly breaks the solve', as
       await breaks({ spot: gone, faults: [lie], use: iterate(1), code: 'SOLVER_INTERNAL' }, `${value} where nobody can be dealt in`);
     }
   }
-  // Who has folded wins and loses nothing more: at such an exit any number is wrong, however small. (The first evaluations, one
-  // for each player, when everyone still takes every line: a hundred-thousandth is within what the others' hands would allow.)
+  // Who has folded wins and loses nothing more: at such an exit any number is wrong, however small. (Asked before anything was
+  // iterated, two evaluations for each player: everyone takes every line, and a hundred-thousandth is within what the others' hands
+  // would allow. After the first player's own iteration some of these exits are not reached any more.)
   const tree = spotTurn.templateSet.templates[spotTurn.templateSet.root];
   for (const player of [0, 1, 2]) {
     const hands = spotTurn.hands[player];
@@ -185,15 +186,16 @@ test('a worker that fails, dies, leaves or answers wrongly breaks the solve', as
     for (const exit of folded) {
       const entry = mine.findIndex(({ slot }) => slot === exit);
       const hand = [...hands.c1.keys()].find((i) => hands.c1[i] !== mine[entry].card && hands.c2[i] !== mine[entry].card);
-      const lie = on('eval', player + 1, (answer) => { const outs = answer.outs.slice(); const at = entry * hands.c1.length + hand; assert.equal(outs[at], 0); outs[at] = 1e-5; return { ...answer, outs }; });
-      await breaks({ faults: [lie], use: iterate(1), code: 'SOLVER_INTERNAL' }, `player ${player} has folded at exit ${exit}`);
+      const lie = on('eval', 2 * player + 1, (answer) => { const outs = answer.outs.slice(); const at = entry * hands.c1.length + hand; assert.equal(outs[at], 0); outs[at] = 1e-5; return { ...answer, outs }; });
+      await breaks({ faults: [lie], use: (solver) => solver.gains(), code: 'SOLVER_INTERNAL' }, `player ${player} has folded at exit ${exit}`);
     }
   }
   await breaks({ faults: [on('eval', 5, ({ seq }) => ({ protocol: PROTOCOL, seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no memory' }))], use: iterate(3), iteration: 1, code: 'SOLVER_TOO_LARGE' }, 'its own code');
 });
 
 test('a worker that dies between two operations breaks the solve: what was measured before is all there is', async () => {
-  for (const [what, die] of [['left', (worker) => { worker.gone = true; worker.emit('exit', 0); }], ['threw', (worker) => worker.emit('error', new Error('x'))], ['spoke unasked', (worker) => worker.emit('message', { protocol: PROTOCOL, seq: 1, type: 'outs' })]]) {
+  for (const [what, die, says] of [['left', (worker) => { worker.gone = true; worker.emit('exit', 0); }, /./], ['threw', (worker) => worker.emit('error', new Error('x')), /./],
+    ['spoke unasked', (worker) => worker.emit('message', { protocol: PROTOCOL, seq: 1, type: 'outs' }), /an answer nobody asked for/]]) {
     const { made, createWorker } = fakes([]);
     const solver = await createThreewayWorkers(spotTurn, { threads: 2, createWorker });
     await solver.iterate();
@@ -202,7 +204,7 @@ test('a worker that dies between two operations breaks the solve: what was measu
     die(made[1]);
     await solver.broken;
     assert.deepEqual([solver.state, solver.iteration], ['broken', 1], what);
-    await assert.rejects(solver.gains(), { code: 'SOLVER_WORKER_FAILED' }, what);
+    await assert.rejects(solver.gains(), { code: 'SOLVER_WORKER_FAILED', message: says }, what);
     await assert.rejects(createThreewaySolution({ spot: spotTurn, solver }).node([]), { code: 'SOLVER_WORKER_FAILED' }, what);
     assert.deepEqual(await solver.close(), { confirmed: true }, what);
     assert.ok(made.every((worker) => worker.gone), what);

@@ -241,9 +241,24 @@ test('hands that meet hardly anything count, and are valued only where the value
     const large = ranged({ board: PAIRED, pot: 84.5, stack: 172, ranges: [{ AA: 1, 22: 0.2 }, { AA: 0.8, KK }, { AA: 0.8, KK }] });
     const { solver } = solveOf(large, 20);
     await hold(large, solver);
-    const { valued, held } = await createThreewaySolution({ spot: large, solver }).numbers([]);
+    const solution = createThreewaySolution({ spot: large, solver });
+    const { valued, held } = await solution.numbers([]);
     const aces = Array.from(large.hands[0].cls, (cls, i) => i).filter((i) => HAND_CLASSES[large.hands[0].cls[i]] === 'AA');
     assert.ok(aces.length === 3 && aces.every((i) => held[i] && valued[i] === shown), `${KK}`);
+    // Asked for by itself, such a hand says that it has no value, and nothing else; its class is there either way.
+    const { actions, hand, detail, classes: rows } = await solution.node([], { side: 0, hand: ['Ah', 'Ad'], detail: 'AA' });
+    const values = (ev) => ev.map((value) => (value === null ? null : Number.isFinite(value)));
+    const expected = actions.map(({ supported }) => (shown && supported ? true : null));
+    assert.ok(actions.some(({ supported }) => supported));
+    for (const row of [hand, ...detail]) {
+      assert.deepEqual(Object.keys(row), shown ? ['cards', 'reached', 'reach', 'freq', 'ev'] : ['cards', 'reached'], `${KK}`);
+      assert.equal(row.reached, shown, `${KK}`);
+      if (shown) assert.deepEqual(values(row.ev), expected, `${KK}`);
+    }
+    assert.equal(detail.length, 3);
+    const row = rows.find(({ cls }) => cls === 'AA');
+    assert.ok(row.share > 0, `${KK}`);
+    assert.deepEqual(values(row.ev), expected, `${KK}`);
   }
   // One hand of a class meets 0.9e-4 of the others' reaches and has no value, the other 2.4e-4: the class is worth what that is.
   const suited = [handsOf(['QsJs', 'QhJh', 'AhAd'], [1, 1, 0.5]), handsOf(['QsQh', '8d8h', 'QsTs'], [1, 0.9e-4, 1.5e-4]), handsOf(['KdKh', '7d7c'], [1, 0.4])];
@@ -356,6 +371,14 @@ test('a share that is exactly the least counts where nearly all of a range is bl
     near(lineShare, 0.001, 1.1e-9, 'the line');
     assert.equal(reached, shown, `${other}: ${lineShare}`);
   }
+  // The aces that answer meet a millionth of the others' reaches: the node is there with its frequencies, and nothing in it has a value.
+  const { overall: both, classes } = await written(lines, { '': (cls) => (heavy(cls) ? [1, 0] : [1, 999]) }).node([0]);
+  assert.deepEqual([both, classes.map(({ cls, share, ev }) => [cls, share, ev])], [[0.5, 0.5], [['AA', 1, [null, null]]]]);
+  // 2.09e-8 of itself below the least, twice what is allowed for rounding: taken from the sums it came out above it, and was shown.
+  const nine = river([{ ...Object.fromEntries(Object.keys(withAce('QJT98765')).map((cls) => [cls, 0.9])), ...light(1e-4) }, { AA: 1 }, { KK: 1 }]);
+  const below = await written(nine, { '': (cls) => (heavy(cls) ? [1, 0] : [1.0000008344650269, 999.0008544921875]) }).numbers([0]);
+  near(below.lineShare, 0.0009999999791383922, 1.2e-12, 'the line below');
+  assert.equal(below.reached, false);
   const actions = river([{ ...withAce('QJT987654'), ...light(1e-4) }, { AA: 1, 22: 1e-4 }, { KK: 1 }]);
   for (const [other, shown] of [[1986997, true], [1986999, false]]) {
     const { overall, reached, supported, ev } = await written(actions, { '': (cls) => (heavy(cls) ? [1, 0] : [3000, other]), ' 0:check': (cls) => (cls === 'AA' ? [0, 1] : [1, 0]) }).numbers([0]);
@@ -378,19 +401,20 @@ test('and so does what a hand can meet, where nearly all of a range is blocked',
 
 test('in the largest spot there is a value is shown only where it has its digits', async () => {
   // The aces win every deal they are in: the whole pot and both calls. What they meet is 720 hands of a ten-thousandth, of which
-  // `check` in `check + other` are played this way, among 72 hands of weight 1 that they block. At a ten-millionth of the others'
-  // reaches the value was 0.0018 big blinds off.
+  // `check` in `check + other` are played this way, among 72 hands of weight 1 that they block, played so `heavy` times in 1,000. At a
+  // ten-millionth of the others' reaches the value was 0.0018 big blinds off. A thousandth is where a mass stops being summed again.
   const [pot, stack] = [2000, 2000];
   const spot = ranged({ board: BLOCKING, pot, stack, ranges: [{ ...withAce('QJT987654'), ...light(1e-4) }, { AA: 1, 22: 1 }, { KK: 1 }] });
   const decisions = decisionsOf(spot);
   const allIn = decisions.get(' 0:check').actions.at(-1).to;
   assert.equal(allIn, stack);
-  for (const [check, other, share, shown] of [[1000, 9998999, 1e-7, false], [999, 8999, 1e-4, false], [1000, 8999, 1e-4, true], [1, 0, 1e-3, true]]) {
+  for (const [check, other, heavy, share, shown] of [[1000, 9998999, 1000, 1e-7, false], [999, 8999, 1000, 999 / 9998999, false], [1000, 8999, 1000, 1e-4, true],
+    [1, 0, 1000, 1 / 1001, true], [1, 0, 999, 1e-3, true], [1, 0, 998, 1 / 999, true], [1, 0, 499, 2e-3, true]]) {
     const lastOf = (actions, first = 0, last = 1) => actions.map((_, a) => (a === 0 ? first : a === actions.length - 1 ? last : 0));
-    const sums = Object.fromEntries([...decisions].map(([key, { actions }]) => [key, (cls) => (key !== '' ? lastOf(actions) : cls[0] === 'A' ? lastOf(actions, 1, 0) : lastOf(actions, check, other))]));
+    const sums = Object.fromEntries([...decisions].map(([key, { actions }]) => [key, (cls) => (key !== '' ? lastOf(actions) : cls[0] === 'A' ? lastOf(actions, heavy, 1000 - heavy) : lastOf(actions, check, other))]));
     const { facing, reach, held, valued, ev } = await written(spot, sums).numbers([0]);
     const aces = [...spot.hands[1].cls].findIndex((cls) => HAND_CLASSES[cls] === 'AA');
-    near(facing[aces] / (sum([...reach[0]]) * sum([...reach[2]])), share, 2e-3 * share, 'the share');
+    near(facing[aces] / (sum([...reach[0]]) * sum([...reach[2]])), share, 1e-7 * share, 'the share');
     assert.deepEqual([held[aces], valued[aces]], [true, shown], `${check} ${other}`);
     if (shown) near(ev.at(-1)[aces], pot + 2 * stack, 5e-4, 'the pot and both calls');
     else assert.ok(ev.every((values) => values === null || Number.isNaN(values[aces])));

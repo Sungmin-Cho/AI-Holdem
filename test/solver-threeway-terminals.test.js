@@ -177,14 +177,22 @@ test('a mass is right to what its additions are counted to allow, wherever it st
     const terminals = createTerminals({ hands, board });
     const mass = new Float64Array(1);
     let small = 0;
+    let otherwise = 0;
     for (let k = 0; k <= 200; k += 1) {
       const weight = 10 ** (-8 + (k * 7) / 200);
       const [rq, rr] = hands.slice(1).map((of) => (of === many ? Float64Array.from({ length: 792 }, (_, j) => (j < 72 ? 1 : weight)) : Float64Array.of(1)));
       terminals.exactMass(0, rq, rr, mass);
       assert.ok(Math.abs(mass[0] / (720 * weight) - 1) <= 5.6e-10, `${who}, ${weight}: ${mass[0]} for ${720 * weight}`);
       if (720 * weight < 1e-3 * 72) small += 1;
+      // More than a thousandth of its product is not summed again, which is what takes time: it is the difference, to the bit.
+      if (720 * weight < 1.001e-3 * (72 + 720 * weight)) continue;
+      const difference = new Float64Array(1);
+      terminals.pairMass(0, rq, rr, difference);
+      assert.equal(mass[0], difference[0], `${who}, ${weight}`);
+      if (difference[0] !== sum(new Array(720).fill(weight))) otherwise += 1;
     }
     assert.ok(small > 100 && small < 190, `${small}`);
+    assert.ok(otherwise > 10, `${otherwise}: summed again it would be another number`);
   }
 });
 

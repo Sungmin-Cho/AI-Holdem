@@ -35,14 +35,16 @@ export const THREEWAY_VIEW = Object.freeze({
   //
   // A value is a sum over the ends below, divided by that mass. The sum is off by a part of P, however little the hand meets, so the
   // value is off by that part over this share. Counted from the additions like the error of a mass (threeway-terminals.js EXACT_BELOW:
-  // u, n), with D for the most that two outcomes differ by for a player, in u x P x D:
+  // u, n), with D for all that is in play, the pot and the three stacks, in u x P x D. (Two outcomes of a player are no further apart. In
+  // chips one who does not win is down a third of the pot and what was put in, at most a third of D: that is the third of a mass.)
   //   chips         a third of a mass, (3 n + 1,514) / 3, and a showdown of three, 7.34 n + 1,833          8.34 n + 2,341
   //   prize money   that showdown, 9 n + 2,017; who wins when the player does not, twice 8 n + 964;
   //                 and a mass                                                                             28 n + 5,459
   // and 500 for the sums over actions and cards on the way up. All of it x 1.31 for cards to come: the chance of one is 1 / 43 and
   // 1 / 42, and 49 and 48 are gone through. For the most hands: 1.9e-12 and 5.7e-12. Over 1e-4, with the error of the mass that is
-  // divided by, a value is off by at most 1.9e-8 D and 5.7e-8 D. D is at most 8,000 BB, the largest pot and three stacks there can be
-  // (in prize money no stack is worth more than the largest one has in chips): 0.00016 BB and 0.00046 BB. Values are shown to 0.001.
+  // divided by (so small a one is summed again: 1.5e-10 of itself), a value is off by at most 1.9e-8 D and 5.7e-8 D. D is at most
+  // 8,000 BB, the largest pot and three stacks there can be, and in prize money no stack is worth more than the largest one has in
+  // chips: 0.00016 BB and 0.00046 BB. Values are shown to 0.001.
   facingShare: 1e-4,
 });
 
