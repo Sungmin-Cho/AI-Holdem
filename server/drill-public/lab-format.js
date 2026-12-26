@@ -1264,9 +1264,8 @@ function icmOutcomeLine(summary) {
  * The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. `summary`, the
  * result's: some labels say more of a result in prize money (#498 PR-B2b, DESIGN §13.8); without it a label is said as for chip EV.
  */
-export function abstractionLine(label, of = null) {
-  // (a summary or nothing: `labels.map(abstractionLine)` passes an index here)
-  const summary = of !== null && typeof of === 'object' ? of : null;
+export function abstractionLine(label, summary = null) {
+  // (`labels.map(abstractionLine)` passes an index here: not a summary of a result in prize money, so the chip sentences)
   const icm = preflopUnits(summary).icm;
   if (label === 'tree-v1') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나(크기 표 v1), 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 뒤에는 레이즈가 없습니다. 올인을 콜한 뒤 남은 칩은 쓰지 않고 바로 쇼다운합니다.';
   // (#498 PR-B2a, DESIGN §12.3: the mixed end of a stack per seat, and its limit by an example; the sentence of v1 stays for an old

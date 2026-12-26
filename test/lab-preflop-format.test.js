@@ -234,6 +234,11 @@ test('O19, O6, O4: the outcome model\'s sentence: the flop-end bias beside it fo
   const linear = lines(summaryFrom('threeLinear'))[0];
   assert.match(linear, /비례합니다\. 다만 3인 플랍 끝의 음의 몫은 ICM에서만 0에서 잘라 다시 나누므로 값이 칩 EV의 상수배와 조금 다를 수 있습니다\.$/);
   for (const line of [two, linear]) assert.doesNotMatch(line, bias);
+  // the places after the first paid the same, but not to the last seat (four seats, three places): not linear in chips, the bias
+  const fourPlaces = lines(summaryFrom('four', (r) => { r.utility = { ...r.utility, prizes: [6000, 2000, 2000] }; }))[0];
+  assert.match(fourPlaces, bias);
+  // (an index, as labels.map(abstractionLine) passes it, is no summary: the chip sentence)
+  assert.deepEqual(['icm-outcome-v1', 'eqr-three-additive'].map(abstractionLine), ['icm-outcome-v1', 'eqr-three-additive'].map((label) => abstractionLine(label)));
   // (a label with no summary is said in general, with its bias)
   assert.match(abstractionLine('icm-outcome-v1'), bias);
 });
@@ -259,6 +264,8 @@ test('O19: the clipping sentence: the reached share of the clipped mass — posi
   // no flop mass of three seats reached (the share is null), on a result whose three-seat labels are there all the same
   const none = summaryFrom('three', (r) => { r.icmClip = { ...r.icmClip, flopMass: 0, clippedMass: 0, clippedShare: null, correction: 0, cells: 0, keys: [] }; });
   assert.equal(clipLine(none), `${head}해당 없음(3인 플랍 끝에 오지 않음).`);
+  // a summary in prize money without its clipping figures (none comes so from the service): said as not known, not thrown
+  assert.equal(clipLine({ ...three, icmClip: undefined }), `${head}알 수 없음.`);
   // chip EV keeps its own sentence of the additive shares
   assert.match(preflopSummaryView(summaryFrom('threeChip')).abstraction.find((line) => line.includes('덧셈 정규화')), /^3인 실현 에퀴티\(EQR\)는 덧셈 정규화로 맞췄습니다/);
 });
