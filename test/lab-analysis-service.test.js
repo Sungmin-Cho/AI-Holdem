@@ -428,7 +428,8 @@ test('what a run says is done is on record, though its plan has more than that',
 test('a hand that can no longer be read takes its losses out of the sums', async (t) => {
   srp ??= (await scripted([SRP]))[0];
   const { service, game, start, over } = await lab(t, { hands: [srp, pushed(FOLD)] });
-  const told = async () => { assert.equal((await over(await start())).state, 'done'); const { analysis, summary } = await service.analysis(GAME, () => {}); return [states(analysis.decisions).at(-1), analysis.decisions.length, analysis.game.unreadableHands, summary.totals.counted, summary.totals.lossBb.chip]; };
+  const begun = [];
+  const told = async () => { const run = await start(); begun.push(run.done); assert.equal((await over(run)).state, 'done'); const { analysis, summary } = await service.analysis(GAME, () => {}); return [states(analysis.decisions).at(-1), analysis.decisions.length, analysis.game.unreadableHands, summary.totals.counted, summary.totals.lossBb.chip]; };
   const [last, , , counted, loss] = await told();
   assert.deepEqual([last, counted], ['2:0 solved', 4]);
   const [, hand] = game.hands;
@@ -441,6 +442,8 @@ test('a hand that can no longer be read takes its losses out of the sums', async
   game.hands.pop();
   game.unreadable = 1;
   assert.deepEqual(await told(), ['1:13 solved', 4, 1, 3, without[4]]);
+  // (What a run says is done before it has written: not the hand that was solved and is no longer.)
+  assert.deepEqual(begun, [0, 4, 4]);
 });
 
 test('a three-seat table that is there and is not the committed one gives no value, and no thread is made for it', async (t) => {
@@ -872,9 +875,11 @@ test('closing the lab ends a run and its solver, and nothing is written afterwar
   const asked = codeOf(early.start());
   await until(() => read !== null, 'the game is read');
   // (The end waits for the reading, which is told to give up.)
-  const closed = early.service.dispose();
-  const told = read.signal.aborted;
+  let over = false;
+  const closed = early.service.dispose().then(() => { over = true; });
+  await sleep(30);
+  const told = [read.signal.aborted, over];
   read.end();
   await closed;
-  assert.deepEqual([told, await asked, early.workers.length, fs.existsSync(path.join(early.store, FILE))], [true, 'LAB_NOT_FOUND', 0, false]);
+  assert.deepEqual([...told, await asked, early.workers.length, fs.existsSync(path.join(early.store, FILE))], [true, false, 'LAB_NOT_FOUND', 0, false]);
 });
