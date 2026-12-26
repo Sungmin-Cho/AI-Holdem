@@ -10,6 +10,9 @@
 // A flop solve is too large for a second storage and for a whole JS tree: its tree is made as it is read, and the workers
 // answer what a question reads (training/solver/kernel-view.js). So an answer of a flop solve comes later than its
 // question, and one whose workers are gone has nothing to answer from.
+//
+// A solve of three players (spec.kind 'threeway', tools/lab-solver-threeway.js) is read from its workers on every street. It has
+// no exploitability: its status says what each player could still gain. Nothing else is asked of it than nodes.
 import { randomInt } from 'node:crypto';
 import { prepareSpot } from '../training/solver/spot.js';
 import { createSolver } from '../training/solver/cfr.js';
@@ -26,7 +29,12 @@ import { xorshift32 } from '../shared/poker-eval.js';
 import {
   EXPLOIT_FIELDS, EXPLOIT_POLICY_IDS, distinctBlocks, exploitRequestHash, exploitSummary, lockBytes, lockedCellsHash, policyCalls, seedPlan, sizeSummary,
 } from '../training/solver/exploit.js';
+import { admitThreeway } from '../training/solver/threeway-limits.js';
+import { createThreewaySolution } from '../training/solver/threeway-solution.js';
+import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
+import { threewayModel } from '../training/solver/threeway-utility.js';
 import { conversionBytes, createConversion, locksOf, offsetsOf, readReplay } from './lab-solver-policy.js';
+import { startThreewaySolve } from './lab-solver-threeway.js';
 import { WORKER_LIMITS, createWorkerSolver } from './solver-workers.js';
 
 const MEASURE_EVERY = 20;
@@ -49,6 +57,9 @@ function coded(code, message) {
   error.code = code;
   return error;
 }
+const refused = (reason) => Object.assign(coded('LAB_SPEC_INVALID', reason), { reason });
+// The refusals of this job that say why, besides their code (one that says more: `take`).
+const REASONS = Object.freeze(['flop-hand', 'threeway-locks', 'threeway-trainer', 'threeway-views']);
 
 /**
  * Whether a turn or river solve fits in `limit` bytes together with everything else its process holds, the copy of the
@@ -82,7 +93,7 @@ const START_FIELDS = Object.freeze(['spec', 'target', 'goal', 'deadlineMs', 'wor
 function readExploit(given, spec) {
   const bad = (what) => coded('LAB_SPEC_INVALID', `exploit: ${what}`);
   if (typeof given !== 'object' || given === null || Object.keys(given).sort().join() !== EXPLOIT_FIELDS.join()) throw bad('a policy, a side, its seeds and blocks, a replay');
-  if (spec?.utility !== undefined || (spec?.street !== 'turn' && spec?.street !== 'river')) throw bad('a turn or river spot in chips');
+  if (spec?.kind !== undefined || spec?.utility !== undefined || (spec?.street !== 'turn' && spec?.street !== 'river')) throw bad('a turn or river spot of two players in chips');
   const { policyId, side, seeds, blocks } = given;
   if (!EXPLOIT_POLICY_IDS.includes(policyId)) throw bad('a policy of the catalog');
   if (side !== 0 && side !== 1) throw bad('the side of the bot');
@@ -204,6 +215,10 @@ function bestResponseSolve({ tree, board, hands, hero, bytes, maxBytes, makeSolv
  * `makeSolver` is cfr.js's createSolver, which every solver of this solve is made by; a test gives its own to see when.
  */
 export async function createLabSolve(spec, { workers = 1, active = workers, maxBytes = Infinity, createWorker, lazyNodes, locks: given, makeSolver = createSolver } = {}) {
+  if (spec?.kind === 'threeway') {
+    if (given !== undefined) throw refused('threeway-locks');
+    return createThreewayLabSolve(spec, { workers, active, maxBytes, createWorker });
+  }
   // A tournament spot is valued with its own model everywhere (training/solver/icm-table.js); its strategies are not locked:
   // the exact best response a lock leads to is a number of chip EV (cfr.js bestResponse).
   if (spec?.utility !== undefined && given !== undefined) throw Object.assign(coded('LAB_SPEC_INVALID', 'icm-locks'), { reason: 'icm-locks' });
@@ -310,6 +325,29 @@ async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, 
     } };
 }
 
+/**
+ * A solve of three players, as createFlopSolve's: read from its workers (`live`), on every street. Its `solution` has `node` alone.
+ *   threeway   { worth: what the starting pot is worth to each player (in chips the pot), icm: whether that is prize money,
+ *              approximate: what the game leaves out (threeway-spot.js) }
+ */
+async function createThreewayLabSolve(spec, { workers, active, maxBytes, createWorker }) {
+  const spot = prepareThreewaySpot(spec);
+  const { fits, threads, bytes } = admitThreeway(spot, { threads: workers, limit: maxBytes });
+  if (!fits || threads !== workers) throw coded('SOLVER_INTERNAL', 'the solve is not the one that was admitted');
+  const model = threewayModel(spot);
+  let kernel;
+  try {
+    // (No timer of the runner's own, as in createLabSolve.)
+    kernel = await startThreewaySolve({ spec, threads, maxBytes, active, roundTripMs: Infinity, createWorker });
+  } catch (error) {
+    if (error?.code === 'SOLVER_TOO_LARGE') throw coded('SOLVER_INTERNAL', 'an array could not be made as the solve started');
+    throw error;
+  }
+  return { decisions: spot.layout.decisionInstances, bytes, size: spot.hands.map((h) => h.c1.length), hands: spot.hands, kernel, live: true,
+    threeway: { worth: [0, 1, 2].map((p) => model.potValue(p)), icm: spot.utility !== null, approximate: spot.approximate },
+    settle: async () => {}, unsettle: () => {}, solution: createThreewaySolution({ spot, solver: kernel }) };
+}
+
 // Ends what `closing` ends (a promise of its end): { confirmed } once it has ended, not confirmed when it fails or takes
 // longer than a worker's end may (solver-workers.js).
 function ended(closing) {
@@ -348,6 +386,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   // `revision` names the strategy an answer was computed from: the iteration count, which only moves while running.
   function snapshot() {
     if (job.final) return structuredClone(job.final);
+    if (job.threeway) return threewayStatus();
     return { iteration: job.kernel.iteration, revision: job.kernel.iteration, target: job.target, running: job.running, stopped: job.stopped,
       // The gap was measured at `measuredAt`; while the solve runs that can be a few iterations behind. A tournament spot's
       // is the mean of the two players' gains, in prize-equivalent big blinds, and its share the mean of each player's
@@ -361,6 +400,20 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       ...(job.bot ? { exploit: { policyId: job.bot.policyId, side: job.bot.side, seeds: job.bot.seeds, phase: job.bot.phase } } : {}),
       ...(job.locks ? { locks: { count: job.locks.count, players: [...job.locks.players] } } : {}) };
   }
+  // A solve of three: what each could gain by the best answer to the two others, in big blinds a deal, over what the starting pot
+  // is worth to that player, and the largest of these shares. Whether that is little enough is said of the strategies that are
+  // read alone: `null` while it was measured of earlier ones. One that has failed says none of it.
+  function threewayStatus() {
+    const { iteration } = job.kernel;
+    const { worth, icm, approximate } = job.threeway;
+    const found = job.gained;
+    const measuredAt = job.measuredAt < 0 ? null : job.measuredAt;
+    return { players: 3, iteration, revision: iteration, target: job.target, running: job.running, stopped: job.stopped,
+      ...(job.stopped === 'failed' || job.lost ? {} : { gains: found && [...found.gains], gainShares: found && [...found.shares], maxGainShare: found && found.most, measuredAt,
+        converged: measuredAt === iteration ? found.most <= CONVERGED_SHARE : null }),
+      approximate: { ...approximate }, ...(icm ? { icm: { potValues: [...worth] } } : {}),
+      elapsedMs: job.elapsed + (job.running ? now() - job.since : 0), decisions: job.decisions, hands: [...job.size] };
+  }
   // What a content answer of a solve with locks says besides: which locks, and the value of the best answer to them.
   function lockFacts() {
     if (job.bot) return { locked: { ...job.bot.locked }, exploit: structuredClone(job.bot.summary) };
@@ -369,6 +422,13 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   }
 
   async function measure() {
+    if (job.threeway) {
+      const { gains } = await job.kernel.gains();
+      const shares = gains.map((gain, p) => gain / job.threeway.worth[p]);
+      job.gained = { gains, shares, most: Math.max(...shares) };
+      job.measuredAt = job.kernel.iteration;
+      return;
+    }
     const measured = await job.kernel.exploitability();
     if (job.potValues === null) job.gap = measured;
     else {
@@ -397,7 +457,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       const done = job.kernel.iteration;
       if (done % MEASURE_EVERY === 0 || done === job.target) {
         await measure();
-        if (job.icm ? job.icm.share <= job.goal : job.gap <= job.goal * job.spec.pot) return 'goal';
+        if (job.threeway ? job.gained.most <= job.goal : job.icm ? job.icm.share <= job.goal : job.gap <= job.goal * job.spec.pot) return 'goal';
       }
       // A bot's equilibrium that reached its target has ended, past its deadline too: one held there at the most iterations
       // a solve may have would never end (it could not be told to go on).
@@ -578,11 +638,12 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     const asked = Object.hasOwn(body, 'exploit') ? readExploit(body.exploit, spec) : null;
     // What the starting pot is worth to each player of a tournament spot: the units of its gap (snapshot). Known before
     // anything is made, so nothing is made for a spot this cannot be said of.
-    const model = spec?.utility === undefined ? null : icmModel(spec);
+    // (Of three players: threeway.worth, which their solve says.)
+    const model = spec?.utility === undefined || spec.kind === 'threeway' ? null : icmModel(spec);
     const potValues = model === null ? null : [model.potValue(0, [0, 0]), model.potValue(1, [0, 0])];
     starting = true;
     (asked ? Promise.resolve().then(() => makeExploit(spec, asked, { workers, active, maxBytes })) : makeSolve(spec, { workers, active, maxBytes, ...(locking ? { locks } : {}) })).then((made) => {
-      job = { ...made, decisions: made.decisions ?? made.tree.decisions.length, spec, target: made.target ?? target, goal, deadlineMs, gap: null, potValues, icm: null, measuredAt: -1,
+      job = { ...made, decisions: made.decisions ?? made.tree.decisions.length, spec, target: made.target ?? target, goal, deadlineMs, gap: null, potValues, icm: null, gained: null, measuredAt: -1,
         running: false, lost: false, halt: false, stopped: null, failed: null, elapsed: 0, since: 0, posted: 0, cache: new Map(), laid: false };
       // A kernel that breaks while the solve runs fails what it was asked for (run). One that breaks while the solve stands
       // still (a thread of it lost) changes nothing that is seen, as main's solve, which stood still in its one thread,
@@ -649,10 +710,15 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     return keep(key, make());
   }
   // A flop solve's answers are of the hands of its ranges: the value of one outside them would read the whole tree below
-  // the node (more than one answer may read of its workers). Asked of one, it says so.
+  // the node (more than one answer may read of its workers). Asked of one, it says so. (A solve of three values none, and says it is outside.)
   function inRange(side, hand) {
-    if (!job.live || hand === null || hand === undefined) return;
+    if (!job.live || job.threeway || hand === null || hand === undefined) return;
     if ((side !== 0 && side !== 1) || handIndex(job.hands[side], hand) < 0) throw Object.assign(coded('LAB_SPEC_INVALID', 'flop-hand'), { reason: 'flop-hand' });
+  }
+  // What is made of a solve of two players alone.
+  function ofTwo(reason) {
+    need();
+    if (job.threeway) throw refused(reason);
   }
   // Whether the solve still stands: checked as a long read goes on and before what it read is told.
   function standing() {
@@ -719,6 +785,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     stop() { need(); if (job.running) { job.halt = true; job.bot?.wake?.(); } return { status: snapshot() }; },
     status() { need(); return { status: snapshot() }; },
     node({ path, side = null, hand = null, detail = null, revision = null, extra = false, equity = false }) {
+      if (extra || equity) ofTwo('threeway-views');
       ready(revision);
       inRange(side, hand);
       if (extra || equity) return views(path, { side, hand, detail, extra, equity });
@@ -727,6 +794,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       return { node: cached(key, () => sized(path, job.solution.node(path, { side, hand, detail }))), ...lockFacts(), status: snapshot() };
     },
     grade({ path, side, hand, action, revision = null }) {
+      ofTwo('threeway-trainer');
       ready(revision);
       inRange(side, hand);
       if ((job.locked || job.bot) && nodeAt(job.tree, path).lock) throw coded('LAB_SPEC_INVALID', 'a strategy that was set is not graded');
@@ -736,6 +804,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       return { grade: cached(key, () => job.solution.grade(path, { side, hand, action, converged })), ...lockFacts(), status: snapshot() };
     },
     deal({ side = null, seed = null, revision = null }) {
+      ofTwo('threeway-trainer');
       ready(revision);
       // Of a bot's solve the hero is asked (solution.js `asked`), never the bot.
       if (job.bot && side === job.bot.side) throw coded('LAB_SPEC_INVALID', 'a question is of the hero, not of the bot');
@@ -754,9 +823,9 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     const { id, type, ...body } = message ?? {};
     const answer = (result) => post({ id, ok: true, result, notices });
     // An equity that would take too long says how long, and its limit; a hand a flop solve does not value says that it is
-    // one (the only refusals that say more than their code).
+    // one, and what is not made of three players which that is (the only refusals that say more than their code).
     const refuse = (error) => post({ id, ok: false, code: typeof error.code === 'string' ? error.code : 'LAB_FAILED',
-      ...(error?.reason === 'equity-cost' ? { reason: error.reason, needed: error.needed, limit: error.limit } : error?.reason === 'flop-hand' ? { reason: error.reason } : {}), notices });
+      ...(error?.reason === 'equity-cost' ? { reason: error.reason, needed: error.needed, limit: error.limit } : REASONS.includes(error?.reason) ? { reason: error.reason } : {}), notices });
     try {
       if (type === 'start') { start(body, answer, refuse); return; }
       if (!Object.hasOwn(handlers, type)) throw coded('LAB_SPEC_INVALID', 'unknown request');
@@ -781,7 +850,7 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
   return {
     handle(message) {
       // How many workers compute at once, from the next traversal on. Not a request: it does not wait and has no answer.
-      if (message?.type === 'threads') { notices += 1; if (job && !job.failed) { job.active = message.active; job.kernel.setActive(message.active); } heard(); }
+      if (message?.type === 'threads') { notices += 1; if (job && !job.failed && !job.lost) { job.active = message.active; job.kernel.setActive(message.active); } heard(); }
       else if (busy) held.push(message);
       else take(message);
     },
