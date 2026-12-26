@@ -129,6 +129,13 @@ const assertRefused = (reply, code, reason, label) => {
   assert.match(reply.message, new RegExp(`\\(reason: ${reason}\\)$`), label);
 };
 
+// One refusal, one event: its reason and, for a reason that is not about the probe, nothing else.
+const assertEvent = (dir, reason) => {
+  const events = relayEvents(dir);
+  assert.deepEqual(events.map((event) => event.reason), [reason]);
+  assert.deepEqual(eventFields(events[0]), ['reason']);
+};
+
 // Another process listening on a loopback port: nothing that is sent to it may reach a POST.
 async function foreignListener(t) {
   const source = `const server = require('node:http').createServer((req, res) => {
@@ -187,16 +194,19 @@ test('a retirement goes through when the relay listener probe answers after 1.5s
 test('a slow probe still refuses a listener that is not the relay\'s', async (t) => {
   const { dir, envelope, record, lock, binding, untouched } = await recordedRefusal(t);
   const foreign = await foreignListener(t);
+  const diagnostics = tmpQ3('holdem-525-diag-');
+  t.after(() => fs.rmSync(diagnostics, { recursive: true, force: true }));
   // lock.json names a port that another process listens on; the relay pid does not own it.
   writeJson(path.join(dir, 'lock.json'), { ...lock, port: foreign.port });
   const probeLog = path.join(dir, 'probes.log');
 
   const reply = await runPublisher(dir, ['--from', envelope, ...retireArgs(record, { ...binding, port: foreign.port })],
-    { delayMs: SLOW_MS, probeLog });
+    { delayMs: SLOW_MS, probeLog, diagnostics });
 
   assertRefused(reply, 'RELAY_BINDING_CHANGED', 'mismatch', 'foreign listener');
   assert.equal(primaryProbes(probeLog).length, 1, 'the probe ran and said no');
   assert.equal(foreign.requests(), 0, 'nothing was sent to the foreign listener');
+  assertEvent(diagnostics, 'mismatch');
   untouched('foreign listener');
 });
 
@@ -261,9 +271,12 @@ test('a port read before lock.json named the relay again is refused', async (t) 
 
   const running = runPublisher(dir, args, { checkpoints });
   for (let n = 0; n < 2_000 && !fs.existsSync(path.join(checkpoints, 'authority-captured.reached')); n += 1) await sleep(10);
-  assert.ok(fs.existsSync(path.join(checkpoints, 'authority-captured.reached')), 'the publisher read lock.json');
+  const reached = path.join(checkpoints, 'authority-captured.reached');
+  assert.ok(fs.existsSync(reached), 'the publisher read lock.json');
   restoreLock();
   fs.writeFileSync(path.join(checkpoints, 'authority-captured.release'), 'go');
+  // The publisher goes on by itself after 20s: the release must have come well before that.
+  assert.ok(Date.now() - fs.statSync(reached).mtimeMs < 15_000, 'the publisher was still held at the restore');
   const reply = await running;
 
   assertRefused(reply, 'RELAY_BINDING_CHANGED', 'mismatch', 'the port read earlier');
@@ -369,23 +382,24 @@ test('a probe that fails, at once or late, is named apart from one that timed ou
   const { dir, args, untouched } = await recordedRefusal(t);
   const diagnostics = tmpQ3('holdem-525-diag-');
   t.after(() => fs.rmSync(diagnostics, { recursive: true, force: true }));
-  const probeLog = path.join(dir, 'probes.log');
   // On Windows a failed netstat.exe hands over to PowerShell inside the same 5s: two late
   // failures still end well inside it.
   for (const delayMs of [undefined, SLOW_MS]) {
+    const label = `broken probe, delay ${delayMs}`;
+    const probeLog = path.join(dir, `probes-${delayMs ?? 0}.log`);
+
     const reply = await runPublisher(dir, args, { breakProbe: 'all', delayMs, probeLog, diagnostics });
 
-    assertRefused(reply, 'RELAY_BINDING_UNVERIFIED', 'probe-failed', `broken probe, delay ${delayMs}`);
-    untouched(`broken probe, delay ${delayMs}`);
+    assertRefused(reply, 'RELAY_BINDING_UNVERIFIED', 'probe-failed', label);
+    assert.equal(posts(probeLog).length, 0, `${label}: nothing was sent`);
+    assert.deepEqual(linesOf(probeLog).map((line) => line.split(' ')[1]),
+      process.platform === 'win32' ? ['netstat.exe', 'powershell.exe'] : ['lsof'], label);
+    untouched(label);
   }
-  assert.equal(posts(probeLog).length, 0, 'nothing was sent');
   const events = relayEvents(diagnostics);
   assert.deepEqual(events.map((event) => event.reason), ['probe-failed', 'probe-failed']);
   for (const event of events) assert.deepEqual(eventFields(event), ['ms', 'reason']);
   assert.ok(events[1].ms >= 1_400 && events[1].ms < 4_900, `the late failure took its own time: ${events[1].ms}ms`);
-  if (process.platform === 'win32') {
-    assert.ok(linesOf(probeLog).some((line) => line.startsWith('probe powershell.exe ')), 'netstat.exe handed over');
-  }
 });
 
 // The check after the reply re-reads lock.json: an unreadable one at that moment keeps the attempt.
@@ -397,11 +411,15 @@ test('a lock that turns unreadable while the relay answers is named', async (t) 
     onRequest: () => fs.writeFileSync(path.join(dir, 'lock.json'), 'not json'),
   });
   writeJson(path.join(dir, 'lock.json'), { ...lock, port: answering.port });
+  const diagnostics = tmpQ3('holdem-525-diag-');
+  t.after(() => fs.rmSync(diagnostics, { recursive: true, force: true }));
 
-  const reply = await runPublisher(dir, ['--from', envelope, ...retireArgs(record, { ...binding, port: answering.port })]);
+  const reply = await runPublisher(dir, ['--from', envelope, ...retireArgs(record, { ...binding, port: answering.port })],
+    { diagnostics });
 
   assert.equal(answering.requests.length, 1, 'the refusal was received');
   assertRefused(reply, 'RELAY_BINDING_UNVERIFIED', 'lock-unreadable', 'unreadable lock');
+  assertEvent(diagnostics, 'lock-unreadable');
   untouched('unreadable lock');
 });
 
