@@ -3982,16 +3982,14 @@ export function mountLab({ doc = document, location = window.location, history =
   const replaceLabel = (kind) => (kind === 'analysis' ? '분석을 멈추고 풀기' : '그 풀이를 닫고 풀기');
   // The refusal a tab shows for a place that is taken: where an analysis holds it, what comes of that is said by the button instead.
   const occupiedByRun = (tab, code) => code === 'LAB_OCCUPIED' && tab.occupied?.kind === 'analysis';
-  // The box of a postflop start: what goes on in the place, and the button that closes just that. While the two change from one solve to
-  // another the button can do nothing, so that none is closed the words do not name if the paint fails half-way.
+  // The box of a postflop start: what goes on in the place, and the button that closes just that. The words come first: where the paint
+  // fails half-way, the button still names the solve that was there before, which holds the place no more, and closes nothing.
   function paintOccupied(holder, off) {
     const replace = $('occupied-replace');
-    const id = holder?.solveId ?? '';
-    if (replace.dataset.solve !== id) { replace.disabled = true; replace.dataset.solve = ''; }
     $('occupied-text').textContent = holder?.kind === 'analysis' ? ANALYSIS_LIVE_KO : LAB_OCCUPIED_KO;
     replace.textContent = replaceLabel(holder?.kind);
     $('occupied').hidden = !holder;
-    replace.dataset.solve = id;
+    replace.dataset.solve = holder?.solveId ?? '';
     replace.disabled = off;
   }
   function paintPf(lab, asking) {

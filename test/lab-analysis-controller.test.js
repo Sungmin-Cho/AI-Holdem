@@ -615,6 +615,17 @@ test('a paint that fails leaves no refusal, no offer and no end of a run that th
     offer: async (page) => { page.svc.an.holder = { solveId: 'other-1' }; await page.start(); return /닫/; },
     end: async (page) => { await page.start(); page.svc.an.end('done', null, { done: 10 }); await page.poll(); return /분석이 끝났습니다/; },
   };
+  // The first paint of an analysis too: what it wrote before it failed is taken off as it fails.
+  const first = await analysisTab(t);
+  const view = first.$('lab-view');
+  Object.defineProperty(view, 'append', { configurable: true, value: () => { throw new Error('a paint that fails'); } });
+  await first.start();
+  assert.equal(first.an().run.seen.state, 'running');
+  assert.equal(first.runLine(), '');
+  delete view.append;
+  first.clearPaintErrors();
+  first.controller.repaint();
+  assert.match(first.runLine(), /분석 중/);
   const text = (page) => `${page.view()} ${page.runLine()}`;
   for (const [name, make] of Object.entries(made)) {
     const page = await analysisTab(t, { svc: recorded() });
@@ -686,10 +697,40 @@ test('a start that was refused says of which tournament, whichever is on screen 
     const banner = page.$('lab-view').querySelector('.ui-banner--warn').textContent;
     assert.match(banner, /10핸드 — /, code);
     assert.match(banner, words);
-    // A reading that is refused is of the game that is picked: it goes with it, and says no name.
+    // A reading that is refused is of the game that is picked: it goes with it, and says no name. (One behind such a start, too.)
     svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LAB_ANALYSIS_CORRUPT' };
     await page.read();
     assert.doesNotMatch(page.$('lab-view').querySelector('.ui-banner--warn').textContent, /핸드 — /);
+    const again = svc.hold('/api/lab/analysis-start');
+    svc.refusals['/api/lab/analysis-start'] = { ok: false, code };
+    page.$('an-start').click();
+    await again.reached;
+    svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LAB_ANALYSIS_CORRUPT' };
+    page.$('an-read').click();
+    again.go();
+    await page.settled();
+    assert.equal(page.an().error, 'LAB_ANALYSIS_CORRUPT');
+    assert.doesNotMatch(page.$('lab-view').querySelector('.ui-banner--warn').textContent, /핸드 — /);
+  }
+});
+
+test('what the page says by itself is no content: no minute begins with it, and the gate is not asked for it', async (t) => {
+  const cases = {
+    'a reading that was lost': ['/api/lab/analysis', 'CONNECTION', 'an-read', 'CONNECTION'], 'a start that was lost': ['/api/lab/analysis-start', 'CONNECTION', 'an-start', 'ANALYSIS_UNSURE'],
+    'a drill that holds the lock': ['/api/lab/analysis', 'LOCKED', 'an-read', 'LOCKED'], 'a busy service': ['/api/lab/analysis-start', 'LAB_BUSY', 'an-start', 'LAB_BUSY'],
+  };
+  for (const [name, [route, code, button, error]] of Object.entries(cases)) {
+    const page = await analysisTab(t, { svc: recorded() });
+    const before = page.minutes();
+    page.svc.refusals[route] = { ok: false, code };
+    page.$(button).click();
+    await page.settled();
+    assert.equal(page.an().error, error, name);
+    assert.equal(page.minutes(), before, name);
+    const checks = page.svc.sent('/api/lab/gate').length;
+    page.checkGate();
+    await page.settled();
+    assert.equal(page.svc.sent('/api/lab/gate').length, checks, name);
   }
 });
 
