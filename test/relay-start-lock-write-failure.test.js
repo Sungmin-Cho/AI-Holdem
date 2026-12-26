@@ -17,6 +17,12 @@ import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtur
 const SERVER_JS = fileURLToPath(new URL('../server/server.js', import.meta.url));
 const TOKEN = 'lock-write-failure-token';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// A deadline that does not outlive the race it lost.
+const deadline = (ms, value) => {
+  let timer;
+  const promise = new Promise((resolve) => { timer = setTimeout(() => resolve(value), ms); });
+  return { promise, clear: () => clearTimeout(timer) };
+};
 
 const freePort = () => new Promise((resolve, reject) => {
   const probe = net.createServer();
@@ -86,6 +92,7 @@ async function startFailing({ port, dir, closeFails = false }) {
   const onUncaught = (error) => uncaught.push(error);
   process.on('uncaughtException', onUncaught);
   let outcome;
+  const limit = deadline(3000, { pending: true });
   try {
     outcome = await Promise.race([
       startServer({ gameDir: dir, port, token: TOKEN }).then(
@@ -97,10 +104,11 @@ async function startFailing({ port, dir, closeFails = false }) {
           closeErrorAtRejection: error.closeError?.message,
         }),
       ),
-      sleep(3000).then(() => ({ pending: true })),
+      limit.promise,
     ]);
     await sleep(50); // an exception thrown out of the listen callback surfaces by now
   } finally {
+    limit.clear();
     process.off('uncaughtException', onUncaught);
     http.Server.prototype.close = realClose;
     fault.restore();
@@ -120,6 +128,7 @@ test('#552 a failed lock.json write after listen rejects the start with that err
     assert.equal(fault.thrown.length, 1);
     assert.equal(outcome.rejected, fault.thrown[0], 'the rejection is the write failure itself');
     assert.equal(servers.made.length, 1);
+    // (That the rejection waits for the close is pinned by the next test, which reads a close error at the moment of rejection.)
     assert.equal(outcome.closedAtRejection, true, 'the server has finished closing when the start is rejected');
     assert.equal(servers.made[0].listening, false);
     assert.equal(await rebind(port), true, 'the port is free again');
@@ -159,11 +168,21 @@ test('#552 after a failed start the same directory and port start normally and w
     assert.equal(relay.port, port);
     assert.equal(relay.server.listenerCount('error'), 0, 'the start-only error listener is gone once the relay is up');
     const lock = JSON.parse(fs.readFileSync(path.join(dir, 'lock.json'), 'utf8'));
+    assert.deepEqual(Object.keys(lock), ['serverPid', 'port', 'sessionToken', 'startedAt'], 'an unmanaged relay writes exactly these fields');
     assert.deepEqual([lock.serverPid, lock.port, lock.sessionToken], [process.pid, port, TOKEN]);
     assert.match(lock.startedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
     assert.ok(Date.parse(lock.startedAt) >= startedAfter - 1000 && Date.parse(lock.startedAt) <= Date.now() + 1000, lock.startedAt);
   } finally {
     await relay.close();
+  }
+  // A relay under a control protocol states it first.
+  const managed = await startServer({ gameDir: dir, port, token: TOKEN, controlProtocolVersion: 1 });
+  try {
+    const lock = JSON.parse(fs.readFileSync(path.join(dir, 'lock.json'), 'utf8'));
+    assert.deepEqual(Object.keys(lock), ['serverPid', 'controlProtocolVersion', 'port', 'sessionToken', 'startedAt']);
+    assert.equal(lock.controlProtocolVersion, 1);
+  } finally {
+    await managed.close();
   }
 });
 
@@ -191,10 +210,12 @@ test('#552 run as a program, a failed lock.json write ends the process with code
   let stderr = '';
   child.stdout.on('data', (chunk) => { stdout += chunk; });
   child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const limit = deadline(20_000, { timeout: true });
   const ended = await Promise.race([
     new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal }))),
-    sleep(20_000).then(() => { child.kill('SIGTERM'); return { timeout: true }; }),
+    limit.promise.then((value) => { child.kill('SIGTERM'); return value; }),
   ]);
+  limit.clear();
   assert.deepEqual(ended, { code: 1, signal: null }, `stdout: ${stdout} stderr: ${stderr}`);
   assert.equal(stdout.includes('listening'), false, 'a relay that could not write its lock does not say it is listening');
   assert.match(stderr, /EIO: injected lock\.json write failure/);
