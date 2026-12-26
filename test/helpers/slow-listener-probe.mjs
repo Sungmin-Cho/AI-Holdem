@@ -9,7 +9,9 @@
 // - when the HOLDEM_TEST_AFTER_PROBE-th probe (default 1) has its answer, lock.json
 //   (HOLDEM_TEST_LOCK_FILE) is overwritten with HOLDEM_TEST_LOCK_TEXT, and/or the start time read
 //   for HOLDEM_TEST_RELAY_PID from then on is another one (HOLDEM_TEST_RELAY_IDENTITY=changed) or
-//   cannot be read at all (=gone).
+//   cannot be read at all (=gone);
+// - with HOLDEM_TEST_LOCK_AT=identity, lock.json is overwritten instead while that start time is
+//   read, after the probe has answered.
 // A probe is one primary command (lsof or netstat.exe) with its fallback. HOLDEM_TEST_PROBE_LOG
 // receives "probe <command> <timeoutMs>" per probe command and "post <path>" per request sent —
 // never the URL, which carries the session token.
@@ -26,6 +28,8 @@ const lockFile = env.HOLDEM_TEST_LOCK_FILE;
 const lockText = env.HOLDEM_TEST_LOCK_TEXT;
 const relayPid = env.HOLDEM_TEST_RELAY_PID;
 const identityFault = env.HOLDEM_TEST_RELAY_IDENTITY;
+const lockAtIdentity = env.HOLDEM_TEST_LOCK_AT === 'identity';
+const writeLock = () => { if (lockFile && lockText !== undefined) fs.writeFileSync(lockFile, lockText); };
 const log = env.HOLDEM_TEST_PROBE_LOG;
 const note = (line) => { if (log) fs.appendFileSync(log, `${line}\n`); };
 
@@ -63,7 +67,7 @@ childProcess.execFile = function execFileInjected(file, args, ...rest) {
   return execFile.call(this, run, runArgs, options, (...reply) => {
     if (probe === afterProbe && PRIMARY.has(name)) {
       answered = true;
-      if (lockFile && lockText !== undefined) fs.writeFileSync(lockFile, lockText);
+      if (!lockAtIdentity) writeLock();
     }
     callback?.(...reply);
   });
@@ -73,15 +77,19 @@ childProcess.execFile = function execFileInjected(file, args, ...rest) {
 const execFileSync = childProcess.execFileSync;
 childProcess.execFileSync = function execFileSyncInjected(file, args, options) {
   const out = execFileSync.call(this, file, args, options);
-  if (!(answered && identityFault && commandName(file) === 'ps' && args?.[1] === relayPid)) return out;
+  if (!(answered && commandName(file) === 'ps' && args?.[1] === relayPid)) return out;
+  if (lockAtIdentity) writeLock();
+  if (!identityFault) return out;
   if (identityFault === 'gone') throw Object.assign(new Error('no such process'), { status: 1 });
   return otherTime(out);
 };
 const spawnSync = childProcess.spawnSync;
 childProcess.spawnSync = function spawnSyncInjected(file, args, options) {
   const result = spawnSync.call(this, file, args, options);
-  if (!(answered && identityFault && commandName(file) === 'powershell.exe'
+  if (!(answered && commandName(file) === 'powershell.exe'
     && String(args?.at(-1)).includes(`GetProcessById(${relayPid})`))) return result;
+  if (lockAtIdentity) writeLock();
+  if (!identityFault) return result;
   return identityFault === 'gone' ? { ...result, status: 1, stdout: '' } : { ...result, stdout: otherTime(result.stdout) };
 };
 syncBuiltinESMExports();

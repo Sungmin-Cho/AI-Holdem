@@ -10,6 +10,7 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startServer } from '../server/server.js';
 import { gameEpochOf, sha256Hex } from '../publish-contract.js';
@@ -31,6 +32,8 @@ const LEAKING_TEXT = 'BTN에서 7c를 든 상대 앞에서 AJo는 레이즈가 �
 const SLOW_MS = 1_500;
 // Longer than the publisher's 5s budget.
 const STUCK_MS = 7_000;
+// No process can have it: ps, lsof and GetProcessById all refuse the pid.
+const NO_SUCH_PID = 2_147_483_000;
 
 const attemptFile = (dir) => path.join(dir, '.publish-attempt.json');
 const rejectionLog = (dir) => path.join(dir, '.publish-rejections.jsonl');
@@ -56,8 +59,11 @@ function runPublisher(dir, args, faults = {}) {
   }
   set('HOLDEM_TEST_RELAY_PID', faults.relayPid);
   set('HOLDEM_TEST_RELAY_IDENTITY', faults.identity);
+  set('HOLDEM_TEST_LOCK_AT', faults.lockAt);
   set('HOLDEM_TEST_PROBE_LOG', faults.probeLog);
   set('AI_HOLDEM_PLATFORM_DIAGNOSTICS', faults.diagnostics);
+  // The publisher's own ordering seam: it pauses after its locked read of lock.json.
+  set('AI_HOLDEM_PUBLISH_CHECKPOINT_DIR', faults.checkpoints);
   return new Promise((resolve) => {
     execFile(process.execPath, ['--import', SLOW_PROBE, TOOL, ...args, '--game-dir', dir],
       { encoding: 'utf8', env, timeout: 60_000 }, (error, stdout) => {
@@ -109,6 +115,7 @@ async function recordedRefusal(t) {
   const untouched = (label) => {
     assert.equal(fs.readFileSync(attemptFile(dir), 'utf8'), attemptBytes, `${label}: the attempt stays exactly as it was`);
     assert.equal(fs.existsSync(rejectionLog(dir)), false, `${label}: no audit line`);
+    assert.equal(fs.existsSync(path.join(dir, '.publish-retirement.json')), false, `${label}: no retirement evidence`);
   };
   const restoreLock = () => fs.writeFileSync(path.join(dir, 'lock.json'), lockText);
   return {
@@ -170,7 +177,9 @@ test('a retirement goes through when the relay listener probe answers after 1.5s
   assert.equal(probes.length, 2, probes.join(', '));
   for (const probe of probes) {
     const budget = Number(probe.split(' ')[2]);
-    assert.ok(budget >= 4_900 && budget <= 5_000, probe);
+    // POSIX hands the budget to lsof as it is; Windows gives netstat what is left of it.
+    if (process.platform === 'win32') assert.ok(budget >= 4_900 && budget <= 5_000, probe);
+    else assert.equal(budget, 5_000, probe);
   }
   assert.equal(posts(probeLog).length, 1);
 });
@@ -209,11 +218,9 @@ test('while probes are slow, another process, start time, port or game retires n
   await expect('another start time', { startTime: 'linux-v1:0:0' }, 'RELAY_BINDING_CHANGED', 'mismatch');
   await expect('another port', { port: foreign.port }, 'RELAY_BINDING_CHANGED', 'mismatch');
 
-  // The pid lock.json and the caller name has exited: no start time can be read for it.
-  const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
-  await new Promise((resolve) => gone.once('exit', resolve));
-  writeJson(path.join(dir, 'lock.json'), { ...lock, serverPid: gone.pid });
-  await expect('an exited process', { pid: gone.pid }, 'RELAY_BINDING_UNVERIFIED', 'identity-unavailable');
+  // No process has the pid lock.json and the caller name: no start time can be read for it.
+  writeJson(path.join(dir, 'lock.json'), { ...lock, serverPid: NO_SUCH_PID });
+  await expect('no such process', { pid: NO_SUCH_PID }, 'RELAY_BINDING_UNVERIFIED', 'identity-unavailable');
 
   // Another game's relay: the attempt is refused before the relay is checked.
   writeJson(path.join(dir, 'lock.json'), { ...lock, sessionToken: 'another-game' });
@@ -228,14 +235,40 @@ test('while probes are slow, another process, start time, port or game retires n
 // lock.json is compared before anything is observed: a relay it no longer names is not probed.
 test('a lock.json that already names another relay is refused without a probe', async (t) => {
   const { dir, args, lock, untouched } = await recordedRefusal(t);
-  writeJson(path.join(dir, 'lock.json'), { ...lock, serverPid: lock.serverPid + 1 });
-  const probeLog = path.join(dir, 'probes.log');
+  const cases = [
+    ['another process', { serverPid: lock.serverPid + 1 }],
+    ['another start time', { serverStartTime: 'linux-v1:0:0' }],
+  ];
+  for (const [label, changed] of cases) {
+    writeJson(path.join(dir, 'lock.json'), { ...lock, ...changed });
+    const probeLog = path.join(dir, `probes-${label.replaceAll(' ', '-')}.log`);
 
-  const reply = await runPublisher(dir, args, { breakProbe: 'all', probeLog });
+    const reply = await runPublisher(dir, args, { breakProbe: 'all', probeLog });
 
-  assertRefused(reply, 'RELAY_BINDING_CHANGED', 'mismatch', 'another relay in lock.json');
-  assert.deepEqual(linesOf(probeLog), [], 'nothing was probed or sent');
-  untouched('another relay in lock.json');
+    assertRefused(reply, 'RELAY_BINDING_CHANGED', 'mismatch', label);
+    assert.deepEqual(linesOf(probeLog), [], `${label}: nothing was probed or sent`);
+    untouched(label);
+  }
+});
+
+// The POST goes to the port read under the publish lock, so that port too must be the verified one.
+test('a port read before lock.json named the relay again is refused', async (t) => {
+  const { dir, args, lock, untouched, restoreLock } = await recordedRefusal(t);
+  const foreign = await foreignListener(t);
+  writeJson(path.join(dir, 'lock.json'), { ...lock, port: foreign.port });
+  const checkpoints = tmpQ3('holdem-525-checkpoint-');
+  t.after(() => fs.rmSync(checkpoints, { recursive: true, force: true }));
+
+  const running = runPublisher(dir, args, { checkpoints });
+  for (let n = 0; n < 2_000 && !fs.existsSync(path.join(checkpoints, 'authority-captured.reached')); n += 1) await sleep(10);
+  assert.ok(fs.existsSync(path.join(checkpoints, 'authority-captured.reached')), 'the publisher read lock.json');
+  restoreLock();
+  fs.writeFileSync(path.join(checkpoints, 'authority-captured.release'), 'go');
+  const reply = await running;
+
+  assertRefused(reply, 'RELAY_BINDING_CHANGED', 'mismatch', 'the port read earlier');
+  assert.equal(foreign.requests(), 0, 'nothing was sent to the port read earlier');
+  untouched('the port read earlier');
 });
 
 test('a lock.json that changes while the listener probe is out retires nothing', async (t) => {
@@ -244,6 +277,8 @@ test('a lock.json that changes while the listener probe is out retires nothing',
     ['another process', JSON.stringify({ ...lock, serverPid: lock.serverPid + 1 }), 'RELAY_BINDING_CHANGED', 'mismatch'],
     ['another game', JSON.stringify({ ...lock, sessionToken: 'another-game' }), 'RELAY_BINDING_CHANGED', 'mismatch'],
     ['unreadable', 'not json', 'RELAY_BINDING_UNVERIFIED', 'lock-unreadable'],
+    ['not an object', 'null', 'RELAY_BINDING_CHANGED', 'mismatch'],
+    ['another port', JSON.stringify({ ...lock, port: lock.port - 1 }), 'RELAY_BINDING_CHANGED', 'mismatch'],
   ];
   for (const [label, lockText, code, reason] of cases) {
     restoreLock();
@@ -255,6 +290,20 @@ test('a lock.json that changes while the listener probe is out retires nothing',
     assertRefused(reply, code, reason, label);
     untouched(label);
   }
+});
+
+// lock.json is compared after the start time has been read, not only after the probe.
+test('a lock.json that changes while the start time is read retires nothing', async (t) => {
+  const { dir, args, lock, binding, untouched } = await recordedRefusal(t);
+  const probeLog = path.join(dir, 'probes.log');
+
+  const reply = await runPublisher(dir, args, {
+    lockText: JSON.stringify({ ...lock, serverPid: lock.serverPid + 1 }), lockAt: 'identity', relayPid: binding.pid, probeLog,
+  });
+
+  assert.equal(posts(probeLog).length, 0, 'nothing was sent');
+  assertRefused(reply, 'RELAY_BINDING_CHANGED', 'mismatch', 'changed during the start time read');
+  untouched('changed during the start time read');
 });
 
 test('a relay restarted while the listener probe is out retires nothing', async (t) => {
@@ -333,6 +382,9 @@ test('a probe that fails, at once or late, is named apart from one that timed ou
   assert.deepEqual(events.map((event) => event.reason), ['probe-failed', 'probe-failed']);
   for (const event of events) assert.deepEqual(eventFields(event), ['ms', 'reason']);
   assert.ok(events[1].ms >= 1_400 && events[1].ms < 4_900, `the late failure took its own time: ${events[1].ms}ms`);
+  if (process.platform === 'win32') {
+    assert.ok(linesOf(probeLog).some((line) => line.startsWith('probe powershell.exe ')), 'netstat.exe handed over');
+  }
 });
 
 // The check after the reply re-reads lock.json: an unreadable one at that moment keeps the attempt.
@@ -367,4 +419,17 @@ test('a lock.json that changes while an accepted resend is answered keeps the at
   assert.equal(accepting.requests.length, 1, 'the resend was taken');
   assertRefused(reply, 'RELAY_BINDING_CHANGED', 'mismatch', 'the check after an accepted resend');
   untouched('accepted, then the relay changed');
+});
+
+test('a probe that fails after an accepted resend keeps the attempt', async (t) => {
+  const { dir, envelope, record, lock, binding, untouched } = await recordedRefusal(t);
+  const accepting = await answeringListener(t, { status: 200, reply: { ok: true, applied: true }, onRequest: () => {} });
+  writeJson(path.join(dir, 'lock.json'), { ...lock, port: accepting.port });
+
+  const reply = await runPublisher(dir, ['--from', envelope, ...retireArgs(record, { ...binding, port: accepting.port })],
+    { breakProbe: 2 });
+
+  assert.equal(accepting.requests.length, 1, 'the resend was taken');
+  assertRefused(reply, 'RELAY_BINDING_UNVERIFIED', 'probe-failed', 'the check after an accepted resend');
+  untouched('accepted, then the probe failed');
 });
