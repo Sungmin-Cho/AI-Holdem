@@ -322,6 +322,8 @@ export function studyRecoveryCommand(args, options) {
   return refused();
 }
 
+// (Every Node runs the command through `tools/study-recovery-run.cjs`, a CommonJS entry node tells it started; this
+// file as the command is for Node 22.18, 24.2 and later.)
 // Whether this module answers as the command: where node says it is node's main module (`import.meta.main`, Node
 // 22.18, 24.2 and later, whatever spelling node was given). Before that nothing says which module node started — not
 // the path it was given (a program started there may have been replaced since, by this file or a link to it; a
