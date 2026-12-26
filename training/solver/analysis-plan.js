@@ -236,9 +236,10 @@ export function planDecision(hand, at, { chartOf, tables }) {
   const { side, path, action, hand: hole } = made.hero;
   const outside = made.context.ranges.heroOutside;
   const shown = { ...shownOf(hand, at, here), potType: made.context.potType, projected: [...made.context.ranges.projection] };
+  // (In this order, as the lab: it refuses the spot before anybody asks it for the hand.)
+  if (flop && !kernelShape(prepareKernelSpot(made.spec, { maxBytes: Infinity }), made.depthBb).taken) return tooLarge(shown);
   // The solver has no value for a flop hand outside its range (tools/lab-solver-job.js flop-hand).
   if (flop && outside) return plan(street, shown, { reason: 'hand-outside-range' });
-  if (flop && !kernelShape(prepareKernelSpot(made.spec, { maxBytes: Infinity }), made.depthBb).taken) return tooLarge(shown);
   const input = hashCanonical({ rules: ANALYSIS_RULES, kind: 'postflop', spec: specDigest(made.spec), side, hole, action, tree });
   return plan(street, shown, { status: 'pending', kind: 'postflop', input, spec: made.spec, path, side, hole, action, outside, tree, spotKeys: [...made.spotKeys] });
 }

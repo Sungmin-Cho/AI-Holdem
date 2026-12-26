@@ -2,10 +2,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANALYSIS_REASONS, ANALYSIS_RULES, documentState, documentText, leaksOf, mergeRows, notSolved, postflopCause, postflopRow, postflopUnsolved, pushFoldRow, rowOk, totalsOf } from '../training/solver/analysis-record.js';
-import { GAIN_CLAIM_BB } from '../training/pushfold/pf-lab-job.js';
+import { GAIN_CLAIM_BB, createPushFoldJob } from '../training/pushfold/pf-lab-job.js';
 import { ANALYSIS_TREES } from '../training/solver/analysis-plan.js';
 import { CONVERGED_SHARE, SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { LAB_LIMITS } from '../tools/lab-service.js';
+import { readPushFoldTables } from '../tools/pushfold-tables.js';
 import { POSTFLOP, PUSHFOLD, plannedRow, pushedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
 
 const GAME = '11111111-1111-4111-8111-111111111111';
@@ -161,8 +162,10 @@ test('a row has a bound, and so has a document', () => {
 });
 
 test('the rules a record names are these: whoever changes one of them raises ANALYSIS_RULES', () => {
-  // A decision that is settled is not solved again while the rules are the same (its input names the spot, not these).
-  assert.deepEqual({ rules: ANALYSIS_RULES, trees: { ...ANALYSIS_TREES }, goal: LAB_LIMITS.goalShare, bound: CONVERGED_SHARE, iterations: [LAB_LIMITS.maxIterations, LAB_LIMITS.flop.maxIterations], gainBb: GAIN_CLAIM_BB,
+  // A decision that is settled is not solved again while the rules are the same (its input names the spot, not these). (How far a
+  // push/fold solve of four and more seats is taken: lab-analysis-pushfold-real, it needs the three-seat table.)
+  const { maxIterations } = createPushFoldJob({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null }, { pair: readPushFoldTables().pair }).progress();
+  assert.deepEqual({ rules: ANALYSIS_RULES, trees: { ...ANALYSIS_TREES }, goal: LAB_LIMITS.goalShare, bound: CONVERGED_SHARE, iterations: [LAB_LIMITS.maxIterations, LAB_LIMITS.flop.maxIterations], pushFold: [maxIterations, GAIN_CLAIM_BB],
     support: [SOLUTION_LIMITS.supportShare, SOLUTION_LIMITS.reachShare, SOLUTION_LIMITS.facingShare] },
-    { rules: '1', trees: { flop: 'light', turn: 'standard', river: 'standard' }, goal: 0.003, bound: 0.005, iterations: [1000, 1000], gainBb: 0.01, support: [0.005, 0.001, 1e-9] });
+    { rules: '1', trees: { flop: 'light', turn: 'standard', river: 'standard' }, goal: 0.003, bound: 0.005, iterations: [1000, 1000], pushFold: [500, 0.01], support: [0.005, 0.001, 1e-9] });
 });

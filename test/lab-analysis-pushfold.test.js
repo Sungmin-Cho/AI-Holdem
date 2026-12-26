@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { createPushFoldJob } from '../training/pushfold/pf-lab-job.js';
+import { analyzeProfile } from '../training/pushfold/pf-solver.js';
 import { pairSource } from '../training/pushfold/pf-source.js';
 import { createPushFoldAnalysisJob } from '../training/solver/analysis-pushfold.js';
 import { readPushFoldTables } from '../tools/pushfold-tables.js';
@@ -83,4 +84,28 @@ test('a solve that is not over, or did not reach what the lab claims, gives no v
   assert.throws(() => job.grid({ node: '9:', cls: 0, action: 1 }), { code: 'LAB_FAILED' });
   assert.throws(() => job.grid({ node: '0:', cls: 169, action: 1 }), { code: 'LAB_FAILED' });
   assert.throws(() => job.grid({ node: '0:', cls: 0, action: 2 }), { code: 'LAB_FAILED' });
+});
+
+test('what is hardly ever played has no value, as in a grade of the lab, on both sides of each threshold', () => {
+  const spec = { players: 2, sb: 50, bb: 100, ante: 0, stacks: [726, 2274], utility: { kind: 'chip' } };
+  const source = pairSource(openAllin2(pair.bytes, pair.sha256));
+  // A solve whose answer is that every hand of a seat goes in as often as the next.
+  const playing = (push, call) => solved((request, tables) => createPushFoldAnalysisJob(request, tables, { make: (...args) => {
+    const lab = createPushFoldJob(...args);
+    const often = { '0:': push, '1:1': call };
+    const { gains } = analyzeProfile(spec, source, { '0:': new Float64Array(169).fill(push), '1:1': new Float64Array(169).fill(call) });
+    return { ...lab, result: () => { const result = lab.result(); return result.phase === 'done' ? { ...result, gains, claim: true } : result; },
+      grid: (key) => ({ rows: lab.grid(key).rows.map((line) => line.map((one) => ({ ...one, p: often[key] }))) }) };
+  } }));
+  const said = (job, node, action) => { const { refused, compared } = job.grid({ node, cls: cls('KTo'), action }); return refused ?? compared; };
+  // An all-in the big blind still answers needs half a per cent of the range; below it there is nothing to compare a fold with.
+  for (const [push, allIn, fold] of [[0.0049, 'action-not-supported', 1], [0.0051, 2, 2]]) {
+    const job = playing(push, 0.5);
+    assert.deepEqual([said(job, '0:', 1), said(job, '0:', 0)], [allIn, fold], `${push}`);
+  }
+  // Nobody decides after a fold or a call: how rare it is does not matter.
+  const rare = playing(0.9999, 0.0001);
+  assert.deepEqual([said(rare, '0:', 0), said(rare, '1:1', 1), said(rare, '1:1', 0)], [2, 2, 2]);
+  // The line to the big blind's decision needs a tenth of a per cent.
+  for (const [push, call] of [[0.0009, 'line-not-reached'], [0.0011, 2]]) assert.equal(said(playing(push, 0.5), '1:1', 1), call, `${push}`);
 });

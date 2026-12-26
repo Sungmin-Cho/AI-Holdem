@@ -57,6 +57,7 @@ test('three seats: the big blind facing two all-ins, counted over every pair of 
 test('four seats: a margin is what the solver\'s own gains change by when this hand alone folds or goes in', { skip, timeout: 600_000 }, () => {
   const request = { seats: 4, stacksBb: [9, 6, 12, 7], ante: false, payouts: null };
   const { job, acts } = solved(request);
+  assert.equal(job.progress().maxIterations, 100, 'as ANALYSIS_RULES has it');
   const given = tables();
   const model = buildIndependentModel({ pairTable: openAllin2(given.pair.bytes, given.pair.sha256), tripleTable: openAllin3(given.triple.bytes, given.triple.sha256),
     tables: { pair: { file: 'allin2-v1.bin', sha256: given.pair.sha256 }, triple: { file: 'allin3-v1.bin', sha256: given.triple.sha256 } } });

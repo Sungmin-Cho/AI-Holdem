@@ -8,9 +8,12 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
 import { labChart, labGate, withDrillLock } from '../tools/drill-cli.js';
+import { admitLab } from '../tools/lab-solver-job.js';
 import { TRIPLE_FILE } from '../tools/pushfold-tables.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
+import { handInput, planDecision } from '../training/solver/analysis-plan.js';
 import { documentState } from '../training/solver/analysis-record.js';
+import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { FOLD, GAME, PUSH, SRP, gameOf, pushed, scripted } from './helpers/lab-analysis-game.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { sourceSnapshot } from './helpers/replay-library-fixture.mjs';
@@ -39,14 +42,15 @@ const measured = (store) => fs.rmSync(training(store, 'drill-session.json'));
 
 const DONE = Object.freeze({ iteration: 120, revision: 3, running: false, stopped: 'goal', exploitabilityShare: 0.0025 });
 /** A solver that is told what to say: it is over at once, or when `finish` is called (`hold`). */
-function stub({ hold = false, dies = false, status = DONE, event = 'done', terminates = true, gap = 0.25 } = {}) {
+function stub({ hold = false, dies = false, quiet = null, status = DONE, event = 'done', terminates = true, gap = 0.25 } = {}) {
   const worker = new EventEmitter();
   worker.posted = [];
   worker.terminated = 0;
   const tell = (message) => worker.emit('message', message);
   worker.finish = () => tell({ event, status });
-  worker.postMessage = (message) => {
-    worker.posted.push(message);
+  // (`quiet`: what it is asked and does not answer until it is told to, `answer`.)
+  worker.postMessage = (message) => { worker.posted.push(message); if (message.type === quiet) worker.answer = () => answered(message); else answered(message); };
+  const answered = (message) => {
     if (message.type === 'start') queueMicrotask(() => { tell({ id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } }); if (!hold) setImmediate(worker.finish); });
     if (message.type === 'grade' && dies) queueMicrotask(() => tell({ event: 'failed', status }));
     if (message.type === 'grade') queueMicrotask(() => tell({ id: message.id, ok: true, result: { status, grade: { comparable: true, gap, action: message.action, bestAction: 1, alternatives: 3, frequency: 0.25, best: 2, outside: false,
@@ -61,7 +65,9 @@ function stub({ hold = false, dies = false, status = DONE, event = 'done', termi
 function thread({ starts = true, breaks = false, dies = false, hangs = false, mute = false, terminates = true } = {}) {
   const worker = new EventEmitter();
   worker.terminated = 0;
+  worker.asked = [];
   worker.postMessage = ({ id, type }) => queueMicrotask(() => {
+    worker.asked.push(type);
     if (type === 'start') {
       worker.emit('message', starts ? { id, ok: true, result: { progress: { phase: 'running' } } } : { id, ok: false, code: 'LAB_FAILED', message: 'no' });
       if (starts && !hangs) setImmediate(() => worker.emit('message', breaks ? { event: 'failed' } : { event: 'done', progress: { phase: 'done' }, result: {} }));
@@ -130,6 +136,12 @@ test('a tournament is solved decision by decision with the lab\'s own solvers, a
 
 test('the same decision is the same bytes on one thread and on four, as the child and the thread really solve it', async (t) => {
   srp ??= (await scripted([SRP]))[0];
+  // (The child takes fewer threads than it is given where they do not fit: here they do.)
+  const input = handInput(srp.replay, srp.decisions);
+  for (const at of [10, 13]) {
+    const { spec } = planDecision(input, at, { chartOf: labChart, tables: { built: false } });
+    assert.equal(admitLab(prepareKernelSpot(spec, { maxBytes: Infinity }), { threads: 4, limit: 600 * MIB }).threads, 4, spec.street);
+  }
   const rows = [];
   for (const count of [1, 4]) {
     // (A turn: its river cards are shared out among the threads. A looser goal, for the time it takes.)
@@ -329,15 +341,21 @@ test('a start whose lock could not be let go as it took the place leaves the run
 test('two listeners of one store that analyse the same game do not undo what the other has settled', async (t) => {
   for (const late of [{ hold: true }, { hold: true, event: 'failed' }]) {
     const slow = await lab(t, { solvers: [late, { hold: true }] });
+    const begun = Date.now();
     const run = await slow.start();
     await until(() => slow.workers.length === 1, 'the slow one has its first decision in hand');
     const quick = await lab(t, { store: slow.store });
     assert.equal((await quick.over(await quick.start())).state, 'done');
-    const settled = recorded(slow.store).decisions;
+    const doc = recorded(slow.store);
+    const settled = doc.decisions;
     assert.equal(settled.filter((row) => row.status === 'solved').length, 3);
+    // How long the solves took is added up in the file: the other one's half a minute stays in it, and nothing is counted twice.
+    fs.writeFileSync(path.join(slow.store, FILE), JSON.stringify({ ...doc, meta: { ...doc.meta, solveMs: 30_000 } }));
     slow.workers[0].finish();
     await until(() => slow.workers.length === 2, 'it has put that on record');
     assert.deepEqual(recorded(slow.store).decisions, settled);
+    const { solveMs } = recorded(slow.store).meta;
+    assert.ok(solveMs >= 30_000 && solveMs <= 30_000 + (Date.now() - begun) + 1, `${solveMs}`);
     assert.equal((await slow.service.analysisStop(run.id, () => {})).run.done, 4);
   }
 });
@@ -364,6 +382,24 @@ test('what another listener solved with the three-seat table is not undone by on
   // Nor by a run that begins afterwards, still without it.
   assert.equal((await made.over(await made.start())).state, 'done');
   assert.deepEqual(recorded(made.store).decisions.at(-1), solved);
+});
+
+test('what a run says is done is on record, though its plan has more than that', async (t) => {
+  srp ??= (await scripted([SRP]))[0];
+  const pushFoldTablesDir = createOwnedTempDir('lab-analysis-tables');
+  const { store, service, start, over } = await lab(t, { hands: [srp, pushed(THREE)], pushFoldTablesDir });
+  assert.equal((await over(await start())).done, 5);
+  // The last decision was left open by a run that had the table. This one has none and excludes it, which is not on record yet.
+  const doc = recorded(store);
+  const open = { ...doc, decisions: [...doc.decisions.slice(0, -1), { ...doc.decisions.at(-1), status: 'pending', reason: null }] };
+  assert.equal(documentState(open, GAME), 'ok');
+  fs.writeFileSync(path.join(store, FILE), JSON.stringify(open));
+  const { run } = await service.analysisStart({ gameId: GAME }, () => measuring(store));
+  await sleep(50);
+  measured(store);
+  const { run: now } = await service.analysisRun(run.id, () => {});
+  assert.deepEqual([run.done, now.state, now.code, now.done], [4, 'stopped', 'GRID_LOCKED', 4]);
+  assert.equal((await over(await start())).done, 5);
 });
 
 test('a three-seat table that is there and is not the committed one gives no value, and no thread is made for it', async (t) => {
@@ -429,6 +465,65 @@ test('a drill lock that could not be let go strands neither the run nor a solver
   assert.deepEqual([state, why, last.workers[0].terminated, recorded(last.store).decisions.map((row) => row.status)], ['failed', 'LAB_FAILED', 1, ['excluded', 'solved', 'pending', 'pending']]);
   assert.equal((await last.over(await last.start())).state, 'done');
   assert.equal(last.workers.length, 3);
+});
+
+test('the same of a push/fold thread: the decision it was made for has no value, or the answer of the one that is there', async (t) => {
+  srp ??= (await scripted([SRP]))[0];
+  for (const code of ['LOCKED', 'EIO']) {
+    let left = 0;
+    const gate = async (...args) => { const answer = await labGate(...args); if (left > 0) { left -= 1; if (left === 0) throw Object.assign(new Error('the lock stays'), { code }); } return answer; };
+    const threads = [];
+    const { store, workers, start, over } = await lab(t, { gate, hands: [pushed(FOLD), srp], makeAnalysisThread: () => { left = 1; threads.push(thread()); return threads.at(-1); } });
+    assert.equal((await over(await start())).state, 'done');
+    assert.deepEqual([states(recorded(store).decisions)[0], threads.length, threads[0].terminated > 0, workers.length], [code === 'LOCKED' ? '1:0 solved' : '1:0 not-solved failed', 1, true, 3], code);
+  }
+});
+
+test('a stop as a solver makes itself ready, solves or is asked for the value ends it there, and its answer comes too late', async (t) => {
+  srp ??= (await scripted([SRP]))[0];
+  for (const quiet of ['start', 'grade']) {
+    const { store, service, workers, start, over } = await lab(t, { solvers: [{ quiet }, {}] });
+    const run = await start();
+    await until(() => workers[0]?.answer, `the ${quiet} is asked`);
+    const { run: stopped } = await service.analysisStop(run.id, () => {});
+    assert.deepEqual([stopped.state, stopped.code, stopped.done], ['stopped', 'USER', 1], quiet);
+    await until(() => workers[0].terminated > 0, 'its solver is ended');
+    workers[0].answer();
+    await sleep(30);
+    assert.deepEqual([states(recorded(store).decisions).slice(1), workers.length], [['1:7 pending', '1:10 pending', '1:13 pending'], 1], quiet);
+    assert.equal((await over(await start())).state, 'done');
+    assert.equal(workers.length, 4);
+  }
+  for (const [asked, behaviour] of [['start', { hangs: true }], ['grid', { mute: true }]]) {
+    const threads = [];
+    const { store, service, workers, start } = await lab(t, { hands: [pushed(FOLD), srp], makeAnalysisThread: () => { threads.push(thread(behaviour)); return threads.at(-1); } });
+    const run = await start();
+    await until(() => threads[0]?.asked.at(-1) === asked, `the ${asked} is asked`);
+    assert.equal((await service.analysisStop(run.id, () => {})).run.state, 'stopped');
+    await until(() => threads[0].terminated > 0, 'its thread is ended');
+    await sleep(30);
+    assert.deepEqual([states(recorded(store).decisions)[0], threads.length, workers.length], ['1:0 pending', 1, 0], asked);
+  }
+});
+
+test('what is told of a run beside a record is of the moment the record was read', async (t) => {
+  let locked = 0;
+  const gate = async (...args) => { if (locked > 0) { locked -= 1; throw Object.assign(new Error('somebody has the lock'), { code: 'LOCKED' }); } return labGate(...args); };
+  const { store, service, workers, start } = await lab(t, { gate, limits: { ...LAB_LIMITS, lockRetryMs: 300 }, solvers: [{}, {}, { hold: true }] });
+  await start();
+  await until(() => workers.length === 3, 'the last solve begins');
+  // The answer has its record and waits for the gate; the last decision is put on record in the meantime.
+  locked = 1;
+  const asked = service.analysis(GAME, () => {});
+  await until(() => locked === 0, 'it has asked for the gate');
+  workers[2].finish();
+  await until(() => recorded(store).decisions.every((row) => row.status !== 'pending'), 'the last value is on record');
+  const { analysis, run } = await asked;
+  assert.deepEqual([analysis.decisions.filter((row) => row.status !== 'pending').length, run.done, run.state], [3, 3, 'running']);
+  await until(() => workers[2].terminated > 0, 'its solver is ended');
+  await sleep(20);
+  const now = await service.analysis(GAME, () => {});
+  assert.deepEqual([now.analysis.decisions.filter((row) => row.status !== 'pending').length, now.run.done, now.run.state], [4, 4, 'done']);
 });
 
 test('a value that is ready once a measurement run has opened is dropped, and the run stops where it was', async (t) => {
@@ -702,4 +797,12 @@ test('closing the lab ends a run and its solver, and nothing is written afterwar
   assert.ok(fs.readFileSync(path.join(store, FILE)).equals(kept));
   assert.equal(workers.length, 1);
   assert.equal(await codeOf(start()), 'LAB_NOT_FOUND');
+  // Nor does a start go on whose game was still being read.
+  let read = null;
+  const early = await lab(t, { readGame: () => new Promise((resolve) => { read = () => resolve(structuredClone(early.game)); }) });
+  const asked = codeOf(early.start());
+  await until(() => read !== null, 'the game is read');
+  await early.service.dispose();
+  read();
+  assert.deepEqual([await asked, early.workers.length, fs.existsSync(path.join(early.store, FILE))], ['LAB_NOT_FOUND', 0, false]);
 });

@@ -1120,7 +1120,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
   function endRun(mine, state, code) {
     if (run !== mine) return;
     run = null;
-    lastRun = { ...mine, state, code, current: null };
+    // (What is told of it, and no more: its plans can go.)
+    lastRun = runRecord({ ...mine, state, code, current: null });
   }
   /**
    * Does `act` inside the gate, once, and only while `mine` is the run. Somebody else's drill lock is waited for. A lock that
@@ -1234,8 +1235,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
       try {
         startable(there);
         writeAnalysis(trainerRoot, { gameId: mine.gameId, game: mine.game, decisions: rows,
-          meta: { createdAt: doc?.meta.createdAt ?? at, updatedAt: at, savedAt: mine.savedAt, solveMs: mine.solvedMs + solveMs } });
+          meta: { createdAt: doc?.meta.createdAt ?? at, updatedAt: at, savedAt: mine.savedAt, solveMs: (doc?.meta.solveMs ?? 0) + solveMs - mine.counted } });
       } catch { throw coded('LAB_ANALYSIS_UNWRITTEN', 'the analysis could not be put on record'); }
+      mine.counted = solveMs;
       mine.done = rows.filter((row) => row.status !== 'pending').length;
     });
   }
@@ -2117,9 +2119,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
             const doc = earlier.state === 'ok' ? earlier.doc : null;
             const rows = mergeRows(planned.map(({ row }) => row), doc?.decisions);
             const plans = new Map(planned.filter(({ plan }) => plan !== null).map(({ row, plan }) => [row.id, plan]));
-            // (Done is what is on record: before the first writing of a game's record, nothing.)
-            mine = { id: idOn('flop'), gameId, state: 'running', code: null, done: doc === null ? 0 : rows.filter((row) => !toSolve(row)).length, total: rows.length, current: null,
-              rows, plans, game, savedAt, solvedMs: doc?.meta.solveMs ?? 0 };
+            // Done is what is on record and stays: what only the new plan has settled is not, before the first writing.
+            const kept = new Set((doc?.decisions ?? []).filter((row) => !toSolve(row)).map((row) => row.id));
+            // (`counted`: how much of the time its solves took is in the file.)
+            mine = { id: idOn('flop'), gameId, state: 'running', code: null, done: rows.filter((row) => kept.has(row.id) && !toSolve(row)).length, total: rows.length, current: null,
+              rows, plans, game, savedAt, counted: 0 };
             run = mine;
             return { run: runRecord(mine) };
           });
@@ -2151,6 +2155,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
     async analysis(gameId, send) {
       open();
       const { state, doc } = readAnalysis(trainerRoot, gameId);
+      // (Of the moment the record was read: one that goes on while this waits for the gate is not told beside older rows.)
+      const about = [run, lastRun].find((one) => one?.gameId === gameId);
+      const told = about ? runRecord(about) : null;
       if (state === 'corrupt') throw coded('LAB_ANALYSIS_CORRUPT', 'the record on disk is broken');
       startable({ state });
       const spotKeys = new Set();
@@ -2159,13 +2166,13 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
       if (state === 'ok') {
         const decisions = doc.decisions.map(({ input: _input, value, ...row }) => {
           if (value === null) return { ...row, value };
-          const { spotKeys: keys = [], ...told } = value;
+          const { spotKeys: keys = [], ...shown } = value;
           for (const key of keys) spotKeys.add(key);
-          return { ...row, value: told };
+          return { ...row, value: shown };
         });
         content = { analysis: { gameId, outdated: false, meta: doc.meta, game: doc.game, decisions }, summary: { totals: totalsOf(doc.decisions), leaks: leaksOf(doc.decisions) } };
       }
-      return say([...spotKeys], send, () => { const mine = [run, lastRun].find((one) => one?.gameId === gameId); return { ...content, run: mine ? runRecord(mine) : null }; });
+      return say([...spotKeys], send, () => ({ ...content, run: told }));
     },
 
     // ---- Large-field ICM and the game simulation (#472 PR-C) -----------------------------------------------

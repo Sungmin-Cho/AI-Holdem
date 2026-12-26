@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { chartForKey } from '../training/ranges/charts-v3.js';
 import { createReplayLibrary } from '../tools/replay-library.js';
-import { ANALYSIS_REASONS, leaksOf, rowOf, rowOk } from '../training/solver/analysis-record.js';
+import { ANALYSIS_REASONS, leaksOf, rowOf, rowOk, totalsOf } from '../training/solver/analysis-record.js';
 import { REFUSALS, handInput, planDecision, stackCents } from '../training/solver/analysis-plan.js';
 import { INELIGIBLE } from '../training/solver/from-replay.js';
 import { FOLD } from './helpers/lab-analysis-game.mjs';
@@ -106,6 +106,15 @@ test('every refusal of from-replay has a reason of its own in the closed list, a
   // (`evidence` is a broken record or a sound one that no spot can be made of: told apart below.)
   assert.deepEqual(Object.keys(REFUSALS).sort(), [...INELIGIBLE].filter((reason) => reason !== 'street' && reason !== 'evidence').sort());
   for (const reason of Object.values(REFUSALS)) assert.ok(ANALYSIS_REASONS.includes(reason), reason);
+});
+
+test('a pot three players see is multiway, and one nobody raised has no preflop range, on every street', async () => {
+  const checked = { flop: { SB: [['check']], BB: [['check']], BTN: [['check']] }, turn: { SB: [['check']], BB: [['check']], BTN: [['check']] }, river: { SB: [['check']], BB: [['check']], BTN: [['check']] } };
+  const reasons = async (options) => plansOf((await played({ aiCount: 2, hands: [{ holes: { user: ['As', 'Kd'] }, board: BOARD, ...options }] }))[0]).map((plan) => `${plan.street} ${plan.reason}`);
+  assert.deepEqual(await reasons({ hero: 'BTN', script: { ...checked, preflop: { BTN: [['raise', 250]], SB: [['call']], BB: [['call']] } } }),
+    ['preflop stack-range', 'flop multiway', 'turn multiway', 'river multiway']);
+  assert.deepEqual(await reasons({ hero: 'BB', script: { ...checked, preflop: { BTN: [['fold']], SB: [['call']], BB: [['check']] } } }),
+    ['preflop stack-range', 'flop no-preflop-range', 'turn no-preflop-range', 'river no-preflop-range']);
 });
 
 test('two sizes a chip apart that round to one are no line of the tree\'s, however large the blinds', async () => {
@@ -263,6 +272,25 @@ test('a bet that is all but one chip is no other action once it is rounded: the 
     script: { preflop: { BTN: [['raise', 250_000]], SB: [['fold']], BB: [['call']] }, flop: { BB: [['check'], ['fold']], BTN: [['raise', bet]] } } }] }))[0];
   assert.equal(planOf(await own(9_749_999), 'flop').reason, 'action-not-in-tree');
   for (const bet of [9_749_990, 9_750_000]) assert.equal(planOf(await own(bet), 'flop').status, 'pending');
+});
+
+test('a flop whose tree is too large is told as that, the hand in the range or not', async () => {
+  // Four small bets in a pot three-bet at 60 BB: the last decision's tree is over the lab's limit, the one before it is not.
+  const flop = async (hole) => (await played({ aiCount: 2, startStack: 6000, blinds0: [50, 100], hands: [{ hero: 'BTN', holes: { user: hole }, board: ['3d', '3c', '4s', '7h', 'Js'],
+    script: { preflop: { BTN: [['raise', 250], ['call']], SB: [['fold']], BB: [['raise', 1400]] }, flop: { BB: [['raise', 100], ['raise', 300], ['fold']], BTN: [['raise', 200], ['raise', 400]] } } }] }))[0];
+  const told = (plan) => [plan.status, plan.reason, plan.cause];
+  const seen = {};
+  for (const [name, hole] of [['outside', ['2d', '3h']], ['inside', ['Ad', 'Qd']]]) {
+    const hand = await flop(hole);
+    const input = inputOf(hand);
+    const plans = placesOf(input).map((at) => [at, planDecision(input, at, OPTIONS)]).filter(([, plan]) => plan.street === 'flop');
+    seen[name] = plans.map(([, plan]) => told(plan));
+    if (name !== 'outside') continue;
+    const totals = totalsOf(plans.map(([at, plan]) => rowOf(1, at, input.actions[at].decisionId, plan)));
+    assert.equal(totals.notSolved, 1);
+    assert.deepEqual(totals.excluded, Object.fromEntries(ANALYSIS_REASONS.map((reason) => [reason, reason === 'hand-outside-range' ? 1 : 0])));
+  }
+  assert.deepEqual(seen, { outside: [['excluded', 'hand-outside-range', null], ['not-solved', null, 'too-large']], inside: [['pending', null, null], ['not-solved', null, 'too-large']] });
 });
 
 // ---- before the flop ---------------------------------------------------------------------------------------------------
