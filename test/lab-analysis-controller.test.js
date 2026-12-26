@@ -102,10 +102,10 @@ test('an analysis is started once, looked at every second and told as it goes; i
   assert.deepEqual([page.$('an-start').disabled, page.$('an-stop').hidden, page.$('an-stop').disabled], [true, false, false]);
   await page.controller.anStart(B);
   assert.equal(svc.sent('/api/lab/analysis-start').length, 1, 'there is one at a time');
-  svc.an.at(4, { current: { hand: 7, street: 'turn' } });
+  svc.an.at(4, { current: { id: '7:12', street: 'turn', kind: 'postflop' } });
   const minutes = page.minutes();
   await page.poll();
-  assert.match(page.runLine(), /결정 4\/10개 · 지금 핸드 7의 턴/);
+  assert.match(page.runLine(), /결정 4\/10개 · 지금 턴 결정을 풀고 있습니다$/);
   assert.equal(page.minutes(), minutes + 1, 'what the gate let through may be shown for a minute');
   svc.an.end('done', null, { done: 10 });
   await page.poll();
@@ -580,6 +580,137 @@ test('the box of a postflop start left on screen by a paint that failed names th
   assert.equal(page.$('occupied-replace').dataset.solve, 'flop-run-1');
 });
 
+test('the box of a postflop start is changed as one: wherever a paint of it fails, no button closes what its words do not name', async (t) => {
+  const base = { '/api/lab/solve': (body, query, s, solve) => (body !== undefined && s.an.holder && body.replace !== s.an.holder.solveId ? { ok: false, code: 'LAB_OCCUPIED', solve: s.an.holder } : solve(body, query, s)) };
+  for (const [name, node, key] of [['the words', 'occupied-text', 'textContent'], ['the label', 'occupied-replace', 'textContent'], ['the box', 'occupied', 'hidden']]) {
+    const page = await open(t, { svc: analysisService({ answers: base }) });
+    const { svc } = page;
+    svc.an.holder = { solveId: 'pf-1' };
+    page.pick('f-street', 'river');
+    page.$('spot-form').dispatch('submit');
+    await page.settled();
+    const [box, button] = [page.$(node), page.$('occupied-replace')];
+    const said = () => [page.$('occupied-text').textContent, button.textContent];
+    const before = said();
+    // Another window closes that solve for an analysis; this page's user goes on with what the box said.
+    svc.an.begin(A);
+    Object.defineProperty(box, key, { configurable: true, get: () => (key === 'hidden' ? false : before[node === 'occupied-text' ? 0 : 1]), set: () => { throw new Error('a paint that fails'); } });
+    button.click();
+    await page.settled();
+    assert.equal(page.controller.state.occupied.solveId, 'flop-run-1', name);
+    button.click();
+    await page.settled();
+    const closes = svc.sent('/api/lab/solve', 'POST').filter(({ body }) => body.replace === 'flop-run-1').length;
+    if (key === 'textContent') assert.deepEqual([closes, svc.an.run.state], [0, 'running'], `${name}: nobody was asked about the analysis`);
+    delete box[key];
+    page.clearPaintErrors();
+    page.controller.repaint();
+    assert.deepEqual([...said(), button.disabled, button.dataset.solve], [ANALYSIS_LIVE_KO, '분석을 멈추고 풀기', false, 'flop-run-1'], name);
+  }
+});
+
+test('a paint that fails leaves no refusal, no offer and no end of a run that the state let go of', async (t) => {
+  const made = {
+    refusal: async (page) => { page.svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LAB_ANALYSIS_CORRUPT' }; await page.read(); return /손상/; },
+    offer: async (page) => { page.svc.an.holder = { solveId: 'other-1' }; await page.start(); return /닫/; },
+    end: async (page) => { await page.start(); page.svc.an.end('done', null, { done: 10 }); await page.poll(); return /분석이 끝났습니다/; },
+  };
+  const text = (page) => `${page.view()} ${page.runLine()}`;
+  for (const [name, make] of Object.entries(made)) {
+    const page = await analysisTab(t, { svc: recorded() });
+    const words = await make(page);
+    assert.match(text(page), words, name);
+    const mend = page.breakPaint('solve-line');
+    if (name === 'end') { const hold = page.svc.hold('/api/lab/analysis-start'); page.$('an-start').click(); await hold.reached; assert.doesNotMatch(text(page), words, name); hold.go(); await page.settled(); } else {
+      page.pick('an-games', B);
+      assert.doesNotMatch(text(page), words, name);
+    }
+    mend();
+  }
+});
+
+test('a reading that says the run it held is over ends it here: after a connection that was lost too', async (t) => {
+  const page = await running(t, { svc: recorded() });
+  page.svc.refusals['/api/lab/analysis-run'] = HELD;
+  await page.poll();
+  assert.equal(page.runLine(), ANALYSIS_STALLED_KO, 'how far it was is not how far it is');
+  page.svc.an.end('stopped', 'USER', { done: 6 });
+  await page.read();
+  assert.match(page.runLine(), /중단.*결정 6\/10개까지 기록했습니다/);
+  assert.match(page.view(), /1\.5BB/);
+  assert.deepEqual([page.an().run, page.an().stalled, page.$('an-start').disabled, page.$('an-stop').hidden, page.$('an-recheck').hidden, page.live().length], [null, false, false, true, true, 0]);
+  // Read of a game that is not the picked one any more: its values are not shown, how its run ended is.
+  const left = await running(t, { svc: recorded() });
+  const hold = left.svc.hold('/api/lab/analysis', { answered: false });
+  left.$('an-read').click();
+  await hold.reached;
+  left.svc.an.end('done', null, { done: 10 });
+  left.pick('an-games', B);
+  hold.go();
+  await left.settled();
+  assert.deepEqual([left.an().run, left.an().record, left.an().ended?.state], [null, null, 'done']);
+  // Heard under a cover it is not told, and it is asked about again when it may be.
+  const covered = await running(t, { svc: recorded() });
+  const held = covered.svc.hold('/api/lab/analysis', { answered: false });
+  covered.$('an-read').click();
+  await held.reached;
+  covered.svc.an.end('done', null, { done: 10 });
+  covered.hide();
+  held.go();
+  await covered.settled();
+  assert.deepEqual([covered.an().run?.id, covered.an().ended], ['flop-run-1', null]);
+  covered.back();
+  await covered.settled();
+  assert.match(covered.runLine(), /분석이 끝났습니다/);
+  // Another run of the same game that is over is not the one held.
+  const other = await running(t, { svc: recorded() });
+  other.svc.refusals['/api/lab/analysis'] = { ok: true, ...recordOf(A, rows(1.5)), run: { id: 'flop-run-0', gameId: A, state: 'stopped', code: 'USER', done: 1, total: 10, current: null } };
+  await other.read();
+  assert.deepEqual([other.an().run?.id, other.an().ended], ['flop-run-1', null]);
+});
+
+test('a start that was refused says of which tournament, whichever is on screen by then', async (t) => {
+  for (const [code, words] of [['LAB_ANALYSIS_TOO_LARGE', /2,000개/], ['LAB_BUSY', /./]]) {
+    const svc = recorded();
+    svc.an.games = GAMES.map((gameId, k) => gameRow(gameId, { completedHandCount: 10 + k }));
+    const page = await analysisTab(t, { svc });
+    const hold = svc.hold('/api/lab/analysis-start');
+    svc.refusals['/api/lab/analysis-start'] = { ok: false, code };
+    page.$('an-start').click();
+    await hold.reached;
+    page.pick('an-games', B);
+    page.$('an-read').click();
+    hold.go();
+    await page.settled();
+    assert.equal(page.an().record.gameId, B);
+    const banner = page.$('lab-view').querySelector('.ui-banner--warn').textContent;
+    assert.match(banner, /10핸드 — /, code);
+    assert.match(banner, words);
+    // A reading that is refused is of the game that is picked: it goes with it, and says no name.
+    svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LAB_ANALYSIS_CORRUPT' };
+    await page.read();
+    assert.doesNotMatch(page.$('lab-view').querySelector('.ui-banner--warn').textContent, /핸드 — /);
+  }
+});
+
+test('a sum that comes after its content was taken off is not shown: a cover, a hidden page, another tab, another game, a page that is left', async (t) => {
+  const cases = {
+    minute: (page) => page.endMinute(), hidden: (page) => page.hide(), tab: (page) => page.controller.setMode('spot'), game: (page) => page.pick('an-games', B),
+    left: (page) => page.doc.defaultView.fire('pagehide', { persisted: false }),
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const page = await running(t, { svc: recorded() });
+    const hold = page.svc.hold('/api/lab/analyses');
+    page.$('an-all').click();
+    await hold.reached;
+    void change(page);
+    hold.go();
+    await page.settled();
+    assert.equal(page.an().all, null, name);
+    assert.doesNotMatch(page.views.join('\n'), /4BB/, `${name}: it was never on screen`);
+  }
+});
+
 test('two windows: an analysis the other one stopped is told here as the user stopped it, and one it replaced as replaced', async (t) => {
   for (const [state, code, text] of [['stopped', 'USER', /중단/], ['stopped', 'REPLACED', /다른 풀이|새 풀이|바뀌/], ['failed', 'LAB_ANALYSIS_UNWRITTEN', /./]]) {
     const page = await running(t);
@@ -724,13 +855,16 @@ test('each thing the service’s gate let through is content by itself: a minute
     ended: async (page) => { await page.start(); page.svc.an.end('done', null, { done: 10 }); await page.poll(); },
     occupied: async (page) => { page.svc.an.holder = { solveId: 'other-1' }; await page.start(); },
     error: async (page) => { page.svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LAB_ANALYSIS_NEWER' }; await page.read(); },
+    // (The service writes that a chart was seen inside its gate: that it could not is an answer of the gate's.)
+    'error of a view that was not recorded': async (page) => { page.svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LAB_RECORD_FAILED' }; await page.read(); },
+    'error of the views of a sum': async (page) => { page.svc.refusals['/api/lab/analyses'] = { ok: false, code: 'LAB_RECORD_FAILED' }; page.$('an-all').click(); await page.settled(); },
   };
   const held = (an) => [an.record && 'record', an.all && 'all', an.run?.seen && 'seen', an.ended && 'ended', an.occupied && 'occupied', an.error && 'error'].filter(Boolean);
   for (const [name, make] of Object.entries(kinds)) {
     const page = await analysisTab(t, { svc: recorded() });
     const before = page.minutes();
     await make(page);
-    assert.deepEqual(held(page.an()), [name], 'nothing else is there');
+    assert.deepEqual(held(page.an()), [name.split(' ')[0]], 'nothing else is there');
     assert.ok(page.minutes() > before, `${name}: a minute`);
     const checks = page.svc.sent('/api/lab/gate').length;
     page.checkGate();

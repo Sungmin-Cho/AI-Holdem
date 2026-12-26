@@ -179,6 +179,12 @@ test('the records of every game are read in the order of their names, as far as 
   assert.deepEqual(await told(three, { files: 9, bytes: 3 * size - 1 }), [['1 ok', '2 ok'], 1]);
   const broken = rootWith([[`${idOf(1)}.json`, 'x'.repeat(size)], [`${idOf(2)}.json`, text(2)], [`${idOf(3)}.json`, text(3)]]);
   assert.deepEqual(await told(broken, { files: 9, bytes: 2 * size }), [['1 corrupt', '2 ok'], 1]);
+  // One that what is left does not hold is not read to find that out.
+  const taken = t.mock.method(fs, 'readSync');
+  assert.deepEqual(await told(three, { files: 9, bytes: size + 10 }), [['1 ok'], 2]);
+  const bytesRead = taken.mock.calls.reduce((sum, { result }) => sum + result, 0);
+  taken.mock.restore();
+  assert.equal(bytesRead, size);
   // One over a file's own bound is that, whatever is left of the bytes: it takes none of them.
   const large = rootWith([[`${idOf(1)}.json`, text(1)], [`${idOf(2)}.json`, OVER], [`${idOf(3)}.json`, text(3)]]);
   assert.deepEqual(await told(large, { files: 9, bytes: 2 * size }), [['1 ok', '2 unavailable', '3 ok'], 0]);
@@ -195,6 +201,13 @@ test('the records of every game are read in the order of their names, as far as 
   fs.rmSync(path.join(file, 'solver', 'analysis', 'v1'), { recursive: true });
   fs.writeFileSync(path.join(file, 'solver', 'analysis', 'v1'), 'x');
   await assert.rejects(readAnalyses(file), { code: 'UNAVAILABLE' });
+  // The bound of the files as it is.
+  const many = rootWith(Array.from({ length: 201 }, (_, k) => [`${idOf(k + 1)}.json`, text(k + 1)]));
+  const all = await readAnalyses(many);
+  assert.deepEqual([all.read.length, all.read.at(-1).gameId, all.unread], [200, idOf(200), 1]);
+  fs.rmSync(path.join(many, 'solver', 'analysis', 'v1', `${idOf(7)}.json`));
+  const fits = await readAnalyses(many);
+  assert.deepEqual([fits.read.length, fits.read.at(-1).gameId, fits.unread], [200, idOf(201), 0]);
   if (process.platform === 'win32') return t.diagnostic('no links here');
   const linked = path.join(createOwnedTempDir('lab-analysis-store'), '.training');
   fs.mkdirSync(linked);

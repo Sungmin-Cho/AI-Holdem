@@ -70,15 +70,18 @@ test('the reasons are listed by how many there are, then in the order of the lis
 test('the cells of an axis are rows with both losses, and the largest decision where the record names it', () => {
   const rows = [solvedRow({ at: 1, loss: 0.004, best: 'bet' }), solvedRow({ at: 2, loss: 0.3, best: 'bet', street: 'river' }), pushedRow({ at: 3, loss: 0.5, best: 'allin', position: null })];
   const leaks = leaksOf(rows);
-  assert.deepEqual(analysisLeakRows(leaks, 'street'), [
+  assert.deepEqual(analysisLeakRows(leaks, 'street', rows), [
     { name: '프리플랍', decisions: 1, loss: '칩 EV 손실 0.5BB · $EV 손실 0.5BB', largest: { id: '1:3', text: '0.5BB' } },
     { name: '턴', decisions: 1, loss: '칩 EV 손실 0.004BB · $EV 손실 0.004BB', largest: { id: '1:1', text: '0.004BB' } },
     { name: '리버', decisions: 1, loss: '칩 EV 손실 0.3BB · $EV 손실 0.3BB', largest: { id: '1:2', text: '0.3BB' } }]);
-  assert.deepEqual(analysisLeakRows(leaks, 'position').map(({ name }) => name).sort(), ['BTN', '자리 없음']);
-  assert.deepEqual(analysisLeakRows(leaks, 'hand').map(({ name, decisions }) => [name, decisions]), [['두 장 모두 T 이상', 3]]);
+  assert.deepEqual(analysisLeakRows(leaks, 'position', rows).map(({ name }) => name).sort(), ['BTN', '자리 없음']);
+  assert.deepEqual(analysisLeakRows(leaks, 'hand', rows).map(({ name, decisions }) => [name, decisions]), [['두 장 모두 T 이상', 3]]);
   const merged = { street: [{ name: 'turn', decisions: 2, lossBb: { chip: 0.3, prize: 0.3 } }] };
   assert.deepEqual(analysisLeakRows(merged, 'street'), [{ name: '턴', decisions: 2, loss: '칩 EV 손실 0.3BB · $EV 손실 0.3BB', largest: null }]);
   assert.deepEqual(analysisLeakRows(merged, 'hand'), []);
+  // One decision's loss that was rounded to nothing is said as its own row says it; a sum is what the sums are.
+  const small = [solvedRow({ at: 1, loss: 0, chosen: 'check', best: 'bet' }), solvedRow({ at: 2, loss: 0, street: 'river' })];
+  assert.deepEqual(analysisLeakRows(leaksOf(small), 'street', small).map(({ loss, largest }) => [loss, largest.text]), [['칩 EV 손실 0BB · $EV 손실 0BB', '0.001BB 미만'], ['칩 EV 손실 0BB · $EV 손실 0BB', '0BB']]);
 });
 
 test('the decisions in the sum come first, the largest loss first and equal ones as they were played', () => {
@@ -116,6 +119,32 @@ test('a loss that rounds to nothing is not said to be nothing where another acti
   // Two sizes of the same action are two actions.
   const sized = solvedRow({ loss: 0 });
   assert.match(said({ ...sized, value: { ...sized.value, chosen: { kind: 'bet', to: 3 }, best: { kind: 'bet', to: 6.825 } } }), /고른 행동 벳 3BB → 값이 가장 높은 행동 벳 6\.83BB\.\n칩 EV 손실 0\.001BB 미만/);
+});
+
+test('an amount of a decision that two decimals would round to nothing is said', () => {
+  const chip = said(solvedRow({ street: 'river', action: 'call', chosen: 'call', best: 'fold', loss: 1, toCallBb: 1 / 400, depthBb: 1 / 400, potBb: 200.4975 }));
+  for (const part of ['콜 금액 0.003BB', '결정 때의 유효 스택 0.003BB', '팟 200.5BB', '내 행동: 콜 0.003BB', '고른 행동 콜 0.003BB → ']) assert.ok(chip.includes(part), `${part}\n${chip}`);
+  assert.equal(format.analysisRowLabel(solvedRow({ hand: 2, street: 'river', action: 'call', toCallBb: 0.0004 })), '핸드 2 · 리버 · 콜 0.001BB 미만');
+  assert.equal(format.analysisRowLabel(solvedRow({ hand: 2, street: 'river', action: 'raise', toBb: 0.0025 })), '핸드 2 · 리버 · 벳 0.003BB');
+  assert.match(said(solvedRow({ toCallBb: 0 })), /콜 금액 0BB/);
+});
+
+test('why a decision has no value is no more than what is so of every hand that is told it', () => {
+  const words = format.ANALYSIS_REASON_LABELS;
+  // The game that is solved has a small blind of half the big one: where it is not, nobody need have acted.
+  assert.match(words['line-not-in-tree'], /블라인드/);
+  // A chart is of a line at a depth and a table of so many; a pot has a bound as a stack has.
+  assert.match(words['no-preflop-range'], /깊이.*2인/);
+  // What is rarely played is the line, the hand there or the action.
+  assert.match(words['rarely-played'], /라인·패·행동/);
+  assert.match(words['stack-range'], /팟/);
+  // A push/fold decision has no board.
+  for (const detail of ['line-not-reached', 'hand-not-possible', 'action-not-supported']) {
+    const own = said({ ...rarely(detail), street: 'preflop', kind: 'pushfold', measured: PUSHFOLD });
+    assert.doesNotMatch(own, /보드|깔린|견줄 수 없습니다\.\n견줄|undefined/, detail);
+    assert.match(own, /모델/);
+  }
+  assert.match(said(rarely('line-not-reached')), /이 보드에서 0\.1% 미만/);
 });
 
 test('a decision with nothing to compare has no loss and no best action', () => {
@@ -210,8 +239,9 @@ test('only a postflop decision with a value leads to the played hand of the lab'
 });
 
 test('a run says how far it is, and how it ended for every way a run ends', () => {
-  const run = { id: 'flop-1', gameId: GAME, state: 'running', code: null, done: 3, total: 10, current: { hand: 4, street: 'flop' } };
-  assert.equal(analysisRunLine(run), '분석 중 · 결정 3/10개 · 지금 핸드 4의 플랍을 풀고 있습니다');
+  const run = { id: 'flop-1', gameId: GAME, state: 'running', code: null, done: 3, total: 10, current: { id: '4:9', street: 'flop', kind: 'postflop' } };
+  assert.equal(analysisRunLine(run), '분석 중 · 결정 3/10개 · 지금 플랍 결정을 풀고 있습니다');
+  assert.match(analysisRunLine({ ...run, current: { id: '4:0', street: 'preflop', kind: 'pushfold' } }), / · 지금 프리플랍 결정을 풀고 있습니다$/);
   assert.equal(analysisRunLine({ ...run, done: 10, current: null }), '분석 중 · 결정 10/10개', 'a run is over when it is said to be');
   assert.match(analysisRunLine({ ...run, state: 'done' }), /^분석이 끝났습니다\. 결정 3\/10개까지 기록했습니다\. "결과 보기"를 누르세요\.$/);
   const ends = ['USER', 'REPLACED', 'CLOSED', 'GRID_LOCKED', 'STUDY_BUSY', 'LAB_STUCK', 'LAB_ANALYSIS_UNWRITTEN', 'LAB_FAILED'].map((code) => analysisRunLine({ ...run, state: code.startsWith('LAB_') ? 'failed' : 'stopped', code }));

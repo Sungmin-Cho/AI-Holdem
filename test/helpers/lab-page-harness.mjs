@@ -197,8 +197,9 @@ export async function open(t, { svc = service(), search = '' } = {}) {
     breakPaint: (at = 'solve-line') => {
       const lookup = doc.getElementById;
       doc.getElementById = (id) => { if (id === at) throw new Error('a paint that fails'); return lookup.call(doc, id); };
-      return ({ paint = true } = {}) => { doc.getElementById = lookup; assert.ok(paintErrors.length > 0, 'a paint did fail'); paintErrors.length = 0; if (paint) controller.repaint(); };
-    } };
+      return ({ paint = true } = {}) => { doc.getElementById = lookup; page.clearPaintErrors(); if (paint) controller.repaint(); };
+    },
+    clearPaintErrors: () => { assert.ok(paintErrors.length > 0, 'a paint did fail'); paintErrors.length = 0; } };
   return page;
 }
 /** A flop spot made from the form. */

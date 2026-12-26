@@ -56,7 +56,7 @@ test('a game’s record: how many of all decisions have a value, both losses, wh
   const page = await reading(t, rows, { record: recordOf(A, rows, { unreadableHands: 3 }) });
   const view = page.view();
   for (const text of [ANALYSIS_SOURCE_KO, '전체 8개 결정 가운데 지원 4개', '견줄 행동이 없던 결정은 1개입니다', '칩 EV 손실 1.75BB · $EV 손실 1.75BB', '레인지 밖 가상 비교 1개는 합계에 넣지 않았습니다', '시한 안에 풀지 못함', '읽지 못한 핸드 3개',
-    ANALYSIS_NO_VALUE_KO, '풀이기가 다루는 스택 깊이 밖: 2개', '플랍을 세 명 이상이 봄: 1개', ANALYSIS_SMALL_KO, ANALYSIS_ROUNDED_KO, ...ANALYSIS_BOUNDS_KO]) assert.ok(view.includes(text), text);
+    ANALYSIS_NO_VALUE_KO, '풀이기가 다루는 스택 깊이나 팟 크기 밖: 2개', '플랍을 세 명 이상이 봄: 1개', ANALYSIS_SMALL_KO, ANALYSIS_ROUNDED_KO, ...ANALYSIS_BOUNDS_KO]) assert.ok(view.includes(text), text);
   assert.doesNotMatch(view, /올인 에퀴티 표/, 'nothing is said of a table no decision wants');
   // The six axes, one at a time; the largest decision of a cell opens it.
   assert.deepEqual(cells(page).slice(1), [['프리플랍', '1', '칩 EV 손실 0.5BB · $EV 손실 0.5BB', '핸드 2 · 0.5BB'], ['턴', '1', '칩 EV 손실 1.25BB · $EV 손실 1.25BB', '핸드 1 · 1.25BB']]);
@@ -135,6 +135,31 @@ test('decisions that want the three-seat table say how it is made, by the servic
   assert.match(page.view(), /3인 올인 표가 없음: 1개/);
   assert.match(page.view(), /allin3-v1\.bin/);
   assert.equal([...page.$('lab-view').querySelectorAll('pre')].map((pre) => pre.textContent).join('|'), 'node a\nnode b');
+});
+
+test('decisions that only wait or could not be solved have no value either, and that is said where no reason is listed', async (t) => {
+  for (const [name, rows] of Object.entries({ waiting: [plannedRow()], unsolved: [notSolved(plannedRow(), 'deadline')] })) {
+    const page = await reading(t, rows);
+    assert.ok(page.view().includes(ANALYSIS_NO_VALUE_KO), name);
+    const svc = analysisService();
+    svc.an.all = allOf(rows, [{ gameId: A }]);
+    const merged = await analysisTab(t, { svc });
+    merged.$('an-all').click();
+    await merged.settled();
+    assert.ok(merged.view().includes(ANALYSIS_NO_VALUE_KO), `${name}, merged`);
+    assert.doesNotMatch(merged.view(), /undefined|: 0개/);
+  }
+  const valued = await reading(t, [solvedRow({ loss: 1, best: 'bet' })]);
+  assert.equal(valued.view().includes(ANALYSIS_NO_VALUE_KO), false, 'every decision has a value');
+});
+
+test('the largest decision of a cell says of its loss what its row says, one that rounds to nothing too', async (t) => {
+  const page = await reading(t, [solvedRow({ hand: 4, at: 2, loss: 0, chosen: 'check', best: 'bet' })]);
+  press(page, 'row:4:2');
+  const said = labels(page).filter((label) => label.startsWith('핸드 4'));
+  assert.equal(said.length, 2);
+  for (const label of said) assert.match(label, /0\.001BB 미만/);
+  assert.match(page.view(), /칩 EV 손실 0\.001BB 미만 · \$EV 손실 0\.001BB 미만\./);
 });
 
 test('no record and one of other rules are told apart, and neither has a number', async (t) => {

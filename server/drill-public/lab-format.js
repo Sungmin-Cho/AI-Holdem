@@ -1342,19 +1342,19 @@ export function analysisRunLine(run) {
   if (run.state === 'unknown') return ANALYSIS_UNKNOWN_KO;
   const far = `${run.done}/${run.total}개`;
   if (run.state === 'running') {
-    const at = run.current ? ` · 지금 핸드 ${run.current.hand}의 ${STREETS_ALL[run.current.street] ?? '결정'}을 풀고 있습니다` : '';
+    const at = run.current ? ` · 지금 ${STREETS_ALL[run.current.street]} 결정을 풀고 있습니다` : '';
     return `분석 중 · 결정 ${far}${at}`;
   }
   const how = run.state === 'done' ? '분석이 끝났습니다.' : RUN_ENDS[run.code] ?? '분석이 멈췄습니다.';
   return `${how} 결정 ${far}까지 기록했습니다. "결과 보기"를 누르세요.`;
 }
 
-/** Why a decision has no value, in the order of the record's closed list. */
+/** Why a decision has no value, in the order of the record's closed list: each says no more than is so of every decision it is said of. */
 export const ANALYSIS_REASON_LABELS = Object.freeze({
   'legacy-record': '옛 규칙으로 기록된 핸드', ante: '앤티가 있는 핸드', unreadable: '기록이 불완전하거나 서로 맞지 않음', payouts: '여러 순위에 상금이 있는 토너먼트',
-  forced: '시간 초과 등으로 자동 처리된 행동이 있음', multiway: '플랍을 세 명 이상이 봄', 'stack-range': '풀이기가 다루는 스택 깊이 밖', 'no-preflop-range': '기준표에 없는 프리플랍 라인',
-  'line-not-in-tree': '앞의 행동이 푸는 게임에 없음', 'action-not-in-tree': '내 행동이 푸는 게임에 없음', 'hand-outside-range': '플랍에서 내 패가 추정 레인지 밖', 'table-missing': '3인 올인 표가 없음',
-  'rarely-played': '풀이가 이 라인이나 행동을 거의 쓰지 않음',
+  forced: '시간 초과 등으로 자동 처리된 행동이 있음', multiway: '플랍을 세 명 이상이 봄', 'stack-range': '풀이기가 다루는 스택 깊이나 팟 크기 밖', 'no-preflop-range': '기준표가 다루지 않는 프리플랍 라인·크기·스택 깊이이거나 2인 테이블',
+  'line-not-in-tree': '앞의 행동이나 블라인드 비율이 푸는 게임에 없음', 'action-not-in-tree': '내 행동이 푸는 게임에 없음', 'hand-outside-range': '플랍에서 내 패가 추정 레인지 밖', 'table-missing': '3인 올인 표가 없음',
+  'rarely-played': '풀이에서 이 라인·패·행동이 거의 나오지 않음',
 });
 /** Why a decision was not solved, and whether trying again can change it. */
 export const ANALYSIS_CAUSE_LABELS = Object.freeze({
@@ -1396,11 +1396,11 @@ export function analysisReasonRows(totals) {
 export function analysisCauseRows(decisions) {
   return Object.entries(ANALYSIS_CAUSE_LABELS).map(([cause, label]) => ({ cause, label, count: decisions.filter((row) => row.status === 'not-solved' && row.cause === cause).length })).filter((row) => row.count > 0);
 }
-/** The cells of one axis as rows; `largest` is there where the record names it (one game's). */
-export function analysisLeakRows(leaks, axis) {
+/** The cells of one axis as rows; `largest`, one of `decisions`, is there where the record names it (one game's). */
+export function analysisLeakRows(leaks, axis, decisions = []) {
   const { names } = ANALYSIS_AXES[axis];
   return (leaks?.[axis] ?? []).map((cell) => ({ name: names ? names[cell.name] ?? cell.name : cell.name ?? '자리 없음', decisions: cell.decisions, loss: both(cell.lossBb),
-    largest: cell.largest ? { id: cell.largest.id, text: fineAmount(cell.largest.lossBb.chip, 'BB') } : null }));
+    largest: cell.largest ? { id: cell.largest.id, text: oneLoss(decisions.find(({ id }) => id === cell.largest.id).value)(cell.largest.lossBb.chip) } : null }));
 }
 
 const compares = (row) => row.status === 'solved' && row.value.compared >= 2;
@@ -1419,9 +1419,9 @@ export function analysisOrder(decisions) {
 const stepText = ({ kind, to }, toCallBb = null) => {
   if (kind === 'fold') return '폴드';
   if (kind === 'check') return '체크';
-  if (kind === 'call') return Number.isFinite(toCallBb) && toCallBb > 0 ? `콜 ${bb(toCallBb)}BB` : '콜';
+  if (kind === 'call') return Number.isFinite(toCallBb) && toCallBb > 0 ? `콜 ${fineAmount(toCallBb, 'BB')}` : '콜';
   const name = kind === 'bet' ? '벳' : kind === 'raise' ? '레이즈' : '올인';
-  return Number.isFinite(to) ? `${name} ${bb(to)}BB${kind === 'raise' ? '까지' : ''}` : name;
+  return Number.isFinite(to) ? `${name} ${fineAmount(to, 'BB')}${kind === 'raise' ? '까지' : ''}` : name;
 };
 const playedText = ({ street, shown }) => {
   if (shown.action !== 'raise') return stepText({ kind: shown.action }, shown.toCallBb);
@@ -1429,7 +1429,8 @@ const playedText = ({ street, shown }) => {
 };
 const sameStep = (a, b) => a.kind === b.kind && a.to === b.to;
 // A loss of a decision whose best action is another one is there, however small: it was rounded to thousandths.
-const lossText = ({ lossBb, chosen, best }) => both(lossBb, (value) => (value === 0 && !sameStep(chosen, best) ? '0.001BB 미만' : fineAmount(value, 'BB')));
+const oneLoss = ({ chosen, best }) => (value) => (value === 0 && !sameStep(chosen, best) ? '0.001BB 미만' : fineAmount(value, 'BB'));
+const lossText = (value) => both(value.lossBb, oneLoss(value));
 /** What the record says of a decision, in a few words: its loss, or why it has none. */
 export function analysisOutcome(row) {
   if (row.status === 'pending') return '이 기록에 아직 결과가 없습니다';
@@ -1472,15 +1473,20 @@ function solvedLines({ kind, cause, measured }) {
     `스택(빅 블라인드 ${whole(stacks.bb)}칩): ${stacks.played.map((chips, k) => `${names[k]} ${whole(chips)}칩 → 푼 스택 ${(stacks.solved[k] / 100).toFixed(2)}BB`).join(' · ')}`,
     ...(stacks.rounded ? ['푼 스택은 0.01BB로 반올림했습니다.'] : []), ...(stacks.tied ? ['반올림으로 서로 다른 두 스택이 같아졌습니다.'] : [])];
 }
+// What INCOMPARABLE says of a board, of a game that has none yet.
+const PUSHFOLD_INCOMPARABLE = {
+  'line-not-reached': '모델에서는 이 라인이 거의 나오지 않아(0.1% 미만) 견줄 전략이 없습니다.',
+  'hand-not-possible': '모델에서는 이 패를 들고 이 자리에 오는 일이 사실상 없습니다.',
+};
 /** One decision: `title`, the `cards` and the situation it was made in, `result` (what the comparison says), and how it was solved. */
 export function analysisDecisionView(row) {
   const { shown, value } = row;
   const situation = [shown.position, Number.isSafeInteger(shown.seats) && shown.seats > 0 ? `${shown.seats}인` : null, Number.isFinite(shown.potBb) ? `팟 ${bb(shown.potBb)}BB` : null,
-    Number.isFinite(shown.toCallBb) ? `콜 금액 ${bb(shown.toCallBb)}BB` : null, Number.isFinite(shown.depthBb) ? `결정 때의 유효 스택 ${bb(shown.depthBb)}BB` : null, shown.potType ? potTypeLabel(shown.potType) : null];
+    Number.isFinite(shown.toCallBb) ? `콜 금액 ${fineAmount(shown.toCallBb, 'BB')}` : null, Number.isFinite(shown.depthBb) ? `결정 때의 유효 스택 ${fineAmount(shown.depthBb, 'BB')}` : null, shown.potType ? potTypeLabel(shown.potType) : null];
   const result = [];
   if (value === null) {
     result.push(row.status === 'excluded' || row.status === 'not-solved' ? `값 없음 — ${analysisOutcome(row)}.` : `${analysisOutcome(row)}.`);
-    if (row.reason === 'rarely-played') result.push(INCOMPARABLE[row.detail] ?? '견줄 수 없습니다.');
+    if (row.reason === 'rarely-played') result.push((row.kind === 'pushfold' && PUSHFOLD_INCOMPARABLE[row.detail]) || INCOMPARABLE[row.detail]);
     if (row.status !== 'pending') result.push(ANALYSIS_NO_VALUE_KO);
   } else if (value.compared < 2) {
     result.push('견줄 행동 없음 — 이 자리에서 값이 있는 행동이 하나뿐이라 손실을 말할 수 없습니다.');
