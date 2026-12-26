@@ -1,4 +1,4 @@
-// The preflop tree v1 (DESIGN §4.2): decision nodes, end states, forced folds, units and their outside slots.
+// The preflop tree v2 (DESIGN §4.2, §12.3): decision nodes, end states, forced folds, units and their outside slots.
 // Pure: no I/O. Chips are whole numbers (1 BB = 100). Seats 0..n-1 in preflop order: n-2 is the small blind, n-1 the
 // big blind (heads-up: 0 is the small blind and the button, 1 the big blind).
 //
@@ -9,6 +9,12 @@
 // fold or all-in in turn, then fold or call; the first all-in puts in its whole live stack and a later seat puts in
 // min(its live stack, the bar), the bar being min(max(the first all-in, BB), the largest live stack left among the
 // others). The same commitment rule closes every all-in of the full shape.
+//
+// v2 (#498 PR-B2a) adds two rules for a stack per seat, where a short stack can put all its chips in by calling a bet
+// larger than its stack (min(the bar, the bet)) with betting still open. Rule 10: a seat with all its chips in is never
+// asked again; it is in without a decision and stays counted against the caps through a later raise. Rule 11: an end
+// where a seat in the pot has all its chips in is an all-in end (a showdown in pots by layers, no EQR), whatever the
+// others keep behind. Trees of equal stacks reach neither rule (test/preflop-solver-stacks.test.js): they are v1's.
 //
 // A unit is the subtree after the second seat enters voluntarily (anything but a fold or a check). Its outside slots
 // are the places outside it that its computation writes to (DESIGN §4.2): the two entrants' previous edges, the root
@@ -72,7 +78,8 @@ export function buildTree(spec, tables) {
   function terminal(st) {
     const inSeats = [];
     for (let s = 0; s < n; s += 1) if (!st.folded[s]) inSeats.push(s);
-    const kind = inSeats.length === 1 ? 'fold' : st.allin ? 'allin' : 'flop';
+    // rule 11: a seat in the pot with all its chips in makes it an all-in end
+    const kind = inSeats.length === 1 ? 'fold' : st.allin || inSeats.some((s) => st.cont[s] === live[s]) ? 'allin' : 'flop';
     terminals.push({
       index: terminals.length,
       history: st.hist,
@@ -107,6 +114,12 @@ export function buildTree(spec, tables) {
     const canCall = matched + 1 <= capAt(caps, st.level);
     const callTo = Math.min(bar, st.bet);
     const acts = [];
+    if (st.cont[seat] === live[seat]) { // rule 10: all its chips are in; in without a decision
+      const next = clone(st);
+      next.locked[seat] = true;
+      walk(next, rest);
+      return;
+    }
     if (st.allin) {
       if (callTo <= st.cont[seat]) { // nothing left to match: in without a decision
         const next = clone(st);
@@ -208,7 +221,8 @@ export function buildTree(spec, tables) {
     st.agg = seat;
     st.level += 1;
     if (action === 'a') st.allin = true;
-    for (let j = 0; j < n; j += 1) st.locked[j] = false;
+    // a raise opens the betting again, except for a seat with all its chips in: it stays in, and counted (rule 10)
+    for (let j = 0; j < n; j += 1) st.locked[j] = !st.folded[j] && st.cont[j] === live[j];
     st.locked[seat] = true;
     const next = [];
     for (let k = 1; k < n; k += 1) {

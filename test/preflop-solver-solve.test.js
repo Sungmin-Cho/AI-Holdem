@@ -19,7 +19,7 @@ import { pairSource } from '../training/pushfold/pf-source.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
 import { shuffled, splitSolve } from './helpers/preflop-split.mjs';
-import { B5_CASES, B5_PINNED } from './helpers/preflop-b5-cases.mjs';
+import { B5_BLOCKS, B5_CASES, B5_HEADER_REST, B5_PINNED, blocksOf, headerRestOf } from './helpers/preflop-b5-cases.mjs';
 
 const ZERO = 1e-9;
 const TINY_TARGET = 1e-12;
@@ -166,6 +166,8 @@ test('B5: the same spec gives the same bytes; one to three holders and any answe
     assert.ok(firstLog.every(([seq], i) => seq === i + 1), 'requests are numbered from 1');
     if (name.startsWith('six')) assert.ok(vectorTs, 'a vector slot carries a class-independent part');
     assert.equal(sha(bytes), B5_PINNED[name], `${name}: the pinned bytes`);
+    assert.equal(sha(blocksOf(bytes)), B5_BLOCKS[name], `${name}: the blocks the tree v1 gave`);
+    assert.equal(sha(headerRestOf(bytes)), B5_HEADER_REST[name], `${name}: the EVs, gains and other hashes the tree v1 gave`);
   }
 });
 
@@ -184,22 +186,22 @@ function labelsOf(spec, tables, model, options = {}) {
 test('B15: six seats: no rank label when exact, the rank asked for otherwise; independent seats and no equilibrium guarantee', () => {
   const model = independentModel(modelSnapshot(p2IndependentModel(independentInput(4, 41))));
   const { spec, tables } = specOf({ seats: 6, stack: 1500, ante: 100, maxIterations: 1 });
-  assert.deepEqual(labelsOf(spec, tables, model, { exact: true }), ['tree-v1', 'caps-3333', 'independent-seats', 'no-equilibrium-guarantee']);
-  assert.deepEqual(labelsOf(spec, tables, model, { rank: 3 }), ['tree-v1', 'caps-3333', 'independent-seats', 'three-way-rank-3', 'no-equilibrium-guarantee']);
-  assert.deepEqual(labelsOf(spec, tables, model), ['tree-v1', 'caps-3333', 'independent-seats', 'three-way-rank-4', 'no-equilibrium-guarantee']);
+  assert.deepEqual(labelsOf(spec, tables, model, { exact: true }), ['tree-v2', 'caps-3333', 'independent-seats', 'no-equilibrium-guarantee']);
+  assert.deepEqual(labelsOf(spec, tables, model, { rank: 3 }), ['tree-v2', 'caps-3333', 'independent-seats', 'three-way-rank-3', 'no-equilibrium-guarantee']);
+  assert.deepEqual(labelsOf(spec, tables, model), ['tree-v2', 'caps-3333', 'independent-seats', 'three-way-rank-4', 'no-equilibrium-guarantee']);
   // the same snapshot as a table model (the identity the real tables give): the sample label (the real-table positive
   // case is B9 and B10, which CI cannot run without the three-way table)
   const tableModel = independentModel(modelSnapshot(p2IndependentModel(independentInput(4, 41))), { pair: 'a'.repeat(64), triple: 'b'.repeat(64) });
   assert.equal(tableModel.identity.kind, 'tables');
-  assert.deepEqual(labelsOf(spec, tables, tableModel), ['tree-v1', 'caps-3333', 'independent-seats', 'triple-table-sampled', 'three-way-rank-4', 'no-equilibrium-guarantee']);
+  assert.deepEqual(labelsOf(spec, tables, tableModel), ['tree-v2', 'caps-3333', 'independent-seats', 'triple-table-sampled', 'three-way-rank-4', 'no-equilibrium-guarantee']);
 });
 
-test('B15: two seats: tree-v1 and the EQR label of the table solved with; pushfold and none give neither; no equilibrium label', () => {
+test('B15: two seats: tree-v2 (#498 PR-B2a) and the EQR label of the table solved with; pushfold and none give neither; no equilibrium label', () => {
   const C = realPairModel.classes;
   const full = specOf({ seats: 2, stack: 4000, maxIterations: 1, eqr: 'v1' });
-  assert.deepEqual(labelsOf(full.spec, full.tables, realPairModel), ['tree-v1', 'eqr-v1-uncalibrated']);
+  assert.deepEqual(labelsOf(full.spec, full.tables, realPairModel), ['tree-v2', 'eqr-v1-uncalibrated']);
   const none = specOf({ seats: 2, stack: 4000, maxIterations: 1 });
-  assert.deepEqual(labelsOf(none.spec, none.tables, realPairModel), ['tree-v1']);
+  assert.deepEqual(labelsOf(none.spec, none.tables, realPairModel), ['tree-v2']);
   const pushfold = specOf({
     seats: 2, stack: 1500, shape: 'pushfold', caps: { table: null, tableHash: null, values: [2, 2, 2, 2] }, maxIterations: 1,
   });
@@ -208,7 +210,7 @@ test('B15: two seats: tree-v1 and the EQR label of the table solved with; pushfo
   const injected = specOf({
     seats: 2, stack: 4000, maxIterations: 1, eqr: { id: table.id, hash: table.hash }, eqrTable: table,
   });
-  assert.deepEqual(labelsOf(injected.spec, injected.tables, realPairModel), ['tree-v1', `eqr-${table.id}-test`]);
+  assert.deepEqual(labelsOf(injected.spec, injected.tables, realPairModel), ['tree-v2', `eqr-${table.id}-test`]);
 });
 
 test('B15: three seats: a synthetic bundle has no sample label; a table model has it, with the flop pair label and the three-seat EQR', () => {
@@ -220,8 +222,8 @@ test('B15: three seats: a synthetic bundle has no sample label; a table model ha
     seats: 3, stack: 4000, ante: 100, maxIterations: 1, eqr: { id: table.id, hash: table.hash }, eqrTable: table,
   });
   const rest = ['three-seat-flop-pair-equity', `eqr-${table.id}-test`, 'eqr-three-additive', 'no-equilibrium-guarantee'];
-  assert.deepEqual(labelsOf(spec, tables, synthetic), ['tree-v1', ...rest]);
-  assert.deepEqual(labelsOf(spec, tables, tableModel), ['tree-v1', 'triple-table-sampled', ...rest]);
+  assert.deepEqual(labelsOf(spec, tables, synthetic), ['tree-v2', ...rest]);
+  assert.deepEqual(labelsOf(spec, tables, tableModel), ['tree-v2', 'triple-table-sampled', ...rest]);
 });
 
 test('B15: three seats with caps 2: no three-seat pot, yet 0f 1a 2c reads the table (W·Q), so the sample label stays', () => {

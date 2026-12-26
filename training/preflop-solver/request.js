@@ -1,7 +1,7 @@
-// What the lab's preflop tab may ask for (#498 PR-B1, DESIGN §11.1), pure: a request in big blinds read into chips,
-// and the spec and the spec hash the lab names a solve by before it reads a table (§11.4). B1 solves chip EV with every
-// seat on the same stack. A request of other stacks, or of prizes that are not winner-take-all, is one B1 does not take
-// yet: PREFLOP_UNSUPPORTED with its reason ('stacks' or 'payouts'), told after the request was found valid.
+// What the lab's preflop tab may ask for (#498 PR-B1, DESIGN §11.1; PR-B2a, §12.1), pure: a request in big blinds read
+// into chips, and the spec and the spec hash the lab names a solve by before it reads a table (§11.4). Chip EV with a
+// stack per seat. A request of prizes that are not winner-take-all is one not taken yet: PREFLOP_UNSUPPORTED with its
+// reason 'payouts', told after the request was found valid (the reason 'stacks' of B1 is no longer told).
 import { isWinnerTakeAll, normalizePayouts } from '../../shared/payouts.js';
 import { PreflopError, invalid } from './errors.js';
 import { specHash } from './identity.js';
@@ -18,8 +18,8 @@ const KEYS = new Set(['seats', 'stacksBb', 'anteBbPercent', 'payouts']);
 const unsupported = (reason, message) => Object.assign(new PreflopError('PREFLOP_UNSUPPORTED', message), { reason });
 
 /**
- * `{ seats, stacksBb, anteBbPercent, payouts }` → `{ seats, stacks (chips), ante (chips), stacksBb, anteBbPercent }`.
- * PREFLOP_SPEC_INVALID or PAYOUTS_INVALID when it is not a request; then PREFLOP_UNSUPPORTED ('stacks' before 'payouts').
+ * `{ seats, stacksBb, anteBbPercent, payouts }` → `{ seats, stacks (chips), ante (chips), stacksBb (from the chips), anteBbPercent }`.
+ * PREFLOP_SPEC_INVALID or PAYOUTS_INVALID when it is not a request; then PREFLOP_UNSUPPORTED ('payouts').
  */
 export function preflopLabRequest(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) throw invalid('the request is an object');
@@ -40,10 +40,10 @@ export function preflopLabRequest(input) {
   }
   // (normalizePayouts throws PAYOUTS_INVALID itself)
   const normalized = payouts === null ? null : normalizePayouts(payouts, { seats });
-  if (stacks.some((chips) => chips !== stacks[0])) throw unsupported('stacks', 'every seat has the same stack (other stacks come with B2)');
-  if (normalized !== null && !isWinnerTakeAll(normalized)) throw unsupported('payouts', 'chip EV only (prizes other than winner-take-all come with B2)');
+  if (normalized !== null && !isWinnerTakeAll(normalized)) throw unsupported('payouts', 'chip EV only (prizes other than winner-take-all come with B2b)');
   return {
-    seats, stacks, ante: anteBbPercent * (BB / 100), stacksBb: [...stacksBb], anteBbPercent,
+    // the stacks in big blinds from the chips (#498 PR-B2a): 15.1 + 0.2 and 15.3 are the same stack, and say so
+    seats, stacks, ante: anteBbPercent * (BB / 100), stacksBb: stacks.map((chips) => chips / BB), anteBbPercent,
   };
 }
 
