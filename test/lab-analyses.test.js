@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { writeAnalysis } from '../tools/lab-analysis-store.js';
-import { createLabService } from '../tools/lab-service.js';
+import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
 import { leaksOf, notSolved, totalsOf } from '../training/solver/analysis-record.js';
 import { plannedRow, pushedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -98,7 +98,7 @@ test('a record that cannot be added is told as what it is, and one that is left 
   assert.deepEqual(await (await serve(t, empty))('lab/analyses'), { status: 200, ok: true, games: [], summary: null, unread: 0 });
   // The bounds are the service's; what they leave is said beside a sum that does not have it.
   const three = storeWith([row(), row(), row()]);
-  const bounded = await serve(t, three, { labService: createLabService({ storeDir: three, limits: { analyses: { files: 2, bytes: 1e6 } } }) });
+  const bounded = await serve(t, three, { labService: createLabService({ storeDir: three, limits: { ...LAB_LIMITS, analyses: { files: 2, bytes: 1e6 } } }) });
   const cut = await bounded('lab/analyses');
   assert.deepEqual([cut.games.length, cut.summary.totals.decisions, cut.unread], [2, 2, 1]);
 });
