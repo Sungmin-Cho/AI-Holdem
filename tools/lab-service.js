@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, randomInt } from 'node:crypto';
-import { types } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 import { labChart, labGate } from './drill-cli.js';
 import { normalizeSpec, prepareSpot, SOLVED_STREETS, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
 import { FLOP_TREE_PRESETS, presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/presets.js';
@@ -40,6 +40,9 @@ import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
 import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
 import { readCachedResult, writeCachedResult } from './preflop-cache.js';
+import { ANALYSIS_LIMITS, leaksOf, mergeRows, notSolved, postflopCause, postflopRow, postflopUnsolved, pushFoldRow, totalsOf } from '../training/solver/analysis-record.js';
+import { readAnalysis, writeAnalysis } from './lab-analysis-store.js';
+import { analysisHands, planRows, runAnalysis, startAnalysisWorker, toSolve } from './lab-analysis.js';
 
 
 // The id of a flop spot, and of its solve, says that it is one: which way a request about it goes is known from the request
@@ -125,6 +128,9 @@ export const LAB_LIMITS = Object.freeze({
   // A preflop solve (#498 PR-B1, DESIGN §11.5): its deadline (twice what one thread is to take, §8: a game makes it one thread at
   // any time), the grace for encoding and sending its result, the records of the last solves and the results kept in memory.
   preflop: Object.freeze({ deadlineMs: Object.freeze({ headsUp: 60_000, more: 480_000 }), graceMs: 60_000, records: 8, kept: 2, keptIdleMs: 15 * 60_000 }),
+  // The analysis of a tournament (#545): its question to a push/fold thread evaluates the whole profile anew, of four or more
+  // seats on a second model.
+  analysis: Object.freeze({ gridMs: 300_000 }),
 });
 /** The memory a preflop solve is let have: 1.7 times what is estimated (DESIGN §11.9, §12.5). It is checked against the limit before
  * the start, and it is an estimate, not a bound on the child's RSS. The estimate counts what building the model let go of as still
@@ -231,6 +237,7 @@ function sameRange(a, b) {
 /**
  * createLabService({ storeDir, readHand, proof })
  *   readHand(gameId, handNo)  the replay library's hand DTO (or absent: played hands are not offered)
+ *   readGame(gameId, { signal })  the replay library's readReportGame (or absent: no tournament is analysed)
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
@@ -251,12 +258,13 @@ function sameRange(a, b) {
  * `status` and `stop` take `send` as well. `send.refuse(error)`, when there is one, is called with a refusal inside the
  * lock; the method throws it as well.
  */
-export function createLabService({ storeDir, readHand = null, proof = () => {}, chart = labChart, gate = labGate,
+export function createLabService({ storeDir, readHand = null, readGame = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
   maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined, icmSlot = null, icmMachine = {},
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot, digestOf = specDigest,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS,
-  gainTarget = DEFAULT_GAIN_TARGET, preflopCacheDir = undefined, monotonic = () => performance.now(), preflopTableStatus = pushFoldTablesStatus } = {}) {
+  gainTarget = DEFAULT_GAIN_TARGET, preflopCacheDir = undefined, monotonic = () => performance.now(), preflopTableStatus = pushFoldTablesStatus,
+  makeAnalysisThread = startAnalysisWorker } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -276,6 +284,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   const preRecords = new Map();
   const preKept = new Map();
   const preLimits = limits.preflop ?? LAB_LIMITS.preflop;
+  // The analysis of a finished tournament (#545): the live run, which holds the place from its first decision to its last, and
+  // a record of the last one that is over. Its push/fold solves have a slot of their own, made when the first one comes.
+  let run = null;
+  let lastRun = null;
+  let analysisPf = null;
+  let pushFoldOver = () => {};
+  const reading = new AbortController();
   const pause = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
 
   const chartOf = (spotKey) => chart(spotKey);
@@ -531,6 +546,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       clearTimeout(entry.watchdog);
       clearInterval(entry.game);
       if (entry.state !== 'done') entry.state = 'failed';
+      entry.settled?.();
       for (const waiter of entry.pending.values()) { clearTimeout(waiter.timer); waiter.reject(coded(reason === 'replaced' ? 'LAB_NOT_FOUND' : 'LAB_FAILED', reason)); }
       entry.pending.clear();
     }
@@ -646,13 +662,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       if (Number.isSafeInteger(message.notices) && message.notices > entry.heard && message.notices <= entry.notices) entry.heard = message.notices;
       if (message.event) {
         if (message.status) entry.status = message.status;
-        if (message.event === 'done') { entry.state = 'done'; entry.stoodMs = entry.status?.elapsedMs ?? 0; clearTimeout(entry.watchdog); }
+        if (message.event === 'done') { entry.state = 'done'; entry.stoodMs = entry.status?.elapsedMs ?? 0; clearTimeout(entry.watchdog); entry.settled?.(); }
         // From progress only once the worker has heard every notice it was sent (it says how many with each progress
         // event): progress read late, a notice still unread, tells nothing more. Beside a request to go on, below, one
         // goes with each request that got a place. So what waits unread for a worker that reads nothing is bounded.
         if (message.event === 'progress' && message.notices === entry.notices && performance.now() - entry.lookedAt >= limits.gameEveryMs) share(entry);
         // The worker stays, as it did when it was a thread, until the next retire.
-        if (message.event === 'failed') { entry.state = 'failed'; entry.failed = SOLVER_CODES[message.code] ?? 'LAB_FAILED'; clearTimeout(entry.watchdog); dismiss(entry); }
+        if (message.event === 'failed') { entry.state = 'failed'; entry.failed = SOLVER_CODES[message.code] ?? 'LAB_FAILED'; clearTimeout(entry.watchdog); entry.settled?.(); dismiss(entry); }
         return;
       }
       const waiter = entry.pending.get(message.id);
@@ -735,10 +751,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   function occupied(replace) {
     const live = alive();
     const pushing = pf.live();
-    // (A live preflop solve is the third kind: of it, which it is and how far it got, no value.)
-    const holder = live ? live.solveId : pushing ? pushing.id : pre ? pre.solveId : null;
+    // (A live preflop solve is the third kind: of it, which it is and how far it got, no value. An analysis is the fourth, and holds
+    // the place between two of its decisions too: of it, as of a flop solve, only which it is.)
+    const holder = live ? live.solveId : pushing ? pushing.id : pre ? pre.solveId : run ? run.id : null;
     if (holder === null || replace === holder) return null;
-    const solve = live ? occupantOf(live) : pushing ? { solveId: pushing.id } : { solveId: pre.solveId, kind: 'preflop', state: pre.state };
+    const solve = live ? occupantOf(live) : pushing ? { solveId: pushing.id } : pre ? { solveId: pre.solveId, kind: 'preflop', state: pre.state }
+      : { solveId: run.id, kind: 'analysis' };
     return Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve });
   }
   /**
@@ -755,9 +773,12 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
   async function vacate() {
     // A live preflop solve is ended as replaced: it leaves no record. Its child is one of those waited for below.
     if (pre) void endPreflop(pre, 'replaced');
+    // (An analysis is over in this very step: nothing of it is written, and no solver of its is made, from here on.)
+    if (run) endRun(run, 'stopped', 'REPLACED');
     solve = null;
     await clearWorkers('replaced');
     await pf.clear('replaced');
+    await analysisPf?.clear('replaced');
     open();
   }
   /**
@@ -1032,7 +1053,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         if (!fits) throw reasoned('LAB_TOO_LARGE', 'memory', { needed: bytes, limit });
         // (Whether it may start at all is asked again as it is admitted. Nothing in its place, not even one that failed and
         // is still told of: nothing to ask now.)
-        await clearPlace(replace, send, solve !== null || pf.live() !== null || pre !== null);
+        await clearPlace(replace, send, solve !== null || pf.live() !== null || pre !== null || run !== null);
         return startFlop({ spotId, entry, settings, target, kernelSpot }, send);
       });
     } catch (error) {
@@ -1083,6 +1104,175 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     }
     if (failure) throw failure;
     return payload.solve;
+  }
+
+  // ---- the analysis of a finished tournament (#545) -------------------------------------------------------------
+  // Every decision the host made in it, one solve after another, each put on record as it is solved (tools/lab-analysis.js has
+  // the course of a run, tools/lab-analysis-store.js the record). The run holds the place for a solve all the while, as its
+  // fourth kind, and its id is a flop's, for flop solves are part of it: whatever names it is a request about a flop, and passes
+  // the gate wherever one does. Its solves are this lab's own (`owned`: how long they may take, how they are ended, the one
+  // thread while a game is played) but never `solve`: no request can ask for one of them.
+  const runRecord = ({ id: runId, gameId, state, code, done, total, current }) => ({ id: runId, gameId, state, code, done, total, current });
+  const runOf = (runId) => {
+    const found = [run, lastRun].find((one) => one?.id === runId);
+    if (!found) throw coded('LAB_NOT_FOUND', 'unknown analysis');
+    return runRecord(found);
+  };
+  function endRun(mine, state, code) {
+    if (run !== mine) return;
+    run = null;
+    // (What is told of it, and no more: its plans can go.)
+    lastRun = runRecord({ ...mine, state, code, current: null });
+  }
+  /**
+   * Does `act` inside the gate, once, and only while `mine` is the run. Somebody else's drill lock is waited for. A lock that
+   * could not be let go is told after `act` was done: whatever is tried again then (here, or by the gate's own retry), `act` is not.
+   */
+  async function inGate(mine, act) {
+    let acted = false;
+    const once = (at) => { if (acted) return; acted = true; act(at); };
+    const still = () => { if (run !== mine) throw coded('LAB_NOT_FOUND', 'the analysis is over'); };
+    for (;;) {
+      try { await release([], once, still); return; } catch (error) {
+        if (error?.code !== 'LOCKED' || run !== mine) throw error;
+        await pause(limits.lockRetryMs);
+      }
+    }
+  }
+  /** A solve that broke, or was ended, has no value: not one it had answered by then either. */
+  const standsStill = (entry) => { if (entry.failed || entry.retired) throw coded(entry.failed || 'LAB_FAILED', 'the solve failed'); };
+  /** One postflop decision: solved to the lab's goal, graded, its solver ended. */
+  async function analysePostflop(mine, row, plan) {
+    const flop = plan.spec.street === 'flop';
+    let count = threadsNow();
+    let maxBytes = memory();
+    if (flop) {
+      const admitted = admit(kernelSpotOf(plan.spec), settingsOf('flop', {}));
+      if (!admitted.fits) return notSolved(row, 'memory');
+      count = admitted.threads;
+      maxBytes = admitted.limit;
+    }
+    let fresh = null;
+    try {
+      let over = null;
+      let started = null;
+      // In one hold with the look at the gate and at the run: with a measurement run open, or once this run is over, no solver is
+      // made. (The lock is not held while it makes itself ready.)
+      await inGate(mine, () => {
+        fresh = own(null, { spec: plan.spec }, 'starting');
+        over = new Promise((resolve) => { fresh.settled = resolve; });
+        fresh.workers = count;
+        fresh.active = playing() ? 1 : count;
+        const { maxIterations: target, deadlineMs } = fresh.bounds;
+        // It is watched over from its own first word on, as a flop solve is (`startFlop`): the lock of this hold may stay for longer.
+        started = ask(fresh, 'start', { spec: plan.spec, target, goal: limits.goalShare, deadlineMs, workers: count, active: fresh.active, maxBytes }).then(() => {
+          if (fresh.retired) return;
+          if (fresh.state === 'starting') { fresh.state = 'running'; watch(fresh); }
+          if (flop) follow(fresh);
+        });
+        started.catch(() => {});
+      });
+      try { await started; } catch (error) {
+        // (What a spot may be was judged as it was planned: what is too large here is so for this machine.)
+        if (translate(error)?.code === 'LAB_TOO_LARGE') return notSolved(row, 'memory');
+        throw error;
+      }
+      await over;
+      standsStill(fresh);
+      const cause = postflopCause(fresh.status);
+      if (cause !== null) return postflopUnsolved(row, plan, fresh.status, cause);
+      const { path: at, side, hole, action } = plan;
+      // The grade is computed by the same threads: on one while a game is played, as everything asked of a solve.
+      share(fresh);
+      const { grade, status } = await ask(fresh, 'grade', { path: at, side, hand: hole, action, revision: fresh.status.revision });
+      standsStill(fresh);
+      return postflopRow(row, plan, grade, status);
+    } finally {
+      if (fresh) await retire(fresh, 'analysed');
+      if (run === mine && owned.size) throw coded('LAB_STUCK', 'a solver could not be stopped');
+    }
+  }
+  /** One push/fold decision: the lab's own solve, in a thread that answers what the decision lost. */
+  async function analysePushFold(mine, row, plan) {
+    // (The slot is made once and its threads are many: each tells the decision it was made for.)
+    analysisPf ??= createPushFoldLab({ tablesDir: pushFoldTablesDir, limits: { ...PUSHFOLD_LIMITS, ...(limits.analysis ?? LAB_LIMITS.analysis) },
+      makeThread: (options) => {
+        const worker = makeAnalysisThread(options);
+        const over = pushFoldOver;
+        // (One the slot gives up on says nothing any more, and may not be seen to exit either: it is over as it is told to go.)
+        const terminate = worker.terminate.bind(worker);
+        worker.terminate = () => { over(); return terminate(); };
+        worker.on('message', (message) => { if (message?.event === 'done' || message?.event === 'failed') over(); });
+        worker.on('exit', () => over());
+        return worker;
+      } });
+    const slot = analysisPf;
+    const ended = new Promise((resolve) => { pushFoldOver = resolve; });
+    try {
+      let prepared;
+      try { prepared = slot.check(plan.request); } catch (error) { if (error?.code === 'PFLAB_TOO_LARGE') return notSolved(row, 'memory'); throw error; }
+      // (As above: the thread is made, and owned by the slot, inside the gate.)
+      let started = null;
+      await inGate(mine, () => { started = slot.start(plan.request, prepared); started.catch(() => {}); });
+      const { id: solveId } = await started;
+      await ended;
+      const entry = slot.entryOf(solveId);
+      const answer = await slot.grid(entry, { node: plan.node, cls: plan.cls, action: plan.action });
+      standsStill(entry);
+      return pushFoldRow(row, plan, answer);
+    // (Its thread is seen to be gone, whatever became of the question, or the run ends: LAB_STUCK. The slot of a run that is over is
+    // cleared by what ended it.)
+    } finally { if (run === mine) await slot.clear('analysed'); }
+  }
+  /**
+   * Puts the rows of a run on record. What is there is read again in the same hold: another listener of this store (a study server
+   * started by itself has a lab too) may analyse the same game, and what it has settled is not undone by a row that is not.
+   */
+  async function commitRun(mine, { solveMs }) {
+    await inGate(mine, (at) => {
+      const there = readAnalysis(trainerRoot, mine.gameId);
+      const doc = there.state === 'ok' ? there.doc : null;
+      const rows = mergeRows(mine.rows, doc?.decisions);
+      try {
+        startable(there);
+        writeAnalysis(trainerRoot, { gameId: mine.gameId, game: mine.game, decisions: rows,
+          meta: { createdAt: doc?.meta.createdAt ?? at, updatedAt: at, savedAt: mine.savedAt, solveMs: (doc?.meta.solveMs ?? 0) + solveMs - mine.counted } });
+      } catch { throw coded('LAB_ANALYSIS_UNWRITTEN', 'the analysis could not be put on record'); }
+      mine.counted = solveMs;
+      // (What another listener settled in the meantime is settled here too: it is not solved once more.)
+      for (const [k, row] of rows.entries()) mine.rows[k] = row;
+      mine.done = rows.filter((row) => row.status !== 'pending').length;
+    });
+  }
+  async function driveRun(mine) {
+    let end;
+    try {
+      end = await runAnalysis({ rows: mine.rows, plans: mine.plans, alive: () => run === mine, commit: (meta) => commitRun(mine, meta),
+        solve: (row, plan) => (plan.kind === 'pushfold' ? analysePushFold(mine, row, plan) : analysePostflop(mine, row, plan)),
+        onStep: (row) => { mine.current = row === null ? null : { id: row.id, street: row.street, kind: row.kind }; } });
+    } catch { end = { state: 'failed', code: 'LAB_FAILED' }; }
+    if (end !== null) endRun(mine, end.state, end.code);
+  }
+  const ANALYSIS_REFUSED = Object.freeze({ newer: 'LAB_ANALYSIS_NEWER', unavailable: 'LAB_ANALYSIS_UNAVAILABLE' });
+  const startable = ({ state }) => { if (Object.hasOwn(ANALYSIS_REFUSED, state)) throw coded(ANALYSIS_REFUSED[state], 'the record on disk cannot be replaced'); };
+  /** A finished tournament, read and planned: nothing of it is kept but what the analysis may know. */
+  async function plannedGame(gameId, send) {
+    const heard = () => { open(); if (send?.gone?.()) throw coded('CLIENT_GONE', 'nobody is waiting for the answer'); };
+    if (!readGame) throw coded('NOT_FOUND');
+    startable(readAnalysis(trainerRoot, gameId));
+    // (The library's hands, with every card they show, are let go of here: what is planned is the reduced ones.)
+    const { inputs, savedAt, game } = await (async () => {
+      const { meta, hands, unreadable } = await readGame(gameId, { signal: reading.signal });
+      heard();
+      if (meta.mode !== 'tournament' || meta.status !== 'completed') throw coded('LAB_ANALYSIS_UNSUPPORTED', 'only a finished tournament is analysed');
+      const reduced = analysisHands(hands);
+      if (reduced.decisions > ANALYSIS_LIMITS.rows) throw coded('LAB_ANALYSIS_TOO_LARGE', 'too many decisions');
+      return { inputs: reduced.inputs, savedAt: meta.savedAt, game: { seats: meta.seats, hands: hands.length + unreadable, unreadableHands: unreadable } };
+    })();
+    const pins = committedPins();
+    const tables = { pair: pins.pair, triple: pins.triple, built: preflopTableStatus(tablesOptions()).triple === 'present' };
+    const planned = await planRows(inputs, { chartOf, tables }, async () => { await yieldTurn(); heard(); });
+    return { planned, savedAt, game };
   }
 
   // ---- the preflop solve (#498 PR-B1, DESIGN §11.4–§11.9) ------------------------------------------------------
@@ -1911,6 +2101,87 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       return { preflop: preflopMetaOf(solveId) };
     },
 
+    // ---- The analysis of a finished tournament (#545) -----------------------------------------------------------
+    // Everything said of it is said inside the gate (GRID_LOCKED while a measurement run is open), how far it got included.
+
+    /**
+     * Starts the analysis of a finished tournament, or goes on with it: `{ gameId, replace }`. What was solved before for the
+     * very same input stands. A start that is refused ends nothing.
+     */
+    async analysisStart({ gameId, replace = null }, send) {
+      open();
+      let mine = null;
+      try {
+        return await turnOf(true, send, async () => {
+          open();
+          const held = occupied(replace);
+          if (held) throw held;
+          const { planned, savedAt, game } = await plannedGame(gameId, send);
+          await clearPlace(replace, send, true);
+          return say([], send, () => {
+            // (Asked again because its lock stayed: the run is there already.)
+            if (mine !== null) return { run: runRecord(mine) };
+            // The run that was here may have put more on record since the game was planned; it writes nothing any more.
+            const earlier = readAnalysis(trainerRoot, gameId);
+            startable(earlier);
+            const doc = earlier.state === 'ok' ? earlier.doc : null;
+            const rows = mergeRows(planned.map(({ row }) => row), doc?.decisions);
+            const plans = new Map(planned.filter(({ plan }) => plan !== null).map(({ row, plan }) => [row.id, plan]));
+            // Done is what is on record and stays as it is: what only the new plan has settled is not, before the first writing.
+            const kept = new Map((doc?.decisions ?? []).map((row) => [row.id, row]));
+            // (`counted`: how much of the time its solves took is in the file.)
+            mine = { id: idOn('flop'), gameId, state: 'running', code: null, done: rows.filter((row) => !toSolve(row) && isDeepStrictEqual(row, kept.get(row.id))).length, total: rows.length, current: null,
+              rows, plans, game, savedAt, counted: 0 };
+            run = mine;
+            return { run: runRecord(mine) };
+          });
+        });
+      } finally { if (mine !== null) void driveRun(mine); }
+    },
+
+    /** Ends an analysis: what is on record stays, the decision in hand is not kept. One that is over is told as it is. */
+    async analysisStop(runId, send) {
+      open();
+      if (run?.id === runId) {
+        endRun(run, 'stopped', 'USER');
+        // (Whether the solver is gone is asked again by whatever is started next.)
+        void Promise.allSettled([clearWorkers('replaced'), analysisPf?.clear('replaced')]);
+      }
+      return say([], send, () => ({ run: runOf(runId) }));
+    },
+
+    /** How far an analysis got: no value, no reason, no loss. */
+    async analysisRun(runId, send) {
+      open();
+      return say([], send, () => ({ run: runOf(runId) }));
+    },
+
+    /**
+     * What is on record of a game's analysis, with its sums. The views of the charts behind the postflop values it carries go on
+     * record as it leaves, as every content of the lab's. Everything is made of one reading of the file.
+     */
+    async analysis(gameId, send) {
+      open();
+      const { state, doc } = readAnalysis(trainerRoot, gameId);
+      // (Of the moment the record was read: one that goes on while this waits for the gate is not told beside older rows.)
+      const about = [run, lastRun].find((one) => one?.gameId === gameId);
+      const told = about ? runRecord(about) : null;
+      if (state === 'corrupt') throw coded('LAB_ANALYSIS_CORRUPT', 'the record on disk is broken');
+      startable({ state });
+      const spotKeys = new Set();
+      let content = { analysis: null, summary: null };
+      if (state === 'outdated') content = { analysis: { gameId, outdated: true }, summary: null };
+      if (state === 'ok') {
+        const decisions = doc.decisions.map(({ input: _input, value, ...row }) => {
+          if (value === null) return { ...row, value };
+          const { spotKeys: keys = [], ...shown } = value;
+          for (const key of keys) spotKeys.add(key);
+          return { ...row, value: shown };
+        });
+        content = { analysis: { gameId, outdated: false, meta: doc.meta, game: doc.game, decisions }, summary: { totals: totalsOf(doc.decisions), leaks: leaksOf(doc.decisions) } };
+      }
+      return say([...spotKeys], send, () => ({ ...content, run: told }));
+    },
 
     // ---- Large-field ICM and the game simulation (#472 PR-C) -----------------------------------------------
     // Computed in a child process of their own, one at a time (LAB_BUSY), whatever solve is live: none is replaced, none is
@@ -1947,6 +2218,8 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         spots.clear();
         // A live preflop solve ends as replaced (its child is retired below with the others); what is kept of the past ones goes.
         if (pre) void endPreflop(pre, 'replaced');
+        reading.abort();
+        if (run) endRun(run, 'stopped', 'CLOSED');
         preRecords.clear();
         for (const { timer } of preKept.values()) clearTimeout(timer);
         preKept.clear();
@@ -1954,7 +2227,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // once the lab is closed, and each is waited for once: the study service's end waits for this.
         const retired = await Promise.allSettled([...owned].map((entry) => retire(entry, 'closed')));
         // Independent owners: each is asked to end whatever the others say; the first failure is reported after all have tried.
-        const ended = [...retired, ...await Promise.allSettled([pf.dispose()]), ...await icmEnded];
+        const ended = [...retired, ...await Promise.allSettled([pf.dispose(), analysisPf?.dispose()]), ...await icmEnded];
         await chain;
         const failed = ended.find((result) => result.status === 'rejected');
         if (failed) throw failed.reason;

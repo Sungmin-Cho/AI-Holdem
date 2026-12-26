@@ -74,6 +74,7 @@ const CLIENT_ERRORS = new Map([
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
   ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503],
   ['LAB_TIMEOUT', 504], ['LAB_ICM_INVALID', 400], ['LAB_ICM_LIMIT', 413], ['LAB_FGS_OUT_OF_RANGE', 422], ['LAB_FGS_UNREACHED', 422],
+  ['LAB_ANALYSIS_UNSUPPORTED', 409], ['LAB_ANALYSIS_TOO_LARGE', 413], ['LAB_ANALYSIS_NEWER', 409], ['LAB_ANALYSIS_CORRUPT', 409], ['LAB_ANALYSIS_UNAVAILABLE', 503],
   ['PFLAB_INVALID', 400], ['ICM_INVALID', 400], ['PAYOUTS_INVALID', 400], ['PREFLOP_UNSUPPORTED', 422], ['PFLAB_TOO_LARGE', 413], ['PFLAB_TABLE_MISSING', 409], ['PFLAB_TABLE_MISMATCH', 409], ['PFLAB_NOT_READY', 409], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
@@ -287,12 +288,17 @@ const LAB_FIELDS = {
   // A trainer answer names the question the lab issued and the action, nothing else: what the question was is the lab's.
   // (A flop solve's question has a flop's id.)
   answer: [{ questionId: labId, action: (value) => Number.isInteger(value) && value >= 0 && value < 16 }, ['questionId', 'action']],
+  // The analysis of a finished tournament (#545): its run's id is a flop's, named where a flop solve's is.
+  'analysis-start': [{ gameId: string(64), replace: anySolveId }, ['gameId']],
+  'analysis-stop': [{ solveId: labId }, ['solveId']],
   // The periods of the trainer record's trends (tools/lab-trainer-log.js TRAINER_PERIODS; a test holds the two equal).
   'trainer-history': [{ period: (value) => ['7d', '30d', 'all'].includes(value) }, ['period']],
 };
 // Where a request may name a flop: the spot or solve it is about, the solve whose place it asks for, the street of a spot to make
 // (or of a played decision's), the question an answer is to.
 const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street', 'questionId']);
+// The routes of a tournament's analysis are about flops whatever they name, for flop solves are part of it.
+const LAB_ANALYSIS_ROUTES = new Set(['analysis', 'analysis-run', 'analysis-start', 'analysis-stop']);
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
   sessionId: string(128), questionId: string(256),
@@ -319,7 +325,12 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
   let lab = labService ?? null;
   let disposed = false;
   const labOf = () => (disposed ? fail('NOT_FOUND') : lab ??= createLabService({ storeDir, proof: () => beforeRequest(),
-    readHand: replayEnabled ? async (gameId, handNo) => (await library()).readHand(gameId, handNo) : null }));
+    readHand: replayEnabled ? async (gameId, handNo) => (await library()).readHand(gameId, handNo) : null,
+    // (Every reading of a whole game has a budget of its own.)
+    readGame: replayEnabled ? async (gameId, { signal }) => {
+      const reader = await library();
+      return reader.readReportGame(gameId, { budget: { used: 0, limit: reader.reportReadBytes }, signal });
+    } : null }));
   const handler = async (req, res) => {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -370,7 +381,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // request says which spot or solve it is about, or whose place it asks for; anywhere else it is a form no route has,
         // refused before anything is done.
         const query = [...url.searchParams];
-        const named = saysFlop(query);
+        const named = LAB_ANALYSIS_ROUTES.has(route) || saysFlop(query);
         send.flop = named;
         const tell = (payload) => { if (!send.flop) send(payload); };
         const nowhereElse = (fields) => { if (saysFlop(fields)) fail('USAGE'); };
@@ -382,13 +393,13 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           if (!send.flop) return;
           const service = labOf();
           service.arrive(send);
-          if (route !== 'stop') await service.enter(send);
+          if (route !== 'stop' && route !== 'analysis-stop') await service.enter(send);
         };
         try {
           if (req.method === 'GET') {
             await enter();
             // (A played hand's flop decisions are asked for by `street=flop`, and by nothing else.)
-            nowhereElse(route === 'solve' ? query.filter(([key]) => key !== 'id')
+            nowhereElse(route === 'solve' || route === 'analysis-run' ? query.filter(([key]) => key !== 'id')
               : route === 'hand' ? query.filter(([key, value]) => !(key === 'street' && value === 'flop')) : query);
             const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
             if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
@@ -416,6 +427,12 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
               // A hand's flop decisions are said inside the gate (named: it was passed as the request came in).
               if (flop) { await labOf().handFlop({ gameId: one('game'), handNo: Number(handNo) }, send); return; }
               sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
+            }
+            if (route === 'analysis') { await labOf().analysis(one('game'), send); return; }
+            if (route === 'analysis-run') {
+              const id = one('id');
+              if (!labId(id)) fail('USAGE');
+              await labOf().analysisRun(id, send); return;
             }
             fail('NOT_FOUND');
           }
@@ -455,6 +472,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           else if (route === 'preflop-stop') send(service.preflopStop(body.id));
           else if (route === 'preflop-node') await service.preflopNode(body, send);
           else if (route === 'stop') tell({ solve: await service.stop(body.solveId, send) });
+          else if (route === 'analysis-start') await service.analysisStart(body, send);
+          else if (route === 'analysis-stop') await service.analysisStop(body.solveId, send);
           else if (route === 'spot') await service.spot(body, send);
           else if (route === 'hand-spot') await service.handSpot(body, send);
           else if (route === 'spot-edit') await service.editSpot(body, send);
