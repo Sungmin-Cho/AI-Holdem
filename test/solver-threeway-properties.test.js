@@ -228,10 +228,11 @@ test('the money that rounding goes with is the largest value the solver allows',
     const spot = spotOf(fixture, [0, 1, 2, 3]);
     assert.ok(Math.abs(threewayModel(spot).bound / moneyOf(spot) - 1) <= 1e-12, `${threewayModel(spot).bound} ${moneyOf(spot)}`);
   }
-  // The shares it is divided by are the least that are taken, and what is allowed of a value that is shown is less than a step of it.
+  // The shares it is divided by are the least that are taken. Of a value that is shown a millionth of a big blind is allowed, whatever
+  // the money.
   assert.deepEqual(LEAST_SHARE, { solve: THREEWAY_LIMITS.minDealShare, read: THREEWAY_VIEW.facingShare });
   const largest = { pot: SPOT_LIMITS.maxPotBb, stack: SPOT_LIMITS.maxStackBb, utility: null };
-  assert.deepEqual([largest, { ...largest, utility: { starts: Array(ICM_LIMITS.maxSeats).fill(SPOT_LIMITS.maxStackBb) } }].map((spot) => Math.round(within.read(spot) * 1e7) / 1e7), [0.0004, 0.0009]);
+  assert.deepEqual([largest, { ...largest, utility: { starts: Array(ICM_LIMITS.maxSeats).fill(SPOT_LIMITS.maxStackBb) } }].map((spot) => within.read(spot)), [1e-6, 1e-6]);
   assert.deepEqual([NO_TIE, HUGE, BUBBLE].map((fixture) => Math.round(moneyOf(spotOf(fixture, [0, 1, 2, 3])) * 100) / 100), [48.04, 6000, 14004]);
 });
 

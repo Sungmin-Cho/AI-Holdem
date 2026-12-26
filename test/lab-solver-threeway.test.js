@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { readFileSync, readdirSync } from 'node:fs';
 import { cardInt } from '../shared/poker-eval.js';
+import { NODE } from '../training/solver/kernel-base.js';
 import { planSplit } from '../training/solver/kernel-split.js';
 import { threewayEstimate } from '../training/solver/threeway-limits.js';
 import { createLocalThreeway, estimateThreewayBytes } from '../training/solver/threeway-split.js';
@@ -173,6 +174,21 @@ test('a worker that fails, dies, leaves or answers wrongly breaks the solve', as
       await breaks({ spot: gone, faults: [lie], use: iterate(1), code: 'SOLVER_INTERNAL' }, `${value} where nobody can be dealt in`);
     }
   }
+  // Who has folded wins and loses nothing more: at such an exit any number is wrong, however small. (The first evaluations, one
+  // for each player, when everyone still takes every line: a hundred-thousandth is within what the others' hands would allow.)
+  const tree = spotTurn.templateSet.templates[spotTurn.templateSet.root];
+  for (const player of [0, 1, 2]) {
+    const hands = spotTurn.hands[player];
+    const { entries: [mine] } = planSplit(spotTurn, { threads: 2 });
+    const folded = [...tree.kind.keys()].filter((node) => tree.kind[node] === NODE.EXIT && ((tree.aliveAt[node] >> player) & 1) === 0).map((node) => tree.exitIndex[node]);
+    assert.ok(folded.length > 0);
+    for (const exit of folded) {
+      const entry = mine.findIndex(({ slot }) => slot === exit);
+      const hand = [...hands.c1.keys()].find((i) => hands.c1[i] !== mine[entry].card && hands.c2[i] !== mine[entry].card);
+      const lie = on('eval', player + 1, (answer) => { const outs = answer.outs.slice(); const at = entry * hands.c1.length + hand; assert.equal(outs[at], 0); outs[at] = 1e-5; return { ...answer, outs }; });
+      await breaks({ faults: [lie], use: iterate(1), code: 'SOLVER_INTERNAL' }, `player ${player} has folded at exit ${exit}`);
+    }
+  }
   await breaks({ faults: [on('eval', 5, ({ seq }) => ({ protocol: PROTOCOL, seq, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'no memory' }))], use: iterate(3), iteration: 1, code: 'SOLVER_TOO_LARGE' }, 'its own code');
 });
 
@@ -248,11 +264,13 @@ test('an answer to a question is a strategy or values, or the solve is broken', 
       'one too few': (all) => all.slice(1), 'shorter': ([a, ...rest]) => [a.slice(1), ...rest], 'longer': ([a, ...rest]) => [Float64Array.of(...a, 0), ...rest], 'over 1': ([a, ...rest]) => [a.map(() => 2), ...rest],
       'below 0': ([a, ...rest]) => [a.map((x, i) => (i === 0 ? -0.1 : x)), ...rest], 'not adding up': ([a, ...rest]) => [a.map((x) => x * 0.9), ...rest],
       'twice the same': ([a]) => [a, a], 'no list': () => null,
-    })) await breaks({ spot, faults: everyone(on('strategy', 1, strategies(make))), use: ask, iteration: 1, code: /SOLVER_(INTERNAL|WORKER_FAILED)/ }, `strategies: ${name}`);
+    })) await breaks({ spot, faults: everyone(on('strategy', 1, strategies(make))), use: ask, iteration: 1,
+      // One worker that has it all is asked for the list itself: one that is no such list is a fault of the worker.
+      code: spot === spotRiver && ['one too few', 'twice the same', 'no list'].includes(name) ? 'SOLVER_WORKER_FAILED' : 'SOLVER_INTERNAL' }, `strategies: ${name}`);
     for (const [name, make] of Object.entries({
       'one too few': (all) => all.slice(1), 'shorter': ([a, ...rest]) => [a.slice(1), ...rest], 'longer': ([a, ...rest]) => [Float64Array.of(...a, 0), ...rest], 'far too large': ([a, ...rest]) => [a.map(() => 1e9), ...rest], 'no number': ([a, ...rest]) => [a.map(() => NaN), ...rest],
       'twice the same': ([a, , ...rest]) => [a, a, ...rest], 'no list': () => undefined,
-    })) await breaks({ spot, faults: everyone(on('values', 1, values(make))), use: value, iteration: 1, code: /SOLVER_(INTERNAL|WORKER_FAILED)/ }, `values: ${name}`);
+    })) await breaks({ spot, faults: everyone(on('values', 1, values(make))), use: value, iteration: 1, code: 'SOLVER_INTERNAL' }, `values: ${name}`);
     // A question that is none is refused and leaves the solve as it was.
     const { createWorker } = fakes([]);
     const solver = await createThreewayWorkers(spot, { threads: 2, createWorker });
@@ -435,10 +453,12 @@ test('an abort closes the solve at any time', async () => {
   assert.deepEqual([solver.state, solver.iteration], ['closed', 0]);
 });
 
-/** Workers of which it is known how many are at work: `most` at once since it was last set; `asked` for each request sent, `answered` just before each answer arrives. */
+/** Workers of which it is known how many are at work on a traversal: `most` at once since it was last set; `asked` for each request sent, `answered` just before each answer arrives. `others`: the most at once that started (init) and that answered a question (strategy). */
 function counted() {
-  const seen = { now: 0, most: 0, asked: () => {}, answered: () => {} };
-  const one = { act: (_, type) => { if (type === 'eval') { seen.now += 1; seen.most = Math.max(seen.most, seen.now); seen.asked(); } return false; }, before: (type) => { if (type === 'eval') { seen.now -= 1; seen.answered(); } } };
+  const seen = { now: 0, most: 0, asked: () => {}, answered: () => {}, others: { init: 0, strategy: 0 } };
+  const now = { init: 0, strategy: 0 };
+  const one = { act: (_, type) => { if (type === 'eval') { seen.now += 1; seen.most = Math.max(seen.most, seen.now); seen.asked(); } else if (type in now) { now[type] += 1; seen.others[type] = Math.max(seen.others[type], now[type]); } return false; },
+    before: (type) => { if (type === 'eval') { seen.now -= 1; seen.answered(); } else if (type in now) now[type] -= 1; } };
   return { seen, createWorker: fakes([one, one, one, one]).createWorker };
 }
 
@@ -447,10 +467,13 @@ test('while a game is being played one worker computes, until setActive says oth
     const { seen, createWorker } = counted();
     const solver = await startThreewaySolve({ spec: TURN, threads: 3, maxBytes: 4 * GIB, createWorker, ...options });
     await solver.iterate();
-    assert.deepEqual([solver.threads, seen.most], [3, expected], JSON.stringify(options));
+    const everywhere = [...decisionsOf(spotTurn).values()].map(({ address }) => address);
+    await solver.strategies(everywhere);
+    assert.deepEqual([solver.threads, seen.most, seen.others], [3, expected, { init: expected, strategy: expected }], JSON.stringify(options));
     solver.setActive(Infinity);
     await solver.iterate();
-    assert.equal(seen.most, 3);
+    await solver.strategies(everywhere);
+    assert.deepEqual([seen.most, seen.others.strategy], [3, 3]);
     await solver.close();
   }
 });

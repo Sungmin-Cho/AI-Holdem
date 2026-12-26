@@ -30,9 +30,20 @@ import { threewayModel } from './threeway-utility.js';
 import { STREETS } from './tree.js';
 
 export const THREEWAY_VIEW = Object.freeze({
-  // The least share of the product of the others' reaches that the pairs a hand can meet must have for the hand to be valued.
-  // (Just above 1e-8 a value in a pot of 84.5 BB was off by 2e-6 BB; the error goes with the pot and against this share.)
-  facingShare: 1e-7,
+  // The least share of the product P of the others' reaches that the pairs a hand can meet must have for the hand to be valued.
+  // A hand that meets less than a ten-thousandth of the others' reaches has no value.
+  //
+  // A value is a sum over the ends below, divided by that mass. The sum is off by a part of P, however little the hand meets, so the
+  // value is off by that part over this share. Counted from the additions like the error of a mass (threeway-terminals.js EXACT_BELOW:
+  // u, n), with D for the most that two outcomes differ by for a player, in u x P x D:
+  //   chips         a third of a mass, (3 n + 1,514) / 3, and a showdown of three, 7.34 n + 1,833          8.34 n + 2,341
+  //   prize money   that showdown, 9 n + 2,017; who wins when the player does not, twice 8 n + 964;
+  //                 and a mass                                                                             28 n + 5,459
+  // and 500 for the sums over actions and cards on the way up. All of it x 1.31 for cards to come: the chance of one is 1 / 43 and
+  // 1 / 42, and 49 and 48 are gone through. For the most hands: 1.9e-12 and 5.7e-12. Over 1e-4, with the error of the mass that is
+  // divided by, a value is off by at most 1.9e-8 D and 5.7e-8 D. D is at most 8,000 BB, the largest pot and three stacks there can be
+  // (in prize money no stack is worth more than the largest one has in chips): 0.00016 BB and 0.00046 BB. Values are shown to 0.001.
+  facingShare: 1e-4,
 });
 
 function coded(code, message) {

@@ -203,10 +203,12 @@ test('ranges that cannot be dealt together are refused', () => {
   const orders = names.flatMap((a) => names.flatMap((b) => names.flatMap((c) => names.map((d) => [a, b, c, d])))).filter((order) => new Set(order).size === 4);
   assert.equal(orders.length, 24);
   for (const order of orders) assert.equal(refused({ ...least, board: ['Ac', 'Ad', '9h', '3s', 'Ks'].map((card) => card[0] + order[names.indexOf(card[1])]) }), null, order.join(''));
-  // Aces that leave queens against tens alone: 9.3e-8 of itself below the least share is below it; 9.2e-10 is not told from it.
+  // Aces that leave queens against tens alone: 9.3e-8 of itself below the least share is below it; 9.2e-10 and 7.4e-9 are not told
+  // from it.
   const aces = (second, third) => refused({ street: 'river', board: ['Ac', 'Ad', '9h', '3s', '8c'], ranges: [{ AA: 1 }, second, third] });
   assert.deepEqual(aces({ AKs: 0.9013, QQ: 0.0001 }, { AJs: 0.6689, TT: 0.0958 }), ['SOLVER_RANGE_EMPTY', 'threeway-ranges']);
   assert.equal(aces({ AKo: 1, AKs: 0.2065, QQ: 0.0124 }, { AKo: 1, AKs: 0.3082, TT: 0.0097 }), null);
+  assert.equal(aces({ AKo: 1, AKs: 0.1204, QQ: 0.0124 }, { AKo: 1, AKs: 0.3992, TT: 0.0097 }), null);
 });
 
 test('a tournament spot says where everyone sits, and its chips add up', () => {

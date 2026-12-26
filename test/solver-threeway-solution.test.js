@@ -235,9 +235,9 @@ test('hands that meet hardly anything count, and are valued only where the value
   const hidden = ranged({ board: PAIRED, pot: 8, stack: 17.5, ranges: [{ AA: 1, 22: 0.2 }, { AA: 1, KK: 0.0001 }, { AA: 1, KK: 0.0001 }] });
   const seen = await hold(hidden, solveOf(hidden, 5).solver);
   assert.ok(seen.hidden > 0, JSON.stringify(seen));
-  // On either side of the least share, at a large pot (1.04e-8 and 1.07e-7 of the others' reaches): the value that is shown is
+  // On either side of the least share, at a large pot (0.99e-4 and 1.03e-4 of the others' reaches): the value that is shown is
   // good.
-  for (const [KK, shown] of [[0.0001, false], [0.00032, true]]) {
+  for (const [KK, shown] of [[0.01, false], [0.0102, true]]) {
     const large = ranged({ board: PAIRED, pot: 84.5, stack: 172, ranges: [{ AA: 1, 22: 0.2 }, { AA: 0.8, KK }, { AA: 0.8, KK }] });
     const { solver } = solveOf(large, 20);
     await hold(large, solver);
@@ -245,8 +245,8 @@ test('hands that meet hardly anything count, and are valued only where the value
     const aces = Array.from(large.hands[0].cls, (cls, i) => i).filter((i) => HAND_CLASSES[large.hands[0].cls[i]] === 'AA');
     assert.ok(aces.length === 3 && aces.every((i) => held[i] && valued[i] === shown), `${KK}`);
   }
-  // One hand of a class meets 0.9e-7 of the others' reaches and has no value, the other 2.4e-7: the class is worth what that is.
-  const suited = [handsOf(['QsJs', 'QhJh', 'AhAd'], [1, 1, 0.5]), handsOf(['QsQh', '8d8h', 'QsTs'], [1, 0.9e-7, 1.5e-7]), handsOf(['KdKh', '7d7c'], [1, 0.4])];
+  // One hand of a class meets 0.9e-4 of the others' reaches and has no value, the other 2.4e-4: the class is worth what that is.
+  const suited = [handsOf(['QsJs', 'QhJh', 'AhAd'], [1, 1, 0.5]), handsOf(['QsQh', '8d8h', 'QsTs'], [1, 0.9e-4, 1.5e-4]), handsOf(['KdKh', '7d7c'], [1, 0.4])];
   suited.forEach((h, p) => { h.cls = Uint8Array.from(h.c1, (_, i) => [[40, 40, 0], [2, 5, 41], [1, 6]][p][i]); });
   const mixed = makeThreeway({ street: 'river', board: ints(['Ks', '9d', '4c', '7h', '2s']), pot: 8, stack: 17.5, hands: suited, sizes: THREEWAY_TREES.small });
   const either = randomly(mixed, 4).solver;
@@ -294,14 +294,14 @@ test('a share that is exactly the least counts, under every name of the suits, a
     assert.deepEqual([seldom.lineShare, seldom.reached, seldom.classes.map(({ cls }) => cls)], [0.001, true, ['KK']]);
     const less = await played(line, [1, 999 * (1 + 1e-6)]).node([0]);
     assert.deepEqual([less.lineShare, less.reached, less.classes], [0.001, false, []]);
-    // Aces that meet queens and tens alone, 0.0006 of 1.8 on one side and 0.0006 of 2 on the other: a ten-millionth. They have a
-    // value. (No other pair of these players' hands can be dealt with them.)
-    for (const [QQ, shown] of [[0.0001, true], [0.0001 * (1 - 1e-6), false]]) {
-      const few = river(PAIRED, [{ AA: 1, KK: 1 }, { AJs: 0.8997, QQ }, { AJs: 0.9997, TT: 0.0001 }]);
+    // Aces that meet queens and tens alone, 0.018 of 1.8 on both sides: a ten-thousandth. They have a value. (No other pair of
+    // these players' hands can be dealt with them.)
+    for (const [QQ, shown] of [[0.003, true], [0.003 * (1 - 1e-6), false]]) {
+      const few = river(PAIRED, [{ AA: 1, KK: 1 }, { AJs: 0.891, QQ }, { AJs: 0.891, TT: 0.003 }]);
       const numbers = await played(few, [1, 1]).numbers([]);
       const aces = Array.from(few.hands[0].c1, (_, i) => i).filter((i) => HAND_CLASSES[few.hands[0].cls[i]] === 'AA');
       assert.equal(aces.length, 1);
-      near(numbers.facing[aces[0]] / (sum([...numbers.reach[1]]) * sum([...numbers.reach[2]])), 1e-7, 2e-13, 'the share');
+      near(numbers.facing[aces[0]] / (sum([...numbers.reach[1]]) * sum([...numbers.reach[2]])), 1e-4, 2e-10, 'the share');
       assert.deepEqual([numbers.held[aces[0]], numbers.valued[aces[0]]], [true, shown]);
       if (!shown) below += 1;
     }
@@ -311,11 +311,11 @@ test('a share that is exactly the least counts, under every name of the suits, a
 
 test('a hand that meets exactly the least has a value, on whichever side of it the sums come out', async () => {
   // Aces that meet queens and tens alone again, among n suited and m offsuit hands with one of their aces. In ten-thousandths:
-  // 6 a of n w + 6 a on one side and 6 b of m v + 6 b on the other are a ten-millionth together, in whole numbers.
+  // 6 a of n w + 6 a on one side and 6 b of m v + 6 b on the other are a ten-thousandth together, in whole numbers.
   const sides = new Set();
-  for (const [a, b, w, v] of [[1, 1, 2997, 9999], [1, 1, 3997, 7499], [1, 1, 4797, 6249], [1, 1, 4997, 5999], [1, 1, 5997, 4999], [1, 1, 6247, 4799], [1, 1, 7497, 3999], [2, 1, 9369, 6399], [1, 3, 8997, 9997], [1, 3, 9997, 8997]]) {
+  for (const [a, b, w, v] of [[1, 1, 2, 5999], [1, 1, 3, 4999], [1, 1, 27, 999], [1, 1, 247, 119], [1, 1, 7, 2999], [1, 1, 147, 199], [1, 1, 3747, 7], [1, 2, 7, 5998], [1, 1, 1, 7499], [1, 1, 45, 624]]) {
     const [n, m] = [2, 6];
-    assert.equal(36 * a * b * 1e7, (n * w + 6 * a) * (m * v + 6 * b));
+    assert.equal(36 * a * b * 1e4, (n * w + 6 * a) * (m * v + 6 * b));
     const spot = ranged({ board: ['Ac', 'Ad', '9h', '3s', '8c'], pot: 7.5, stack: 2.5, ranges: [{ AA: 1 }, { AJs: w / 1e4, QQ: a / 1e4 }, { AKo: v / 1e4, TT: b / 1e4 }] });
     assert.deepEqual(spot.hands.map(({ c1 }) => c1.length), [1, n + 6, m + 6]);
     const { facing, reach, valued } = await createThreewaySolution({ spot, solver: createLocalThreeway({ spot }).solver }).numbers([]);
@@ -323,6 +323,78 @@ test('a hand that meets exactly the least has a value, on whichever side of it t
     sides.add(Math.sign(facing[0] - THREEWAY_VIEW.facingShare * (sum([...reach[1]]) * sum([...reach[2]]))));
   }
   assert.ok(sides.has(-1) && sides.has(0), 'some come out below, and some on it');
+});
+
+// Two aces and two kings are on the board, one player has the other aces and one the other kings: of the hands of the first player
+// those with an ace, weight 1, cannot be dealt, and what is left is 720 hands of a ten-thousandth each.
+const BLOCKING = ['Ac', 'Ad', 'Ks', 'Kc', '2d'];
+const withAce = (ranks) => Object.fromEntries([...ranks].flatMap((rank) => [[`A${rank}s`, 1], [`A${rank}o`, 1]]));
+const light = (weight) => { const ranks = [...'QJT9876543']; return Object.fromEntries(ranks.flatMap((high, k) => ranks.slice(k + 1).flatMap((low) => [[`${high}${low}s`, weight], [`${high}${low}o`, weight]]))); };
+/** A solve of `spot` with strategies written in: `sums` has for a decision (its key in decisionsOf) the sums of a hand by its class. */
+function written(spot, sums) {
+  const solve = createLocalThreeway({ spot });
+  const decisions = decisionsOf(spot);
+  for (const [key, of] of Object.entries(sums)) {
+    const { address, player, actions } = decisions.get(key);
+    const n = spot.hands[player].c1.length;
+    const rows = Array.from(spot.hands[player].cls, (cls) => of(HAND_CLASSES[cls]));
+    assert.ok(rows.every((row) => row.length === actions.length));
+    writeStrategy(spot, solve.pages(), address, Float64Array.from({ length: n * actions.length }, (_, x) => rows[x % n][Math.floor(x / n)]));
+  }
+  return createThreewaySolution({ spot, solver: solve.solver });
+}
+
+test('a share that is exactly the least counts where nearly all of a range is blocked: what is left is summed by itself', async () => {
+  // The sums over the whole range are a thousand times what can be dealt. Taken from them, these shares came out 6e-8 and 4e-8 of
+  // themselves too small, and the line and the action were not shown.
+  const river = (ranges) => ranged({ board: BLOCKING, pot: 7.5, stack: 2.5, ranges });
+  const heavy = (cls) => cls[0] === 'A';
+  const lines = river([{ ...withAce('QJT98765'), ...light(1e-4) }, { AA: 1 }, { KK: 1 }]);
+  assert.deepEqual(lines.hands.map(({ c1 }) => c1.length), [64 + 720, 1, 1]);
+  for (const [other, shown] of [[999, true], [999 * (1 + 1e-6), false]]) {
+    const { lineShare, reached } = await written(lines, { '': (cls) => (heavy(cls) ? [1, 0] : [1, other]) }).numbers([0]);
+    near(lineShare, 0.001, 1.1e-9, 'the line');
+    assert.equal(reached, shown, `${other}: ${lineShare}`);
+  }
+  const actions = river([{ ...withAce('QJT987654'), ...light(1e-4) }, { AA: 1, 22: 1e-4 }, { KK: 1 }]);
+  for (const [other, shown] of [[1986997, true], [1986999, false]]) {
+    const { overall, reached, supported, ev } = await written(actions, { '': (cls) => (heavy(cls) ? [1, 0] : [3000, other]), ' 0:check': (cls) => (cls === 'AA' ? [0, 1] : [1, 0]) }).numbers([0]);
+    near(overall[1], 0.005, 5.1e-9, 'the all-in');
+    assert.deepEqual([reached, supported, ev[1] !== null], [true, [true, shown], shown], `${other}: ${overall[1]}`);
+  }
+});
+
+test('and so does what a hand can meet, where nearly all of a range is blocked', async () => {
+  // The kings take away every hand of weight 1: 720 light ones are left, played once in 4,999 times 1,000. With kings half of what
+  // the first player has, the aces meet a ten-thousandth.
+  const spot = ranged({ board: BLOCKING, pot: 7.5, stack: 2.5, ranges: [{ KK: 1, AJs: 0.5 }, { ...Object.fromEntries([...'QJT987654'].flatMap((rank) => [[`K${rank}s`, 1], [`K${rank}o`, 1]])), ...light(1e-4) }, { AA: 1, 22: 1 }] });
+  for (const [other, shown] of [[3999, true], [3999 * (1 + 2e-6), false]]) {
+    const { facing, reach, held, valued } = await written(spot, { '': () => [1, 0], ' 0:check': (cls) => (cls[0] === 'K' ? [1, 0] : [1000, other]) }).numbers([0, 0]);
+    const aces = [...spot.hands[2].cls].findIndex((cls) => HAND_CLASSES[cls] === 'AA');
+    near(facing[aces] / (sum([...reach[0]]) * sum([...reach[1]])), 1e-4, 2.1e-10, 'the share');
+    assert.deepEqual([held[aces], valued[aces]], [true, shown], `${other}`);
+  }
+});
+
+test('in the largest spot there is a value is shown only where it has its digits', async () => {
+  // The aces win every deal they are in: the whole pot and both calls. What they meet is 720 hands of a ten-thousandth, of which
+  // `check` in `check + other` are played this way, among 72 hands of weight 1 that they block. At a ten-millionth of the others'
+  // reaches the value was 0.0018 big blinds off.
+  const [pot, stack] = [2000, 2000];
+  const spot = ranged({ board: BLOCKING, pot, stack, ranges: [{ ...withAce('QJT987654'), ...light(1e-4) }, { AA: 1, 22: 1 }, { KK: 1 }] });
+  const decisions = decisionsOf(spot);
+  const allIn = decisions.get(' 0:check').actions.at(-1).to;
+  assert.equal(allIn, stack);
+  for (const [check, other, share, shown] of [[1000, 9998999, 1e-7, false], [999, 8999, 1e-4, false], [1000, 8999, 1e-4, true], [1, 0, 1e-3, true]]) {
+    const lastOf = (actions, first = 0, last = 1) => actions.map((_, a) => (a === 0 ? first : a === actions.length - 1 ? last : 0));
+    const sums = Object.fromEntries([...decisions].map(([key, { actions }]) => [key, (cls) => (key !== '' ? lastOf(actions) : cls[0] === 'A' ? lastOf(actions, 1, 0) : lastOf(actions, check, other))]));
+    const { facing, reach, held, valued, ev } = await written(spot, sums).numbers([0]);
+    const aces = [...spot.hands[1].cls].findIndex((cls) => HAND_CLASSES[cls] === 'AA');
+    near(facing[aces] / (sum([...reach[0]]) * sum([...reach[2]])), share, 2e-3 * share, 'the share');
+    assert.deepEqual([held[aces], valued[aces]], [true, shown], `${check} ${other}`);
+    if (shown) near(ev.at(-1)[aces], pot + 2 * stack, 5e-4, 'the pot and both calls');
+    else assert.ok(ev.every((values) => values === null || Number.isNaN(values[aces])));
+  }
 });
 
 test('an answer that a solve comes to on the least share is given', async () => {
@@ -431,8 +503,8 @@ test('an answer is of one state of the solve', async () => {
 });
 
 test('a value that no hand can have breaks the solve, though it is within what all the pairs of hands allow', async () => {
-  // Two aces of the third player's four meet six pairs of kings of a hundredth each: 0.0006 of 36 pairs.
-  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot: 8, stack: 6.1, ranges: [{ AA: 1, 22: 0.2 }, { AA: 1, KK: 0.01 }, { AA: 1, KK: 0.01 }] });
+  // Two aces of the third player's four meet six pairs of kings of a fiftieth each: 0.0024 of 9.7 pairs.
+  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot: 8, stack: 6.1, ranges: [{ AA: 1, 22: 0.2 }, { AA: 1, KK: 0.02 }, { AA: 1, KK: 0.02 }] });
   const { solver } = solveOf(spot, 20);
   const aces = [...spot.hands[0].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[0].c2[i]) === 'Ad');
   const honest = await createThreewaySolution({ spot, solver }).numbers([]);
@@ -447,14 +519,14 @@ test('a value that no hand can have breaks the solve, though it is within what a
   assert.throws(() => other.iterate(), { code: 'SOLVER_INTERNAL' });
 });
 
-test('on the bubble of a tournament the rounding goes with all its chips', async () => {
-  // Two aces that meet little more than the least share of the others' reaches (1e-7), with hundreds of big blinds' worth to win.
-  // They were read 1.2e-6 and 2.0e-6 big blinds off, next to an edge between two values as they are shown.
+test('on the bubble of a tournament a hand that meets little more than the least is read right', async () => {
+  // Two aces that meet little more than the least share of the others' reaches, with hundreds of big blinds' worth to win: the
+  // rounding goes with all the chips there are. (At a thousandth of that share they were read 1.2e-6 and 2.0e-6 big blinds off.)
   const board = ['Qc', 'Qd', '9h', '3s', 'As'];
   const bubble = (behind, others, payouts, ranges) => makeThreeway({ street: 'river', board: ints(board), pot: 7.5, stack: behind, sizes: THREEWAY_TREES.small, hands: ranges.map((range) => rangeHands(range, ints(board))),
     utility: { kind: 'icm', seats: [0, 1, 2], stacks: [behind, behind, behind, ...others], starts: [behind + 2.5, behind + 2.5, behind + 2.5, ...others], payouts } });
-  const few = { AA: 0.489, KK: 0.0002 };
-  const less = { AA: 0.9947, KK: 0.0001 };
+  const few = { AA: 0.489, KK: 0.0065 };
+  const less = { AA: 0.9947, KK: 0.0031 };
   for (const [spot, iterations, path, player] of [
     [bubble(2.5, [1998.9867, ...Array(5).fill(1999)], [1432, ...Array(6).fill(1428)], [{ AA: 1, 22: 0.2 }, few, few]), 20, [], 0],
     [bubble(1, Array(6).fill(1990.5296), [...Array(6).fill(1429), 1426], [less, less, { AA: 1, 22: 0.2 }]), 2, [0, 0], 2],
@@ -464,35 +536,34 @@ test('on the bubble of a tournament the rounding goes with all its chips', async
     assert.equal(numbers.player, player);
     const aces = [...spot.hands[player].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[player].c2[i]) === 'Ad');
     const share = numbers.facing[aces] / [0, 1, 2].filter((x) => x !== player).reduce((product, x) => product * sum([...numbers.reach[x]]), 1);
-    assert.ok(numbers.valued[aces] && share < 1e-6 && numbers.ev[0][aces] > 500, `${share} ${numbers.ev[0][aces]}`);
+    assert.ok(numbers.valued[aces] && share < 1.2e-4 && numbers.ev[0][aces] > 500, `${share} ${numbers.ev[0][aces]}`);
     assert.ok((await hold(spot, solver)).values > 20);
   }
 });
 
 test('a hand that hardly meets anyone is read within the rounding where nearly all the others hold is blocked', async () => {
-  // Of 24 classes of aces none can be dealt with the aces of the first player: kings against kings are left, 1.03e-7 of the pairs.
-  // They always win, so what an all-in is worth is worked out from how often it is called. Of the two actions the check is read
-  // 2.70e-6 big blinds off and the all-in 1.51e-6, of the 9.75e-6 that are allowed for this money.
-  const others = { ...Object.fromEntries([...'KQJT98765432'].flatMap((rank) => [[`A${rank}s`, 0.9], [`A${rank}o`, 0.9]])), KK: 0.0106 };
+  // Of 24 classes of aces none can be dealt with the aces of the first player: kings against kings are left, 1.006e-4 of the
+  // pairs. They always win, so what an all-in is worth is worked out from how often it is called.
+  const others = { ...Object.fromEntries([...'KQJT98765432'].flatMap((rank) => [[`A${rank}s`, 0.9], [`A${rank}o`, 0.9]])), KK: 0.34 };
   const spot = ranged({ board: ['Ac', 'Ad', '9h', '3s', '8c'], pot: 180, stack: 5, ranges: [{ AA: 1, 22: 1 }, others, others] });
   const { solver } = solveOf(spot, 20);
   const { valued, facing, reach, ev, supported } = await createThreewaySolution({ spot, solver }).numbers([]);
   const aces = [...spot.hands[0].c1].findIndex((card, i) => [card, spot.hands[0].c2[i]].every((one) => cardStr(one)[0] === 'A'));
   const share = facing[aces] / (sum([...reach[1]]) * sum([...reach[2]]));
-  assert.ok(valued[aces] && supported[1] && share > 1e-7 && share < 1.1e-7 && ev[1][aces] > 184, `${share} ${ev[1][aces]}`);
+  assert.ok(valued[aces] && supported[1] && share > 1e-4 && share < 1.01e-4 && ev[1][aces] > 184, `${share} ${ev[1][aces]}`);
   assert.ok((await hold(spot, solver, (path) => path.length === 0)).values > 10);
 });
 
-test('in a large pot the rounding goes with the money', async () => {
+test('in a large pot a hand that meets little more than the least is read right', async () => {
   // Two aces of the third player's just above the least share: a check behind wins the whole pot from kings.
   const pot = 800;
   const stack = 1600;
-  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot, stack, ranges: [{ AA: 0.9947, KK: 0.0003 }, { AA: 0.9947, KK: 0.0003 }, { AA: 1, 22: 0.2 }] });
+  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot, stack, ranges: [{ AA: 0.9947, KK: 0.0065 }, { AA: 0.9947, KK: 0.0065 }, { AA: 1, 22: 0.2 }] });
   const solution = createThreewaySolution({ spot, solver: solveOf(spot, 20).solver });
   const { valued, facing, reach, ev } = await solution.numbers([0, 0]);
   const aces = [...spot.hands[2].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[2].c2[i]) === 'Ad');
   const share = facing[aces] / (sum([...reach[0]]) * sum([...reach[1]]));
-  assert.ok(valued[aces] && share < 2e-7, `${share}`);
+  assert.ok(valued[aces] && share < 1.2e-4, `${share}`);
   near(ev[0][aces], pot, within.read(spot), 'a check behind');
   assert.equal((await solution.node([0, 0], { side: 2, hand: ['Ah', 'Ad'] })).hand.ev[0], pot);
 });

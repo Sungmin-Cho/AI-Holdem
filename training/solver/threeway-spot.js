@@ -25,7 +25,8 @@ export const THREEWAY_LIMITS = Object.freeze({
   // capped at the smallest stack: what the two others could still bet between themselves is left out (and said so).
   maxSidePot: 10_000,
   // The least share of the products of the three ranges' weights that can be dealt together. The sums that take out shared
-  // cards err by some 1e-15 of those products, so a smaller share would leave its values without their digits.
+  // cards are off by a part of those products (threeway-terminals.js EXACT_BELOW), so a smaller share would leave the values of a solve
+  // without their digits.
   minDealShare: 1e-4,
 });
 

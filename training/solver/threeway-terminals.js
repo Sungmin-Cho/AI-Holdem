@@ -6,9 +6,9 @@
 // (inclusion and exclusion), so that an end costs the hands times the hands that hold one card, not the hands cubed. A
 // showdown reads those sums while the opponents' hands are added in order of strength.
 //
-// Taking out leaves a rounding error of some 1e-16 of the product of the two reaches. The traversal lives with it: its
-// values are divided by the weight of all deals, which a spot has enough of (threeway-spot.js). Whoever divides hand by
-// hand asks for exactMass.
+// Taking out leaves a rounding error that goes with the product of the two reaches, however little is left (how much: EXACT_BELOW).
+// The traversal lives with it: its values are divided by the weight of all deals, which a spot has enough of (threeway-spot.js).
+// Whoever divides hand by hand asks for exactMass.
 import { scoreCards } from '../../shared/poker-eval.js';
 import { runoutKey } from './kernel.js';
 
@@ -18,12 +18,30 @@ const D = 54;
 const ROW = 64;
 /** Bytes of a strength table per hand of the three players: order and strength (4 each), cards (2), four bounds (2 each). */
 export const TABLE_BYTES = 18;
-/** Below this share of what it was taken from, a difference is summed again (exactMass). */
-const EXACT_BELOW = 1e-6;
+/**
+ * Below this share of what it was taken from, a difference is summed again (exactMass).
+ *
+ * How far a mass can be off is counted here from its additions; it is not a number that was measured. u = 2^-53. n: the hands of a
+ * player, at most 1,176 (two of the 49 cards that a flop leaves). P: the product of the two reaches. A sum of k numbers, none of them
+ * negative, is off by at most (k - 1) u of itself, and at most 51 hands hold a card. What pairMass takes its result from is off by,
+ * in u x P:
+ *   the two totals without the hands that hold c or d, multiplied      2 (n + 102) + 1
+ *   W, over the 54 cards, at most 2 P                                  2 x 154
+ *   UA and UB of c and d, at most 4 P together                         4 x 101
+ *   E                                                                  n
+ *   EC of c and d, twice, at most 4 P                                  4 x 51
+ *   cross, of at most 102 pairs                                        102
+ *   the two products of what holds c and what holds d                  2 x 103
+ *   x y, and the twelve last steps between numbers below 7 P           1 + 84
+ * Together 3 n + 1,514, for the most hands 5,042 u = 5.6e-13. So a mass that is not summed again, more than 1e-3 of P, is off by at
+ * most 5.6e-10 of itself. One that is summed again is off by less: its rests, (n + 102) u of what they are taken from, are held to
+ * the same share: 1.5e-10.
+ */
+const EXACT_BELOW = 1e-3;
 /**
  * Whether a share worked out from these masses is at least `least`. One that is exactly the least counts, on whichever side of
- * it rounding leaves it: a mass that is not summed again errs by some 5e-15 of a product it is at least a millionth of
- * (EXACT_BELOW), which is 5e-15 / 1e-6 = 5e-9 of itself, rounded up to 1e-8.
+ * it rounding leaves it. A share is one sum of such masses over another, or over a product of reaches: it is off by at most
+ * 2 x 5.6e-10 = 1.2e-9 of itself (EXACT_BELOW), and 1e-8 is allowed.
  */
 const SHARE_ROUNDING = 1e-8;
 export const atLeast = (share, least) => share >= least * (1 - SHARE_ROUNDING);

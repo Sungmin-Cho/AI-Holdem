@@ -82,34 +82,38 @@ export const moneyOf = ({ pot, stack, utility }) => (utility ? utility.starts.re
  * How far rounding may take two ways to the same number apart, in big blinds: ROUNDING x money / share, but never less than a fixed
  * amount, which is what counts while there is little money.
  *   ROUNDING  what the sums that take out shared cards may err by where the least share is left, as a share of the product of the
- *             reaches they are of. Set by what was measured (below), and no proven bound
+ *             reaches they are of. Set by what was measured (below); it is no bound. Ranges built for it go beyond: 720 hands of weight
+ *             0.0001 next to 72 blocked ones of weight 1 left a mass 3.3e-14 of the product off. The bound, counted from the
+ *             additions, is 5.6e-13 (threeway-terminals.js), and tests of such ranges are held to that one
  *   share     how much of that product can be dealt. A value is such a sum divided by it, so the less is left the fewer digits
  *             the value has. The least that is taken: for the values and gains of a solve (`solve`) the least share of a spot's
  *             deals, for a value of a hand that is shown (`read`) the least a hand must meet
- * Values are shown to 0.001, and in the largest spot there is `read` allows less than that. Where the true one lies next to the
- * edge between two such steps the last digit may be one off; no larger difference passes. (The two shares are written out here:
- * read from the product, a lower one there would let more rounding pass.)
+ * Values are shown to 0.001, and `read` allows a thousandth of that: in the largest spots there are the first amount is 4e-7 (chips) and
+ * 9e-7 (a tournament), less than the fixed one. Where the true value lies next to the edge between two such steps the last digit may
+ * be one off; no larger difference passes. (The two shares are written out here: read from the product, a lower one there would let
+ * more rounding pass.)
  *
  * What was measured, on rivers alone: the largest error / allowed of all samples; how many samples had at most twice the least share;
  * the largest error x share / money of all samples, which is above ROUNDING only where more than twice the least share is left (the
  * error is held to the least one, so it is the first number that counts).
- *                                 run 1, blocked           run 1, mixed             run 2, mixed
- *   the three values add up to 0  0.287  5063  2.13e-15     0.264  1989  7.67e-15     0.240  4859  1.21e-14
- *     in prize money              0.186  3948  1.26e-15     0.162  1508  5.62e-15     0.115  3760  7.42e-15
- *   other names of the suits      0.039  5063  2.16e-16     0.032  1989  2.65e-16     0.030  4859  1.80e-16
- *     in prize money              0.020  4923  1.84e-16     0.018  1859  1.51e-16     0.018  4796  1.52e-16
- *   a value that is read          0.354  4008  4.28e-15     0.271   947  5.35e-15     0.254  2421  5.97e-15
- *     in prize money              0.182  4077  1.11e-15     0.111   973  3.70e-15     0.134  2310  1.48e-15
- * blocked: a pair on the board and the other two cards of its rank with one player, so that nearly every hand the others hold is
- * blocked. mixed: the same, and 4 to 41 classes of next to no weight in it. Seeds, numbers of spots and the rule were written down
- * before each run: error / allowed at most 0.5 where there are 1,000 samples near the least share, otherwise the last number at
- * most 2.5e-15. Run 1 (25,000 and 8,000 spots) did not pass it: the values that are read had 947 and 973 such samples in the mixed
- * spots, and 5.35e-15 and 3.70e-15. Run 2 (20,000 spots, new seeds) was added after that was seen, for want of samples; its own are
- * enough, and the larger ratio of both runs counts. In the largest spots there are `read` allows 0.0004 (chips) and 0.0009 (a
- * tournament). Two hands' strategies exchanged are off by 3,333,249 times what `solve` allows at least, in six spots.
+ *                      run 1, blocked       run 1, mixed         run 2, mixed         run 3, blocked       run 3, mixed
+ *   add up to 0        0.287 5063 2.13e-15  0.264 1989 7.67e-15  0.240 4859 1.21e-14  0.277 4994 1.75e-15  0.205 3969 1.31e-14
+ *     in prize money   0.186 3948 1.26e-15  0.162 1508 5.62e-15  0.115 3760 7.42e-15  0.159 4089 1.37e-15  0.121 3253 5.88e-15
+ *   names of suits     0.039 5063 2.16e-16  0.032 1989 2.65e-16  0.030 4859 1.80e-16  0.037 4994 3.47e-16  0.038 3969 2.90e-16
+ *     in prize money   0.020 4923 1.84e-16  0.018 1859 1.51e-16  0.018 4796 1.52e-16  0.018 5090 1.45e-16  0.019 4059 1.28e-16
+ *   a value read       0.354 4008 4.28e-15  0.271  947 5.35e-15  0.254 2421 5.97e-15  0.080 9462 4.37e-15  0.047 7577 1.49e-14
+ *     in prize money   0.182 4077 1.11e-15  0.111  973 3.70e-15  0.134 2310 1.48e-15  0.022 9122 1.67e-15  0.015 7539 4.43e-15
+ * add up to 0: the three values of a spot; names of suits: the same spot under other names of them. blocked: a pair on the board and
+ * the other two cards of its rank with one player, so that nearly every hand the others hold is blocked. mixed: the same, and 4 to 41
+ * classes of next to no weight in it. Seeds, numbers of spots and the rule were written down before each run: error / allowed at most
+ * 0.5 where there are 1,000 samples near the least share, otherwise the last number at most 2.5e-15. Run 1 (25,000 and 8,000 spots) did
+ * not pass it: the values that are read had 947 and 973 such samples in the mixed spots, and 5.35e-15 and 3.70e-15. Run 2 (20,000 spots,
+ * new seeds) was added after that was seen, for want of samples; its own are enough. In both a hand was valued down to a ten-millionth of
+ * the others' reaches (`read` 1e-7). Run 3 (25,000 and 20,000 spots, new seeds) is of the code as it is, with 1e-4; it passed. Two
+ * hands' strategies exchanged are off by 3,333,249 times what `solve` allows at least, in six spots.
  */
 export const ROUNDING = 5e-15;
-export const LEAST_SHARE = Object.freeze({ solve: 1e-4, read: 1e-7 });
+export const LEAST_SHARE = Object.freeze({ solve: 1e-4, read: 1e-4 });
 export const within = {
   solve: (spot) => Math.max(1e-9, (ROUNDING / LEAST_SHARE.solve) * moneyOf(spot)),
   read: (spot) => Math.max(1e-6, (ROUNDING / LEAST_SHARE.read) * moneyOf(spot)),

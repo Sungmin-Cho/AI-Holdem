@@ -2,7 +2,7 @@
 // three hands that can be dealt, and against tournament prizes worked out by hand (issue 521).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cardInt, scoreCards } from '../shared/poker-eval.js';
+import { cardInt, cardStr, scoreCards } from '../shared/poker-eval.js';
 import { atLeast, createTerminals, terminalBytes, tripleMass } from '../training/solver/threeway-terminals.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
 import { handsOf, ints, random } from './helpers/solver-threeway-fixtures.mjs';
@@ -163,8 +163,33 @@ test('small masses among large ones have their digits', () => {
   assert.ok(small > 200, `${small}`);
 });
 
+test('a mass is right to what its additions are counted to allow, wherever it stops being summed again', () => {
+  // One of the others holds 72 hands of weight 1 that are all blocked, and 720 of the same small weight each, so that the rounding of
+  // the sums goes one way. Aces of the hand itself block them, or aces of the third player: then it is the rest for one hand of q
+  // that is left of a subtraction. Of the counted 5.6e-10 of a mass (EXACT_BELOW) some 3e-11 is seen.
+  const board = ints(['Ac', 'Ad', 'Ks', 'Kc', '2d']);
+  const free = without(board).filter((card) => !cardStr(card).startsWith('A') && !cardStr(card).startsWith('K') && !cardStr(card).startsWith('2'));
+  const heavy = ['As', 'Ah'].flatMap((ace) => free.filter((card) => !cardStr(card).startsWith('3')).map((card) => [cardStr(card), ace]));
+  const light = free.flatMap((a, x) => free.slice(x + 1).filter((b) => cardStr(b)[0] !== cardStr(a)[0]).map((b) => [cardStr(a), cardStr(b)]));
+  assert.deepEqual([heavy.length, light.length], [72, 720]);
+  const [aces, many, kings] = [handsOf(['AsAh']), handsOf([...heavy, ...light].map((pair) => pair.join(''))), handsOf(['KhKd'])];
+  for (const [who, hands] of [['its own aces', [aces, many, kings]], ['aces of q', [kings, aces, many]]]) {
+    const terminals = createTerminals({ hands, board });
+    const mass = new Float64Array(1);
+    let small = 0;
+    for (let k = 0; k <= 200; k += 1) {
+      const weight = 10 ** (-8 + (k * 7) / 200);
+      const [rq, rr] = hands.slice(1).map((of) => (of === many ? Float64Array.from({ length: 792 }, (_, j) => (j < 72 ? 1 : weight)) : Float64Array.of(1)));
+      terminals.exactMass(0, rq, rr, mass);
+      assert.ok(Math.abs(mass[0] / (720 * weight) - 1) <= 5.6e-10, `${who}, ${weight}: ${mass[0]} for ${720 * weight}`);
+      if (720 * weight < 1e-3 * 72) small += 1;
+    }
+    assert.ok(small > 100 && small < 190, `${small}`);
+  }
+});
+
 test('a share that is exactly the least counts, and one a hundred-millionth of itself below it: rounding goes no further', () => {
-  for (const least of [1e-7, 1e-4, 0.001, 0.005, 1]) {
+  for (const least of [1e-4, 0.001, 0.005, 1]) {
     assert.deepEqual([2, 1, 1 - 1e-15, 1 - 0.9e-8].map((part) => atLeast(least * part, least)), [true, true, true, true], `${least}`);
     assert.deepEqual([1 - 1.1e-8, 0.5, 0, NaN].map((part) => atLeast(least * part, least)), [false, false, false, false], `${least}`);
   }
