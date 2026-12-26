@@ -256,10 +256,10 @@ test('B2a tight: two seats of different stacks on the real pair table agree with
   const model = jointModel(2, { pair: realPair }, { pair: pairSha });
   const makeP2 = (s) => createSolver(s, realPair);
   const makeNudged = (s) => createSolver(s, nudged(realPair));
-  // [stacks, ante, count]: self, p5 at the count (first past 1e-9)
+  // [stacks, ante, count]: self, p5 at the count (first past 1e-9); default stops 25, 25
   for (const [stacks, ante, count] of [
-    [[1500, 2500], 0, 500], // MEASURE
-    [[2500, 1600], 100, 500], // MEASURE
+    [[1500, 2500], 0, 500], // self 7.3e-14 (never), p5 7.4e-14 (never)
+    [[2500, 1600], 100, 500], // self 9.7e-14 (never), p5 2.2e-14 (never)
   ]) {
     assertFixture(`2 seats ${stacks.map((x) => x / 100).join('/')} BB ante ${ante}`, {
       shape: { seats: 2, stacks, ante }, count, model, makeP2, makeNudged, C: 169,
@@ -270,9 +270,10 @@ test('B2a tight: two seats of different stacks on the real pair table agree with
 test('B2a tight: three seats of different stacks on a synthetic bundle (side pots of two seats: Q) agree with P2 to 1e-9', () => {
   const bundle = syntheticBundle(5, 33);
   const model = jointModel(3, bundle);
+  // [stacks, ante, count]: self, p5 at the count (first past 1e-9); default stops 25, 25
   for (const [stacks, ante, count] of [
-    [[1600, 2500, 1500], 0, 500], // MEASURE
-    [[2500, 1500, 2000], 100, 500], // MEASURE
+    [[1600, 2500, 1500], 0, 500], // self 1.6e-14 (never), p5 5.4e-14 (never)
+    [[2500, 1500, 2000], 100, 500], // self 2.6e-22 (never), p5 4.2e-22 (never)
   ]) {
     const { spec, tables } = specOf({ seats: 3, stacks, ante, maxIterations: 1 });
     const tree = createPreflopSolver(spec, tables, model).tree;
@@ -291,10 +292,11 @@ test('B2a tight: four, six and nine seats of different stacks on the independent
   const p2Model = p2IndependentModel(input);
   const p2Nudged = p2IndependentModel(nudgedInput(input));
   const model = independentModel(modelSnapshot(p2Model));
+  // [stacks, cap, ante, count]: self, p5 at the count (first past 1e-9); default stops 25, 25, 50
   for (const [stacks, cap, ante, count] of [
-    [[2500, 1500, 2000, 1800], 3, 100, 500], // MEASURE
-    [[1500, 2500, 1700, 2500, 2000, 1600], 3, 0, 500], // MEASURE
-    [[2000, 1500, 2500, 1600, 2500, 1800, 1500, 2200, 1900], 2, 100, 200], // MEASURE
+    [[2500, 1500, 2000, 1800], 3, 100, 500], // self 1.3e-13 (never), p5 1.8e-13 (never)
+    [[1500, 2500, 1700, 2500, 2000, 1600], 3, 0, 500], // self 1.6e-15 (never), p5 2.3e-15 (never)
+    [[2000, 1500, 2500, 1600, 2500, 1800, 1500, 2200, 1900], 2, 100, 200], // self 8.4e-14 (never), p5 1.8e-14 (never)
   ]) {
     assertFixture(`${stacks.length} seats ${stacks.map((x) => x / 100).join('/')} BB cap ${cap} ante ${ante}`, {
       shape: {
