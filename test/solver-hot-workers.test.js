@@ -5,10 +5,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { FLOP_HOT, admitFlop, admitFlopAt, flopBytes, perIterationMs } from '../training/solver/flop-limits.js';
-import { HOT_LIMIT, heapPlan } from '../training/solver/kernel-heap.js';
+import { FLOP_CHILD_BYTES, FLOP_HOT, admitFlop, admitFlopAt, flopBytes, flopQueryBytes, perIterationMs } from '../training/solver/flop-limits.js';
+import { HOT_LIMIT, heapPlan, hotChoice, laneChoice } from '../training/solver/kernel-heap.js';
 import { forgetHotModule } from '../training/solver/kernel-hot.js';
-import { estimateKernelBytes, exportNeed, kernelBudget, planSplit } from '../training/solver/kernel-split.js';
+import { estimateKernelBytes, exportNeed, kernelBudget, planSplit, queryArenaVectors, queryTableBytes } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { normalizeSpec } from '../training/solver/spot.js';
 import { createLabSolve } from '../tools/lab-solver-job.js';
@@ -342,6 +342,25 @@ test('what a flop solve of the lab needs does not count the copy of an export, a
     const asked = new Set(fakes.created.flatMap((worker) => worker.received.map(({ type }) => type)));
     assert.ok(!asked.has('export') && !asked.has('copy'), [...asked].join());
   }
+});
+
+test('what queries leave in a shard is counted once for each of its heaps: in an export\'s need and in what the lab admits', () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const { entries: [entries] } = planSplit(kernelSpot, { threads: 1 });
+  const whole = heapPlan(kernelSpot, entries, HOT_LIMIT).heaps[0].bytes;
+  const limit = Math.ceil(whole / 2.5 / PAGE) * PAGE;
+  const { length } = heapPlan(kernelSpot, entries, limit).heaps;
+  assert.ok(length >= 3, `${length} heaps`);
+  // Each heap is a part of its own: its query arena and its tables.
+  const each = queryArenaVectors(kernelSpot, hotChoice(kernelSpot.templateSet.templates), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
+  const [one, several] = [HOT, { limit }].map((hot) => kernelBudget(kernelSpot, { threads: 1, hot }));
+  assert.deepEqual([one.hot.workers[0].hot.kept, several.hot.workers[0].hot.kept], [each, length * each]);
+  assert.equal(several.hot.kept - one.hot.kept, (length - 1) * each);
+  // (Never less than a shard on ordinary arrays keeps.)
+  const plain = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
+  assert.equal(flopQueryBytes(kernelSpot, 1, several.hot.workers) - flopQueryBytes(kernelSpot, 1), length * each - plain);
+  assert.equal(flopQueryBytes(kernelSpot, 1, one.hot.workers) - flopQueryBytes(kernelSpot, 1), Math.max(each, plain) - plain);
+  assert.equal(flopBytes(kernelSpot, 1, { limit }), several.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, 1, several.hot.workers));
 });
 
 test('a heap of every shard: the plan of each worker is what its estimate says', () => {
