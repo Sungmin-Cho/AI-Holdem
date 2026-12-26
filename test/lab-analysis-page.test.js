@@ -7,8 +7,11 @@ import { ANALYSIS_BOUNDS_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS
   LAB_HONESTY_KO } from '../server/drill-public/lab-format.js';
 import { notSolved } from '../training/solver/analysis-record.js';
 import { GAMES, allOf, analysisService, analysisTab, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
-import { HTML, TOKEN } from './helpers/lab-page-harness.mjs';
+import { HTML, TOKEN, open } from './helpers/lab-page-harness.mjs';
 import { plannedRow, pushedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
+import { startDrillServer } from '../tools/drill-server.js';
 
 const [A, B, C] = GAMES;
 const excluded = (reason, extra = {}) => plannedRow({ status: 'excluded', reason, ...extra });
@@ -223,4 +226,40 @@ test('the run’s line names the tournament only with how it stands', async (t) 
   await page.settled();
   assert.doesNotMatch(page.runLine(), /핸드 —|\d\/\d/);
   assert.equal(page.$('an-stop').disabled, false);
+});
+
+test('the page against the real service: a finished tournament listed, analysed, and its record on screen', async (t) => {
+  const store = createOwnedTempDir('lab-analysis-page');
+  const hand = (script) => ({ hero: 'BTN/SB', holes: { user: ['As', 'Ad'], p1: ['Qh', '3h'] }, board: ['Ks', '9d', '4c', '7h', '2s'], script: { preflop: script } });
+  const { gameId } = await playScriptedHands(store, { aiCount: 1, startStack: 1000, blinds0: [50, 100], stacks: { user: 1500, p1: 1000 },
+    hands: [hand({ 'BTN/SB': [['fold']] }), hand({ 'BTN/SB': [['raise', 200]] }), hand({ 'BTN/SB': [['raise', 1500]], BB: [['call']] })] });
+  const server = await startDrillServer({ storeDir: store, token: TOKEN });
+  t.after(() => server.close());
+  const asked = [];
+  const page = await open(t, { svc: { fetcher: (path, init) => { asked.push(path); return fetch(`http://127.0.0.1:${server.port}${path}`, init); } } });
+  assert.equal(page.$('tab-analysis').hidden, false);
+  page.$('tab-analysis').click();
+  await page.settled();
+  assert.deepEqual([page.controller.state.an.gameId, page.$('an-games').children.length], [gameId, 1]);
+  assert.match(page.$('an-games').children[0].textContent, /2인 · 3핸드$/);
+  assert.equal(asked.some((path) => path.startsWith('/api/lab/analys')), false);
+  page.$('an-start').click();
+  await page.settled();
+  const until = Date.now() + 60_000;
+  while (page.controller.state.an.run) { assert.ok(Date.now() < until, 'the analysis ends'); await new Promise((resolve) => { setTimeout(resolve, 25); }); await page.poll(); }
+  assert.match(page.$('an-line').textContent, /분석이 끝났습니다\. 결정 3\/3개까지/);
+  page.$('an-read').click();
+  await page.settled();
+  assert.match(page.view(), /전체 3개 결정 가운데 지원 2개/);
+  assert.deepEqual(rowsOf(page).map((b) => b.dataset.labCell), ['an:row:1:0', 'an:row:3:0']);
+  press(page, 'valueless');
+  assert.match(rowsOf(page)[2].textContent, /핸드 2 .*내 행동이 푸는 게임에 없음/);
+  press(page, 'row:1:0');
+  assert.match(page.view(), /고른 행동 폴드 → 값이 가장 높은 행동 올인/);
+  assert.match(page.view(), /1,500칩 → 푼 스택 15\.00BB/);
+  assert.equal(page.view().includes('Q'), false, 'nothing of the other seat’s cards');
+  page.$('an-all').click();
+  await page.settled();
+  assert.match(page.view(), /저장된 분석을 합친 것/);
+  assert.match(page.view(), /전체 3개 결정 가운데 지원 2개/);
 });
