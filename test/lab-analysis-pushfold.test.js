@@ -80,6 +80,12 @@ test('a solve that is not over, or did not reach what the lab claims, gives no v
   while (short.progress().phase === 'running') short.advance({ budgetMs: 200 });
   const { accurate, maxGainBb, iterations, model, ...rest } = short.grid({ node: '0:', cls: 0, action: 1 });
   assert.deepEqual([accurate, maxGainBb, iterations > 0, model.kind, rest], [false, 0.02, true, 'exact-pair', {}]);
+  // Nor is there a value where the profile that is looked at is not worth, to the last bit, what the solve says it is.
+  const other = solved((request, tables) => createPushFoldAnalysisJob(request, tables, { make: (...args) => {
+    const lab = createPushFoldJob(...args);
+    return { ...lab, result: () => { const result = lab.result(); return result.phase === 'done' ? { ...result, gains: [result.gains[0], result.gains[1] + 1e-12] } : result; } };
+  } }));
+  assert.throws(() => other.grid({ node: '0:', cls: 0, action: 1 }), { code: 'LAB_FAILED' });
   const job = solved(createPushFoldAnalysisJob);
   assert.throws(() => job.grid({ node: '9:', cls: 0, action: 1 }), { code: 'LAB_FAILED' });
   assert.throws(() => job.grid({ node: '0:', cls: 169, action: 1 }), { code: 'LAB_FAILED' });

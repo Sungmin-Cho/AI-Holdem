@@ -68,13 +68,13 @@ test('a push/fold value says the model it was solved in and the stacks that were
 
 test('every decision is in exactly one count, and only counted ones are in the sum', () => {
   const rows = [solvedRow({ loss: 0.1 }), solvedRow({ loss: 0.2 }), solvedRow({ loss: 5, outside: true }), solvedRow({ loss: 7, compared: 1 }), solvedRow({ loss: 9, outside: true, compared: 1 }),
-    pushedRow({ loss: 0.3 }), plannedRow(), notSolved(plannedRow(), 'deadline'), notSolved(plannedRow(), 'accuracy', POSTFLOP),
+    pushedRow({ loss: 1.005 }), plannedRow(), notSolved(plannedRow(), 'deadline'), notSolved(plannedRow(), 'accuracy', POSTFLOP),
     ...ANALYSIS_REASONS.filter((reason) => reason !== 'rarely-played').map((reason) => plannedRow({ status: 'excluded', reason }))];
   const totals = totalsOf(rows);
   assert.deepEqual([totals.decisions, totals.counted, totals.hypothetical, totals.uncompared, totals.notSolved, totals.pending], [rows.length, 3, 2, 1, 2, 1]);
   assert.deepEqual(Object.keys(totals.excluded), [...ANALYSIS_REASONS]);
   assert.deepEqual(Object.values(totals.excluded), [...Array(12).fill(1), 0]);
-  assert.deepEqual(totals.lossBb, { chip: 0.6, prize: 0.6 }, 'in whole thousandths: 0.1 + 0.2 + 0.3 is 0.6');
+  assert.deepEqual(totals.lossBb, { chip: 1.305, prize: 1.305 }, 'in whole thousandths: 0.1 + 0.2 + 1.005 is 1.305');
   const sum = totals.counted + totals.hypothetical + totals.uncompared + totals.notSolved + totals.pending + Object.values(totals.excluded).reduce((a, b) => a + b, 0);
   assert.equal(sum, totals.decisions);
   assert.deepEqual(totalsOf([...rows].reverse()), totals);
