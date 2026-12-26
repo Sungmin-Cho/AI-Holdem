@@ -226,7 +226,12 @@ export async function runLabJourney(outDir) {
     assert.match(hit.view, /2인 · 스택 SB 20 · BB 15BB · 앤티 없음 · 칩 EV/);
     assert.equal(await evaluate(`(() => { const inputs = [...document.querySelectorAll('#pre-stacks input')];
       inputs.forEach((input) => { input.value = '30'; input.dispatchEvent(new Event('input')); input.dispatchEvent(new Event('change')); }); return inputs.length; })()`), 2);
-    const edited = await waitPre((value) => value.cells === 169, 'the result after the form was edited');
+    // (a repaint after the edit: down the same action as before, so the page paints the result anew while the form says 30)
+    const downHit = hit.actions.findIndex(([, way]) => way === 'down');
+    assert.ok(downHit >= 0, 'an action with a decision after it');
+    assert.equal(await evaluate(`(() => { const item = document.querySelectorAll('#lab-view .lab-actions .lab-action')[${downHit}]; item?.querySelector('button')?.click(); return Boolean(item); })()`), true);
+    const edited = await waitPre((value) => value.back === 2 && value.cells === 169 && value.head !== hit.head, 'the decision after an action, painted after the form was edited');
+    assert.equal(await evaluate(`[...document.querySelectorAll('#pre-stacks input')].map((input) => input.value).join(',')`), '30,30', 'the form still says 30');
     assert.match(edited.view, /2인 · 스택 SB 20 · BB 15BB · 앤티 없음 · 칩 EV/);
     assert.doesNotMatch(edited.view, /스택 30BB|SB 30/);
     check('preflop-cache-hit-from-disk', { line: hit.line });

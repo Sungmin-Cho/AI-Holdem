@@ -93,7 +93,9 @@ test('every simplification label has its own sentence, and one the page does not
   assert.match(abstractionLine('tree-v2'), /짧은 스택이 콜로 올인한 뒤에도 남은 좌석은 레이즈할 수 있고/);
   assert.match(abstractionLine('tree-v2'), /팟에 두 좌석 이상이 남은 채 한 좌석이라도 칩을 다 넣고 베팅이 끝나면.+바로 쇼다운합니다/);
   assert.match(abstractionLine('tree-v2'), /100·100·100·15BB\(앤티 100%\)에서 두 좌석이 30\.36BB씩 넣은 뒤 15BB인 BB가 콜로 올인해 베팅이 끝나면, 두 좌석은 69\.64BB씩 남긴 채 쇼다운합니다/);
-  assert.doesNotMatch(abstractionLine('tree-v1'), /칩을 다 넣은 채/);
+  // the sentence of v1 keeps its own all-in rule and showdown, and says nothing of v2's short stack or its example
+  assert.match(abstractionLine('tree-v1'), /올인 뒤에는 레이즈가 없습니다\. 올인을 콜한 뒤 남은 칩은 쓰지 않고 바로 쇼다운합니다\.$/);
+  assert.doesNotMatch(abstractionLine('tree-v1'), /짧은 스택|콜로 올인|30\.36BB|69\.64BB/);
   // (J4) what the caps change, with what was not measured
   assert.match(abstractionLine('caps-3322'), /6인 100BB에서 최대 0\.018BB, 9인 100BB에서 최대 0\.032BB.+재지 않았습니다/);
   // (B9 of PR-A, the product model on the committed tables: both families' errors and the least decomposed shares)
