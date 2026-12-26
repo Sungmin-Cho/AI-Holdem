@@ -78,8 +78,8 @@ async function startFailing({ port, dir, closeFails = false }) {
   const realClose = http.Server.prototype.close;
   if (closeFails) {
     http.Server.prototype.close = function close(callback) {
-      // The server really closes; only its callback reports a failure.
-      return realClose.call(this, () => callback(new Error('close boom')));
+      // The server really closes; only its callback reports a failure, one turn of the event loop after the close itself.
+      return realClose.call(this, () => setImmediate(() => callback(new Error('close boom'))));
     };
   }
   const uncaught = [];
@@ -91,7 +91,11 @@ async function startFailing({ port, dir, closeFails = false }) {
       startServer({ gameDir: dir, port, token: TOKEN }).then(
         (relay) => ({ resolved: relay }),
         // Whether the server had finished closing (its 'close' event) at the moment the start was rejected.
-        (error) => ({ rejected: error, closedAtRejection: servers.made[0]?.closeEventSeen === true }),
+        (error) => ({
+          rejected: error,
+          closedAtRejection: servers.made[0]?.closeEventSeen === true,
+          closeErrorAtRejection: error.closeError?.message,
+        }),
       ),
       sleep(3000).then(() => ({ pending: true })),
     ]);
@@ -134,7 +138,8 @@ test('#552 the rejection is the write failure even when closing the server fails
     assert.deepEqual(uncaught, []);
     assert.equal(outcome.pending, undefined, 'the start promise settles');
     assert.equal(outcome.rejected, fault.thrown[0], 'the original error is not replaced by the close error');
-    assert.equal(outcome.rejected.closeError?.message, 'close boom', 'the close error is kept beside it, so the close was waited for');
+    // Read at the moment of the rejection, not later: a start that rejected without waiting for the close would not have it yet.
+    assert.equal(outcome.closeErrorAtRejection, 'close boom', 'the close was waited for, and its error is kept beside the original');
     assert.equal(servers.made[0].listening, false);
     assert.equal(await rebind(port), true);
   } finally {
@@ -148,11 +153,15 @@ test('#552 after a failed start the same directory and port start normally and w
   const { outcome, servers } = await startFailing({ port, dir });
   servers.closeLeft();
   assert.ok(outcome.rejected, 'the first start failed');
+  const startedAfter = Date.now();
   const relay = await startServer({ gameDir: dir, port, token: TOKEN });
   try {
     assert.equal(relay.port, port);
+    assert.equal(relay.server.listenerCount('error'), 0, 'the start-only error listener is gone once the relay is up');
     const lock = JSON.parse(fs.readFileSync(path.join(dir, 'lock.json'), 'utf8'));
     assert.deepEqual([lock.serverPid, lock.port, lock.sessionToken], [process.pid, port, TOKEN]);
+    assert.match(lock.startedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    assert.ok(Date.parse(lock.startedAt) >= startedAfter - 1000 && Date.parse(lock.startedAt) <= Date.now() + 1000, lock.startedAt);
   } finally {
     await relay.close();
   }
