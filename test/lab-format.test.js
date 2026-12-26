@@ -4208,3 +4208,61 @@ test('#371: an answer that fails releases only its own reservation: a later clic
   await h.controller.settled();
   assert.deepEqual([h.posts('/api/lab/grade').map((request) => request.body.action), h.state.feedback?.action, h.state.results.length, h.state.grading], [[0, 1], 1, 1, false]);
 });
+
+test('#487 a solve against a bot in words: its phase, what it found, its decisions, its refusals, and practice against it kept apart', async () => {
+  const format = await import('../server/drill-public/lab-format.js');
+  for (const name of ['LAB_BOTS_KO', 'botLabel', 'botNodeLine', 'botPhaseLine', 'botSummaryLines', 'LAB_BOT_SPOT_KO']) assert.ok(Object.hasOwn(format, name), `the page's words have ${name}`);
+  const { LAB_BOTS_KO, botLabel, botNodeLine, botPhaseLine, botSummaryLines, LAB_BOT_SPOT_KO } = format;
+  const { EXPLOIT_POLICY_IDS } = await import('../training/solver/exploit.js');
+  // Every bot the service offers has a name of its own on the page.
+  assert.deepEqual(Object.keys(LAB_BOTS_KO).sort(), [...EXPLOIT_POLICY_IDS].sort());
+  assert.equal(new Set(Object.values(LAB_BOTS_KO)).size, EXPLOIT_POLICY_IDS.length);
+  assert.equal(botLabel('maniac-v3'), '매우 공격적(Maniac)');
+  assert.equal(botLabel('other-v9'), 'other-v9');
+  // The phase, said before the rest of the line; nothing for a solve without a bot.
+  assert.equal(botPhaseLine({ state: 'running' }), '');
+  assert.equal(botPhaseLine({ exploit: { policyId: 'nit-v3', side: 0, seeds: 32, phase: 'convert' } }), '매우 타이트(Nit) 상대 · 봇 전략을 트리로 옮기는 중');
+  assert.equal(botPhaseLine({ exploit: { policyId: 'nit-v3', side: 0, seeds: 32, phase: 'solve' } }), '매우 타이트(Nit) 상대 · 균형 풀이 중');
+  assert.equal(botPhaseLine({ exploit: { policyId: 'nit-v3', side: 0, seeds: 32, phase: 'done' } }), '매우 타이트(Nit) 상대 · 최적 대응까지 끝');
+  assert.equal(botPhaseLine({ exploit: { policyId: 'nit-v3', side: 0, seeds: 32, phase: null } }), '매우 타이트(Nit) 상대 · 단계 모름');
+  // What it found: the values with their seeds' errors, whether the gain is told apart from them, a loose equilibrium,
+  // the sizes moved.
+  const summary = { value: 1.234, valueSe: 0.05, eqValue: 0.4, eqVsBot: 0.5, gain: 0.734, gainSe: 0.4, indistinguishable: true, eq: { iterations: 40, gapShare: 0.0213, converged: false },
+    blocks: 2, distinct: 2, sizes: { mapped: 3, unmapped: 1, p50: 0.05, p90: 0.1, max: 0.2 }, shares: { value: 0.1234, gain: 0.0734 } };
+  assert.deepEqual(botSummaryLines(summary), [
+    '최적 대응 값: 쌍당 1.23BB ± 0.05(팟의 12.3%, 시드 묶음 2개)',
+    '균형 전략을 그대로 쓸 때 봇 상대 값: 0.5BB · 균형 게임 값: 0.4BB',
+    '공략 이득: 0.73BB ± 0.4(팟의 7.3%) — 시드 편차와 구분되지 않음',
+    '균형 풀이가 덜 풀려(균형까지 팟의 2.13%) 이득은 참고값입니다.',
+    '봇의 레이즈를 트리 크기로 옮긴 것: 3건, 옮기지 못한 것 1건 · 오차(팟 대비) 중앙 5.0% · 90% 10.0% · 최대 20.0%',
+  ]);
+  const settled = botSummaryLines({ ...summary, indistinguishable: false, eq: { ...summary.eq, converged: true }, sizes: { mapped: 0, unmapped: 0, p50: null, p90: null, max: null } });
+  assert.equal(settled.length, 4);
+  assert.equal(settled[2], '공략 이득: 0.73BB ± 0.4(팟의 7.3%)');
+  assert.equal(settled[3], '봇의 레이즈를 트리 크기로 옮긴 것: 0건');
+  assert.deepEqual(botSummaryLines(null), []);
+  // A decision of the bot says so; any other says nothing.
+  assert.equal(botNodeLine({ kind: 'decision' }), '');
+  assert.equal(botNodeLine({ kind: 'decision', locked: true }), '봇의 결정입니다: 봇 정책을 이 트리로 옮긴 고정 전략입니다.');
+  assert.equal(botNodeLine({ kind: 'decision', locked: true, sizes: { mapped: 1, unmapped: 0, p50: 0.03, p90: 0.03, max: 0.03 } }),
+    '봇의 결정입니다: 봇 정책을 이 트리로 옮긴 고정 전략입니다. 이 결정에서 옮긴 레이즈: 1건 · 오차(팟 대비) 중앙 3.0% · 90% 3.0% · 최대 3.0%');
+  // The refusals, with their reasons.
+  assert.equal(labError('LAB_SPEC_INVALID', { code: 'LAB_SPEC_INVALID', reason: 'exploit-spot' }), LAB_BOT_SPOT_KO);
+  assert.match(labError('LAB_SPEC_INVALID', { code: 'LAB_SPEC_INVALID', reason: 'exploit' }), /아는 봇이 아닙니다/);
+  assert.match(labError('LAB_TOO_LARGE', { code: 'LAB_TOO_LARGE', reason: 'policy-calls' }), /봇 정책을 너무 많이 불러야 합니다\. 더 가벼운 벳 크기/);
+  // Practice against a bot is counted apart; without any, the summary is word for word what it was.
+  const free = [{ comparable: true, converged: true, gapShare: 0.02 }, { comparable: true, converged: true, gapShare: 0.04 }];
+  assert.equal(sessionSummary(free), '이 창의 연습: 문제 2개 · 견줄 수 있었던 답 2개 · 그 답들의 평균 차이 팟의 3.0%');
+  assert.equal(sessionSummary([...free, { comparable: true, converged: true, gapShare: 0.25, locked: true }]),
+    '이 창의 연습: 문제 2개 · 견줄 수 있었던 답 2개 · 그 답들의 평균 차이 팟의 3.0% · 고정한 상대로 답한 1개는 이 평균과 따로입니다');
+  assert.equal(sessionSummary([{ comparable: true, converged: true, gapShare: 0.25, locked: true }, { comparable: true, converged: true, gapShare: 0, locked: false }]),
+    '이 창의 연습: 문제 1개 · 견줄 수 있었던 답 1개 · 그 답들의 평균 차이 팟의 0.0% · 고정한 상대로 답한 1개는 이 평균과 따로입니다');
+  // Beside answers of a tournament spot (#445 PR-D: chips and prizes each summed on its own), an answer against a bot is in
+  // neither sum and is said apart, after the loose ones.
+  const both = [{ comparable: true, converged: true, gapShare: 0.02 }, { comparable: true, converged: true, gapShare: 0.5, icm: true },
+    { comparable: true, converged: false, gapShare: 0.9, icm: true }];
+  assert.equal(sessionSummary([...both, { comparable: true, converged: true, gapShare: 0.25, locked: true }]),
+    '이 창의 연습: 문제 3개 · 칩 EV 문제 1개(견줄 수 있었던 답 1개, 평균 차이 팟의 2.0%) · 토너먼트($EV) 문제 2개(견줄 수 있었던 답 1개, 평균 차이 각자 몫의 팟 값의 50.0%) · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다 · 고정한 상대로 답한 1개는 이 평균과 따로입니다');
+  assert.equal(sessionSummary(both),
+    '이 창의 연습: 문제 3개 · 칩 EV 문제 1개(견줄 수 있었던 답 1개, 평균 차이 팟의 2.0%) · 토너먼트($EV) 문제 2개(견줄 수 있었던 답 1개, 평균 차이 각자 몫의 팟 값의 50.0%) · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
+});
