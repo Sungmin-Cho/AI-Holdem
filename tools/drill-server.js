@@ -128,8 +128,9 @@ const LAB_REASONS = Object.freeze({
     'equity-cost': ['needed', 'limit'],
     // A tournament spot's inputs (training/solver/presets.js, spot.js).
     depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [] }),
-  // (#498 PR-B1) what a preflop solve does not take yet, and a finished result that is no longer held or cached
-  PREFLOP_UNSUPPORTED: Object.freeze({ stacks: [], payouts: [] }),
+  // (#498 PR-B1) what a preflop solve does not take, and a finished result that is no longer held or cached. 'stacks' and 'payouts'
+  // are said by a service of before PR-B2a and PR-B2b only; 'icm-flat' (PR-B2b) is prizes that pay every seat the same.
+  PREFLOP_UNSUPPORTED: Object.freeze({ stacks: [], payouts: [], 'icm-flat': [] }),
   LAB_NOT_FOUND: Object.freeze({ gone: [] }),
 });
 function labReason(code, error) {

@@ -4,9 +4,12 @@
 // finds its cell of the 13x13 grid.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PREFLOP_CLAIM_KO, PREFLOP_GONE_KO, PREFLOP_UNSUPPORTED_KO, abstractionLine, preflopActionLabel, preflopCells, preflopDetail, preflopError, preflopHistoryLine,
-  preflopPositions, preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView } from '../server/drill-public/lab-format.js';
+import { PREFLOP_CLAIM_KO, PREFLOP_GONE_KO, PREFLOP_HONESTY_KO, PREFLOP_ICM_CLAIM_KO, PREFLOP_ICM_FLAT_KO, PREFLOP_UNSUPPORTED_KO, abstractionLine, preflopActionLabel, preflopCells,
+  preflopDetail, preflopError, preflopHistoryLine, preflopPositions, preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView, preflopUnits } from '../server/drill-public/lab-format.js';
 import { PREFLOP_ORDERS_V3 } from '../shared/preflop-key.js';
+import { summaryOf } from '../training/preflop-solver/lab-view.js';
+import { copyResult } from '../training/preflop-solver/solver.js';
+import { icmResults, requestOf } from './helpers/preflop-icm-results.mjs';
 
 const SUMMARY = { specHash: 'f'.repeat(64), seats: 2, stacksBb: [37.5, 37.5], anteBbPercent: 50, iterations: 150, converged: true, stopReason: 'converged', gainTarget: 0.009,
   gains: [0.004, 0.0031], exploitability: 0.00355, ev: [-0.125, 0.125], claim: true, abstraction: ['tree-v1'], positions: ['SB', 'BB'], root: 0 };
@@ -15,7 +18,11 @@ test('what is not taken yet, in its own words, for each reason; a result that is
   assert.equal(PREFLOP_UNSUPPORTED_KO, '이 판은 아직 프리플랍 풀이가 받지 않습니다.');
   // (only a study service of before B2a says 'stacks')
   assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'PREFLOP_UNSUPPORTED', reason: 'stacks' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 좌석마다 스택이 다릅니다 — 지금 떠 있는 학습 서비스가 이전 판입니다. 학습 서비스를 다시 띄운 뒤 푸세요.');
-  assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 상금 구조의 ICM 은 아직 풀지 않습니다. 다음 단계에서 지원합니다.');
+  // (#498 PR-B2b: only a study service of before B2b says 'payouts' — said as 'stacks' is, to start it again; and prizes that pay every
+  // seat the same are said as nothing to solve, not as something to be taken later)
+  assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 상금 구조의 ICM은 아직 풀지 않습니다 — 지금 떠 있는 학습 서비스가 이전 판입니다. 학습 서비스를 다시 띄운 뒤 푸세요.');
+  assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'PREFLOP_UNSUPPORTED', reason: 'icm-flat' }), '모든 자리의 상금이 같아 풀 것이 없습니다.');
+  assert.equal(PREFLOP_ICM_FLAT_KO, '모든 자리의 상금이 같아 풀 것이 없습니다.');
   assert.equal(preflopError('PREFLOP_UNSUPPORTED'), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 다음 단계에서 지원합니다.');
   // (the reason is the refusal's own: an answer of another code says nothing of it)
   assert.equal(preflopError('PREFLOP_UNSUPPORTED', { code: 'LAB_BUSY', reason: 'stacks' }), '이 판은 아직 프리플랍 풀이가 받지 않습니다. 다음 단계에서 지원합니다.');
@@ -151,4 +158,117 @@ test('the play that led to a node, in words', () => {
   assert.equal(preflopHistoryLine('', ['SB', 'BB']), '첫 행동');
   assert.equal(preflopHistoryLine('0f 1r300 2c', ['UTG', 'BTN', 'SB', 'BB']), 'UTG 폴드 → BTN 레이즈 3BB → SB 콜');
   assert.equal(preflopHistoryLine('5a', ['SB', 'BB']), '좌석 6 올인');
+});
+
+// ---------------------------------------------------------------- #498 PR-B2b: a result in prize money (DESIGN §13.8, §13.10 O19)
+// The summaries are made by the product's summaryOf from results solved here (test/helpers/preflop-icm-results.mjs), never by hand.
+const RESULTS = icmResults();
+const summaryFrom = (name, change = null) => {
+  const { spec, result } = RESULTS[name];
+  const copy = copyResult(result);
+  change?.(copy);
+  return summaryOf(copy, requestOf(spec));
+};
+
+test('O19: the honesty line that is always there says both units', () => {
+  assert.match(PREFLOP_HONESTY_KO, /^프리플랍 풀이는 좌석마다 15~100BB인 판을 칩 EV 또는 ICM\(상금 구조\)으로,/);
+  assert.match(PREFLOP_HONESTY_KO, /EV는 칩 EV면 시작 스택에서의 변화\(BB\), ICM이면 기대 상금 가치의 변화를 칩으로 환산한 값\(상금 등가 BB\)이고/);
+  assert.doesNotMatch(PREFLOP_HONESTY_KO, /판을 칩 EV로,/);
+});
+
+test('O19: every value of a summary is in the unit its utility says, the setup names the prizes; chip EV is as it was', () => {
+  for (const name of ['two', 'three', 'four']) {
+    const summary = summaryFrom(name);
+    const view = preflopSummaryView(summary);
+    assert.equal(preflopUnits(summary).icm, true, name);
+    assert.equal(view.caption, '좌석별 EV(기대 상금 가치의 변화, 상금 등가 BB)와 이 모델 안 최적 대응 이득', name);
+    for (const seat of view.seats) {
+      assert.match(seat.ev, /^[+-][0-9]+\.[0-9]{2} 상금 등가 BB$/, `${name} ${seat.position}`);
+      assert.match(seat.gain, /^[0-9]+\.[0-9]{4} 상금 등가 BB$/, `${name} ${seat.position}`);
+    }
+    // (solved to its iteration limit here: the target is said of one that reached it)
+    assert.match(preflopSummaryView({ ...summary, converged: true, gainTarget: 0.009 }).progress, /목표 이득\(0\.009 상금 등가 BB\)에 닿았습니다/, name);
+    if (view.claim) assert.equal(view.claim, PREFLOP_ICM_CLAIM_KO, name);
+    else assert.match(view.unsolved, /이득이 0\.01 상금 등가 BB를 넘는 좌석이 있거나/, name);
+    // (the values, not the stacks and the bet sizes, which are chips in both)
+    const values = JSON.stringify([view.caption, view.seats, view.exploitability, view.unsolved, view.claim]);
+    assert.doesNotMatch(values, /시작 스택에서의 변화|[0-9]BB/, `${name}: no chip unit for a value`);
+  }
+  assert.equal(PREFLOP_ICM_CLAIM_KO, '이 모델에서 이득 ≤ 0.01 상금 등가 BB');
+  // the claim in prize money for a solve that made it (the same gains, said converged)
+  const claimed = preflopSummaryView({ ...summaryFrom('two'), converged: true, claim: true, gains: [0.004, 0.003] });
+  assert.equal(claimed.claim, PREFLOP_ICM_CLAIM_KO);
+  // two seats: the exploitability in prize money
+  assert.match(preflopSummaryView(summaryFrom('two')).exploitability, /^착취 가능성 [0-9]+\.[0-9]{4} 상금 등가 BB\/핸드\(두 자리 최적 대응 이득의 평균\)$/);
+  // the setup: the prizes by place, and ICM; chip EV says so
+  assert.equal(preflopSetupLabel(summaryFrom('two')), '2인 · 스택 SB 15 · BB 25BB · BB 앤티 100% · 상금 60/40 · ICM');
+  assert.equal(preflopSetupLabel(summaryFrom('three')), '3인 · 스택 BTN 15 · SB 22 · BB 18BB · BB 앤티 100% · 상금 50/30/20 · ICM');
+  assert.equal(preflopSetupLabel(summaryFrom('twoChip')), '2인 · 스택 SB 15 · BB 25BB · BB 앤티 100% · 칩 EV');
+  // chip EV: the unit and the caption of before
+  const chip = preflopSummaryView(summaryFrom('twoChip'));
+  assert.equal(chip.caption, '좌석별 EV(시작 스택에서의 변화)와 이 모델 안 최적 대응 이득');
+  for (const seat of chip.seats) assert.match(seat.ev, /^[+-][0-9]+\.[0-9]{2}BB$/);
+  assert.doesNotMatch(JSON.stringify(chip), /상금 등가/);
+  // a summary of before B2b (no utility) is chip EV
+  const { utility: _u, ...old } = summaryFrom('twoChip');
+  assert.equal(preflopSummaryView(old).caption, chip.caption);
+});
+
+test('O19: a picked class\'s value is in the result\'s unit', () => {
+  const node = { actions: [{ code: 'f', label: '폴드', child: null }, { code: 'c', label: '콜', child: null }], classes: { AKo: { mass: 0.2, strategy: [0.25, 0.75], value: 0.4 } } };
+  assert.equal(preflopDetail(node, 'AKo', summaryFrom('two')).value, '이 자리에서 AKo의 EV +0.40 상금 등가 BB(기대 상금 가치의 변화, 이 자리에 왔을 때)');
+  assert.equal(preflopDetail(node, 'AKo', summaryFrom('twoChip')).value, '이 자리에서 AKo의 EV +0.40BB(시작 스택 기준, 이 자리에 왔을 때)');
+  assert.equal(preflopDetail(node, 'AKo').value, '이 자리에서 AKo의 EV +0.40BB(시작 스택 기준, 이 자리에 왔을 때)');
+});
+
+test('O19, O6, O4: the outcome model\'s sentence: the flop-end bias beside it for prizes not linear in chips; for linear prizes, the proportion, with two seats chip EV times a constant and three or more not quite', () => {
+  const lines = (summary) => preflopSummaryView(summary).abstraction;
+  const bias = /플랍 뒤에 남은 칩이 걸리는 위험이 빠져, 플랍까지 가는 선택을 대개 실제보다 좋게 봅니다/;
+  for (const name of ['three', 'four']) {
+    const [first] = lines(summaryFrom(name));
+    assert.match(first, /^ICM\(icm-outcome-v1\): 끝마다 순위\(결과\)별로 팟을 정산한 스택에 ICM을 매겨 기대 상금 가치로 풉니다\./, name);
+    assert.match(first, bias, name);
+  }
+  const two = lines(summaryFrom('two'))[0];
+  assert.equal(two, 'ICM(icm-outcome-v1): 순위별로 정산한 스택의 기대 상금 가치로 풉니다. 이 상금 구조에서는 정산 결과마다 기대 상금 가치의 변화가 칩 변화에 비례합니다. 그래서 값은 칩 EV의 상수배입니다.');
+  const linear = lines(summaryFrom('threeLinear'))[0];
+  assert.match(linear, /비례합니다\. 다만 3인 플랍 끝의 음의 몫은 ICM에서만 0에서 잘라 다시 나누므로 값이 칩 EV의 상수배와 조금 다를 수 있습니다\.$/);
+  for (const line of [two, linear]) assert.doesNotMatch(line, bias);
+  // (a label with no summary is said in general, with its bias)
+  assert.match(abstractionLine('icm-outcome-v1'), bias);
+});
+
+test('O19: the clipping sentence: the reached share of the clipped mass — positive, below 0.01%, 0, none — with the decomposition\'s parenthesis only for a decomposed result', () => {
+  const clipLine = (summary) => preflopSummaryView(summary).abstraction.find((line) => line.startsWith('3인 실현 몫은'));
+  const head = '3인 실현 몫은 덧셈 정규화라 드물게 0보다 작고, ICM에서는 그 몫을 0에서 잘라 다시 나눕니다. 이 풀이에서 잘린 칸의 도달 비율: ';
+  const paren = ' (보정은 정확한 몫으로 만들고, 분해한 선형 부분의 오차는 남습니다.)';
+  // three seats, joint: no decomposition, no parenthesis; its share is below 0.01%
+  const three = summaryFrom('three');
+  assert.ok(three.icmClip.clippedShare > 0 && three.icmClip.clippedShare < 0.0001);
+  assert.equal(clipLine(three), `${head}0.01% 미만.`);
+  // four seats, independent and decomposed: its share, and the parenthesis
+  const four = summaryFrom('four');
+  assert.ok(four.abstraction.some((label) => label.startsWith('three-way-rank-')));
+  assert.equal(clipLine(four), `${head}${(four.icmClip.clippedShare * 100).toFixed(2)}%.${paren}`);
+  // the same four seats solved exactly: not decomposed, no parenthesis
+  assert.equal(clipLine(summaryFrom('fourExact')), `${head}${(summaryFrom('fourExact').icmClip.clippedShare * 100).toFixed(2)}%.`);
+  assert.equal(clipLine(summaryFrom('threeLinear')), `${head}0.01%.`);
+  // nothing clipped: 0%, exactly
+  assert.equal(summaryFrom('threeNoClip').icmClip.clippedShare, 0);
+  assert.equal(clipLine(summaryFrom('threeNoClip')), `${head}0%.`);
+  // no flop mass of three seats reached (the share is null), on a result whose three-seat labels are there all the same
+  const none = summaryFrom('three', (r) => { r.icmClip = { ...r.icmClip, flopMass: 0, clippedMass: 0, clippedShare: null, correction: 0, cells: 0, keys: [] }; });
+  assert.equal(clipLine(none), `${head}해당 없음(3인 플랍 끝에 오지 않음).`);
+  // chip EV keeps its own sentence of the additive shares
+  assert.match(preflopSummaryView(summaryFrom('threeChip')).abstraction.find((line) => line.includes('덧셈 정규화')), /^3인 실현 에퀴티\(EQR\)는 덧셈 정규화로 맞췄습니다/);
+});
+
+test('O19: the decomposition\'s sentence in prize money says the order families\' errors (the ICM B9), not the chip shares\' errors', () => {
+  const summary = { ...summaryFrom('four'), abstraction: ['icm-outcome-v1', 'three-way-rank-16'] };
+  const line = preflopSummaryView(summary).abstraction[1];
+  assert.match(line, /^3인 끝값은 클래스 분해 근사\(16항\)입니다\. ICM에서는 3인 순위 확률을 순서 가족 다섯\(A1~A4·T1\)과 S로 분해하며/);
+  assert.match(line, /무게 RMS는 가족마다 0\.07%p~0\.68%p, 클래스별 RMS 최악 0\.76%p\(22\), 딜할 수 있는 칸 하나에서 최대 15\.8%p/);
+  assert.match(line, /정확한 순위 확률로 평가한 EV와의 차는 최대 0\.00015 상금 등가 BB/);
+  assert.doesNotMatch(line, /주 팟 몫|사이드 팟 몫|분해한 몫의 최소/);
+  assert.match(abstractionLine('three-way-rank-16'), /주 팟 몫은 무게 RMS 0\.67%p/, 'chip EV: the shares\' errors as before');
 });

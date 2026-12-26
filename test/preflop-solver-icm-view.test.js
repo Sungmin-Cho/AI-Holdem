@@ -7,47 +7,19 @@ import assert from 'node:assert/strict';
 
 import { checkResult, summaryOf } from '../training/preflop-solver/lab-view.js';
 import { abstractionOf } from '../training/preflop-solver/labels.js';
-import { copyResult, createPreflopSolver } from '../training/preflop-solver/solver.js';
-import { decodeResult, encodeResult } from '../training/preflop-solver/result.js';
-import { independentModel, jointModel } from '../training/preflop-solver/model.js';
+import { copyResult } from '../training/preflop-solver/solver.js';
+import { jointModel } from '../training/preflop-solver/model.js';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
-import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
-import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
-import { icmSpec, icmUtility, syntheticEqr } from './helpers/preflop-icm.mjs';
-
-const PRIZES = [5000, 3000, 2000];
-const C3 = 3;
-const tilted = syntheticBundle(C3, 29, { tilt: 30 });
-const snapTilted = modelSnapshot(p2IndependentModel(independentInput(C3, 13, { tilt: 30 })));
-
-function solved({ spec, tables }, model, options = {}) {
-  const solver = createPreflopSolver(spec, tables, model, options);
-  solver.step(spec.maxIterations);
-  return decodeResult(encodeResult(solver.result()));
-}
-
-const requestOf = (spec) => ({
-  seats: spec.seats, stacksBb: spec.stacks.map((chips) => chips / 100), anteBbPercent: spec.ante, prizes: spec.utility?.prizes,
-});
+import { syntheticBundle } from './helpers/preflop-sources.mjs';
+import { icmSpec, icmUtility } from './helpers/preflop-icm.mjs';
+import {
+  ICM_RESULT_CLASSES as C3, icmResults, PRIZES, requestOf, solved,
+} from './helpers/preflop-icm-results.mjs';
 
 // Results of each kind, solved here: two seats, three seats (joint, clipping), four seats (independent, decomposed and
-// exact, clipping), and the chip results of the same stacks.
-const RESULTS = (() => {
-  const two = icmSpec({ stacks: [1500, 2500], prizes: [6000, 4000], eqr: syntheticEqr(C3, 2), maxIterations: 20 });
-  const three = icmSpec({ stacks: [1500, 2200, 1800], prizes: PRIZES, eqr: syntheticEqr(C3, 5, { clip: true }), maxIterations: 20 });
-  const four = icmSpec({ stacks: [1500, 1700, 1500, 1500], prizes: PRIZES, eqr: syntheticEqr(C3, 4, { clip: true }), maxIterations: 20 });
-  const chipOf = (s) => icmSpec({ stacks: s.spec.stacks, eqr: s.tables.eqr, maxIterations: 20 });
-  const pair = { pair: syntheticBundle(C3, 17).pair };
-  return {
-    two: { spec: two.spec, result: solved(two, jointModel(2, pair, null, { icm: true })) },
-    three: { spec: three.spec, result: solved(three, jointModel(3, tilted, null, { icm: true })) },
-    four: { spec: four.spec, result: solved(four, independentModel(snapTilted, null, { icm: true })) },
-    fourExact: { spec: four.spec, result: solved(four, independentModel(snapTilted, null, { icm: true }), { exact: true }) },
-    twoChip: { spec: chipOf(two).spec, result: solved(chipOf(two), jointModel(2, pair)) },
-    threeChip: { spec: chipOf(three).spec, result: solved(chipOf(three), jointModel(3, tilted)) },
-    fourChip: { spec: chipOf(four).spec, result: solved(chipOf(four), independentModel(snapTilted)) },
-  };
-})();
+// exact, clipping), and the chip results of the same stacks (test/helpers/preflop-icm-results.mjs; the lab page's tests
+// read the same).
+const { threeNoClip: _n, threeLinear: _l, ...RESULTS } = icmResults();
 
 test('labels: an ICM result names icm-outcome-v1 first; the chip labels keep their conditions; a chip result has no ICM label', () => {
   const { two, three, four, fourExact, twoChip, threeChip, fourChip } = RESULTS;

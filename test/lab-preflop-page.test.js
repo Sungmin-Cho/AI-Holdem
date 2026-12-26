@@ -12,6 +12,8 @@ import { startReplayHeartbeat } from '../server/drill-public/replay-library-stat
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { createLabService } from '../tools/lab-service.js';
+import { summaryOf } from '../training/preflop-solver/lab-view.js';
+import { icmResults, requestOf } from './helpers/preflop-icm-results.mjs';
 
 const TOKEN = 'pre-page-token';
 const HTML = fs.readFileSync(new URL('../server/drill-public/lab.html', import.meta.url), 'utf8');
@@ -112,12 +114,20 @@ test('the tab is there only when the service offers it; its honesty line and hel
   assert.equal(page.$('solve-panel').hidden, true);
   assert.equal(page.$('lab-honesty').textContent, PREFLOP_HONESTY_KO);
   // (#498 PR-B2a) the tab says it takes a stack per seat, in its own words (not only as the constant it imports)
-  assert.match(page.$('lab-honesty').textContent, /^프리플랍 풀이는 좌석마다 15~100BB인 판을 칩 EV로/);
+  // (#498 PR-B2b) and that it solves prize structures with ICM, in their own unit
+  assert.match(page.$('lab-honesty').textContent, /^프리플랍 풀이는 좌석마다 15~100BB인 판을 칩 EV 또는 ICM\(상금 구조\)으로/);
+  assert.match(page.$('lab-honesty').textContent, /ICM이면 기대 상금 가치의 변화를 칩으로 환산한 값\(상금 등가 BB\)/);
   assert.doesNotMatch(page.$('lab-honesty').textContent, /모든 좌석의 스택이 같은/);
   assert.equal(page.$('help-pre').hidden, false);
   const helpPre = /<li id="help-pre"[^>]*>(.*?)<\/li>/s.exec(fs.readFileSync(new URL('../server/drill-public/lab.html', import.meta.url), 'utf8'))[1];
   assert.match(helpPre, /2~9인, 좌석마다 15~100BB\(좌석마다 달라도 됩니다 — 앱을 업데이트했다면 프리플랍 풀이 전에 학습 서비스를 다시 띄우세요\)/);
-  assert.match(helpPre, /상금 구조의 ICM은 아직 풀지 않습니다/);
+  // (#498 PR-B2b) prizes are solved with ICM: its unit, its fold that may be positive, the bias, and its deadlines
+  assert.doesNotMatch(helpPre, /아직 풀지 않습니다/);
+  assert.match(helpPre, /칩 EV 또는 상금 구조의 ICM으로 푼/);
+  assert.match(helpPre, /모든 자리의 상금이 같은 구조는 풀 것이 없어 받지 않습니다/);
+  assert.match(helpPre, /칩 EV의 EV는 시작 스택에서의 변화\(BB\)라서 블라인드를 낸 자리의 폴드는 음수이고, ICM의 EV는 기대 상금 가치의 변화를 칩으로 환산한 값\(상금 등가 BB\)이라 폴드도 \+일 수 있습니다/);
+  assert.match(helpPre, /플랍까지 가는 선택을 대개 실제보다 좋게 봅니다/);
+  assert.match(helpPre, /시한\(2인 1분, 3인 이상 8분; ICM은 2분·16분\)/);
   assert.doesNotMatch(helpPre, /모든 좌석의 스택이 같은|좌석마다 다른 스택/);
   for (const id of POSTFLOP_HELP) assert.equal(page.$(id).hidden, true, id);
   assert.equal(page.$('help-pf').hidden, true);
@@ -142,10 +152,11 @@ test('the service of this change offers the tab; the same presets without it (a 
   assert.equal(old.$('tab-pushfold').hidden, false, 'the other tabs are the service\'s as before');
 });
 
-test('the form sends what it says; stacks that differ and prizes come back in the tab\'s own words; what it can see is wrong is not sent', async (t) => {
+test('the form sends what it says; what an older service does not take, and flat prizes, come back in the tab\'s own words; what it can see is wrong is not sent', async (t) => {
   const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => {
     const body = JSON.parse(init.body);
     if (new Set(body.stacksBb).size > 1) return { ok: false, code: 'PREFLOP_UNSUPPORTED', reason: 'stacks' };
+    if (Array.isArray(body.payouts)) return { ok: false, code: 'PREFLOP_UNSUPPORTED', reason: 'icm-flat' };
     return body.payouts !== null ? { ok: false, code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' } : { ok: false, code: 'LAB_BUSY' };
   } } });
   page.$('tab-preflop').click();
@@ -168,8 +179,18 @@ test('the form sends what it says; stacks that differ and prizes come back in th
   page.$('pre-form').dispatch('submit');
   await until(() => page.view().includes('상금 구조'), 'the payouts refusal');
   assert.deepEqual(page.posts('/api/lab/preflop-solve')[1].body, { seats: 3, stacksBb: [100, 100, 100], anteBbPercent: 50, payouts: 'sng-50-30-20' });
-  assert.match(page.view(), /이 판은 아직 프리플랍 풀이가 받지 않습니다\. 상금 구조의 ICM 은 아직 풀지 않습니다\. 다음 단계에서 지원합니다\./);
-  assert.doesNotMatch(page.view(), /좌석마다/);
+  // (#498 PR-B2b: a study service of before B2b, under this page: it says 'payouts', and the page says to start it again)
+  assert.match(page.view(), /이 판은 아직 프리플랍 풀이가 받지 않습니다\. 상금 구조의 ICM은 아직 풀지 않습니다 — 지금 떠 있는 학습 서비스가 이전 판입니다\. 학습 서비스를 다시 띄운 뒤 푸세요\./);
+  assert.doesNotMatch(page.view(), /좌석마다|다음 단계에서 지원합니다/);
+  // prizes that pay every seat the same: nothing to solve, said so (not as something to be taken later)
+  page.$('pre-payouts').value = 'custom'; page.$('pre-payouts').dispatch('change');
+  page.$('pre-custom').value = '3400, 3300, 3300';
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.view().includes('풀 것이 없습니다'), 'the flat prizes\' refusal');
+  assert.deepEqual(page.posts('/api/lab/preflop-solve')[2].body.payouts, [3400, 3300, 3300]);
+  assert.match(page.view(), /모든 자리의 상금이 같아 풀 것이 없습니다\./);
+  assert.doesNotMatch(page.view(), /아직|다음 단계에서 지원합니다/);
+  page.$('pre-payouts').value = 'sng-50-30-20'; page.$('pre-payouts').dispatch('change');
   // What the form can see is wrong: not sent.
   page.$('pre-ante-pct').value = '5';
   page.$('pre-form').dispatch('submit');
@@ -178,7 +199,7 @@ test('the form sends what it says; stacks that differ and prizes come back in th
   inputs()[0].value = '14.5';
   page.$('pre-form').dispatch('submit');
   assert.match(page.$('pre-error').textContent, /15~100BB/);
-  assert.equal(page.posts('/api/lab/preflop-solve').length, 2);
+  assert.equal(page.posts('/api/lab/preflop-solve').length, 3);
 });
 
 test('a solve: its progress and stop, then the summary with its claim, the seats, the exploitability and every simplification; the grid and the way down', async (t) => {
@@ -219,6 +240,43 @@ test('a solve: its progress and stop, then the summary with its claim, the seats
   page.press('이 행동 뒤');
   await until(() => page.cells()[0]?.dataset.labCell === 'pre:1:AA' || page.view().includes('찾을 수') || page.view().includes('입력을 확인'), 'the limp node');
   assert.deepEqual(page.posts('/api/lab/preflop-node').map((r) => r.body), [{ id: ID, node: 0 }, { id: ID, node: 1 }]);
+});
+
+// (#498 PR-B2b, DESIGN §13.10 O19) The summary of a result in prize money, made by the product's summaryOf from a result solved
+// here: every value in its unit, by the summary (not the form), the outcome model's sentence with its bias or its proportion.
+const ICM_RESULTS = icmResults();
+const icmSummary = (name, extra = {}) => ({ ...summaryOf(ICM_RESULTS[name].result, requestOf(ICM_RESULTS[name].spec)), ...extra });
+test('B2b: a result in prize money: its values in prize-equivalent big blinds, the setup with its prizes, the outcome model\'s sentences; the form changed after it does not change them', async (t) => {
+  for (const [name, seats] of [['two', 2], ['three', 3], ['four', 4]]) {
+    const summary = icmSummary(name, { converged: true, claim: true, gains: Array(seats).fill(0.004), gainTarget: 0.009 });
+    const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('done') } : { ok: true, preflop: META('done'), summary }),
+      '/api/lab/preflop-node': nodeAnswer } });
+    page.$('tab-preflop').click();
+    page.$('pre-form').dispatch('submit');
+    await until(() => page.cells().length === 169, `${name}: the grid`);
+    const view = page.view();
+    assert.match(view, /이 모델에서 이득 ≤ 0\.01 상금 등가 BB/, name);
+    assert.doesNotMatch(view, /이 모델에서 이득 ≤ 0\.01BB/, name);
+    assert.match(view, /좌석별 EV\(기대 상금 가치의 변화, 상금 등가 BB\)와 이 모델 안 최적 대응 이득/, name);
+    assert.doesNotMatch(view, /시작 스택에서의 변화/, name);
+    assert.match(view, /목표 이득\(0\.009 상금 등가 BB\)에 닿았습니다/, name);
+    assert.match(view, / · 상금 50\/30\/20 · ICM|· 상금 60\/40 · ICM/, name);
+    for (const position of summary.positions) assert.match(view, new RegExp(`${position}[+-][0-9]+\\.[0-9]{2} 상금 등가 BB0\\.0040 상금 등가 BB`), `${name} ${position}`);
+    for (const label of summary.abstraction) assert.ok(view.includes(abstractionLine(label, summary)), `${name}: ${label}`);
+    assert.equal(/착취 가능성 [0-9.]+ 상금 등가 BB\/핸드/.test(view), seats === 2, name);
+    assert.equal(/플랍까지 가는 선택을 대개 실제보다 좋게 봅니다/.test(view), seats > 2, `${name}: the bias beside the label, not for linear prizes`);
+    assert.equal(/분해한 선형 부분의 오차는 남습니다/.test(view), name === 'four', `${name}: the decomposition's parenthesis`);
+    // a picked class: its value in prize money
+    page.cells()[0].click();
+    assert.match(page.view(), /이 자리에서 AA의 EV \+3\.25 상금 등가 BB\(기대 상금 가치의 변화, 이 자리에 왔을 때\)/, name);
+    // the form changed after the solve (chip EV now): what is shown is still the result's
+    page.$('pre-payouts').value = 'chips'; page.$('pre-payouts').dispatch('change');
+    // (down the raise, whose node the script has: the page paints the result anew while the form says chip EV)
+    [...page.$('lab-view').querySelectorAll('button')].filter((b) => b.textContent === '이 행동 뒤')[1].click();
+    await until(() => page.cells()[0]?.dataset.labCell === 'pre:2:AA', `${name}: the node after the raise`);
+    assert.match(page.view(), /좌석별 EV\(기대 상금 가치의 변화, 상금 등가 BB\)/, `${name}: after the form changed`);
+    assert.match(page.view(), /· ICM/, `${name}: after the form changed`);
+  }
 });
 
 test('no claim for a solve that did not converge, or whose gains are over the line whatever the service said; no exploitability above two seats', async (t) => {
@@ -292,6 +350,33 @@ test('the form names its seats as the result does: at four seats the first stack
   page.$('tab-pushfold').click();
   page.$('pf-seats').value = '4'; page.$('pf-seats').dispatch('change');
   assert.match(page.$('pf-stacks').textContent, /^UTG 스택\(BB\)/, 'the push/fold form as it was');
+});
+
+test('B2b: a prize structure the seats do not fit cannot be chosen on the preflop form, and one chosen goes back to chip EV when the seats no longer fit it; the other tabs keep theirs', async (t) => {
+  const page = await open(t, { script: {} });
+  page.$('tab-preflop').click();
+  const disabled = () => Object.fromEntries([...page.$('pre-payouts').querySelectorAll('option')].map((o) => [o.value, o.disabled]));
+  const seats = (n) => { page.$('pre-seats').value = String(n); page.$('pre-seats').dispatch('change'); };
+  const fits = (n) => ({ chips: false, 'winner-take-all': false, 'sng-50-30-20': n < 3, 'mtt-ft-9': n < 9, custom: false });
+  // (the preset's fewest seats are shared/payouts.js's: the service refuses one that does not fit, PAYOUTS_INVALID)
+  assert.deepEqual(disabled(), fits(2), 'two seats at first');
+  for (const n of [3, 4, 8, 9, 2]) { seats(n); assert.deepEqual(disabled(), fits(n), `${n} seats`); }
+  seats(9);
+  page.$('pre-payouts').value = 'mtt-ft-9'; page.$('pre-payouts').dispatch('change');
+  seats(8);
+  assert.equal(page.$('pre-payouts').value, 'chips', 'the nine-seat table no longer fits: chip EV');
+  page.$('pre-payouts').value = 'sng-50-30-20'; page.$('pre-payouts').dispatch('change');
+  seats(3);
+  assert.equal(page.$('pre-payouts').value, 'sng-50-30-20', 'one that still fits stays');
+  seats(2);
+  assert.equal(page.$('pre-payouts').value, 'chips');
+  page.$('pre-payouts').value = 'custom'; page.$('pre-payouts').dispatch('change');
+  seats(3);
+  assert.deepEqual([page.$('pre-payouts').value, page.$('pre-custom-field').hidden], ['custom', false], 'a custom list stays at any count');
+  // the push/fold and ICM tabs keep every choice (the service says what does not fit)
+  page.$('tab-pushfold').click();
+  assert.ok([...page.$('pf-payouts').querySelectorAll('option')].every((o) => !o.disabled));
+  assert.ok([...page.$('icm-payouts').querySelectorAll('option')].every((o) => !o.disabled));
 });
 
 test('the form: two to nine seats, a stack field per seat in BB from 15 to 100, chip EV first; the ante and a custom prize list are read only when chosen', async (t) => {
