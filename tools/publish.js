@@ -5,7 +5,9 @@
 import { projectHint } from '../shared/hint-contract.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { serverProcessStartTime, withNamedLock, writeJsonAtomic } from '../engine/state.js';
+import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { createListenerOwnedBy } from './listener-ownership.js';
 // #339: every network call of this one-shot process ends at its budget. A POST that never settled
 // used to exit 13 with no reply, so its caller never learned which recorded body it carried.
@@ -470,13 +472,41 @@ function attemptPath(gameDir) {
 // before any mutation — this re-checks that lock.json still names that process, port and
 // game, that the process is still the one that started then, and that it still owns the
 // listener the POST went to. Any doubt refuses the retirement and keeps the attempt.
+//
+// #525: the listener probe is the slow step, so it comes first: the start time is read after it
+// has answered and lock.json once more after that, so neither reading is older than the answer.
+// Residual OS TOCTOU, accepted as in tools/relay-access.js: between the listener observation and
+// the connect the verified relay may give up its port and another process bind it. The start-time
+// read refuses a relay that exited and was reaped, but not one that released the port while
+// running, nor, on POSIX, one not reaped yet. POSIX start times are wall-clock seconds, so it also
+// cannot tell apart a successor that reports the relay's start second (its pid came back within
+// that second, or the clock was stepped back). No OS observation closes this window, and with the
+// longer probe budget the listener observation can be older when the POST connects: the probe may
+// take up to 5s and the start-time read follows it.
+
+// The budget of the listener probe: the one the game loop gives its own check of the same relay
+// (tools/game-loop.js `osVerifyMs`). With the library's 1s default this process could refuse what
+// the loop had just verified, and on Windows a netstat.exe that took all of it would leave the
+// PowerShell fallback, which shares the deadline, no time to start. Not app-service's 15s on
+// Windows: this check runs twice under the publish lock and inside the loop's 60s bound on this
+// process, which two 15s probes would crowd.
+const RELAY_LISTENER_PROBE_MS = 5_000;
 let relayListenerOwnedBy = null;
-async function assertRelayBinding(gameDir, opts, lock) {
+
+// Every refusal of the relay check names which check it was, from a closed set — lock-unreadable,
+// identity-unavailable, probe-timeout, probe-failed or mismatch — on its message and as one
+// diagnostic event. `ms`, the probe's duration, is given only for the two probe reasons.
+function refuseRelayBinding(code, message, reason, ms) {
+  recordDiagnosticEvent('relay-binding', ms === undefined ? { reason } : { reason, ms });
+  bail(code, `${message} (reason: ${reason})`);
+}
+
+function assertRelayLock(gameDir, opts, lock) {
   let recorded;
   try {
     recorded = JSON.parse(fs.readFileSync(path.join(gameDir, 'lock.json'), 'utf8'));
   } catch {
-    bail('RELAY_BINDING_UNVERIFIED', 'relay lock을 다시 확인할 수 없어 폐기하지 않았습니다.');
+    refuseRelayBinding('RELAY_BINDING_UNVERIFIED', 'relay lock을 다시 확인할 수 없어 폐기하지 않았습니다.', 'lock-unreadable');
   }
   if (!recorded || typeof recorded !== 'object' || Array.isArray(recorded)
     || recorded.serverPid !== opts.relayPid
@@ -485,17 +515,35 @@ async function assertRelayBinding(gameDir, opts, lock) {
     || recorded.sessionToken !== lock.sessionToken
     || gameEpochOf(recorded.sessionToken) !== opts.expectGameEpoch
     || (recorded.serverStartTime !== undefined && recorded.serverStartTime !== opts.relayStartTime)) {
-    bail('RELAY_BINDING_CHANGED', 'relay lock이 검증된 relay와 달라 폐기하지 않았습니다.');
+    refuseRelayBinding('RELAY_BINDING_CHANGED', 'relay lock이 검증된 relay와 달라 폐기하지 않았습니다.', 'mismatch');
   }
-  let startTime = null;
-  try { startTime = serverProcessStartTime(opts.relayPid); } catch { startTime = null; }
-  if (startTime === null) bail('RELAY_BINDING_UNVERIFIED', 'relay 프로세스 identity를 확인할 수 없어 폐기하지 않았습니다.');
-  if (startTime !== opts.relayStartTime) bail('RELAY_BINDING_CHANGED', 'relay 프로세스가 검증 이후 바뀌어 폐기하지 않았습니다.');
-  relayListenerOwnedBy ??= createListenerOwnedBy();
+}
+
+async function assertRelayBinding(gameDir, opts, lock) {
+  assertRelayLock(gameDir, opts, lock);
+  relayListenerOwnedBy ??= createListenerOwnedBy({ timeoutMs: RELAY_LISTENER_PROBE_MS });
+  const probeStarted = performance.now();
   let owns;
   try { owns = await relayListenerOwnedBy(opts.relayPid, opts.relayPort); } catch { owns = null; }
-  if (owns === null) bail('RELAY_BINDING_UNVERIFIED', 'relay listener 소유를 확인할 수 없어 폐기하지 않았습니다.');
-  if (owns !== true) bail('RELAY_BINDING_CHANGED', 'relay listener가 검증된 relay 소유가 아니어서 폐기하지 않았습니다.');
+  const probeMs = Math.round(performance.now() - probeStarted);
+  let startTime = null;
+  try { startTime = serverProcessStartTime(opts.relayPid); } catch { startTime = null; }
+  if (startTime === null) {
+    refuseRelayBinding('RELAY_BINDING_UNVERIFIED', 'relay 프로세스 identity를 확인할 수 없어 폐기하지 않았습니다.', 'identity-unavailable');
+  }
+  if (startTime !== opts.relayStartTime) {
+    refuseRelayBinding('RELAY_BINDING_CHANGED', 'relay 프로세스가 검증 이후 바뀌어 폐기하지 않았습니다.', 'mismatch');
+  }
+  // The listener library reports a probe that ran out of time as unavailable, like any other
+  // failure, so probe-timeout is an estimate from the time it took.
+  if (owns === null) {
+    refuseRelayBinding('RELAY_BINDING_UNVERIFIED', 'relay listener 소유를 확인할 수 없어 폐기하지 않았습니다.',
+      probeMs >= RELAY_LISTENER_PROBE_MS - 100 ? 'probe-timeout' : 'probe-failed', probeMs);
+  }
+  if (owns !== true) {
+    refuseRelayBinding('RELAY_BINDING_CHANGED', 'relay listener가 검증된 relay 소유가 아니어서 폐기하지 않았습니다.', 'mismatch');
+  }
+  assertRelayLock(gameDir, opts, lock);
 }
 
 function replayPendingPath(gameDir) {
