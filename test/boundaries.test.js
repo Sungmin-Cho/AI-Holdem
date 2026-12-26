@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { scanModule } from './helpers/module-scan.mjs';
@@ -502,6 +503,17 @@ test('the tools injector supplies every helper the training stores require', asy
   const store = path.join(ROOT, 'test');
   assert.doesNotThrow(() => createProfileStore(store, { io: trainingStoreIo }));
   assert.doesNotThrow(() => createMistakeBank(store, { io: trainingStoreIo }));
+});
+
+// #508: test/helpers/relay-oracle.mjs ends its worker while it starts. There are two places where V8 takes the whole process down, and the test
+// file with it, if the thread is being ended just then (nodejs/node#67550): as it starts a module that has a top-level await (Node 20 and 22), and
+// as it runs the body of a module that imports one (Node 22, 24 and 26 before 26.14). A graph without one passes neither.
+// require() of an ES module asks V8 about the whole static graph, and is refused if there is one (ERR_REQUIRE_ASYNC_MODULE). The relay is asked
+// about by itself too, for a worker that would load it only in its first call: that call has a deadline as well.
+test('#508: neither the recording worker nor the relay it runs has a top-level await in its static graph', { skip: process.features.require_module ? false : 'needs require() of an ES module' }, () => {
+  const require = createRequire(import.meta.url);
+  require('./helpers/relay-oracle-worker.mjs');
+  require('../server/server.js');
 });
 
 test('study service reaches engine only through named ownership primitives', () => {
