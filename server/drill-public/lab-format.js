@@ -89,6 +89,10 @@ function reasonOf({ code, reason, actions, maxActions, depth, needed, limit }) {
   if (code === 'LAB_SPEC_INVALID' && reason === 'flop-option') return '이 스트리트에서 쓸 수 없는 설정입니다. 스택 깊이와 벳 크기를 확인해 주세요.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'flop-trainer') return '트레이너는 턴·리버 풀이에서만 씁니다.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'flop-hand') return '플랍 풀이에서는 한 패를 가정해 견주지 않습니다.';
+  // A solve against a bot (#487).
+  if (code === 'LAB_SPEC_INVALID' && reason === 'exploit') return '이 연구실이 아는 봇이 아닙니다. 목록에서 골라 주세요.';
+  if (code === 'LAB_SPEC_INVALID' && reason === 'exploit-spot') return LAB_BOT_SPOT_KO;
+  if (code === 'LAB_TOO_LARGE' && reason === 'policy-calls') return '이 트리에서는 봇 정책을 너무 많이 불러야 합니다. 더 가벼운 벳 크기 설정을 골라 주세요.';
   // (#445 PR-D: an equity that would take too long, and a tournament spot's inputs as the service refused them.)
   if (code === 'LAB_SPEC_INVALID' && reason === 'equity-cost') {
     return `이 노드의 에퀴티는 계산이 오래 걸려(약 ${durationLabel(needed)}, 한도 ${durationLabel(limit)}) 보이지 않습니다. 다른 보기는 그대로 쓸 수 있습니다.`;
@@ -502,9 +506,13 @@ export function gradeView(grade, { own = '고른 행동', icm = false, potValue 
  * they were graded, enter the mean: a gap on an unfinished solve is a number of another kind.
  */
 export function sessionSummary(results) {
+  // Answers against a bot are graded against the best answer to that bot, not against equilibrium play: they are not
+  // counted with the rest, and said apart (#487).
+  const kept = results.filter((result) => !result.locked);
+  const locked = results.length - kept.length;
   // Answers in chips and answers of a tournament spot are of two units: each is summed on its own (#445 PR-D design 5).
-  const chips = results.filter((result) => result.icm !== true);
-  const prizes = results.filter((result) => result.icm === true);
+  const chips = kept.filter((result) => result.icm !== true);
+  const prizes = kept.filter((result) => result.icm === true);
   const counted = (list) => {
     const comparable = list.filter((result) => result.comparable && result.converged);
     const loose = list.filter((result) => result.comparable && !result.converged).length;
@@ -512,11 +520,12 @@ export function sessionSummary(results) {
     return { comparable, loose, mean };
   };
   const chip = counted(chips);
-  const parts = [`이 창의 연습: 문제 ${results.length}개`];
+  const parts = [`이 창의 연습: 문제 ${kept.length}개`];
   if (!prizes.length) {
     parts.push(`견줄 수 있었던 답 ${chip.comparable.length}개`);
     if (chip.mean !== null) parts.push(`그 답들의 평균 차이 팟의 ${pct(chip.mean, 1)}`);
     if (chip.loose) parts.push(`덜 풀린 풀이에서 답한 ${chip.loose}개는 평균에서 뺐습니다`);
+    if (locked) parts.push(`고정한 상대로 답한 ${locked}개는 이 평균과 따로입니다`);
     return parts.join(' · ');
   }
   const prize = counted(prizes);
@@ -524,7 +533,47 @@ export function sessionSummary(results) {
   parts.push(`토너먼트($EV) 문제 ${prizes.length}개(견줄 수 있었던 답 ${prize.comparable.length}개${prize.mean === null ? '' : `, 평균 차이 각자 몫의 팟 값의 ${pct(prize.mean, 1)}`})`);
   const loose = chip.loose + prize.loose;
   if (loose) parts.push(`덜 풀린 풀이에서 답한 ${loose}개는 평균에서 뺐습니다`);
+  if (locked) parts.push(`고정한 상대로 답한 ${locked}개는 이 평균과 따로입니다`);
   return parts.join(' · ');
+}
+
+// ---- a solve against a bot (#487) -----------------------------------------------------------------------------
+/** The bots a solve may be asked against: personas of the catalog, by the names this page gives them. */
+export const LAB_BOTS_KO = Object.freeze({
+  'baseline-v3': '기본형', 'tag-v3': '타이트·공격적(TAG)', 'lag-v3': '루즈·공격적(LAG)', 'nit-v3': '매우 타이트(Nit)',
+  'calling-station-v3': '콜을 많이 하는 유형(콜링 스테이션)', 'maniac-v3': '매우 공격적(Maniac)', 'trickster-v3': '변칙형(Trickster)',
+});
+export const botLabel = (policyId) => LAB_BOTS_KO[policyId] ?? String(policyId);
+const BOT_PHASES_KO = Object.freeze({ convert: '봇 전략을 트리로 옮기는 중', solve: '균형 풀이 중', done: '최적 대응까지 끝' });
+export const LAB_BOT_SPOT_KO = '봇 공략은 100BB·앤티 없음·칩 기준의 턴·리버 프리셋 스팟에서, 고치지 않은 레인지로만 합니다(봇 정책은 레인지 편집을 모릅니다).';
+export const LAB_BOT_UNREAD_KO = '봇 공략은 최적 대응까지 끝나야 내용을 보입니다. "더 풀기"를 누르면 멈춘 단계부터 이어 갑니다.';
+export const LAB_BOT_HONESTY_KO = '봇 공략 값은 봇 정책을 이 트리의 벳 크기로 옮긴 단순화한 게임에서의 칩(BB) 비교입니다. 실제 봇 상대 수익의 증명이 아닙니다. ± 값은 봇 정책의 시드에서 오는 오차만 담고 크기 옮김·레인지 추정의 차이는 담지 않으며, 최적 대응은 시드 잡음에 맞춘 만큼 값이 위로 치우칩니다(턴은 묶음이 2개라 오차 자체가 거칩니다).';
+/** Where a solve against a bot is, said before the rest of its line; '' for a solve without one. */
+export function botPhaseLine(solve) {
+  if (!solve?.exploit) return '';
+  return `${botLabel(solve.exploit.policyId)} 상대 · ${BOT_PHASES_KO[solve.exploit.phase] ?? '단계 모름'}`;
+}
+/** The summary a content answer of a finished solve against a bot carries, in lines (design 3.4, 3.6). */
+export function botSummaryLines(summary) {
+  if (!summary) return [];
+  const { value, valueSe, eqValue, eqVsBot, gain, gainSe, indistinguishable, eq, blocks, sizes, shares } = summary;
+  const lines = [
+    `최적 대응 값: 쌍당 ${bb(value)}BB ± ${bb(valueSe)}(팟의 ${pct(shares?.value, 1)}, 시드 묶음 ${count(blocks)}개)`,
+    `균형 전략을 그대로 쓸 때 봇 상대 값: ${bb(eqVsBot)}BB · 균형 게임 값: ${bb(eqValue)}BB`,
+    `공략 이득: ${bb(gain)}BB ± ${bb(gainSe)}(팟의 ${pct(shares?.gain, 1)})${indistinguishable ? ' — 시드 편차와 구분되지 않음' : ''}`,
+  ];
+  if (eq && !eq.converged) lines.push(`균형 풀이가 덜 풀려(균형까지 팟의 ${pct(eq.gapShare, 2)}) 이득은 참고값입니다.`);
+  lines.push(sizesLine(sizes, '봇의 레이즈를 트리 크기로 옮긴 것'));
+  return lines;
+}
+function sizesLine({ mapped, unmapped, p50, p90, max }, what) {
+  const moved = mapped > 0 ? ` · 오차(팟 대비) 중앙 ${pct(p50, 1)} · 90% ${pct(p90, 1)} · 최대 ${pct(max, 1)}` : '';
+  return `${what}: ${count(mapped)}건${unmapped > 0 ? `, 옮기지 못한 것 ${count(unmapped)}건` : ''}${moved}`;
+}
+/** What a decision of the bot says of itself (its node carries `locked` and its own size summary), or ''. */
+export function botNodeLine(node) {
+  if (!node?.locked) return '';
+  return `봇의 결정입니다: 봇 정책을 이 트리로 옮긴 고정 전략입니다.${node.sizes ? ` ${sizesLine(node.sizes, '이 결정에서 옮긴 레이즈')}` : ''}`;
 }
 
 /** "Ks 9d 4c 7h" -> cards, or null when it is not `count` different cards. */
@@ -1112,9 +1161,12 @@ export function readFgsForm(values) {
 // Words and view models for the deep preflop solve. What the service gives is the summary and the nodes of a finished result
 // (training/preflop-solver/lab-view.js); this file reads them and never computes a value of its own. Nothing here says "GTO
 // answer": the gains are best-response gains inside the simplified game the labels name.
-export const PREFLOP_HONESTY_KO = '프리플랍 풀이는 모든 좌석의 스택이 같은 판을 칩 EV로, 정해 둔 벳 크기만 있는 단순화한 게임으로 푼 근사 균형입니다. EV는 시작 스택에서의 변화(BB)이고, 이득은 그 단순화한 게임 안에서 잰 최적 대응 이득입니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않고 기준표를 쓰지도 견주지도 않습니다. 끝난 풀이의 결과는 이 컴퓨터의 사용자 캐시 폴더에 남아 같은 설정을 다시 풀 때 쓰입니다(지워도 됩니다).';
+export const PREFLOP_HONESTY_KO = '프리플랍 풀이는 좌석마다 15~100BB인 판을 칩 EV로, 정해 둔 벳 크기만 있는 단순화한 게임으로 푼 근사 균형입니다. EV는 시작 스택에서의 변화(BB)이고, 이득은 그 단순화한 게임 안에서 잰 최적 대응 이득입니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않고 기준표를 쓰지도 견주지도 않습니다. 끝난 풀이의 결과는 이 컴퓨터의 사용자 캐시 폴더에 남아 같은 설정을 다시 풀 때 쓰입니다(지워도 됩니다).';
 export const PREFLOP_UNSUPPORTED_KO = '이 판은 아직 프리플랍 풀이가 받지 않습니다.';
-const PREFLOP_UNSUPPORTED_REASONS = { stacks: '좌석마다 스택이 다릅니다.', payouts: '상금 구조의 ICM 은 아직 풀지 않습니다.' };
+// (#498 PR-B2a: only a study service of before B2a still says 'stacks'; with the new files on disk it cannot solve a new preflop
+// request at all — its solve child is the new one — so the words say to start it again before solving)
+const PREFLOP_UNSUPPORTED_REASONS = { stacks: '좌석마다 스택이 다릅니다 — 지금 떠 있는 학습 서비스가 이전 판입니다. 학습 서비스를 다시 띄운 뒤 푸세요.', payouts: '상금 구조의 ICM 은 아직 풀지 않습니다.' };
+const PREFLOP_UNSUPPORTED_LATER = new Set(['payouts']);
 export const PREFLOP_GONE_KO = '결과가 더 이상 없습니다 — 다시 풀기';
 export const PREFLOP_CLAIM_KO = '이 모델에서 이득 ≤ 0.01BB';
 // A signed amount to the cent, rounded away from zero alike on both sides (two seats' EVs of a zero-sum game read as opposites).
@@ -1130,7 +1182,9 @@ const PREFLOP_ERRORS = {
 /** A refused preflop request in words; `answer`, when it is the one that was refused, may say why (`reason`, `needed`, `limit`). */
 export function preflopError(code, answer = null) {
   const own = answer?.code === code ? answer : {};
-  if (code === 'PREFLOP_UNSUPPORTED') return [PREFLOP_UNSUPPORTED_KO, PREFLOP_UNSUPPORTED_REASONS[own.reason], '다음 단계에서 지원합니다.'].filter(Boolean).join(' ');
+  if (code === 'PREFLOP_UNSUPPORTED') {
+    return [PREFLOP_UNSUPPORTED_KO, PREFLOP_UNSUPPORTED_REASONS[own.reason], PREFLOP_UNSUPPORTED_LATER.has(own.reason) || !(own.reason in PREFLOP_UNSUPPORTED_REASONS) ? '다음 단계에서 지원합니다.' : null].filter(Boolean).join(' ');
+  }
   if (code === 'LAB_NOT_FOUND' && own.reason === 'gone') return PREFLOP_GONE_KO;
   if (code === 'LAB_TOO_LARGE' && Number.isFinite(own.needed) && Number.isFinite(own.limit)) {
     return `이 풀이에는 메모리 ${bytesLabel(own.needed)}가 필요한데 허용량은 ${limitLabel(own.limit)}입니다. 인원을 줄이거나 다른 프로그램을 닫은 뒤 다시 시도해 주세요.`;
@@ -1155,15 +1209,23 @@ export function preflopStateLine(meta) {
   return '';
 }
 
-/** What was solved, in words (from the summary, never from the form). */
+/** What was solved, in words (from the summary, never from the form): one stack for all, or each seat's by its position (#498 PR-B2a). */
 export function preflopSetupLabel(summary) {
   const ante = summary.anteBbPercent > 0 ? `BB 앤티 ${summary.anteBbPercent}%` : '앤티 없음';
-  return `${summary.seats}인 · 스택 ${bb(summary.stacksBb[0])}BB(모든 좌석 같음) · ${ante} · 칩 EV`;
+  const stacks = summary.stacksBb;
+  // equal in chips (a summary of an older service may carry a stack with float noise, 15.1 + 0.2 for 15.3)
+  const chips = stacks.map((stack) => Math.round(stack * 100));
+  const same = chips.every((value) => value === chips[0]);
+  const stack = same ? `${bb(stacks[0])}BB(모든 좌석 같음)` : `${stacks.map((value, s) => `${summary.positions?.[s] ?? `${s + 1}번`} ${bb(value)}`).join(' · ')}BB`;
+  return `${summary.seats}인 · 스택 ${stack} · ${ante} · 칩 EV`;
 }
 
 /** The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. */
 export function abstractionLine(label) {
   if (label === 'tree-v1') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나(크기 표 v1), 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 뒤에는 레이즈가 없습니다. 올인을 콜한 뒤 남은 칩은 쓰지 않고 바로 쇼다운합니다.';
+  // (#498 PR-B2a, DESIGN §12.3: the mixed end of a stack per seat, and its limit by an example; the sentence of v1 stays for an old
+  // service's result)
+  if (label === 'tree-v2') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나(크기 표 v1), 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 레이즈 뒤에는 레이즈가 없습니다. 짧은 스택이 콜로 올인한 뒤에도 남은 좌석은 레이즈할 수 있고, 팟에 두 좌석 이상이 남은 채 한 좌석이라도 칩을 다 넣고 베팅이 끝나면 남은 좌석도 더 걸지 않고 바로 쇼다운합니다. 예를 들어 100·100·100·15BB(앤티 100%)에서 두 좌석이 30.36BB씩 넣은 뒤 15BB인 BB가 콜로 올인해 베팅이 끝나면, 두 좌석은 69.64BB씩 남긴 채 쇼다운합니다.';
   const caps = /^caps-([0-9]+)$/.exec(label);
   // (DESIGN §7, J4: what the caps change, as the prototype before the design measured it, and what it did not measure)
   if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다. 설계 전 시제품에서 3벳부터 2명으로 줄이면 상한 3과 견줘 블라인드 밖 좌석의 EV가 6인 100BB에서 최대 0.018BB, 9인 100BB에서 최대 0.032BB 달라졌습니다(블라인드의 차이와 상한 3 자체의 효과는 재지 않았습니다).`;

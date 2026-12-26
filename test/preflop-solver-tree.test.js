@@ -1,4 +1,4 @@
-// B6: the preflop tree v1 (DESIGN §4.2). Rules 1-9, caps, forced folds, the 40% rule, the big blind's live stack
+// B6: the preflop tree (DESIGN §4.2; v1, and v2 of #498 PR-B2a: §12.3). Rules 1-9, caps, forced folds, the 40% rule, the big blind's live stack
 // after the ante, the pushfold shape against P2's real game (training/pushfold/pf-game.js buildGame), and the node
 // counts the measurement prototype gave before the design (an independent implementation of the same rules).
 import { test } from 'node:test';
@@ -179,15 +179,16 @@ test('tree sizes equal the measurement prototype for 2 to 9 seats', () => {
   }
 });
 
-// tree-v1 hashes (the nodes, the end states with their live stacks and the forced folds): a change of any rule that
-// changes the tree changes one of these
+// tree-v2 hashes (the nodes, the end states with their live stacks and the forced folds): a change of any rule that
+// changes the tree changes one of these. (#498 PR-B2a raised the version: the trees are v1's, whose hashes under version
+// 1 test/preflop-solver-stacks.test.js keeps.)
 const TREE_HASHES = [
-  [2, 15, '8f0456afdbf3af5a51601421f38889ca2011e4c95c39bd1b0d9b6f1ebedb6f92'],
-  [2, 100, '361f33e24e810cb645b770c60f3fe3ad689bbea18eeccdf81902c6e9e39d8566'],
-  [6, 15, '7550b18cfff278b73b6f5989d9d8d9405a497d87f2244c356bb177e932449cc2'],
-  [6, 100, '71e1e4ef4502d9ec75c0656fb3ca7f1f12f64fbef7b59aa6deef7f2ad2e91f72'],
-  [9, 15, '47798ad90e2d2add0fc209e1138de96787bd061c7fd0663614d8077fdeb0aaf0'],
-  [9, 100, '292b30326dec0ee3c2ecf7f835614753ebeb4cd258f5bf57d13805e7a909a220'],
+  [2, 15, '12525c3d101921dc445fb4092102605737af94b8dfbea385ef78c079c93cc463'],
+  [2, 100, '34ccac31a1f59e9f7b4d48f1f4d6e2c2433ff006030024d5ab756d21cc0ff342'],
+  [6, 15, 'd2ab61d1128da0c3da48c261a91bc9a8f5a1e4200d4d75f63ac5ea30bee8ce0e'],
+  [6, 100, '58a506acb8e323f7979cee3ee3034f4dd3a4721205cdade4825d50fceb29f01e'],
+  [9, 15, '2e861aa859633061144cdb8c0e0be5bef9203e879b2316fbff86d77a389e802d'],
+  [9, 100, '666ed78caaf6d32ab1d7e7572b5016eb1c7c6d2d5ddd161a8c7957d60e2265fc'],
 ];
 
 test('tree hashes are pinned for 2, 6 and 9 seats at 15 and 100 BB', () => {

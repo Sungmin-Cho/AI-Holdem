@@ -2017,7 +2017,7 @@ test('SSE deltas include only this publish\'s stored or replaced replays', async
   });
 });
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createOwnedTempDir, registerOwnedProcess, registerOwnedServer } from './helpers/owned-fixtures.mjs';
 import { ensureStudyService, stopStudyService } from '../tools/study-service.js';
@@ -2181,6 +2181,29 @@ test('REQ-010: the relay CLI accepts a trusted study link without printing or pe
     assert.equal(persistedFiles(dir).some(row=>row.bytes.includes(STUDY_TOKEN)),false);
   } finally {
     child.kill('SIGTERM'); if(child.exitCode===null && child.signalCode===null) await once(child,'exit');
+  }
+});
+
+// #508: the CLI does not await its start at the top level (server/server.js says why), so it has to end a start that fails itself, as Node did
+// for it: with code 1, and the reason on stderr. startServer() fails by a rejection (a port it cannot listen on) or by a throw (a study link it
+// does not take). A relay inherits NODE_OPTIONS from whatever starts it. Here it ignores unhandled rejections; then it loads a listener that writes
+// what it hears, with a mark of its own, so that an error which is only printed does not pass for one that is thrown. The listener ends the process
+// only for an unhandled rejection, which both failures were while the start was awaited there: now the code of 1 has to be there without it.
+test('#508: a relay CLI that cannot start ends with code 1 and says why, as it did when its start was awaited at the top level', async () => {
+  const taken = registerOwnedServer(http.createServer(), 'the port the relay CLI is given').listen(0, '127.0.0.1');
+  await once(taken, 'listening');
+  const { port } = taken.address();
+  for (const [options, mark] of [['--unhandled-rejections=none', ''],
+    ["--import=data:text/javascript,process.on('uncaughtException',(e,origin)=>{console.error('heard:'+e.stack);if(origin==='unhandledRejection')process.exit(1)})", 'heard:']]) {
+    for (const [link, reason] of [[[], `listen EADDRINUSE: address already in use 127.0.0.1:${port}`],
+      [['--study-url', 'http://example.invalid/'], 'Invalid study service URL']]) {
+      const { error, status, signal, stdout, stderr } = spawnSync(process.execPath, [path.resolve('server/server.js'),
+        '--game-dir', createOwnedTempDir('holdem-relay-cannot-start'), '--port', String(port), '--token', TOKEN, ...link],
+      { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', env: { ...process.env, NODE_OPTIONS: options } });
+      assert.ifError(error);
+      assert.deepEqual({ status, signal, stdout }, { status: 1, signal: null, stdout: '' }, `${options} ended with ${status ?? signal}: ${stderr}`);
+      assert.ok(stderr.includes(`${mark}Error: ${reason}`), `${options} gave no reason (${reason}): ${stderr}`);
+    }
   }
 });
 
