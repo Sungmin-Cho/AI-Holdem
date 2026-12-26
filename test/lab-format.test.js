@@ -338,7 +338,7 @@ test('the trainer deals one decision, grades it once against the revision it cam
   assert.deepEqual([grades, h.state.feedback.action, h.state.grading], [1, 1, false]);
   await h.controller.answer(2);
   assert.equal(grades, 1, 'a question is answered once');
-  assert.deepEqual(h.state.results, [{ comparable: true, converged: true, gapShare: 0.0167 }]);
+  assert.deepEqual(h.state.results, [{ comparable: true, converged: true, gapShare: 0.0167, icm: false }]);
   await h.controller.deal();
   assert.deepEqual([h.state.feedback, h.state.question !== null, h.requests.at(-1).body], [null, true, { solveId: A, revision: 60, side: 1 }]);
 });
@@ -452,7 +452,7 @@ test('an answer on a solve that had not converged is kept out of the mean', asyn
   const h = await solvedPage({ '/api/lab/solve': (body, path) => ({ ok: true, solve: path.includes('?') ? loose : running }),
     '/api/lab/grade': (body) => ({ ok: true, grade: graded({ action: body.action, band: null, gap: 3, gapShare: 0.25 }), solve: loose }) }, 'trainer');
   await h.controller.answer(1);
-  assert.deepEqual(h.state.results, [{ comparable: true, converged: false, gapShare: 0.25 }]);
+  assert.deepEqual(h.state.results, [{ comparable: true, converged: false, gapShare: 0.25, icm: false }]);
   assert.equal(sessionSummary(h.state.results), '이 창의 연습: 문제 1개 · 견줄 수 있었던 답 0개 · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
 });
 
