@@ -19,7 +19,7 @@ import { PREFLOP_ORDERS_V3, trainingPositionV3 } from '../shared/preflop-key.js'
 import { policyById } from '../training/policies/catalog.js';
 import { distributionV3 } from '../training/policies/strategy-v3.js';
 import { SIZES_V3 } from '../training/ranges/charts-v3.js';
-import { CHIPS_PER_BB, EXPLOIT_POLICY_IDS, checkPolicyCalls, mapEntry, mixHand, policyCalls, seedPlan, sizeSummaries } from '../training/solver/exploit.js';
+import { CHIPS_PER_BB, EXPLOIT_POLICY_IDS, checkPolicyCalls, mapEntry, mixHand, policyCalls, replayOf, seedPlan, sizeSummaries } from '../training/solver/exploit.js';
 import { POT_TYPES } from '../training/solver/preflop.js';
 import { PRESET_SEATED, PRESET_STACK_BB, STREET_LINES, postflopOrder } from '../training/solver/presets.js';
 import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
@@ -50,10 +50,8 @@ function coded(code, message) {
 const chips = (bb) => Math.round(bb * CHIPS_PER_BB);
 const internal = (message) => coded('SOLVER_INTERNAL', message);
 
-/** The replay of a preset spot's context (presets.js presetSpot): who sits, the preflop pot, who opened and defended, the lines. */
-export function replayOf(context) {
-  return { seated: context.seated, potType: context.potType, opener: context.opener, defender: context.defender, lines: context.lines.map(({ line }) => line) };
-}
+// (The replay of a preset spot's context is made where the service makes it too: training/solver/exploit.js.)
+export { replayOf };
 
 /** A copy of a replay in its closed form, or SOLVER_SPEC_INVALID. */
 export function readReplay(replay) {

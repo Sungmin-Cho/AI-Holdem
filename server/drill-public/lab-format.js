@@ -89,6 +89,10 @@ function reasonOf({ code, reason, actions, maxActions, depth, needed, limit }) {
   if (code === 'LAB_SPEC_INVALID' && reason === 'flop-option') return '이 스트리트에서 쓸 수 없는 설정입니다. 스택 깊이와 벳 크기를 확인해 주세요.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'flop-trainer') return '트레이너는 턴·리버 풀이에서만 씁니다.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'flop-hand') return '플랍 풀이에서는 한 패를 가정해 견주지 않습니다.';
+  // A solve against a bot (#487).
+  if (code === 'LAB_SPEC_INVALID' && reason === 'exploit') return '이 연구실이 아는 봇이 아닙니다. 목록에서 골라 주세요.';
+  if (code === 'LAB_SPEC_INVALID' && reason === 'exploit-spot') return LAB_BOT_SPOT_KO;
+  if (code === 'LAB_TOO_LARGE' && reason === 'policy-calls') return '이 트리에서는 봇 정책을 너무 많이 불러야 합니다. 더 가벼운 벳 크기 설정을 골라 주세요.';
   // (#445 PR-D: an equity that would take too long, and a tournament spot's inputs as the service refused them.)
   if (code === 'LAB_SPEC_INVALID' && reason === 'equity-cost') {
     return `이 노드의 에퀴티는 계산이 오래 걸려(약 ${durationLabel(needed)}, 한도 ${durationLabel(limit)}) 보이지 않습니다. 다른 보기는 그대로 쓸 수 있습니다.`;
@@ -502,9 +506,13 @@ export function gradeView(grade, { own = '고른 행동', icm = false, potValue 
  * they were graded, enter the mean: a gap on an unfinished solve is a number of another kind.
  */
 export function sessionSummary(results) {
+  // Answers against a bot are graded against the best answer to that bot, not against equilibrium play: they are not
+  // counted with the rest, and said apart (#487).
+  const kept = results.filter((result) => !result.locked);
+  const locked = results.length - kept.length;
   // Answers in chips and answers of a tournament spot are of two units: each is summed on its own (#445 PR-D design 5).
-  const chips = results.filter((result) => result.icm !== true);
-  const prizes = results.filter((result) => result.icm === true);
+  const chips = kept.filter((result) => result.icm !== true);
+  const prizes = kept.filter((result) => result.icm === true);
   const counted = (list) => {
     const comparable = list.filter((result) => result.comparable && result.converged);
     const loose = list.filter((result) => result.comparable && !result.converged).length;
@@ -512,11 +520,12 @@ export function sessionSummary(results) {
     return { comparable, loose, mean };
   };
   const chip = counted(chips);
-  const parts = [`이 창의 연습: 문제 ${results.length}개`];
+  const parts = [`이 창의 연습: 문제 ${kept.length}개`];
   if (!prizes.length) {
     parts.push(`견줄 수 있었던 답 ${chip.comparable.length}개`);
     if (chip.mean !== null) parts.push(`그 답들의 평균 차이 팟의 ${pct(chip.mean, 1)}`);
     if (chip.loose) parts.push(`덜 풀린 풀이에서 답한 ${chip.loose}개는 평균에서 뺐습니다`);
+    if (locked) parts.push(`고정한 상대로 답한 ${locked}개는 이 평균과 따로입니다`);
     return parts.join(' · ');
   }
   const prize = counted(prizes);
@@ -524,7 +533,47 @@ export function sessionSummary(results) {
   parts.push(`토너먼트($EV) 문제 ${prizes.length}개(견줄 수 있었던 답 ${prize.comparable.length}개${prize.mean === null ? '' : `, 평균 차이 각자 몫의 팟 값의 ${pct(prize.mean, 1)}`})`);
   const loose = chip.loose + prize.loose;
   if (loose) parts.push(`덜 풀린 풀이에서 답한 ${loose}개는 평균에서 뺐습니다`);
+  if (locked) parts.push(`고정한 상대로 답한 ${locked}개는 이 평균과 따로입니다`);
   return parts.join(' · ');
+}
+
+// ---- a solve against a bot (#487) -----------------------------------------------------------------------------
+/** The bots a solve may be asked against: personas of the catalog, by the names this page gives them. */
+export const LAB_BOTS_KO = Object.freeze({
+  'baseline-v3': '기본형', 'tag-v3': '타이트·공격적(TAG)', 'lag-v3': '루즈·공격적(LAG)', 'nit-v3': '매우 타이트(Nit)',
+  'calling-station-v3': '콜을 많이 하는 유형(콜링 스테이션)', 'maniac-v3': '매우 공격적(Maniac)', 'trickster-v3': '변칙형(Trickster)',
+});
+export const botLabel = (policyId) => LAB_BOTS_KO[policyId] ?? String(policyId);
+const BOT_PHASES_KO = Object.freeze({ convert: '봇 전략을 트리로 옮기는 중', solve: '균형 풀이 중', done: '최적 대응까지 끝' });
+export const LAB_BOT_SPOT_KO = '봇 공략은 100BB·앤티 없음·칩 기준의 턴·리버 프리셋 스팟에서, 고치지 않은 레인지로만 합니다(봇 정책은 레인지 편집을 모릅니다).';
+export const LAB_BOT_UNREAD_KO = '봇 공략은 최적 대응까지 끝나야 내용을 보입니다. "더 풀기"를 누르면 멈춘 단계부터 이어 갑니다.';
+export const LAB_BOT_HONESTY_KO = '봇 공략 값은 봇 정책을 이 트리의 벳 크기로 옮긴 단순화한 게임에서의 칩(BB) 비교입니다. 실제 봇 상대 수익의 증명이 아닙니다. ± 값은 봇 정책의 시드에서 오는 오차만 담고 크기 옮김·레인지 추정의 차이는 담지 않으며, 최적 대응은 시드 잡음에 맞춘 만큼 값이 위로 치우칩니다(턴은 묶음이 2개라 오차 자체가 거칩니다).';
+/** Where a solve against a bot is, said before the rest of its line; '' for a solve without one. */
+export function botPhaseLine(solve) {
+  if (!solve?.exploit) return '';
+  return `${botLabel(solve.exploit.policyId)} 상대 · ${BOT_PHASES_KO[solve.exploit.phase] ?? '단계 모름'}`;
+}
+/** The summary a content answer of a finished solve against a bot carries, in lines (design 3.4, 3.6). */
+export function botSummaryLines(summary) {
+  if (!summary) return [];
+  const { value, valueSe, eqValue, eqVsBot, gain, gainSe, indistinguishable, eq, blocks, sizes, shares } = summary;
+  const lines = [
+    `최적 대응 값: 쌍당 ${bb(value)}BB ± ${bb(valueSe)}(팟의 ${pct(shares?.value, 1)}, 시드 묶음 ${count(blocks)}개)`,
+    `균형 전략을 그대로 쓸 때 봇 상대 값: ${bb(eqVsBot)}BB · 균형 게임 값: ${bb(eqValue)}BB`,
+    `공략 이득: ${bb(gain)}BB ± ${bb(gainSe)}(팟의 ${pct(shares?.gain, 1)})${indistinguishable ? ' — 시드 편차와 구분되지 않음' : ''}`,
+  ];
+  if (eq && !eq.converged) lines.push(`균형 풀이가 덜 풀려(균형까지 팟의 ${pct(eq.gapShare, 2)}) 이득은 참고값입니다.`);
+  lines.push(sizesLine(sizes, '봇의 레이즈를 트리 크기로 옮긴 것'));
+  return lines;
+}
+function sizesLine({ mapped, unmapped, p50, p90, max }, what) {
+  const moved = mapped > 0 ? ` · 오차(팟 대비) 중앙 ${pct(p50, 1)} · 90% ${pct(p90, 1)} · 최대 ${pct(max, 1)}` : '';
+  return `${what}: ${count(mapped)}건${unmapped > 0 ? `, 옮기지 못한 것 ${count(unmapped)}건` : ''}${moved}`;
+}
+/** What a decision of the bot says of itself (its node carries `locked` and its own size summary), or ''. */
+export function botNodeLine(node) {
+  if (!node?.locked) return '';
+  return `봇의 결정입니다: 봇 정책을 이 트리로 옮긴 고정 전략입니다.${node.sizes ? ` ${sizesLine(node.sizes, '이 결정에서 옮긴 레이즈')}` : ''}`;
 }
 
 /** "Ks 9d 4c 7h" -> cards, or null when it is not `count` different cards. */

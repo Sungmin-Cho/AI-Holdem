@@ -1318,6 +1318,8 @@ test('every answer and every refusal about a flop solve is written while the dri
     [() => service.answer({ questionId: 'a'.repeat(24), action: 0 }, send), 'LAB_QUESTION_GONE'],
     [() => service.answer({ questionId: `flop-${'a'.repeat(24)}`, action: 0 }, send), 'LAB_QUESTION_GONE'],
     [() => service.solve({ spotId, threads: 1 }, send), 'LAB_OCCUPIED'], [() => service.solve({ spotId, threads: 99 }, send), 'LAB_SPEC_INVALID'],
+    // A flop is not solved against a bot (#487).
+    [() => service.solve({ spotId, exploit: { policyId: 'tag-v3', side: 0 } }, send), 'LAB_SPEC_INVALID', 'exploit-spot'],
     [() => service.estimate({ spotId, memoryShare: 0.7 }, send), 'LAB_SPEC_INVALID'], [() => service.spot({ ...FLOP, depth: 7 }, send), 'LAB_SPEC_INVALID'],
     [() => service.spot({ ...FLOP, tree: 'standard', depth: 100 }, send), 'LAB_TOO_LARGE', 'shape'],
     [() => service.editSpot({ spotId, ranges: [{ KK: 1 }, { KK: 0 }] }, send), 'LAB_RANGE_EMPTY'],
