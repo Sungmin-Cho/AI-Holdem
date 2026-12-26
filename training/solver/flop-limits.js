@@ -143,10 +143,12 @@ export function admitFlop(kernelSpot, { threads, limit, hot = FLOP_HOT }) {
  * The same of a solve whose workers are chosen (the solver child, told how many by the service that admitted it):
  * { fits, bytes, hot, reason }. `reason` is 'not-admitted' for one that could be hot and fits only as the JavaScript kernel
  * solves it. A service that was started before this code admits by the numbers it loaded: here the limit is checked
- * again with what will run, and fewer workers are never chosen.
+ * again with what will run, and fewer workers are never chosen: a count that admitFlop never gives (none, or more than
+ * the flop deals cards) does not fit.
  */
 export function admitFlopAt(kernelSpot, { threads, limit, hot = FLOP_HOT }) {
   const may = hot && flopHot(kernelSpot);
+  if (threads < 1 || threads > kernelSpot.templateSet.deck.length) return { fits: false, bytes: flopBytes(kernelSpot, 1, false), hot: false, reason: null };
   if (may) {
     const bytes = flopBytes(kernelSpot, threads, hot);
     if (bytes <= limit) return { fits: true, bytes, hot: true, reason: null };

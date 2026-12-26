@@ -7,9 +7,11 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { FLOP_CHILD_BYTES, FLOP_HOT, admitFlop, admitFlopAt, flopBytes, flopQueryBytes, perIterationMs } from '../training/solver/flop-limits.js';
 import { HOT_LIMIT, heapPlan, hotChoice, laneChoice } from '../training/solver/kernel-heap.js';
+import { NODE } from '../training/solver/kernel-base.js';
 import { forgetHotModule } from '../training/solver/kernel-hot.js';
 import { estimateKernelBytes, exportNeed, kernelBudget, planSplit, queryArenaVectors, queryTableBytes } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { packLocks } from '../training/solver/locks.js';
 import { normalizeSpec } from '../training/solver/spot.js';
 import { createLabSolve } from '../tools/lab-solver-job.js';
 import { CHECK, checkAnswer, forgetHotCheck, hotCheck } from '../tools/solver-hot-check.js';
@@ -175,6 +177,35 @@ test('a worker without memory for its heap solves on ordinary arrays beside one 
 });
 
 // ------------------------------------------------------------ the check
+test('workers whose heaps cannot take the shape of the spot solve on ordinary arrays and say so', async () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const js = await solve(kernelSpot, { threads: 0 }, 2);
+  const run = await solve(kernelSpot, { threads: 2, hot: { limit: 3 * PAGE } }, 2);
+  engineIs(run.solver, 'js', 'shape');
+  sameAs(js, run, 'shape');
+});
+
+test('a flop with a locked decision is the JavaScript kernel\'s though hot loops are asked for', async () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const { templateSet: { templates, root }, layout, hands } = kernelSpot;
+  const T = templates[root];
+  assert.equal(T.kind[0], NODE.DECISION);
+  const count = hands[T.player[0]].c1.length;
+  // The first decision of the tree is the first by ordinal: every hand of it takes the first action.
+  const strategy = new Float64Array(T.childCount[0] * count).fill(1, 0, count);
+  const nodes = Array.from({ length: layout.decisionInstances }, () => ({}));
+  const locks = packLocks(nodes, new Map([[nodes[0], strategy]]));
+  const js = await solve(kernelSpot, { threads: 0, locks });
+  assert.notDeepEqual(js.gaps, (await solve(kernelSpot, { threads: 0 })).gaps, 'the lock is in force');
+  for (const threads of [0, 2]) {
+    const fakes = fakeWorkers();
+    const run = await solve(kernelSpot, { threads, locks, hot: HOT, createWorker: fakes.createWorker });
+    assert.equal(run.solver.engine, null);
+    assert.ok(fakes.created.every(({ received: [init] }) => !('hot' in init)));
+    sameAs(js, run, `${threads} threads`);
+  }
+});
+
 test('the check of the machine: its written answer is the JavaScript kernel\'s here, and WebAssembly gives it', () => {
   const kernelSpot = prepareKernelSpot(CHECK.spec);
   assert.equal(checkAnswer(createLocalSolver({ spot: kernelSpot })), CHECK.pin);
@@ -342,6 +373,18 @@ test('the child takes what the service admits, on as many workers, for every lim
   }
 });
 
+test('the child refuses a count of workers the service never admits: none, or more than the flop deals cards', async () => {
+  for (const description of [FLOP, ICM]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const deck = kernelSpot.templateSet.deck.length;
+    assert.equal(admitFlop(kernelSpot, { threads: deck + 1, limit: 2 ** 40 }).threads, deck);
+    assert.deepEqual([0, 1, deck, deck + 1].map((threads) => admitFlopAt(kernelSpot, { threads, limit: 2 ** 40 }).fits), [false, true, true, false]);
+    const fakes = fakeWorkers();
+    assert.equal(await codeOf(() => createLabSolve(description, { workers: deck + 1, active: 1, maxBytes: 2 ** 32, createWorker: fakes.createWorker })), 'SOLVER_INTERNAL');
+    assert.equal(fakes.created.length, 0);
+  }
+});
+
 test('a tournament flop is estimated and timed as before', () => {
   const kernelSpot = prepareKernelSpot(ICM);
   for (const threads of [1, 2, 5]) assert.equal(flopBytes(kernelSpot, threads), flopBytes(kernelSpot, threads, false));
@@ -386,6 +429,21 @@ test('what queries leave in a shard is counted once for each of its heaps: in an
   assert.equal(flopQueryBytes(kernelSpot, 1, one.hot.workers) - flopQueryBytes(kernelSpot, 1), Math.max(each, plain) - plain);
   assert.equal(flopBytes(kernelSpot, 0, { limit }) - flopBytes(kernelSpot, 0), length * each - Math.max(each, plain) + kernelBudget(kernelSpot, { threads: 0, hot: { limit } }).total - kernelBudget(kernelSpot, { threads: 0, hot: HOT }).total, 'and with no worker');
   assert.equal(flopBytes(kernelSpot, 1, { limit }), several.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, 1, several.hot.workers));
+});
+
+test('of workers with unequal numbers of heaps, what each keeps is counted', () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const each = queryArenaVectors(kernelSpot, hotChoice(kernelSpot.templateSet.templates), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
+  const plain = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
+  for (const [threads, pages, heaps] of [[2, 61, [3, 2]], [3, 11, [9, 8, 8]]]) {
+    const limit = pages * PAGE;
+    const { total, hot } = kernelBudget(kernelSpot, { threads, hot: { limit } });
+    assert.deepEqual(hot.workers.map((worker) => worker.hot.heaps.length), heaps);
+    const kept = heaps.reduce((sum, count) => sum + count * each - plain, 0);
+    assert.equal(flopQueryBytes(kernelSpot, threads, hot.workers), flopQueryBytes(kernelSpot, threads) + kept);
+    const bytes = total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads) + kept;
+    assert.deepEqual([bytes, bytes - 1].map((at) => admitFlopAt(kernelSpot, { threads, limit: at, hot: { limit } }).hot), [true, false]);
+  }
 });
 
 test('a heap of every shard: the plan of each worker is what its estimate says', () => {
