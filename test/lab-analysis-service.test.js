@@ -9,9 +9,9 @@ import { EventEmitter } from 'node:events';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
 import { labChart, labGate, withDrillLock } from '../tools/drill-cli.js';
 import { admitLab } from '../tools/lab-solver-job.js';
+import { startLabSolver } from '../tools/lab-solver-process.js';
 import { TRIPLE_FILE } from '../tools/pushfold-tables.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
-import { handInput, planDecision } from '../training/solver/analysis-plan.js';
 import { documentState } from '../training/solver/analysis-record.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { FOLD, GAME, PUSH, SRP, gameOf, pushed, scripted } from './helpers/lab-analysis-game.mjs';
@@ -103,7 +103,11 @@ test('a tournament is solved decision by decision with the lab\'s own solvers, a
   const villain = Object.keys(srp.replay.holes).find((pid) => pid !== 'user' && srp.replay.positions[pid] === 'BB');
   for (const action of hands[0].replay.actions) if (action.playerId === villain) action.reason = `SPOKEN ${srp.replay.holes[villain].join(' ')}`;
   const { store, service, start, over } = await lab(t, { hands, memory: () => 300 * MIB, threads: () => 1, createWorker: undefined });
+  // Scores, goals, reviews, evaluations and the trainer's answers, as the store has them (nothing of this reads them).
+  fs.mkdirSync(path.join(store, '.training'), { recursive: true });
+  for (const name of ['profile.json', 'profile-events.jsonl', 'mistakes.json', 'quiz-reviews.json', 'learning-evaluation.json', 'practice-focus.json', 'lab-trainer.json', 'lab-trainer-flop-icm.json']) fs.writeFileSync(training(store, name), `{"kept":"${name}"}\n`);
   const before = sourceSnapshot(store);
+  const changed = () => { const now = sourceSnapshot(store); return [...new Set([...Object.keys(before), ...Object.keys(now)])].filter((file) => now[file] !== before[file] && !fs.statSync(path.join(store, file), { throwIfNoEntry: false })?.isDirectory()).sort(); };
   const run = await start();
   assert.match(run.id, /^flop-[0-9a-f]{24}$/);
   assert.deepEqual([run.gameId, run.state, run.code, run.total, run.current], [GAME, 'running', null, 6, null]);
@@ -118,9 +122,9 @@ test('a tournament is solved decision by decision with the lab\'s own solvers, a
   assert.equal(fold.lossBb.chip, push.marginBb);
   assert.ok(doc.decisions[3].measured.exploitability <= 0.003);
   // Nothing but the record was written: computing is not showing.
-  const after = sourceSnapshot(store);
-  assert.deepEqual(Object.keys(after).filter((file) => after[file] !== before[file] && fs.statSync(path.join(store, file)).isFile()), [FILE]);
+  assert.deepEqual(changed(), [FILE]);
   const answer = await service.analysis(GAME, () => {});
+  assert.deepEqual(changed(), ['.training/grid-exposure-log.json', '.training/grid-exposures.json', FILE], 'and showing it records the views of its charts');
   assert.equal(JSON.stringify([doc, answer]).includes('SPOKEN'), false);
   // Every card that is said is the host's or the board's of its own hand, and none is said outside the rows.
   const cardsIn = (value) => JSON.stringify(value).match(/"[2-9TJQKA][cdhs]"/g)?.map((card) => card.slice(1, 3)) ?? [];
@@ -136,17 +140,15 @@ test('a tournament is solved decision by decision with the lab\'s own solvers, a
 
 test('the same decision is the same bytes on one thread and on four, as the child and the thread really solve it', async (t) => {
   srp ??= (await scripted([SRP]))[0];
-  // (The child takes fewer threads than it is given where they do not fit: here they do.)
-  const input = handInput(srp.replay, srp.decisions);
-  for (const at of [10, 13]) {
-    const { spec } = planDecision(input, at, { chartOf: labChart, tables: { built: false } });
-    assert.equal(admitLab(prepareKernelSpot(spec, { maxBytes: Infinity }), { threads: 4, limit: 600 * MIB }).threads, 4, spec.street);
-  }
   const rows = [];
   for (const count of [1, 4]) {
     // (A turn: its river cards are shared out among the threads. A looser goal, for the time it takes.)
-    const { store, start, over } = await lab(t, { hands: [srp, pushed(FOLD)], memory: () => 600 * MIB, threads: () => count, createWorker: undefined, limits: { ...LAB_LIMITS, goalShare: 0.02 } });
+    const starts = [];
+    const createWorker = () => { const child = startLabSolver(); const post = child.postMessage.bind(child); child.postMessage = (message) => { if (message.type === 'start') starts.push(message); post(message); }; return child; };
+    const { store, start, over } = await lab(t, { hands: [srp, pushed(FOLD)], memory: () => 600 * MIB, threads: () => count, createWorker, limits: { ...LAB_LIMITS, goalShare: 0.02 } });
     await over(await start());
+    // (The child takes fewer threads than it is told where they do not fit, by this same rule: here they do.)
+    assert.deepEqual(starts.map(({ spec, workers, active, maxBytes }) => [spec.street, active, admitLab(prepareKernelSpot(spec, { maxBytes: Infinity }), { threads: workers, limit: maxBytes }).threads]), [['turn', count, count], ['river', count, count]]);
     const { decisions, game } = recorded(store);
     assert.deepEqual(states(decisions), ['1:3 excluded stack-range', '1:7 not-solved memory', '1:10 solved', '1:13 solved', '2:0 solved']);
     rows.push(JSON.stringify({ decisions, game }));
@@ -352,12 +354,31 @@ test('two listeners of one store that analyse the same game do not undo what the
     // How long the solves took is added up in the file: the other one's half a minute stays in it, and nothing is counted twice.
     fs.writeFileSync(path.join(slow.store, FILE), JSON.stringify({ ...doc, meta: { ...doc.meta, solveMs: 30_000 } }));
     slow.workers[0].finish();
-    await until(() => slow.workers.length === 2, 'it has put that on record');
+    // What the other one settled is not solved once more: with that on record there is nothing left to do.
+    const told = await slow.over(run);
+    assert.deepEqual([told.state, told.done, slow.workers.length], ['done', 4, 1]);
     assert.deepEqual(recorded(slow.store).decisions, settled);
     const { solveMs } = recorded(slow.store).meta;
     assert.ok(solveMs >= 30_000 && solveMs <= 30_000 + (Date.now() - begun) + 1, `${solveMs}`);
-    assert.equal((await slow.service.analysisStop(run.id, () => {})).run.done, 4);
   }
+});
+
+test('the time of a run\'s solves is counted once, however often it is written', async (t) => {
+  const { store, workers, start, over } = await lab(t, { solvers: [{ hold: true }, { hold: true }, {}] });
+  const run = await start();
+  await until(() => workers.length === 1, 'the first solve begins');
+  await sleep(500);
+  const from = performance.now();
+  workers[0].finish();
+  await until(() => workers.length === 2, 'its value is on record');
+  const doc = recorded(store);
+  assert.ok(doc.meta.solveMs >= 400, `${doc.meta.solveMs}`);
+  // (Another listener's half a minute comes in between.)
+  fs.writeFileSync(path.join(store, FILE), JSON.stringify({ ...doc, meta: { ...doc.meta, solveMs: doc.meta.solveMs + 30_000 } }));
+  workers[1].finish();
+  assert.equal((await over(run)).state, 'done');
+  const more = recorded(store).meta.solveMs - doc.meta.solveMs - 30_000;
+  assert.ok(more >= 0 && more <= performance.now() - from + 3, `${more}`);
 });
 
 const THREE = { stacks: { BTN: 1000, SB: 1500, BB: 2000 }, hero: 'BTN', script: { BTN: 1e9, SB: 'fold', BB: 'fold' }, seats: 3, blinds0: [50, 100] };
@@ -389,17 +410,37 @@ test('what a run says is done is on record, though its plan has more than that',
   const pushFoldTablesDir = createOwnedTempDir('lab-analysis-tables');
   const { store, service, start, over } = await lab(t, { hands: [srp, pushed(THREE)], pushFoldTablesDir });
   assert.equal((await over(await start())).done, 5);
-  // The last decision was left open by a run that had the table. This one has none and excludes it, which is not on record yet.
-  const doc = recorded(store);
-  const open = { ...doc, decisions: [...doc.decisions.slice(0, -1), { ...doc.decisions.at(-1), status: 'pending', reason: null }] };
-  assert.equal(documentState(open, GAME), 'ok');
-  fs.writeFileSync(path.join(store, FILE), JSON.stringify(open));
-  const { run } = await service.analysisStart({ gameId: GAME }, () => measuring(store));
-  await sleep(50);
-  measured(store);
-  const { run: now } = await service.analysisRun(run.id, () => {});
-  assert.deepEqual([run.done, now.state, now.code, now.done], [4, 'stopped', 'GRID_LOCKED', 4]);
-  assert.equal((await over(await start())).done, 5);
+  // The last decision was left open, or failed, in a run that had the table. This one has none and excludes it, which is not on record yet.
+  for (const left of [{ status: 'pending', reason: null }, { status: 'not-solved', reason: null, cause: 'failed' }]) {
+    const doc = recorded(store);
+    const open = { ...doc, decisions: [...doc.decisions.slice(0, -1), { ...doc.decisions.at(-1), ...left }] };
+    assert.equal(documentState(open, GAME), 'ok');
+    fs.writeFileSync(path.join(store, FILE), JSON.stringify(open));
+    const { run } = await service.analysisStart({ gameId: GAME }, () => measuring(store));
+    await sleep(50);
+    measured(store);
+    const { run: now } = await service.analysisRun(run.id, () => {});
+    assert.deepEqual([run.done, now.state, now.code, now.done], [4, 'stopped', 'GRID_LOCKED', 4], left.status);
+    assert.equal((await over(await start())).done, 5);
+  }
+});
+
+test('a hand that can no longer be read takes its losses out of the sums', async (t) => {
+  srp ??= (await scripted([SRP]))[0];
+  const { service, game, start, over } = await lab(t, { hands: [srp, pushed(FOLD)] });
+  const told = async () => { assert.equal((await over(await start())).state, 'done'); const { analysis, summary } = await service.analysis(GAME, () => {}); return [states(analysis.decisions).at(-1), analysis.decisions.length, analysis.game.unreadableHands, summary.totals.counted, summary.totals.lossBb.chip]; };
+  const [last, , , counted, loss] = await told();
+  assert.deepEqual([last, counted], ['2:0 solved', 4]);
+  const [, hand] = game.hands;
+  const { user, ...others } = hand.replay.holes;
+  hand.replay.holes = others;
+  const without = await told();
+  assert.deepEqual(without.slice(0, 4), ['2:0 excluded unreadable', 5, 0, 3]);
+  assert.ok(without[4] < loss - 0.1);
+  // The library leaves out a hand it cannot read at all, and counts it.
+  game.hands.pop();
+  game.unreadable = 1;
+  assert.deepEqual(await told(), ['1:13 solved', 4, 1, 3, without[4]]);
 });
 
 test('a three-seat table that is there and is not the committed one gives no value, and no thread is made for it', async (t) => {
@@ -504,6 +545,26 @@ test('a stop as a solver makes itself ready, solves or is asked for the value en
     await sleep(30);
     assert.deepEqual([states(recorded(store).decisions)[0], threads.length, workers.length], ['1:0 pending', 1, 0], asked);
   }
+});
+
+test('a stop while a value waits for the lock leaves its decision as it was', async (t) => {
+  let refused = null;
+  const gate = async (...args) => { if (refused !== null) { refused += 1; throw Object.assign(new Error('somebody has the lock'), { code: 'LOCKED' }); } return labGate(...args); };
+  const { store, service, workers, start, over } = await lab(t, { gate, limits: { ...LAB_LIMITS, lockRetryMs: 20 }, solvers: [{ quiet: 'grade' }, {}] });
+  const run = await start();
+  await until(() => workers[0]?.answer, 'the value is asked for');
+  const kept = fs.readFileSync(path.join(store, FILE));
+  refused = 0;
+  workers[0].answer();
+  await until(() => refused > 1, 'it is to be put on record, and waits');
+  // (Its own answer may find the lock held: the run is over before it asks.)
+  const stopped = codeOf(service.analysisStop(run.id, () => {}));
+  refused = null;
+  await stopped;
+  await sleep(60);
+  assert.ok(fs.readFileSync(path.join(store, FILE)).equals(kept));
+  assert.deepEqual([(await service.analysisRun(run.id, () => {})).run.state, workers.length], ['stopped', 1]);
+  assert.equal((await over(await start())).state, 'done');
 });
 
 test('what is told of a run beside a record is of the moment the record was read', async (t) => {
@@ -758,6 +819,14 @@ test('what cannot be analysed is refused before anything is ended or written', a
   assert.equal(await codeOf(service.analysis(GAME, () => {})), 'LAB_ANALYSIS_NEWER');
   assert.equal(workers[0].terminated, 0);
   assert.equal(recorded(store).schemaVersion, 2, 'a later format is left alone');
+  // A tournament of more decisions than a record holds is refused as well, whatever is there goes on.
+  const long = await lab(t, { solvers: [{ hold: true }], hands: Array(500).fill(srp) });
+  const going = await long.start();
+  assert.equal(going.total, 2000);
+  await until(() => long.workers.length === 1, 'the solve begins');
+  long.game.hands = gameOf([...Array(500).fill(srp), pushed(FOLD)]).hands;
+  assert.equal(await codeOf(long.start({ replace: going.id })), 'LAB_ANALYSIS_TOO_LARGE');
+  assert.deepEqual([(await long.service.analysisRun(going.id, () => {})).run.state, long.workers[0].terminated, recorded(long.store).decisions.length], ['running', 0, 2000]);
   // Nor does a chart that cannot be read: it is no word on the hand.
   const unread = await lab(t, { solvers: [{ hold: true }], chart: (key) => { if (broken) throw Object.assign(new Error('disk'), { code: 'EIO' }); return labChart(key); } });
   const held = await unread.start();
@@ -799,10 +868,13 @@ test('closing the lab ends a run and its solver, and nothing is written afterwar
   assert.equal(await codeOf(start()), 'LAB_NOT_FOUND');
   // Nor does a start go on whose game was still being read.
   let read = null;
-  const early = await lab(t, { readGame: () => new Promise((resolve) => { read = () => resolve(structuredClone(early.game)); }) });
+  const early = await lab(t, { readGame: (gameId, { signal }) => new Promise((resolve) => { read = { signal, end: () => resolve(structuredClone(early.game)) }; }) });
   const asked = codeOf(early.start());
   await until(() => read !== null, 'the game is read');
-  await early.service.dispose();
-  read();
-  assert.deepEqual([await asked, early.workers.length, fs.existsSync(path.join(early.store, FILE))], ['LAB_NOT_FOUND', 0, false]);
+  // (The end waits for the reading, which is told to give up.)
+  const closed = early.service.dispose();
+  const told = read.signal.aborted;
+  read.end();
+  await closed;
+  assert.deepEqual([told, await asked, early.workers.length, fs.existsSync(path.join(early.store, FILE))], [true, 'LAB_NOT_FOUND', 0, false]);
 });

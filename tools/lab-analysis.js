@@ -46,12 +46,13 @@ const FAILS = new Set(['LAB_STUCK', 'LAB_ANALYSIS_UNWRITTEN']);
 
 /**
  * runAnalysis({ rows, plans, alive, solve, commit, now, onStep })
- *   rows     the rows as they stand (an array of its own: it is changed in place, one row at a time)
+ *   rows     the rows as they stand (an array of its own: it is changed in place, one row at a time, and by `commit`)
  *   plans    row id -> what is to be solved
  *   alive    () => whether this run is still the one the service has
  *   solve    async (row, plan) => the row with what became of it. The gate that refuses to have it solved and a solver that
  *            stays (LAB_STUCK) end the run; of anything else it throws the decision is `not-solved` (failed) and the next one comes
- *   commit   async ({ solveMs }) => puts the rows on record, through the gate. What it throws ends the run
+ *   commit   async ({ solveMs }) => puts the rows on record, through the gate, and into `rows` what another listener of the
+ *            store has settled of them. What it throws ends the run
  *   onStep   (row | null) => what is being solved now
  * Resolves with { state: 'done' | 'stopped' | 'failed', code }, or null when it is no longer the service's run (whoever
  * ended it has said how). A decision that was being solved when a run ends is as it was before: no part of it is kept.

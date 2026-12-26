@@ -27,7 +27,6 @@ export const REFUSALS = Object.freeze({
 const HAND_FIELDS = Object.freeze(['handNo', 'rulesVersion', 'button', 'blinds', 'startStacks', 'positions', 'board']);
 const POST_FIELDS = Object.freeze(['playerId', 'amount', 'allIn']);
 const only = (fields) => (row) => Object.fromEntries(fields.filter((key) => row?.[key] !== undefined).map((key) => [key, structuredClone(row[key])]));
-const round = (value, digits) => { const scale = 10 ** digits; return Math.round(value * scale) / scale; };
 
 /**
  * A hand as the analysis may know it: the named public fields (those the record has), the host's own cards, and of the
@@ -61,8 +60,8 @@ export function handInput(replay, decisions = []) {
 function shownOf(hand, at, before) {
   const row = hand.actions[at];
   const bb = Array.isArray(hand.blinds) && hand.blinds[1] > 0 ? hand.blinds[1] : null;
-  const inBb = (chips) => (bb !== null && Number.isInteger(chips) ? round(chips / bb, 2) : null);
-  // (Not rounded: the sums tell depths apart at whole big blinds, and a chip over one is over it.)
+  // (Not rounded: a chip to call is a price, and the sums tell depths apart at whole big blinds, where a chip over one is over it.)
+  const inBb = (chips) => (bb !== null && Number.isInteger(chips) ? chips / bb : null);
   let depth = null;
   if (before) {
     // What the host can still win or lose: their chips behind, or what the deepest player left can match of them.

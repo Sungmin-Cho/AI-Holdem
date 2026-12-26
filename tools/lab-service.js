@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, randomInt } from 'node:crypto';
-import { types } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 import { labChart, labGate } from './drill-cli.js';
 import { normalizeSpec, prepareSpot, SOLVED_STREETS, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
 import { FLOP_TREE_PRESETS, presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/presets.js';
@@ -1238,6 +1238,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
           meta: { createdAt: doc?.meta.createdAt ?? at, updatedAt: at, savedAt: mine.savedAt, solveMs: (doc?.meta.solveMs ?? 0) + solveMs - mine.counted } });
       } catch { throw coded('LAB_ANALYSIS_UNWRITTEN', 'the analysis could not be put on record'); }
       mine.counted = solveMs;
+      // (What another listener settled in the meantime is settled here too: it is not solved once more.)
+      for (const [k, row] of rows.entries()) mine.rows[k] = row;
       mine.done = rows.filter((row) => row.status !== 'pending').length;
     });
   }
@@ -1257,15 +1259,19 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
     const heard = () => { open(); if (send?.gone?.()) throw coded('CLIENT_GONE', 'nobody is waiting for the answer'); };
     if (!readGame) throw coded('NOT_FOUND');
     startable(readAnalysis(trainerRoot, gameId));
-    const { meta, hands, unreadable } = await readGame(gameId, { signal: reading.signal });
-    heard();
-    if (meta.mode !== 'tournament' || meta.status !== 'completed') throw coded('LAB_ANALYSIS_UNSUPPORTED', 'only a finished tournament is analysed');
-    const { inputs, decisions } = analysisHands(hands);
-    if (decisions > ANALYSIS_LIMITS.rows) throw coded('LAB_ANALYSIS_TOO_LARGE', 'too many decisions');
+    // (The library's hands, with every card they show, are let go of here: what is planned is the reduced ones.)
+    const { inputs, savedAt, game } = await (async () => {
+      const { meta, hands, unreadable } = await readGame(gameId, { signal: reading.signal });
+      heard();
+      if (meta.mode !== 'tournament' || meta.status !== 'completed') throw coded('LAB_ANALYSIS_UNSUPPORTED', 'only a finished tournament is analysed');
+      const reduced = analysisHands(hands);
+      if (reduced.decisions > ANALYSIS_LIMITS.rows) throw coded('LAB_ANALYSIS_TOO_LARGE', 'too many decisions');
+      return { inputs: reduced.inputs, savedAt: meta.savedAt, game: { seats: meta.seats, hands: hands.length + unreadable, unreadableHands: unreadable } };
+    })();
     const pins = committedPins();
     const tables = { pair: pins.pair, triple: pins.triple, built: preflopTableStatus(tablesOptions()).triple === 'present' };
     const planned = await planRows(inputs, { chartOf, tables }, async () => { await yieldTurn(); heard(); });
-    return { planned, savedAt: meta.savedAt, game: { seats: meta.seats, hands: hands.length + unreadable, unreadableHands: unreadable } };
+    return { planned, savedAt, game };
   }
 
   // ---- the preflop solve (#498 PR-B1, DESIGN §11.4–§11.9) ------------------------------------------------------
@@ -2119,10 +2125,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
             const doc = earlier.state === 'ok' ? earlier.doc : null;
             const rows = mergeRows(planned.map(({ row }) => row), doc?.decisions);
             const plans = new Map(planned.filter(({ plan }) => plan !== null).map(({ row, plan }) => [row.id, plan]));
-            // Done is what is on record and stays: what only the new plan has settled is not, before the first writing.
-            const kept = new Set((doc?.decisions ?? []).filter((row) => !toSolve(row)).map((row) => row.id));
+            // Done is what is on record and stays as it is: what only the new plan has settled is not, before the first writing.
+            const kept = new Map((doc?.decisions ?? []).map((row) => [row.id, row]));
             // (`counted`: how much of the time its solves took is in the file.)
-            mine = { id: idOn('flop'), gameId, state: 'running', code: null, done: rows.filter((row) => kept.has(row.id) && !toSolve(row)).length, total: rows.length, current: null,
+            mine = { id: idOn('flop'), gameId, state: 'running', code: null, done: rows.filter((row) => !toSolve(row) && isDeepStrictEqual(row, kept.get(row.id))).length, total: rows.length, current: null,
               rows, plans, game, savedAt, counted: 0 };
             run = mine;
             return { run: runRecord(mine) };

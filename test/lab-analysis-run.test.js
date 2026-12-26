@@ -41,6 +41,14 @@ test('a run puts the plan on record first, then each decision as it is solved', 
   assert.deepEqual(saved.map((at) => at.solveMs), [0, 5, 10, 15]);
 });
 
+test('a decision that is settled as another one is put on record is not solved once more', async () => {
+  const rows = three();
+  // (Another listener of the store solved `b` in the meantime: the commit that finds it says so in the rows.)
+  const { run, saved, steps } = setting(rows, { solve: (row) => solvedAs(row), commit: (nth) => { if (nth === 1) rows[2] = { ...solvedAs(rows[2]), frequency: 1 }; } });
+  assert.deepEqual(await run, { state: 'done', code: null });
+  assert.deepEqual([steps, saved.length, rows[2].frequency], [['a', 'c', null], 3, 1]);
+});
+
 test('a decision that fails is not solved and the next one comes; a solver that cannot be ended ends the run', async () => {
   const rows = three();
   const one = setting(rows, { solve: (row) => { if (nameOf(row) === 'b') throw coded('LAB_FAILED'); return notSolved(row, 'deadline'); } });

@@ -117,6 +117,14 @@ test('a pot three players see is multiway, and one nobody raised has no preflop 
     ['preflop stack-range', 'flop no-preflop-range', 'turn no-preflop-range', 'river no-preflop-range']);
 });
 
+test('what a decision was played for is told as it was, a chip to call too', async () => {
+  const checked = { BB: [['check']], BTN: [['check']] };
+  const [hand] = await played({ aiCount: 2, startStack: 40_000, blinds0: [200, 400], hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
+    script: { preflop: { BTN: [['raise', 1000]], SB: [['fold']], BB: [['call']] }, flop: checked, turn: checked, river: { BB: [['check'], ['raise', 39_000]], BTN: [['raise', 38_999], ['call']] } } }] });
+  const [bet, call] = plansOf(hand).filter((plan) => plan.street === 'river');
+  assert.deepEqual([bet.shown.toBb, bet.shown.toCallBb, call.shown.toBb, call.shown.toCallBb, call.shown.potBb], [38_999 / 400, 0, null, 1 / 400, (2200 + 38_999 + 39_000) / 400]);
+});
+
 test('two sizes a chip apart that round to one are no line of the tree\'s, however large the blinds', async () => {
   // (Two chips fewer at the first of these, and the same bet is another size than the stack: a line like any other.)
   for (const [bb, stack, open, apart = false] of [[15_000, 1_500_002, 37_500], [15_000, 1_500_000, 37_500, true], [16_000, 1_600_002, 40_000], [20_000, 2_000_000, 50_000]]) {
