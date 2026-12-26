@@ -10,7 +10,9 @@ import {
 } from '../training/preflop-solver/model.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
 import { WEAK_ORDERINGS } from '../training/pushfold/allin-format.js';
+import { createPreflopSolver } from '../training/preflop-solver/solver.js';
 import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
+import { icmSpec } from './helpers/preflop-icm.mjs';
 
 const close = (x, y, tol = 1e-15) => Math.abs(x - y) <= tol;
 const CHIP_JOINT_KEYS = ['kind', 'seats', 'classes', 'identity', 'sampledTriple', 'pairW', 'pairE', 'W3', 'WS', 'WQ01', 'WQ02', 'WQ12'];
@@ -112,4 +114,29 @@ test('an ICM independent model keeps the pair rows apart, no Q, and its ordering
   assert.equal(orderRowsOf(chip), null);
   releaseOrderRows(model);
   assert.equal(orderRowsOf(model), null);
+});
+
+test('a solve refuses a model made for another utility than its spec\'s: an ICM spec with a chip model, a chip spec with an ICM model', () => {
+  const bundle = syntheticBundle(4, 31);
+  const snap = modelSnapshot(p2IndependentModel(independentInput(4, 31)));
+  for (const [label, stacks, prizes, modelOf] of [
+    ['2 seats', [1500, 2500], [6500, 3500], (icm) => jointModel(2, { pair: bundle.pair }, null, { icm })],
+    ['3 seats', [1500, 3000, 2500], [5000, 3000, 2000], (icm) => jointModel(3, bundle, null, { icm })],
+    ['4 seats', [1500, 3000, 2500, 2000], [5000, 3000, 2000], (icm) => independentModel(snap, null, { icm })],
+  ]) {
+    const icm = icmSpec({ stacks, prizes, maxIterations: 2 });
+    const chip = icmSpec({ stacks, maxIterations: 2 });
+    assert.throws(() => createPreflopSolver(icm.spec, icm.tables, modelOf(false)), {
+      code: 'PREFLOP_SPEC_INVALID', message: 'an ICM spec is solved with a model made for ICM',
+    }, `${label}: ICM spec, chip model`);
+    assert.throws(() => createPreflopSolver(chip.spec, chip.tables, modelOf(true)), {
+      code: 'PREFLOP_SPEC_INVALID', message: 'a chip spec is solved with a model made for chip EV',
+    }, `${label}: chip spec, ICM model`);
+    // the matching pairs solve
+    for (const [spec, tables, model] of [[icm.spec, icm.tables, modelOf(true)], [chip.spec, chip.tables, modelOf(false)]]) {
+      const solver = createPreflopSolver(spec, tables, model);
+      solver.step(2);
+      assert.ok(solver.result().ev.every(Number.isFinite), label);
+    }
+  }
 });

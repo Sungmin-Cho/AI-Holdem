@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 import { buildTree } from '../training/preflop-solver/tree.js';
 import { endState } from '../training/preflop-solver/endstate.js';
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
+import { createPart } from '../training/preflop-solver/kernel.js';
 import { evaluateProfile } from '../training/preflop-solver/profile.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
 import { SLOT_ROOT_VECTOR, SLOT_ROOT_SCALAR } from '../training/preflop-solver/tree.js';
@@ -198,7 +199,70 @@ test('O7: at full rank the decomposed solve with the correction lists is the exa
   assert.ok(maxDiff(a.strategy, b.strategy) <= 1e-12, `strategy ${maxDiff(a.strategy, b.strategy)}`);
   assert.ok(maxDiff(a.ev, b.ev) <= 1e-12, `EV ${maxDiff(a.ev, b.ev)}`);
   assert.ok(maxDiff(a.classValue, b.classValue) <= 1e-12, 'node values');
-  assert.ok(Math.abs(a.icmClip.correction - b.icmClip.correction) <= 1e-12, 'the correction counted');
+  // the clipping figures of the last pass, each one: four seats, so every three-seat flop end has a folded seat whose
+  // mass weighs the end's flop mass, clipped mass and correction alike in both paths
+  for (const key of ['flopMass', 'clippedMass', 'correction', 'clippedShare']) {
+    assert.ok(Math.abs(a.icmClip[key] - b.icmClip[key]) <= 1e-12, `the ${key} counted: ${a.icmClip[key]}, ${b.icmClip[key]}`);
+  }
+  assert.ok(a.icmClip.clippedMass < a.icmClip.flopMass, 'a clipped mass below the flop mass');
+});
+
+test('O7: clipping figures a holder answers outside what a part can compute break the solver before the pass counts: NaN, below 0, above the bound', () => {
+  const { spec, tables } = clipSpec;
+  // each pass's figures are reach masses of at most one and a correction below 4 per unit of mass (split.js CLIP_BOUND)
+  const run = (slot, value) => {
+    const solve = splitSolve(spec, tables, tiltedModel, {
+      threads: 2,
+      tamper: (reply) => {
+        if (reply.kind === 'bestResponse' && reply.iteration === 25 && slot !== null) reply.units[reply.units.length - 1].clip[slot] = value;
+        return reply;
+      },
+    });
+    let error = null;
+    try { solve.step(25); } catch (e) { error = e; }
+    return { error, state: solve.core.state };
+  };
+  const honest = run(null, 0);
+  assert.equal(honest.error, null);
+  assert.equal(honest.state.t, 25, 'the honest pass counts');
+  assert.ok(honest.state.clip[1] > 0, 'the fixture clips');
+  for (const slot of [0, 1, 2]) {
+    for (const value of [Number.NaN, -1e-6, 4.01, Number.POSITIVE_INFINITY]) {
+      const { error, state } = run(slot, value);
+      assert.equal(error?.code, 'PREFLOP_WORKER_FAILED', `figure ${slot} = ${value}`);
+      assert.equal(state.t, 24, `figure ${slot} = ${value}: the pass is not counted`);
+      assert.equal(state.clip, null, `figure ${slot} = ${value}: no figures kept`);
+    }
+    // the bound itself is a figure a part can answer
+    const atBound = run(slot, 4);
+    assert.equal(atBound.error, null, `figure ${slot} = 4`);
+    assert.equal(atBound.state.t, 25, `figure ${slot} = 4 counts`);
+  }
+});
+
+test('a three-seat end is never in the root part (two seats have entered the pot before it): the root\'s clipping figures are zero', () => {
+  // why the root part's term in the clipping sums (split.js, profile.js) is zero in every supported tree: a unit
+  // starts where the second seat enters the pot by an action of its own, a third seat in the pot is one more, and
+  // no blind is all in by posting (15 BB at least, a blind and an ante at most 2 BB)
+  for (const [stacks, ante] of [
+    [[1500, 2200, 1800], 0], [[1500, 2200, 1800], 100], [[1500, 1700, 1500, 1500], 100],
+    [[1500, 2000, 2500, 3000, 3500, 4000], 100], [new Array(9).fill(1500), 100], [new Array(9).fill(10000), 0],
+  ]) {
+    const { spec, tables } = icmSpec({ stacks, prizes: PRIZES, ante, eqr: clipEqr, maxIterations: 1 });
+    const tree = buildTree(spec, tables);
+    const three = tree.terminals.filter((t) => t.inSeats.length === 3);
+    assert.ok(three.length > 0, `${stacks.length} seats: three-seat ends`);
+    assert.ok(three.every((t) => t.unit >= 0), `${stacks.length} seats, ante ${ante}: every three-seat end is in a unit`);
+  }
+  const { spec, tables } = clipSpec;
+  const prep = prepareSolve(spec, tables, tiltedModel, { exact: false });
+  const root = createPart(prep.shared, -1);
+  const tree = buildTree(spec, tables);
+  const uniform = profileOf(tree, C3);
+  root.edgeList.forEach((e, le) => root.average.set(uniform.subarray(e * C3, e * C3 + C3), le * C3));
+  root.forward(root.average, null);
+  root.leaves();
+  assert.deepEqual([...root.clipStats], [0, 0, 0]);
 });
 
 // --- O9: the 16-term ICM path is pinned

@@ -1123,8 +1123,8 @@ export function createPart(shared, unitIndex) {
   }
 
   // ---- ICM end states (kernel-icm.js); clipStats: the three-seat flop ends' mass, clipped mass and correction of
-  // the last pass (DESIGN §13.4.6)
-  const clipStats = new Float64Array(3);
+  // the last pass (DESIGN §13.4.6); a chip part has none, so it allocates what B2a's did
+  const clipStats = shared.icm === null ? null : new Float64Array(3);
   const icmTerms = shared.icm === null ? null : createIcmTerms({
     shared, C, n, mode, mu, own, wv, mass, tg, target, settle, supA, supB, supportOf, axpyRows, dot3, clipStats,
     projection, cross, contract, apply, applyShare, contractShare, weightInto,
@@ -1137,7 +1137,7 @@ export function createPart(shared, unitIndex) {
     B.fill(0); // the best response's excess: units add theirs (addSlots) before measure() reads them
     outB.fill(0);
     projGen += 1;
-    clipStats.fill(0);
+    if (clipStats !== null) clipStats.fill(0);
     foldsAndForced();
     const term = icmTerms !== null ? icmTerms.term : mode === 'independent' ? termIndependent : mode === 'joint2' ? termJoint2 : termJoint3;
     for (const p of preparedTerms) term(p);
