@@ -82,7 +82,7 @@ test('the four routes are behind the token and the same-origin check, and take t
     assert.deepEqual([await call(method, route, body)].map(({ status, code }) => [status, code]), [[400, 'USAGE']], `${method} ${route} ${JSON.stringify(body)}`);
   }
   for (const [method, route, body, status, code] of [['GET', `analysis-run?id=${RUN}`, undefined, 404, 'LAB_NOT_FOUND'], ['POST', 'analysis-stop', { solveId: RUN }, 404, 'LAB_NOT_FOUND'],
-    ['GET', 'analysis?game=..%2F..%2Fstate', undefined, 404, 'NOT_FOUND'], ['POST', 'analysis-start', { gameId: NO_GAME }, 404, 'REPLAY_NOT_FOUND'], ['POST', 'analysis', { gameId }, 404, 'NOT_FOUND'], ['GET', 'analysis-start', undefined, 404, 'NOT_FOUND']]) {
+    ['GET', 'analysis?game=..%2F..%2Fstate', undefined, 404, 'NOT_FOUND'], ['POST', 'analysis-start', { gameId: NO_GAME }, 404, 'REPLAY_NOT_FOUND'], ['POST', 'analysis-start', { gameId: 'abc' }, 404, 'NOT_FOUND'], ['GET', 'analysis?game=abc', undefined, 404, 'NOT_FOUND'], ['POST', 'analysis', { gameId }, 404, 'NOT_FOUND'], ['GET', 'analysis-start', undefined, 404, 'NOT_FOUND']]) {
     assert.deepEqual([await call(method, route, body)].map((answer) => [answer.status, answer.code]), [[status, code]], `${method} ${route}`);
   }
 });

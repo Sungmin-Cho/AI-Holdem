@@ -168,6 +168,43 @@ test('each decision is on record as it is solved, a stop keeps them, and a new s
   assert.equal(recorded(store).meta.createdAt, JSON.parse(kept).meta.createdAt);
 });
 
+test('a record is as old as its first writing, however often it is written, and by whom', async (t) => {
+  const first = await lab(t, { solvers: [{ hold: true }, {}] });
+  const run = await first.start();
+  await until(() => first.workers.length === 1, 'the solve begins');
+  const { createdAt, updatedAt } = recorded(first.store).meta;
+  assert.equal(createdAt, updatedAt);
+  await sleep(5);
+  first.workers[0].finish();
+  await first.over(run);
+  const { meta } = recorded(first.store);
+  assert.equal(meta.createdAt, createdAt);
+  assert.ok(meta.updatedAt > updatedAt);
+});
+
+test('a run that never got to write is told with nothing done', async (t) => {
+  const { store, service, workers } = await lab(t);
+  // The measurement run opens as the start is answered: the plan itself is not put on record.
+  const { run } = await service.analysisStart({ gameId: GAME }, () => measuring(store));
+  assert.deepEqual([run.state, run.done, run.total], ['running', 0, 4]);
+  await sleep(50);
+  measured(store);
+  const { run: now } = await service.analysisRun(run.id, () => {});
+  assert.deepEqual([now.state, now.code, now.done, workers.length, fs.existsSync(path.join(store, FILE))], ['stopped', 'GRID_LOCKED', 0, 0, false]);
+});
+
+test('an action without a street takes nothing from the decisions that can be read', async (t) => {
+  srp ??= (await scripted([SRP]))[0];
+  const old = structuredClone(srp);
+  delete old.replay.rulesVersion;
+  for (const action of old.replay.actions) delete action.street;
+  const { store, start, over } = await lab(t, { hands: [old, pushed(FOLD)] });
+  assert.equal((await over(await start())).state, 'done');
+  const rows = recorded(store).decisions;
+  assert.deepEqual(states(rows), [...rows.slice(0, 4).map((row) => `${row.id} excluded legacy-record`), '2:0 solved']);
+  assert.deepEqual(rows.map((row) => row.street), [null, null, null, null, 'preflop']);
+});
+
 test('a start in the place of a run of the same game keeps what that run put on record in the meantime', async (t) => {
   let hold = null;
   let game;
@@ -197,7 +234,7 @@ test('a run holds the place for a solve: another start names it or is refused, a
     let error = null;
     try { await refused; } catch (thrown) { error = thrown; }
     assert.equal(error?.code, 'LAB_OCCUPIED');
-    assert.deepEqual(error.solve, { solveId: run.id, kind: 'analysis', state: 'running' });
+    assert.deepEqual(error.solve, { solveId: run.id, kind: 'analysis' }, 'which it is, and no more');
   }
   assert.equal((await service.analysisRun(run.id, () => {})).run.state, 'running');
   // Its solver is nobody's to ask.
@@ -218,6 +255,10 @@ test('while a measurement run is open nothing is said or started, whatever takes
   const sink = collector();
   assert.equal(await codeOf(service.analysisStart({ gameId: GAME }, sink.send)), 'GRID_LOCKED');
   assert.equal(await codeOf(service.analysisStart({ gameId: GAME, replace: run.id }, sink.send)), 'GRID_LOCKED');
+  // (One that names nothing is told that the place is taken, as it is of a flop solve: of the analysis only which it is.)
+  for (const start of [service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null }, sink.send), service.preflopSolve({ seats: 2, stacksBb: [20, 20], anteBbPercent: 0, payouts: null }, sink.send)]) {
+    await assert.rejects(start, (error) => { assert.deepEqual([error.code, error.solve], ['LAB_OCCUPIED', { solveId: run.id, kind: 'analysis' }]); return true; });
+  }
   assert.equal(await codeOf(service.pushfoldSolve({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null, replace: run.id }, sink.send)), 'GRID_LOCKED');
   assert.equal(await codeOf(service.preflopSolve({ seats: 2, stacksBb: [20, 20], anteBbPercent: 0, payouts: null, replace: run.id }, sink.send)), 'GRID_LOCKED');
   assert.equal(await codeOf(service.analysisRun(run.id, sink.send)), 'GRID_LOCKED');
@@ -510,6 +551,42 @@ test('a solve of the analysis computes on one thread while a game is played, and
       assert.equal(worker.posted.filter((message) => message.type === 'grade').length, 1);
     }
   }
+});
+
+test('a solve is watched over from its first word on, however long the lock it was made under stays', async (t) => {
+  // The solver is made and told to begin; the lock of that hold is not let go of, and every try after it finds it held.
+  const stays = (extra) => {
+    const held = { on: false };
+    const gate = async (...args) => { const answer = await labGate(...args); if (held.on) throw Object.assign(new Error('the lock stays'), { code: 'LOCKED' }); return answer; };
+    let playing = false;
+    const limits = { ...LAB_LIMITS, gameEveryMs: 5, lockRetryMs: 5, ...extra };
+    return { held, begin: () => { playing = true; }, options: { gate, limits, playing: () => playing } };
+  };
+  const making = (one, workers) => () => { const worker = stub({ hold: workers.length === 0 }); if (workers.length === 0) one.held.on = true; workers.push(worker); return worker; };
+
+  const game = stays({});
+  const threads = [];
+  const played = await lab(t, { ...game.options, createWorker: making(game, threads) });
+  const run = await played.start();
+  await until(() => threads.length === 1, 'the solve begins');
+  await sleep(20);
+  game.begin();
+  await until(() => threads[0].posted.some(({ type, active }) => type === 'threads' && active === 1), 'a game that starts then takes its threads');
+  assert.equal(game.held.on, true);
+  game.held.on = false;
+  threads[0].finish();
+  assert.equal((await played.over(run)).state, 'done');
+  assert.equal(recorded(played.store).decisions[1].status, 'solved');
+
+  const quiet = stays({ flop: { ...LAB_LIMITS.flop, deadlineMs: 30, runGraceMs: 10 } });
+  const silent = [];
+  const mute = await lab(t, { ...quiet.options, createWorker: making(quiet, silent) });
+  const other = await mute.start();
+  await until(() => silent.length === 1 && silent[0].terminated > 0, 'one that says nothing is ended at its time');
+  assert.equal(quiet.held.on, true);
+  quiet.held.on = false;
+  assert.equal((await mute.over(other)).state, 'done');
+  assert.deepEqual(states(recorded(mute.store).decisions).slice(1), ['1:7 not-solved failed', '1:10 solved', '1:13 solved']);
 });
 
 test('a game that starts as a solve ends has it graded on one thread', async (t) => {

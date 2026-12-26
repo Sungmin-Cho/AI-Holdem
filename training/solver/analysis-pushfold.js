@@ -56,8 +56,8 @@ function profileOf(job, nodes) {
  *     { accurate: true, refused, ... }                refused: why this decision has no value, as a grade's refusal, or null
  *       lossBb, marginBb (all-in minus fold), best, compared (1: the other action is hardly played), frequency (of the action)
  */
-export function createPushFoldAnalysisJob(request, tables, options = {}) {
-  let job = createPushFoldJob(request, tables, options);
+export function createPushFoldAnalysisJob(request, tables, { make = createPushFoldJob, ...options } = {}) {
+  let job = make(request, tables, options);
   let over = null;
 
   function finish() {

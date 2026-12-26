@@ -71,6 +71,14 @@ test('a solve that is not over, or did not reach what the lab claims, gives no v
   running.advance({ budgetMs: 0 });
   running.stop();
   assert.throws(() => running.grid({ node: '0:', cls: 0, action: 1 }), { code: 'PFLAB_NOT_READY' }, 'a stopped solve is not over');
+  // One that ran out its iterations is over, and further from an equilibrium than the lab claims: how far is said, and no more.
+  const short = createPushFoldAnalysisJob(REQUEST, TABLES, { make: (...args) => {
+    const lab = createPushFoldJob(...args);
+    return { ...lab, result: () => { const result = lab.result(); return result.phase === 'done' ? { ...result, claim: false, maxGain: 0.02 } : result; } };
+  } });
+  while (short.progress().phase === 'running') short.advance({ budgetMs: 200 });
+  const { accurate, maxGainBb, iterations, model, ...rest } = short.grid({ node: '0:', cls: 0, action: 1 });
+  assert.deepEqual([accurate, maxGainBb, iterations > 0, model.kind, rest], [false, 0.02, true, 'exact-pair', {}]);
   const job = solved(createPushFoldAnalysisJob);
   assert.throws(() => job.grid({ node: '9:', cls: 0, action: 1 }), { code: 'LAB_FAILED' });
   assert.throws(() => job.grid({ node: '0:', cls: 169, action: 1 }), { code: 'LAB_FAILED' });

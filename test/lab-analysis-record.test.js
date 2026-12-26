@@ -2,6 +2,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANALYSIS_REASONS, ANALYSIS_RULES, documentState, documentText, leaksOf, mergeRows, notSolved, postflopCause, postflopRow, postflopUnsolved, pushFoldRow, rowOk, totalsOf } from '../training/solver/analysis-record.js';
+import { GAIN_CLAIM_BB } from '../training/pushfold/pf-lab-job.js';
+import { ANALYSIS_TREES } from '../training/solver/analysis-plan.js';
+import { CONVERGED_SHARE, SOLUTION_LIMITS } from '../training/solver/solution.js';
+import { LAB_LIMITS } from '../tools/lab-service.js';
 import { POSTFLOP, PUSHFOLD, plannedRow, pushedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
 
 const GAME = '11111111-1111-4111-8111-111111111111';
@@ -126,7 +130,7 @@ test('an earlier record gives only what is settled for the very same input', () 
 });
 
 test('a document is read as what it is: its own, newer, of other rules, or broken', () => {
-  const rows = [solvedRow({ loss: 0.1 }), pushedRow({ loss: 0.2 }), plannedRow(), plannedRow({ status: 'excluded', reason: 'multiway' }), notSolved(plannedRow(), 'memory')];
+  const rows = [solvedRow({ loss: 0.1 }), pushedRow({ loss: 0.2 }), plannedRow(), plannedRow({ status: 'excluded', reason: 'multiway' }), notSolved(plannedRow(), 'memory'), plannedRow({ status: 'excluded', reason: 'unreadable', street: null })];
   const doc = JSON.parse(documentText(documentOf(rows)));
   assert.equal(doc.rules, ANALYSIS_RULES);
   assert.equal(documentState(doc, GAME), 'ok');
@@ -140,6 +144,7 @@ test('a document is read as what it is: its own, newer, of other rules, or broke
     [0, { value: null }], [0, { status: 'pending' }], [0, { reason: 'multiway' }], [0, { value: { ...doc.decisions[0].value, lossBb: { chip: -1, prize: 0 } } }],
     [0, { value: { ...doc.decisions[0].value, range: [] } }], [0, { measured: null }], [0, { measured: PUSHFOLD }], [2, { measured: POSTFLOP }], [4, { measured: POSTFLOP }], [0, { id: '9:9' }], [0, { kind: 'pushfold' }], [0, { input: 'x' }], [2, { value: doc.decisions[0].value }],
     [3, { reason: 'unheard-of' }], [3, { reason: null }], [3, { detail: 'line-not-reached' }], [3, { reason: 'rarely-played' }], [4, { cause: 'unheard-of' }], [4, { cause: null }], [2, { status: 'other' }],
+    [0, { street: null }], [2, { street: null }], [4, { street: null }], [3, { street: 7 }],
   ];
   for (const [at, change] of bad) {
     const decisions = doc.decisions.map((row, k) => (k === at ? { ...row, ...change } : row));
@@ -153,4 +158,11 @@ test('a row has a bound, and so has a document', () => {
   const one = plannedRow();
   assert.throws(() => documentText(documentOf(Array(2001).fill(one))), RangeError);
   assert.ok(documentText(documentOf(Array(2000).fill(one))).length < 4 * 1024 * 1024);
+});
+
+test('the rules a record names are these: whoever changes one of them raises ANALYSIS_RULES', () => {
+  // A decision that is settled is not solved again while the rules are the same (its input names the spot, not these).
+  assert.deepEqual({ rules: ANALYSIS_RULES, trees: { ...ANALYSIS_TREES }, goal: LAB_LIMITS.goalShare, bound: CONVERGED_SHARE, iterations: [LAB_LIMITS.maxIterations, LAB_LIMITS.flop.maxIterations], gainBb: GAIN_CLAIM_BB,
+    support: [SOLUTION_LIMITS.supportShare, SOLUTION_LIMITS.reachShare, SOLUTION_LIMITS.facingShare] },
+    { rules: '1', trees: { flop: 'light', turn: 'standard', river: 'standard' }, goal: 0.003, bound: 0.005, iterations: [1000, 1000], gainBb: 0.01, support: [0.005, 0.001, 1e-9] });
 });

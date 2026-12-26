@@ -39,6 +39,9 @@ export function handInput(replay, decisions = []) {
   for (const key of HAND_FIELDS) if (Object.hasOwn(replay, key)) input[key] = structuredClone(replay[key]);
   input.posts = (replay.posts ?? []).map(only(POST_FIELDS));
   input.actions = (replay.actions ?? []).map(only(ACTION_KEYS));
+  // An action's board is the hand's, as far as it was dealt. One that says anything else is not copied (whose cards those are is
+  // not known) and is null, which no replay of the hand agrees with.
+  for (const action of input.actions) if (action.board !== undefined && !(Array.isArray(action.board) && action.board.every((card, k) => card === input.board?.[k]))) action.board = null;
   input.holes = Array.isArray(replay.holes?.[HOST_ID]) ? { [HOST_ID]: [...replay.holes[HOST_ID]] } : {};
   const paidPlaces = {};
   const seen = new Set();
@@ -59,6 +62,7 @@ function shownOf(hand, at, before) {
   const row = hand.actions[at];
   const bb = Array.isArray(hand.blinds) && hand.blinds[1] > 0 ? hand.blinds[1] : null;
   const inBb = (chips) => (bb !== null && Number.isInteger(chips) ? round(chips / bb, 2) : null);
+  // (Not rounded: the sums tell depths apart at whole big blinds, and a chip over one is over it.)
   let depth = null;
   if (before) {
     // What the host can still win or lose: their chips behind, or what the deepest player left can match of them.
@@ -67,15 +71,16 @@ function shownOf(hand, at, before) {
   }
   const cards = { preflop: 0, flop: 3, turn: 4, river: 5 }[row.street] ?? 0;
   return { position: hand.positions?.[HOST_ID] ?? null, seats: Object.keys(hand.startStacks ?? {}).length, potBb: inBb(row.potTotal), toCallBb: inBb(row.callAmount),
-    depthBb: inBb(depth), hole: hand.holes[HOST_ID] ? [...hand.holes[HOST_ID]] : null, board: Array.isArray(hand.board) ? hand.board.slice(0, cards) : [],
+    depthBb: bb !== null && Number.isInteger(depth) ? depth / bb : null, hole: hand.holes[HOST_ID] ? [...hand.holes[HOST_ID]] : null, board: Array.isArray(hand.board) ? hand.board.slice(0, cards) : [],
     action: row.action, toBb: row.action === 'raise' ? inBb(row.amount) : null, potType: null, projected: [] };
 }
 
 /** A stack in whole hundredths of a big blind, the nearest one; exactly between two, the larger. */
 export const stackCents = (chips, bb) => Number((200n * BigInt(chips) + BigInt(bb)) / (2n * BigInt(bb)));
 // The seats in the order they act before the flop, from the engine's labels (replayChips has checked that they are one table).
-function preflopOrder(positions) {
-  const pids = Object.keys(positions);
+// (Of the seats that have a stack, as it does: one that is out of the tournament may still have a label.)
+function preflopOrder({ positions, startStacks }) {
+  const pids = Object.keys(startStacks);
   const n = pids.length;
   const rank = (label) => {
     if (n === 2) return label === 'BB' ? 1 : 0;
@@ -98,7 +103,7 @@ function preflopOrder(positions) {
  */
 export function pushFoldPlan(prefix, before, { tables }) {
   const [sb, bb] = prefix.blinds;
-  const order = preflopOrder(prefix.positions);
+  const order = preflopOrder(prefix);
   const played = order.map((pid) => prefix.startStacks[pid]);
   if (played.some((chips) => chips < MIN_STACK_BB * bb || chips > MAX_STACK_BB * bb)) return { reason: 'stack-range' };
   // The solver's small blind is half its big blind.
@@ -162,8 +167,9 @@ function outsideSpotLimits(prefix, before) {
   return pot < SPOT_LIMITS.minPotBb || pot > SPOT_LIMITS.maxPotBb || stack < SPOT_LIMITS.minStackBb || stack > SPOT_LIMITS.maxStackBb;
 }
 
+// (The street of an action that names none is null.)
 function plan(street, shown, fields) {
-  return { status: 'excluded', street, reason: null, cause: null, kind: null, input: null, shown, ...fields };
+  return { status: 'excluded', street: street ?? null, reason: null, cause: null, kind: null, input: null, shown, ...fields };
 }
 
 /**
@@ -193,8 +199,8 @@ export function planDecision(hand, at, { chartOf, tables }) {
   if (prefix.actions.some((action) => action.forced === true)) return no('forced', here);
 
   if (street === 'preflop') {
+    if (prefix.hole.length !== 2 || prefix.hole.some((card) => cardInt(card) < 0) || prefix.hole[0] === prefix.hole[1]) return no('unreadable', here);
     const cls = classOfCards(prefix.hole);
-    if (prefix.hole.some((card) => cardInt(card) < 0) || prefix.hole[0] === prefix.hole[1]) return no('unreadable', here);
     const { reason, ...solve } = pushFoldPlan(prefix, before, { tables });
     if (reason !== null && reason !== 'table-missing') return no(reason, here);
     const named = solve.request.seats === 2 ? { pair: tables.pair } : solve.request.seats === 3 ? { triple: tables.triple } : { pair: tables.pair, triple: tables.triple };

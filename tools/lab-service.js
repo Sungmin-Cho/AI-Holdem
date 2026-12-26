@@ -751,11 +751,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
     const live = alive();
     const pushing = pf.live();
     // (A live preflop solve is the third kind: of it, which it is and how far it got, no value. An analysis is the fourth, and holds
-    // the place between two of its decisions too.)
+    // the place between two of its decisions too: of it, as of a flop solve, only which it is.)
     const holder = live ? live.solveId : pushing ? pushing.id : pre ? pre.solveId : run ? run.id : null;
     if (holder === null || replace === holder) return null;
     const solve = live ? occupantOf(live) : pushing ? { solveId: pushing.id } : pre ? { solveId: pre.solveId, kind: 'preflop', state: pre.state }
-      : { solveId: run.id, kind: 'analysis', state: 'running' };
+      : { solveId: run.id, kind: 'analysis' };
     return Object.assign(coded('LAB_OCCUPIED', 'another solve is open'), { solve });
   }
   /**
@@ -1162,7 +1162,12 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
         fresh.workers = count;
         fresh.active = playing() ? 1 : count;
         const { maxIterations: target, deadlineMs } = fresh.bounds;
-        started = ask(fresh, 'start', { spec: plan.spec, target, goal: limits.goalShare, deadlineMs, workers: count, active: fresh.active, maxBytes });
+        // It is watched over from its own first word on, as a flop solve is (`startFlop`): the lock of this hold may stay for longer.
+        started = ask(fresh, 'start', { spec: plan.spec, target, goal: limits.goalShare, deadlineMs, workers: count, active: fresh.active, maxBytes }).then(() => {
+          if (fresh.retired) return;
+          if (fresh.state === 'starting') { fresh.state = 'running'; watch(fresh); }
+          if (flop) follow(fresh);
+        });
         started.catch(() => {});
       });
       try { await started; } catch (error) {
@@ -1170,8 +1175,6 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
         if (translate(error)?.code === 'LAB_TOO_LARGE') return notSolved(row, 'memory');
         throw error;
       }
-      if (fresh.state === 'starting') { fresh.state = 'running'; watch(fresh); }
-      if (flop && !fresh.retired) follow(fresh);
       await over;
       standsStill(fresh);
       const cause = postflopCause(fresh.status);
@@ -1225,13 +1228,13 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
    */
   async function commitRun(mine, { solveMs }) {
     await inGate(mine, (at) => {
-      const { earlier } = mine;
       const there = readAnalysis(trainerRoot, mine.gameId);
-      const rows = mergeRows(mine.rows, there.state === 'ok' ? there.doc.decisions : null);
+      const doc = there.state === 'ok' ? there.doc : null;
+      const rows = mergeRows(mine.rows, doc?.decisions);
       try {
         startable(there);
         writeAnalysis(trainerRoot, { gameId: mine.gameId, game: mine.game, decisions: rows,
-          meta: { createdAt: earlier?.createdAt ?? at, updatedAt: at, savedAt: mine.savedAt, solveMs: (earlier?.solveMs ?? 0) + solveMs } });
+          meta: { createdAt: doc?.meta.createdAt ?? at, updatedAt: at, savedAt: mine.savedAt, solveMs: mine.solvedMs + solveMs } });
       } catch { throw coded('LAB_ANALYSIS_UNWRITTEN', 'the analysis could not be put on record'); }
       mine.done = rows.filter((row) => row.status !== 'pending').length;
     });
@@ -1251,12 +1254,12 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
   async function plannedGame(gameId, send) {
     const heard = () => { open(); if (send?.gone?.()) throw coded('CLIENT_GONE', 'nobody is waiting for the answer'); };
     if (!readGame) throw coded('NOT_FOUND');
+    startable(readAnalysis(trainerRoot, gameId));
     const { meta, hands, unreadable } = await readGame(gameId, { signal: reading.signal });
     heard();
     if (meta.mode !== 'tournament' || meta.status !== 'completed') throw coded('LAB_ANALYSIS_UNSUPPORTED', 'only a finished tournament is analysed');
     const { inputs, decisions } = analysisHands(hands);
     if (decisions > ANALYSIS_LIMITS.rows) throw coded('LAB_ANALYSIS_TOO_LARGE', 'too many decisions');
-    startable(readAnalysis(trainerRoot, gameId));
     const pins = committedPins();
     const tables = { pair: pins.pair, triple: pins.triple, built: preflopTableStatus(tablesOptions()).triple === 'present' };
     const planned = await planRows(inputs, { chartOf, tables }, async () => { await yieldTurn(); heard(); });
@@ -2114,8 +2117,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
             const doc = earlier.state === 'ok' ? earlier.doc : null;
             const rows = mergeRows(planned.map(({ row }) => row), doc?.decisions);
             const plans = new Map(planned.filter(({ plan }) => plan !== null).map(({ row, plan }) => [row.id, plan]));
-            mine = { id: idOn('flop'), gameId, state: 'running', code: null, done: rows.filter((row) => !toSolve(row)).length, total: rows.length, current: null,
-              rows, plans, game, savedAt, earlier: doc?.meta ?? null };
+            // (Done is what is on record: before the first writing of a game's record, nothing.)
+            mine = { id: idOn('flop'), gameId, state: 'running', code: null, done: doc === null ? 0 : rows.filter((row) => !toSolve(row)).length, total: rows.length, current: null,
+              rows, plans, game, savedAt, solvedMs: doc?.meta.solveMs ?? 0 };
             run = mine;
             return { run: runRecord(mine) };
           });

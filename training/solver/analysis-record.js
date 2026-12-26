@@ -11,8 +11,8 @@ import { CONVERGED_SHARE } from './solution.js';
 
 export const ANALYSIS_SCHEMA_VERSION = 1;
 export const ANALYSIS_KIND = 'lab-analysis';
-// Raised whenever what a value means changes: the solver's discounting, a tree's defaults, the support thresholds, how
-// ranges are estimated, how stacks are rounded, what a loss is. A record of other rules is not compared, it is solved again.
+// Raised whenever what a value means changes: the solver's discounting, a tree's defaults, how far a solve is taken and what is
+// close enough, the support thresholds, how ranges are estimated, how stacks are rounded, what a loss is. A record of other rules is not compared, it is solved again.
 export const ANALYSIS_RULES = '1';
 export const ANALYSIS_LIMITS = Object.freeze({ rows: 2000, rowBytes: 2048 });
 
@@ -194,13 +194,15 @@ const MEASURES = Object.freeze({
 });
 const shownOk = shape({ position: orNull(text), seats: (value) => whole(value), potBb: orNull(number), toCallBb: orNull(number), depthBb: orNull(number), hole: orNull(list(text)),
   board: list(text), action: text, toBb: orNull(number), potType: orNull(text), projected: list(text) });
-const ROW = shape({ id: text, hand: (value) => whole(value, 1), at: (value) => whole(value), decisionId: orNull(text), street: text, status: text, reason: orNull(text), detail: orNull(text), cause: orNull(text), kind: orNull(text),
+const ROW = shape({ id: text, hand: (value) => whole(value, 1), at: (value) => whole(value), decisionId: orNull(text), street: orNull(text), status: text, reason: orNull(text), detail: orNull(text), cause: orNull(text), kind: orNull(text),
   input: orNull(sha), shown: shownOk, measured: () => true, value: () => true });
 /** Whether a row is one this module makes: its state, its reason or cause, how it was measured and its value go together. */
 export function rowOk(row) {
   if (!ROW(row)) return false;
   const { status, reason, detail, cause, kind, input, measured, value } = row;
   if (row.id !== `${row.hand}:${row.at}` || (kind !== null && !Object.hasOwn(VALUES, kind))) return false;
+  // An action that names no street is told as one that cannot be read.
+  if (row.street === null && (status !== 'excluded' || kind !== null)) return false;
   const over = status === 'solved' || reason === 'rarely-played' || cause === 'accuracy';
   if (over ? kind === null || input === null || !MEASURES[kind](measured) : measured !== null) return false;
   if (status === 'solved') return reason === null && detail === null && cause === null && VALUES[kind](value);

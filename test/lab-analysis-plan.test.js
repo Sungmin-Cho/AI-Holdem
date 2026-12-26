@@ -5,9 +5,11 @@ import assert from 'node:assert/strict';
 import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { chartForKey } from '../training/ranges/charts-v3.js';
 import { createReplayLibrary } from '../tools/replay-library.js';
-import { ANALYSIS_REASONS } from '../training/solver/analysis-record.js';
+import { ANALYSIS_REASONS, leaksOf, rowOf, rowOk } from '../training/solver/analysis-record.js';
 import { REFUSALS, handInput, planDecision, stackCents } from '../training/solver/analysis-plan.js';
 import { INELIGIBLE } from '../training/solver/from-replay.js';
+import { FOLD } from './helpers/lab-analysis-game.mjs';
+import { pushedRow } from './helpers/lab-analysis-rows.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 
@@ -69,6 +71,20 @@ test('other seats\' cards, the showdown, the result and everything after a decis
   cut.replay.board = [...cut.replay.board.slice(0, 4), '3d'];
   cut.replay.actions = cut.replay.actions.slice(0, at + 1);
   assert.deepEqual(planDecision(inputOf(cut), at, OPTIONS), planDecision(inputOf(hand), at, OPTIONS));
+});
+
+test('a board an action names that is not the hand\'s is not taken, whoever\'s cards it names, and the decisions it reaches cannot be read', async () => {
+  const [hand] = await played({ hands: [SRP] });
+  const [, theirs] = Object.entries(hand.replay.holes).find(([pid, cards]) => pid !== 'user' && Array.isArray(cards));
+  const [, , turn, river] = placesOf(hand.replay);
+  const at = hand.replay.actions.findIndex((action, k) => k > turn && action.street === 'river');
+  assert.ok(at > turn && at <= river);
+  const other = structuredClone(hand);
+  other.replay.actions[at].board[4] = theirs[0];
+  const input = inputOf(other);
+  assert.equal(JSON.stringify(input).includes(theirs[0]), false, `${theirs[0]} is another seat's`);
+  assert.deepEqual(plansOf(other).map((plan) => plan.reason), [...plansOf(hand).slice(0, 3).map((plan) => plan.reason), 'unreadable']);
+  assert.deepEqual(plansOf(other).slice(0, 3), plansOf(hand).slice(0, 3));
 });
 
 // ---- the closed list -----------------------------------------------------------------------------------------------
@@ -164,6 +180,47 @@ test('the first reason that holds is the one that is told, and every host action
   const others = hand.replay.actions.findIndex((action, at) => at > turn && action.playerId !== 'user');
   assert.ok(others > turn);
   assert.deepEqual(change((other) => { other.replay.actions[others].decisionId = other.replay.actions[turn].decisionId; }).slice(2), [null, 'unreadable']);
+});
+
+test('whatever a record leaves out or says twice, each host action has a row, and one that can be written', async () => {
+  const [srp] = await played({ hands: [SRP] });
+  const look = (what, hand) => {
+    const input = inputOf(hand);
+    return placesOf(input).map((at) => {
+      const row = rowOf(1, at, input.actions[at].decisionId, planDecision(input, at, OPTIONS));
+      assert.ok(rowOk(row), `${what}: ${JSON.stringify(row)}`);
+      return row;
+    });
+  };
+  for (const hand of [srp, await pushed(FOLD)]) {
+    const change = (what, edit) => { const other = structuredClone(hand); edit(other.replay); return look(what, other); };
+    const sound = look('as it is', hand);
+    for (const at of hand.replay.actions.keys()) {
+      for (const key of Object.keys(hand.replay.actions[at])) if (key !== 'playerId' && key !== 'action') change(`action ${at} without ${key}`, (replay) => { delete replay.actions[at][key]; });
+    }
+    // An action the library lets through without its street: its own decision is one of a street nobody knows.
+    for (const [version, reason] of [[2, 'unreadable'], [undefined, 'legacy-record']]) {
+      const at = placesOf(hand.replay)[0];
+      const [row] = change('no street', (replay) => { delete replay.actions[at].street; if (version === undefined) delete replay.rulesVersion; });
+      assert.deepEqual([row.street, row.status, row.reason, row.kind], [null, 'excluded', reason, null]);
+    }
+    // A seat that is not in the hand any more may still have its label: the hand's seats are those with a stack.
+    for (const label of ['BB', 'SB', 'UTG']) assert.deepEqual(change(`a seat that is out is ${label}`, (replay) => { replay.positions.gone = label; }), sound);
+    for (const cards of [['As', 'As'], ['Xx', 'As'], ['As'], []]) {
+      for (const row of change(`the host holds ${cards}`, (replay) => { replay.holes.user = cards; })) assert.deepEqual([row.status, row.reason], ['excluded', 'unreadable']);
+    }
+  }
+});
+
+test('how deep a decision was is not rounded: a chip over ten big blinds is not ten', async () => {
+  // (Blinds of 200 and 400: the small blind has put 200 of its stack in.)
+  for (const [stack, band] of [[4199, '0-10'], [4200, '0-10'], [4201, '10-15']]) {
+    const hand = await pushed({ ...FOLD, stacks: { 'BTN/SB': stack, BB: 4599 }, blinds0: [200, 400] });
+    const [plan] = plansOf(hand);
+    assert.equal(plan.status, 'pending');
+    assert.equal(plan.shown.depthBb, (stack - 200) / 400);
+    assert.deepEqual(leaksOf([{ ...pushedRow({ loss: 0.8 }), shown: plan.shown }]).depth.map((cell) => [cell.name, cell.lossBb.chip]), [[band, 0.8]], `${stack}`);
+  }
 });
 
 test('a hand with an ante is told as one, from the engine\'s own record', async () => {
