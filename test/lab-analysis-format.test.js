@@ -272,6 +272,9 @@ test('a game reads by its day, and by its name where there is none; the merged v
 
 test('what is said beside every value: estimated ranges, a simplified and approximate game, another tree, and what it does not enter', () => {
   const all = format.ANALYSIS_BOUNDS_KO.join('\n');
+  // Of the streets with later decisions only: a push/fold seat decides once, so nothing of its own comes after it.
+  assert.equal(format.ANALYSIS_BOUNDS_KO.filter((text) => text.includes('거의 하지 않는 행동의 손실은 크기가 불확실합니다')).length, 1);
+  assert.ok(format.ANALYSIS_BOUNDS_KO.find((text) => text.includes('거의 하지 않는 행동')).startsWith('플랍·턴·리버: '));
   for (const part of [/추정한 것/, /정해 둔 벳 크기/, /올인하거나 폴드하고, 그 뒤는 앞의 올인에 콜하거나 폴드/, /셋까지만/, /근사 균형/, /0\.7BB까지 달랐습니다/, /상대의 실제 패는 .*쓰지 않습니다/, /점수·목표·복습·학습 효과 평가·플레이 리포트/]) assert.match(all, part);
   assert.match(format.ANALYSIS_HONESTY_KO, /GTO 정답·실제 수익·실력을 증명하지 않으며/);
   // The push/fold game estimates no range: neither the source nor the honesty line says so of it.
