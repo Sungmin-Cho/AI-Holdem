@@ -141,7 +141,9 @@ test('a refused explanation pending when the AI acts is retired: relay kept, act
   const lockBefore = readJson(path.join(gameDir, 'lock.json'));
 
   const failure = await startRun(loop).then(() => null, (error) => error);
-  assert.equal(failure?.code, 'TEST_HALT', 'the run should reach the first publish after the action');
+  // #525: a relay check that refused on the way names which check it was (a closed token).
+  const relayReason = /\(reason: ([a-z-]+)\)$/.exec(String(failure?.message))?.[1] ?? 'none';
+  assert.equal(failure?.code, 'TEST_HALT', `the run should reach the first publish after the action (relay check: ${relayReason})`);
   const lockAfter = readJson(path.join(gameDir, 'lock.json'));
   await loop.requestStop();
 
