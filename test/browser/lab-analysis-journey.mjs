@@ -20,6 +20,7 @@ export const requiredJourneyChecks = Object.freeze([
   'record-shown',
   'valueless-listed',
   'decision-opened',
+  'nothing-reaches-over',
   'hand-opened-in-the-play-record',
   'tab-opened-from-the-hand',
   'no-uncaught-errors',
@@ -44,6 +45,15 @@ const UI_EXPRESSION = `JSON.stringify((() => {
     rows: [...document.querySelectorAll('#lab-view [data-lab-cell^="an:row:"]')].map((node) => [node.dataset.labCell.slice('an:row:'.length), node.textContent, node.getAttribute('aria-expanded')]),
     decision: text('#lab-view .lab-an-decision'), hand: text('#library-player'), status: text('#library-status'), analysisLink: shown('#lab-analysis-link'),
     asked: performance.getEntriesByType('resource').map((entry) => new URL(entry.name).pathname).filter((name) => name.startsWith('/api/lab/analys')) };
+})())`;
+// What reaches out of where it belongs: the page over the window, a control over the column it is in, a button's words over the button.
+const LAYOUT_EXPRESSION = `JSON.stringify((() => {
+  const box = (node) => node.getBoundingClientRect();
+  const drawn = (selector) => [...document.querySelectorAll(selector)].filter((node) => box(node).width > 0);
+  const edge = box(document.querySelector('.lab-setup')).right + 1;
+  const name = (node) => node.id || node.textContent.slice(0, 40);
+  return { width: innerWidth, page: document.documentElement.scrollWidth, tabs: drawn('.lab-tabs button').length, rows: drawn('#lab-view .lab-an-row').length,
+    overColumn: drawn('.lab-setup *').filter((node) => box(node).right > edge).map(name), overButton: drawn('.lab button').filter((node) => node.scrollWidth > node.clientWidth + 1).map(name) };
 })())`;
 const reads = (ui) => ui.asked.filter((name) => name === '/api/lab/analysis' || name === '/api/lab/analyses').length;
 
@@ -129,6 +139,15 @@ export async function runLabAnalysisJourney(outDir) {
     assert.equal(reads(opened), 1, 'looking at what was read asks for nothing');
     check('decision-opened', { decision: opened.decision });
     await browser(['screenshot', path.join(outDir, 'decision.png')]);
+
+    for (const [width, height] of [[1280, 900], [390, 844]]) {
+      await browser(['set', 'viewport', String(width), String(height)]);
+      const layout = JSON.parse(await evaluate(LAYOUT_EXPRESSION));
+      assert.deepEqual(layout, { width, page: width, tabs: 8, rows: 3, overColumn: [], overButton: [] });
+      await browser(['screenshot', path.join(outDir, `layout-${width}.png`)]);
+    }
+    await browser(['set', 'viewport', '1280', '900']);
+    check('nothing-reaches-over', {});
 
     await press('#lab-view [data-lab-cell="an:replay"]');
     const replay = await waitUi((value) => value.path === '/replay.html' && value.hand !== '' && value.analysisLink, 'the hand in the play record');

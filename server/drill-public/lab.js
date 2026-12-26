@@ -4279,7 +4279,7 @@ export function mountLab({ doc = document, location = window.location, history =
     return rows.map((row) => {
       const item = el('li');
       const open = state.an.picked === row.id;
-      const b = keyed(button(`${analysisRowLabel(row)} · ${analysisOutcome(row)}`, () => controller.anView({ picked: open ? null : row.id })), `row:${row.id}`);
+      const b = keyed(button(`${analysisRowLabel(row)} · ${analysisOutcome(row)}`, () => controller.anView({ picked: open ? null : row.id }), 'ui-btn ui-btn--ghost lab-an-row'), `row:${row.id}`);
       b.setAttribute('aria-expanded', String(open));
       item.append(b);
       if (open) item.append(anDecision(gameId, row, asking));
