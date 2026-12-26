@@ -30,6 +30,22 @@ test('whether the service analyses tournaments is asked once, of a service with 
   assert.deepEqual([refused.$('tab-analysis').hidden, refused.controller.state.error], [true, 'UNAUTHORIZED']);
 });
 
+test('a study service of an earlier version, which serves this page from the disk: no such tab, whatever its health has or lacks, and the lab works as it did', async (t) => {
+  const inherited = { study: true, playReport: 1, replayLibrary: 1, solverLab: 1, pushFoldLab: 1, labViews: 1 };
+  for (const [name, health] of Object.entries({
+    'the version before': { ok: true, protocolVersion: 1, capabilities: inherited },
+    'one without capabilities': { ok: true, protocolVersion: 1 },
+    'one with none of them': { ok: true, protocolVersion: 1, capabilities: null },
+    'one that has no such route': { ok: false, code: 'NOT_FOUND' },
+  })) {
+    const page = await open(t, { svc: analysisService({ answers: { '/api/health': () => health } }), search: `?analysis=${A}` });
+    assert.deepEqual([page.$('tab-analysis').hidden, page.controller.state.mode, page.controller.state.error, page.status()], [true, 'spot', null, ''], name);
+    await riverThenFlopForm(page);
+    assert.equal(page.controller.state.solve.solveId, 'solve-1', name);
+    assert.deepEqual(page.svc.asked(), [], `${name}: it is asked for no analysis`);
+  }
+});
+
 test('opening the tab lists the finished tournaments and asks nothing of the lab: no value is read and nothing is started', async (t) => {
   const svc = recorded();
   svc.an.games = [gameRow('99999999-9999-4999-8999-999999999999', { status: 'active' }), gameRow(A), gameRow('88888888-8888-4888-8888-888888888888', { mode: 'cash' }), gameRow(B),

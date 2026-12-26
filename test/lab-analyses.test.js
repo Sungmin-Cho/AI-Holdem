@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { startDrillServer } from '../tools/drill-server.js';
 import { writeAnalysis } from '../tools/lab-analysis-store.js';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
@@ -78,6 +79,22 @@ test('a chart goes on record for a decision that is in the sum, and for no other
     assert.equal(read.summary.totals.decisions, 1);
     assert.deepEqual(ledgerKeys(other), []);
   }
+});
+
+test('reading what is on record, of one game or of all, writes the two records of charts that were seen and no other file of the store', async (t) => {
+  const store = storeWith([[solvedRow({ at: 1, loss: 0.1, spotKeys: [A] })], [pushedRow({ loss: 0.7 })]]);
+  const files = () => Object.fromEntries(fs.readdirSync(store, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
+    .map((entry) => path.join(entry.parentPath ?? entry.path, entry.name)).map((file) => [path.relative(store, file).split(path.sep).join('/'), createHash('sha256').update(fs.readFileSync(file)).digest('hex')]));
+  const call = await serve(t, store);
+  const changed = async (route) => { const before = files(); assert.equal((await call(route)).status, 200, route); const after = files(); return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((name) => before[name] !== after[name]).sort(); };
+  const seen = ['.training/grid-exposure-log.json', '.training/grid-exposures.json'];
+  for (const route of ['health', 'lab/presets', `lab/analysis?game=${idOf(2)}`]) assert.deepEqual(await changed(route), [], route);
+  assert.deepEqual(await changed('lab/analyses'), seen);
+  for (const route of ['lab/analyses', `lab/analysis?game=${idOf(1)}`]) assert.deepEqual(await changed(route), [], `${route}: that chart was seen already`);
+  const other = storeWith([[solvedRow({ at: 1, loss: 0.1, spotKeys: [A] })]]);
+  const read = await serve(t, other);
+  assert.equal((await read(`lab/analysis?game=${idOf(1)}`)).status, 200);
+  assert.deepEqual(fs.readdirSync(training(other, '')).filter((name) => !name.startsWith('solver')).sort(), seen.map((name) => name.split('/')[1]));
 });
 
 test('a record that cannot be added is told as what it is, and one that is left over is counted', async (t) => {
