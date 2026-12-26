@@ -243,7 +243,7 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
   };
   // (#498 PR-B2a, DESIGN §12.5) what building the model used and let go of — its peak less what it keeps, the table files'
   // bytes included — stays in the process for the phases after the build: on macOS the allocator keeps the freed blocks
-  // (a full GC frees the arrays and leaves the RSS where it was). Measured there only; elsewhere it may be less.
+  // (a full GC frees the arrays and mostly leaves the RSS where it was). Measured there only; elsewhere it may be less.
   const resident = model.peak - model.kept;
   return {
     total: Math.max(phases.prepare, phases.decompose + resident, phases.run + resident, phases.result + resident),

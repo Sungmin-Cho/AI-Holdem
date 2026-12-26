@@ -268,7 +268,8 @@ test('what is not taken yet is refused before anything else, with its reason; an
 
 test('B2a: a heads-up solve of two stacks: told to the child seat by seat, over with the summary of its stacks, cached under its own spec', async (t) => {
   // #498 PR-B2a (DESIGN §12.2, §12.8 S7): 100 and 15 BB, the per-seat request through the service and the real job. (Heads up,
-  // every all-in end here follows a shove; the new mixed end of three or more seats is the tree tests' and S4's.)
+  // every all-in end here follows a shove; the new mixed end of three or more seats is classified by the stacks tests' S2 and
+  // valued, in its side pots, by the P2 tests' S4.)
   const it = await served(t);
   const body = { ...HU, stacksBb: [100, 15] };
   const hashes = [hashOf(body), hashOf({ ...HU, stacksBb: [15, 100] }), hashOf({ ...HU, stacksBb: [100, 100] }), hashOf(HU)];

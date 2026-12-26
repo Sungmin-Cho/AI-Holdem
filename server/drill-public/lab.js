@@ -2441,8 +2441,9 @@ export function mountLab({ doc = document, location = window.location, history =
     preForm.antePct.disabled = !preForm.ante.checked;
     $('pre-custom-field').hidden = preForm.payouts.value !== 'custom';
   }
-  // The request as the form says it; null (and a notice) when a field is not a number of the kind asked for. Stacks that differ, and a
-  // value basis other than chip EV, are sent as they are: the service says, in words, that it does not take them yet.
+  // The request as the form says it; null (and a notice) when a field is not a number of the kind asked for. A value basis other than
+  // chip EV (a prize structure) is sent as it is: the service says, in words, that it does not take it yet. (Stacks that differ seat
+  // by seat are taken since #498 PR-B2a; a service from before it refuses them, and says so.)
   function readPre() {
     const stacksBb = [...preForm.stacks.querySelectorAll('input')].map((input) => Number(input.value));
     if (stacksBb.some((n) => !Number.isFinite(n) || n < 15 || n > 100)) { $('pre-error').textContent = preflopError('LAB_SPEC_INVALID'); return null; }
