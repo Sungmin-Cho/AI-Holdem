@@ -89,6 +89,15 @@ function reasonOf({ code, reason, actions, maxActions, depth, needed, limit }) {
   if (code === 'LAB_SPEC_INVALID' && reason === 'flop-option') return '이 스트리트에서 쓸 수 없는 설정입니다. 스택 깊이와 벳 크기를 확인해 주세요.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'flop-trainer') return '트레이너는 턴·리버 풀이에서만 씁니다.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'flop-hand') return '플랍 풀이에서는 한 패를 가정해 견주지 않습니다.';
+  // (#445 PR-D: an equity that would take too long, and a tournament spot's inputs as the service refused them.)
+  if (code === 'LAB_SPEC_INVALID' && reason === 'equity-cost') {
+    return `이 노드의 에퀴티는 계산이 오래 걸려(약 ${durationLabel(needed)}, 한도 ${durationLabel(limit)}) 보이지 않습니다. 다른 보기는 그대로 쓸 수 있습니다.`;
+  }
+  if (code === 'LAB_SPEC_INVALID' && reason === 'icm-stacks') return '좌석별 스택이 맞지 않습니다. 두 사람 가운데 작은 스택이 시작 스택과 같아야 하고, 다른 자리도 블라인드·앤티를 낼 수 있어야 합니다.';
+  if (code === 'LAB_SPEC_INVALID' && reason === 'icm-payouts') return '상금 구조를 이 인원에 쓸 수 없습니다. 입상 자리 수와 지분(합 10000)을 확인해 주세요.';
+  if (code === 'LAB_SPEC_INVALID' && reason === 'icm-chip') return '승자 독식은 칩 EV와 같습니다. 칩 EV를 고르거나 다른 상금 구조를 골라 주세요.';
+  if (code === 'LAB_SPEC_INVALID' && reason === 'icm-flat') return '이 상금 구조에서는 상금 가치가 칩에 따라 달라지지 않아 토너먼트($EV)로 풀 수 없습니다.';
+  if (code === 'LAB_SPEC_INVALID' && reason === 'depth') return '프리플랍과 앞 스트리트의 행동 뒤에 남는 스택이 없습니다. 시작 스택을 늘려 주세요.';
   return null;
 }
 /** Errors after which the lab's content must come off the screen. */
@@ -102,6 +111,16 @@ export const serviceLost = (code) => code === 'CONNECTION' || code === 'UNAUTHOR
 
 /** An amount in big blinds as it is shown: two decimals at most. */
 export const bb = (value) => (Number.isFinite(value) ? `${Math.round(value * 100) / 100}` : '—');
+/**
+ * An amount that two decimals may say nothing of (a grade's gap, what a tournament pot is worth to a short stack), with its
+ * unit: two decimals, three where two would round it to nothing, and "less than a thousandth" below that.
+ */
+export const fineAmount = (value, unit) => {
+  if (!Number.isFinite(value)) return '—';
+  if (value === 0 || Math.round(value * 100) !== 0) return `${bb(value)}${unit}`;
+  const third = Math.round(value * 1000) / 1000;
+  return third !== 0 ? `${third}${unit}` : `0.001${unit} 미만`;
+};
 export const pct = (share, digits = 0) => (Number.isFinite(share) ? `${(share * 100).toFixed(digits)}%` : '—');
 const signed = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${(Math.round(value * 100) / 100).toFixed(2)}` : '—');
 
@@ -198,7 +217,10 @@ export function solveLine(solve, { stopping = false } = {}) {
   if (stopping) return '멈추는 중입니다. 진행 중인 반복이 끝나면 멈춥니다.';
   if (solve.state === 'unseen') return LAB_FLOP_UNSEEN_KO;
   if (solve.state === 'starting') return '풀이를 시작하는 중입니다. 메모리를 잡고 스레드를 준비합니다.';
-  const gap = solve.exploitabilityShare == null ? '측정 전' : `균형까지 팟의 ${pct(solve.exploitabilityShare, 2)}`;
+  // (A tournament spot's is the mean of the two players' shares, each of what the starting pot is worth to that player: both are said.)
+  const shares = solve.icm?.gainShares;
+  const gap = solve.exploitabilityShare == null ? '측정 전' : Array.isArray(shares) && shares.length === 2
+    ? `균형까지 두 사람 몫의 평균 ${pct(solve.exploitabilityShare, 2)}(각 ${pct(shares[0], 2)}·${pct(shares[1], 2)})` : `균형까지 팟의 ${pct(solve.exploitabilityShare, 2)}`;
   if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}${Number.isFinite(solve.limitMs) ? timeLeft(solve) : ''}`;
   const why = { goal: '목표 도달', target: '반복 완료', deadline: '시간 한도', stopped: '중지함' }[solve.stopped] ?? '완료';
   return `${why} · 반복 ${solve.iteration} · ${gap}${solve.converged ? '' : ' · 덜 풀림'}`;
@@ -276,6 +298,89 @@ export function flopEstimateLines(estimate) {
   if (!estimate.fits) lines.push(`스레드 하나로도 메모리 한도를 넘어 풀 수 없습니다(필요 ${bytesLabel(estimate.bytes)}, 한도 ${limitLabel(estimate.limit)}). 메모리 한도를 올리거나 더 가벼운 벳 크기 설정으로 스팟을 만들어 주세요.`);
   return lines;
 }
+/** What is said under a flop solve's estimate: how far its time is to be taken, and of a tournament spot's, that it is rougher still. */
+export function flopEstimateNotes({ icm = false } = {}) {
+  return ['시간은 크기의 차수이지 약속이 아닙니다(이 컴퓨터의 다른 일과 수렴 속도에 따라 달라집니다).',
+    ...(icm ? ['토너먼트($EV) 스팟의 시간은 칩보다 거친 추정입니다(칩 스팟의 2배로 어림합니다).'] : [])];
+}
+
+// ---- the lab's views (#445 PR-D) -----------------------------------------------------------------------------------
+export const ICM_UNIT_KO = ' 상금 등가 BB';
+export const VIEW_LABELS = Object.freeze({ strategy: '전략', ev: 'EV', equity: '에퀴티', opponent: '상대 레인지' });
+const MADE_LABELS = { 'plays-board': '보드 플레이', 'straight-flush': '스트레이트 플러시', quads: '포카드', 'full-house': '풀하우스', flush: '플러시',
+  straight: '스트레이트', set: '셋', trips: '트립스', 'board-trips': '보드 트리플', 'two-pair': '투페어', overpair: '오버페어', 'top-pair': '탑페어',
+  'middle-pair': '미들 포켓페어', 'second-pair': '세컨드페어', underpair: '언더페어', 'weak-pair': '약한 페어', 'board-pair': '보드 페어', 'high-card': '하이카드' };
+const DRAW_LABELS = { 'flush-draw': '플러시 드로', 'open-ended': '오픈엔드 스트레이트 드로', 'double-gutshot': '더블 거트샷', gutshot: '거트샷' };
+/** A hand category's name: `group` 'made' (one per hand) or 'draws' (a hand may have several). */
+export const categoryLabel = (group, id) => (group === 'made' ? MADE_LABELS : DRAW_LABELS)[id] ?? id;
+export const LAB_EV_NOTE_KO = '칸마다 그 패가 이 노드에서 실제로 섞어 쓰는 전략의 값(콤보별 빈도×값을 도달 무게로 모은 것)입니다. 근사 균형에서 두 사람 모두 이 풀이의 평균 전략으로 이후를 플레이한다고 볼 때의 값이며, 값 없는 행동을 쓰는 콤보가 있는 패는 "값 없음"입니다.';
+/** A trainer answer's hand: its equity at the question's node (design 3.2), to a tenth of a percent; null when it meets no hand. */
+export const handEquityLine = (value) => (Number.isFinite(value)
+  ? `내 패의 에퀴티: ${pct(value, 1)}(그 풀이에서 이 노드까지 온 상대 레인지에 대한 승률이며, 베팅은 보지 않습니다).`
+  : '내 패의 에퀴티: 값 없음(이 노드까지 온 상대 레인지와 만나는 패가 없습니다).');
+export const LAB_EQUITY_NOTE_KO = '칸마다 그 풀이에서 이 노드까지 온 상대 레인지에 대한 승률(남은 카드를 모두 깔았을 때, 비기면 절반)입니다. 베팅은 보지 않으므로 EV와 다릅니다. 표시는 반올림 경계에서 한 단위 다를 수 있습니다.';
+export const LAB_FILTER_NOTE_KO = '분류는 이 노드의 보드에서 행동하는 쪽 레인지의 패를 나눈 것입니다. 메이드 핸드는 한 패가 한 곳에만, 드로는 여러 곳에 들 수 있습니다. 비율은 이 노드에 오는 무게 기준입니다.';
+export const LAB_ICM_SPOT_KO = '토너먼트($EV) 스팟입니다. 행동 값·EV·차이는 상금 등가 BB이고, 벳·팟·스택은 칩 BB입니다.';
+export const LAB_RANGE_CAVEAT_KO = '레인지는 100BB 현금 기준표에서 추정한 것입니다. 앤티나 다른 스택 깊이, 토너먼트 상황에 맞춘 레인지가 아닙니다.';
+export const LAB_EXPLOIT_SHARES_KO = '토너먼트 스팟의 균형까지의 거리는 두 사람 몫의 평균입니다.';
+export const LAB_MINE_CHIP_ONLY_KO = '칩 EV로 풀었습니다(ICM 아님). 토너먼트 핸드지만 상금 가치는 반영하지 않았습니다.';
+/** Said in its place while whether the played hand is a tournament's is not known (its flop list was refused). */
+export const LAB_MINE_CHIP_UNKNOWN_KO = '칩 EV로 풀었습니다(ICM 아님). 이 핸드가 토너먼트 핸드인지 아직 확인하지 못했습니다. 토너먼트 핸드라면 상금 가치는 반영하지 않은 값입니다.';
+export const LAB_FLOP_ROW_WAIT_KO = '플랍 결정은 연구실 내용을 보여도 되는지 확인한 뒤에 읽습니다.';
+export const LAB_FLOP_ELSEWHERE_VIEWS_KO = '플랍 풀이의 상태는 그 스팟을 보이는 탭에서 봅니다.';
+const signedValue = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${value.toFixed(2)}` : '값 없음');
+
+/**
+ * The 13x13 view of a node's values for the lab's views: `values` a Map of class to a number or null, `kind` 'ev' (in `unit`)
+ * or 'equity' (a share). Cells are of the acting range (matrixModel's presence and weight); `heat` in [0, 1] is how high the
+ * value is (an equity itself, an EV between the lowest and highest shown), null for a class without a value.
+ */
+export function valueMatrixModel(node, values, kind, { unit = 'BB' } = {}) {
+  // (A line too rare for the strategy display has no class rows: its cells are the classes the values name, at one weight.)
+  const base = node.reached === false ? rareMatrix(values) : matrixModel(node, 'strategy');
+  const known = [...values.values()].filter((value) => Number.isFinite(value));
+  const low = known.length ? Math.min(...known) : 0;
+  const high = known.length ? Math.max(...known) : 0;
+  const cells = base.cells.map((cell) => {
+    // (A class the views give a value or an explicit none of is in the acting range here, even when the strategy display has no
+    // row for it — every hand of it meets too little of the opponent's range for a strategy: it is shown, faint.)
+    if (!cell.present && values.has(cell.cls)) cell = { cls: cell.cls, row: cell.row, col: cell.col, present: true, weight: 0.25, segments: [], label: cell.cls };
+    if (!cell.present) return { ...cell, heat: null };
+    const value = values.has(cell.cls) ? values.get(cell.cls) : null;
+    const heat = !Number.isFinite(value) ? null : kind === 'equity' ? value : high > low ? (value - low) / (high - low) : 0.5;
+    const text = !Number.isFinite(value) ? '값 없음' : kind === 'equity' ? `승률 ${pct(value, 0)}` : `전략의 값 ${signedValue(value)}${unit}`;
+    return { ...cell, heat, value, segments: [], label: `${cell.cls}: ${text}` };
+  });
+  return { cells };
+}
+function rareMatrix(values) {
+  const cells = [];
+  for (let row = 0; row < 13; row += 1) {
+    for (let col = 0; col < 13; col += 1) {
+      const cls = chartClassAt(row, col);
+      cells.push(values.has(cls) ? { cls, row, col, present: true, weight: 1, segments: [], label: cls } : { cls, row, col, present: false, label: `${cls}: 이 자리에 없음` });
+    }
+  }
+  return { cells };
+}
+/** Said in a view's place while what it shows of the node on screen is on its way. */
+export const LAB_VIEWS_READING_KO = '이 노드의 값을 읽는 중입니다.';
+// Said only while a read of that very view waits or is out; otherwise why its values are not there, with its own "read again"
+// (#445 PR-D design 3.2, 10). The same of a trainer answer's own read (the answered hand's equity, what the pot is worth there).
+export const LAB_VIEWS_MISSED_KO = '이 노드의 값을 읽지 못했습니다.';
+export const LAB_VIEWS_UNREAD_KO = '이 노드의 값을 아직 읽지 않았습니다.';
+export const LAB_HAND_READING_KO = '이 패의 에퀴티를 읽는 중입니다.';
+export const LAB_HAND_MISSED_KO = '이 패의 에퀴티를 읽지 못했습니다.';
+export const LAB_HAND_UNREAD_KO = '이 패의 에퀴티를 아직 읽지 않았습니다.';
+export const LAB_READ_AGAIN_KO = '다시 읽기';
+/** What a line too rare for the strategy display shows of the lab's views, said where a view has nothing of it. */
+export const LAB_RARE_VIEWS_KO = '이 라인은 드물어 전략·EV·상대 레인지를 보이지 않습니다. 패 분류와 에퀴티는 이 라인에 오는 레인지로 봅니다.';
+/** Whether a hand of the listed detail is of the category picked (`filter` { group, id }), by what the views said of it. */
+export function inCategory(filter, kinds) {
+  if (!filter || !kinds) return true;
+  return filter.group === 'made' ? kinds.made === filter.id : Array.isArray(kinds.draws) && kinds.draws.includes(filter.id);
+}
+
 /** Bet sizes as typed, "33, 75" (percent of the pot), as the shares the service takes; null when it is not such a list. */
 export function parseSizes(text) {
   const parts = text.split(',').map((part) => part.trim().replace(/%$/, '').trim());
@@ -355,16 +460,25 @@ const BANDS = { close: '거의 같음', clear: '차이 있음', wide: '큰 차�
  * A graded action as lines of text. `title` says what was compared, `lines`
  * give the numbers, `notes` the caveats that apply to this very answer.
  */
-export function gradeView(grade, { own = '고른 행동' } = {}) {
+export function gradeView(grade, { own = '고른 행동', icm = false, potValue = null } = {}) {
   const node = grade.node;
+  // A tournament spot's values are in prize-equivalent big blinds, and its gap a share of what the pot at this decision is worth
+  // to the player who acts (`potValue`, read with the lab's views; said when it is known).
+  const unit = icm ? ICM_UNIT_KO : 'BB';
+  const shareOf = (share) => (!icm ? `팟의 ${pct(share, 1)}` : Number.isFinite(potValue)
+    ? `그 사람 몫의 팟 값 ${fineAmount(potValue, ICM_UNIT_KO)} 대비 ${pct(share, 1)}` : `그 사람 몫의 팟 값 대비 ${pct(share, 1)}`);
   const chosen = actionLabel(node.actions[grade.action], node);
   const notes = [];
   if (!grade.comparable) return { title: `${own}: ${chosen}`, comparable: false, band: null, lines: [INCOMPARABLE[grade.reason] ?? '견줄 수 없습니다.'], notes, rows: [] };
   const best = actionLabel(node.actions[grade.bestAction], node);
   const lines = [];
+  // Best is what the grade says is best (`bestAction`), never a gap that rounds to nothing (#445 PR-D design 5).
   if (grade.alternatives < 2) lines.push('이 자리에서 값이 있는 행동이 이것뿐이라 견줄 다른 행동이 없습니다.');
-  else if (grade.gap === 0) lines.push('이 패에서 값이 가장 높은 행동을 골랐습니다.');
-  else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${bb(grade.gap)}BB(팟의 ${pct(grade.gapShare, 1)}).`);
+  else if (grade.bestAction === grade.action) lines.push('이 패에서 값이 가장 높은 행동을 골랐습니다.');
+  // (Of a tournament spot, a gap of nothing in prize-equivalent big blinds can be much of what a short stack's pot is worth:
+  // its share and that worth are said all the same, dd3.)
+  else if (grade.gap === 0) lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: 0.001${unit} 미만${icm ? `(${shareOf(grade.gapShare)})` : ''}.`);
+  else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${fineAmount(grade.gap, unit)}(${shareOf(grade.gapShare)}).`);
   if (grade.frequency != null) lines.push(`모델이 이 패로 고른 행동을 쓰는 빈도: ${pct(grade.frequency)}.`);
   // What the gap is a gap of depends on how the hand's values were computed: one explanation, never both.
   if (grade.outside) notes.push('이 패는 추정 레인지에 없습니다. 상대는 이 풀이의 평균 전략 그대로, 이 패는 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교입니다. 레인지 안의 패와 같은 기준이 아니고, 오차 한계도 아닙니다.');
@@ -375,7 +489,7 @@ export function gradeView(grade, { own = '고른 행동' } = {}) {
   const rows = node.actions.map((action, a) => ({
     label: actionLabel(action, node),
     ev: node.hand.ev[a],
-    evText: node.hand.ev[a] === null ? '값 없음' : `${signed(node.hand.ev[a])}BB`,
+    evText: node.hand.ev[a] === null ? '값 없음' : `${signed(node.hand.ev[a])}${unit}`,
     freq: node.hand.freq ? node.hand.freq[a] : null,
     chosen: a === grade.action,
     best: a === grade.bestAction,
@@ -388,12 +502,27 @@ export function gradeView(grade, { own = '고른 행동' } = {}) {
  * they were graded, enter the mean: a gap on an unfinished solve is a number of another kind.
  */
 export function sessionSummary(results) {
-  const comparable = results.filter((result) => result.comparable && result.converged);
-  const loose = results.filter((result) => result.comparable && !result.converged).length;
-  const mean = comparable.length ? comparable.reduce((sum, result) => sum + result.gapShare, 0) / comparable.length : null;
+  // Answers in chips and answers of a tournament spot are of two units: each is summed on its own (#445 PR-D design 5).
+  const chips = results.filter((result) => result.icm !== true);
+  const prizes = results.filter((result) => result.icm === true);
+  const counted = (list) => {
+    const comparable = list.filter((result) => result.comparable && result.converged);
+    const loose = list.filter((result) => result.comparable && !result.converged).length;
+    const mean = comparable.length ? comparable.reduce((sum, result) => sum + result.gapShare, 0) / comparable.length : null;
+    return { comparable, loose, mean };
+  };
+  const chip = counted(chips);
   const parts = [`이 창의 연습: 문제 ${results.length}개`];
-  parts.push(`견줄 수 있었던 답 ${comparable.length}개`);
-  if (mean !== null) parts.push(`그 답들의 평균 차이 팟의 ${pct(mean, 1)}`);
+  if (!prizes.length) {
+    parts.push(`견줄 수 있었던 답 ${chip.comparable.length}개`);
+    if (chip.mean !== null) parts.push(`그 답들의 평균 차이 팟의 ${pct(chip.mean, 1)}`);
+    if (chip.loose) parts.push(`덜 풀린 풀이에서 답한 ${chip.loose}개는 평균에서 뺐습니다`);
+    return parts.join(' · ');
+  }
+  const prize = counted(prizes);
+  parts.push(`칩 EV 문제 ${chips.length}개(견줄 수 있었던 답 ${chip.comparable.length}개${chip.mean === null ? '' : `, 평균 차이 팟의 ${pct(chip.mean, 1)}`})`);
+  parts.push(`토너먼트($EV) 문제 ${prizes.length}개(견줄 수 있었던 답 ${prize.comparable.length}개${prize.mean === null ? '' : `, 평균 차이 각자 몫의 팟 값의 ${pct(prize.mean, 1)}`})`);
+  const loose = chip.loose + prize.loose;
   if (loose) parts.push(`덜 풀린 풀이에서 답한 ${loose}개는 평균에서 뺐습니다`);
   return parts.join(' · ');
 }
@@ -461,7 +590,11 @@ const counted = (cell) => `답 ${cell.answers}개, 견줄 수 있었던 답 ${ce
  * left out, the rows by kind of spot, bet sizes and day (those with answers), and what the record still holds.
  */
 export function trainerHistoryView(summary) {
-  if (!summary?.available) return { unavailable: HISTORY_UNAVAILABLE[summary?.reason] ?? HISTORY_UNAVAILABLE.unavailable };
+  // (The answers to flop and tournament spots are kept in a file of their own and counted in none of the trends: how many, when
+  // any — also when the trends' own record cannot be read, for that file is read apart.)
+  const apart = Number.isSafeInteger(summary?.flopIcm?.answers) && summary.flopIcm.answers > 0
+    ? `플랍·토너먼트($EV) 스팟의 답 ${summary.flopIcm.answers}개는 따로 남겼고 위 추세에 넣지 않았습니다.` : null;
+  if (!summary?.available) return { unavailable: HISTORY_UNAVAILABLE[summary?.reason] ?? HISTORY_UNAVAILABLE.unavailable, ...(apart ? { apart } : {}) };
   const { totals, metrics, retention } = summary;
   const headline = metrics.answers
     ? `견줄 수 있었던 답 ${metrics.answers}개 · 모델과의 평균 차이 팟의 ${pct(metrics.meanGapShare, 1)} · 거의 같음(팟의 1% 이하) ${pct(metrics.closeShare)}`
@@ -481,7 +614,7 @@ export function trainerHistoryView(summary) {
   if (typeof retention.oldestKeptDate === 'string') kept.push(`가장 오래된 답 ${retention.oldestKeptDate}`);
   else if (retention.oldestKeptAt) kept.push(`가장 오래된 답 ${day(retention.oldestKeptAt)}`);
   if (retention.skippedRows) kept.push(`읽지 못한 행 ${retention.skippedRows}개`);
-  return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · ') };
+  return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · '), ...(apart ? { apart } : {}) };
 }
 
 // ---- the push/fold and ICM tabs (#413 PR-C) ------------------------------------------------------------------
