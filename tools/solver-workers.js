@@ -649,7 +649,10 @@ async function workerSolver({ spot, plan, internal, lanes, locks, estimate, byte
       return operate(() => (shards ? split.valuesBelow(read, pl, query.opp)
         : request(whole, 'values', 'values', { address: read, pl, opp: query.opp }).then(({ answer }) => checkedValues(answer.buffers, query.at.actions, pl))), (value) => value);
     },
-    /** A copy of the storage in canonical order. The workers keep theirs and the solve can go on. */
+    /**
+     * A copy of the storage in canonical order. The workers keep theirs and the solve can go on. The copy is the caller's:
+     * `maxBytes` does not count it, whatever the solve runs on (the lab adds it to what a turn or river solve needs).
+     */
     copyStorage() {
       return operate(() => gather('copy', copyOf), (pages) => pages);
     },

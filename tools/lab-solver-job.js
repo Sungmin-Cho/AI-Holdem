@@ -286,7 +286,8 @@ async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, 
     if (error?.code === 'SOLVER_TOO_LARGE') throw coded('SOLVER_INTERNAL', 'an array could not be made as the kernel started');
     throw error;
   }
-  const engine = reason ? { name: 'js', reason } : kernel.engine;
+  // What the kernel says it runs on; one that was not asked to be hot says nothing, and the admission says why.
+  const engine = kernel.engine ?? (reason ? { name: 'js', reason } : null);
   // What reads the solve: the tree, the view of the kernel over it, the solution over both. They go together.
   const read = () => {
     const lazy = lazyTree(kernelSpot);

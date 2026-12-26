@@ -85,7 +85,12 @@ test('an export whose copy does not fit the limit is refused before anything is 
   for (const threads of [0, 1, 2]) {
     const budget = kernelBudget(kernelSpot, { threads, general: false, hot: HOT });
     const need = exportNeed(budget.hot, budget.total, () => true);
-    assert.ok(need > budget.total + kernelSpot.layout.cells * 4, 'the copies are of nearly the whole storage');
+    // What is held when it is exported: the solve, a copy of every heap's storage (all but the upper part's), and what queries left.
+    const holders = threads === 0 ? [budget.hot.coordinator] : budget.hot.workers;
+    const inHeaps = kernelSpot.layout.cells * 8 - 8 * planSplit(kernelSpot, { threads }).pageCells.upper;
+    assert.ok(budget.hot.kept > 0);
+    assert.equal(holders.reduce((sum, { hot }) => sum + hot.storage, 0), inHeaps);
+    assert.equal(need, budget.total + budget.hot.kept + inHeaps);
     assert.ok(budget.hot.exportBytes <= need);
     const tight = await createWorkerSolver({ kernelSpot, threads, hot: HOT, maxBytes: need - 1 });
     engineIs(tight, 'wasm');
@@ -226,6 +231,25 @@ test('a check that could not be made is not one that passed: it says why and is 
   assert.deepEqual(hotCheck(), { passed: true, reason: null });
 });
 
+test('a written answer that is not this engine\'s own is said, and does not stop the hot loops; what a worker lacks is said before it', async () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const js = await solve(kernelSpot, { threads: 0 }, 2);
+  forgetHotCheck();
+  try {
+    assert.deepEqual(hotCheck('another answer'), { passed: true, reason: 'pin-stale' });
+    const run = await solve(kernelSpot, { threads: 2, hot: HOT }, 2);
+    engineIs(run.solver, 'wasm', 'pin-stale');
+    sameAs(js, run, 'pin-stale');
+  } finally { forgetHotCheck(); }
+  let made = 0;
+  const mixed = await withWasm((real) => ({ Memory: function Memory(options) { made += 1; if (made > 2) throw new RangeError('injected'); return new real.Memory(options); } }), () => {
+    hotCheck('another answer');
+    return solve(kernelSpot, { threads: 2, hot: HOT, createWorker: fakeWorkers().createWorker }, 2);
+  });
+  engineIs(mixed.solver, 'mixed', 'no-memory');
+  sameAs(js, mixed, 'both');
+});
+
 test('without WebAssembly at all (--jitless) a hot solve runs, says why it is not, and gives the same numbers', () => {
   const script = `
     import { createWorkerSolver } from './tools/solver-workers.js';
@@ -360,6 +384,7 @@ test('what queries leave in a shard is counted once for each of its heaps: in an
   const plain = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
   assert.equal(flopQueryBytes(kernelSpot, 1, several.hot.workers) - flopQueryBytes(kernelSpot, 1), length * each - plain);
   assert.equal(flopQueryBytes(kernelSpot, 1, one.hot.workers) - flopQueryBytes(kernelSpot, 1), Math.max(each, plain) - plain);
+  assert.equal(flopBytes(kernelSpot, 0, { limit }) - flopBytes(kernelSpot, 0), length * each - Math.max(each, plain) + kernelBudget(kernelSpot, { threads: 0, hot: { limit } }).total - kernelBudget(kernelSpot, { threads: 0, hot: HOT }).total, 'and with no worker');
   assert.equal(flopBytes(kernelSpot, 1, { limit }), several.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, 1, several.hot.workers));
 });
 

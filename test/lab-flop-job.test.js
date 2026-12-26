@@ -4,7 +4,7 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLabJob, createLabSolve, FLOP_LAZY_NODES } from '../tools/lab-solver-job.js';
-import { flopBytes } from '../training/solver/flop-limits.js';
+import { FLOP_HOT, flopBytes } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createSolution } from '../training/solver/solution.js';
 import { normalizeSpec } from '../training/solver/spot.js';
@@ -320,6 +320,12 @@ test('the status says how a flop solve runs, the same from its start to its end,
     assert.equal((await lab.ask('start', { spec: SPEC, target: 2, goal: 0, deadlineMs: 1e9, workers: 2, active: 2, maxBytes })).ok, true);
     assert.equal((await ended).event, 'done');
     assert.deepEqual(engines(lab), [JSON.stringify([engine, engineReason])]);
+    // And runs so: past the limit no worker is asked for heaps.
+    assert.equal(lab.fakes.created.length, 2);
+    for (const { received: [init], answers: [ready] } of lab.fakes.created) {
+      if (engine === 'wasm') assert.deepEqual([init.hot, ready.engine], [FLOP_HOT, { name: 'wasm', reason: null }]);
+      else assert.ok(!('hot' in init) && !('engine' in ready), `${maxBytes}`);
+    }
   }
   // A solve that fails still says it.
   const lost = fakeWorkers({ tamper: ({ message }) => (message.type === 'outs' ? null : message) });

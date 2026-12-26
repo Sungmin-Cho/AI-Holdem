@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createPart } from '../training/solver/kernel.js';
-import { HOT_LIMIT, heapPlan, hotEligible, hotOf } from '../training/solver/kernel-heap.js';
+import { HOT_LIMIT, heapPlan, hotEligible, hotOf, laneChoice, levelVectors } from '../training/solver/kernel-heap.js';
 import { FRAME, MOST_ACTIONS, forgetHotModule, hotBytes, hotModule, hotOn } from '../training/solver/kernel-hot.js';
 import { lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createLocalSolver, estimateKernelBytes, planSplit } from '../training/solver/kernel-split.js';
@@ -276,7 +276,7 @@ test('and after twenty iterations, measured in between', () => {
 });
 
 /** Every decision of the flop, those of two turn cards and every `every`-th of the rivers: its strategy, and its player's child values at an opponent's reach. */
-function sameQueries(kernelSpot, [js, wasm], every, label) {
+function sameQueries(kernelSpot, [js, wasm], every, label, entries = null) {
   const lazy = lazyTree(kernelSpot);
   const layers = { upper: 0, entry: 0, below: 0 };
   let k = 0;
@@ -285,7 +285,8 @@ function sameQueries(kernelSpot, [js, wasm], every, label) {
     if (node.type !== 'decision') return;
     const address = lazy.addressOf(node);
     const turn = address.slot !== -1 && address.exit === -1;
-    if (address.slot === -1 || (turn && dealt[0] % 20 === 3) || k % every === 0) {
+    if (entries && turn && entries.has(`${address.slot} ${dealt[0]}`)) entries.set(`${address.slot} ${dealt[0]}`, true);
+    if (address.slot === -1 || (turn && (dealt[0] % 20 === 3 || entries?.has(`${address.slot} ${dealt[0]}`))) || k % every === 0) {
       layers[address.slot === -1 ? 'upper' : address.exit === -1 ? 'entry' : 'below'] += 1;
       assert.ok(same(...[js, wasm].map(({ solver }) => solver.strategies([address])[0])), `${label}: strategy ${k}`);
       {
@@ -317,14 +318,14 @@ test('what a stopped solve answers is the same, and asking changes nothing that 
 });
 
 // ------------------------------------------------------------ heaps
-/** Limits that put the shard of the spot in 2, 3 and 4 heaps. */
-function limitsFor(kernelSpot, entries) {
+/** Limits that put the shard of the spot in 2, 3 and 4 heaps: the largest of each whose heaps `fit`. */
+function limitsFor(kernelSpot, entries, fit = () => true) {
   const found = new Map();
   const whole = heapPlan(kernelSpot, entries, HOT_LIMIT).heaps[0].bytes;
   for (let pages = Math.ceil(whole / PAGE) - 1; pages > 0 && found.size < 3; pages -= 1) {
     const plan = heapPlan(kernelSpot, entries, pages * PAGE);
     if (!plan) break;
-    if (plan.heaps.length >= 2 && plan.heaps.length <= 4 && !found.has(plan.heaps.length)) found.set(plan.heaps.length, pages * PAGE);
+    if (plan.heaps.length >= 2 && plan.heaps.length <= 4 && !found.has(plan.heaps.length) && fit(plan.heaps)) found.set(plan.heaps.length, pages * PAGE);
   }
   return found;
 }
@@ -332,8 +333,12 @@ function limitsFor(kernelSpot, entries) {
 test('a shard in several heaps is the shard in one: storage, values, answers, and the bytes its estimate says', () => {
   const kernelSpot = prepareKernelSpot(ODD);
   const { entries: [entries] } = planSplit(kernelSpot, { threads: 0 });
-  const limits = limitsFor(kernelSpot, entries);
-  assert.ok(limits.size >= 2, [...limits.keys()].join());
+  // An entry whose flop ended all in has no decision to ask about: a border of each layout has one on both its sides.
+  const { templates, root } = kernelSpot.templateSet;
+  const decides = (e) => templates[templates[root].exitTemplate[entries[e].slot]].decisions > 0;
+  const limits = limitsFor(kernelSpot, entries, (heaps) => heaps.some(({ from }) => from > 0 && decides(from - 1) && decides(from)));
+  assert.deepEqual([...limits.keys()], [2, 3, 4]);
+  const kinds = new Set(); // of borders: between two cards, or between the entries of one
   const js = solved(kernelSpot, false, 4, [1, 2, 3, 4]);
   for (const [count, limit] of limits) {
     const label = `${count} heaps`;
@@ -346,8 +351,15 @@ test('a shard in several heaps is the shard in one: storage, values, answers, an
     assert.deepEqual(estimate.hot.heaps, shard.heaps);
     assert.deepEqual([wasm.gaps, wasm.values], [js.gaps, js.values], label);
     assert.ok(wasm.bytes.regrets.equals(js.bytes.regrets) && wasm.bytes.sums.equals(js.bytes.sums), label);
-    sameQueries(kernelSpot, [js.local, wasm.local], 4999, label);
+    const { heaps } = heapPlan(kernelSpot, entries, limit);
+    for (const { from } of heaps) if (from > 0) kinds.add(entries[from - 1].card === entries[from].card);
+    // The first and the last entry of every heap are asked about, where they can be.
+    const ends = heaps.flatMap(({ from, count: of }) => [from, from + of - 1]).filter(decides);
+    const borders = new Map(ends.map((e) => [`${entries[e].slot} ${entries[e].card}`, false]));
+    sameQueries(kernelSpot, [js.local, wasm.local], 4999, label, borders);
+    assert.ok(ends.length >= 3 && [...borders.values()].every(Boolean), JSON.stringify([...borders]));
   }
+  assert.equal(kinds.size, 2);
 });
 
 test('a part on heaps holds what the estimate counts, to the byte, and refuses an entry it does not have', () => {
@@ -366,12 +378,9 @@ test('a part on heaps holds what the estimate counts, to the byte, and refuses a
       const upper = createPart({ spot: kernelSpot, utility: chipUtility(kernelSpot), role: 'upper' });
       assert.equal(estimate.storage, part.storageBytes + upper.storageBytes);
       assert.equal(estimate.tables, part.tableBytes);
-      // (The scratch of the upper part and its levels is the ordinary estimate's: with the shard's the whole of it.)
-      const plain = estimateKernelBytes(kernelSpot, { threads: 0 }).coordinator;
-      const ordinary = createPart({ spot: kernelSpot, utility: chipUtility(kernelSpot), role: 'shard', entries });
-      assert.equal(part.engine.reason, null);
-      assert.ok(estimate.scratch - part.scratchBytes >= upper.scratchBytes, `${estimate.scratch} ${part.scratchBytes} ${upper.scratchBytes}`);
-      assert.ok(plain.scratch - ordinary.scratchBytes >= upper.scratchBytes);
+      // (The levels of the upper part are made as a traversal reaches them; a heap has the shard's from the start.)
+      const levels = levelVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), false) * 8 * Math.max(...n);
+      assert.equal(estimate.scratch, part.scratchBytes + upper.scratchBytes + levels);
       // What the heaps are, exactly: storage, tables and the rest.
       const rest = part.heaps.reduce((sum, bytes) => sum + bytes, 0) - part.storageBytes - part.tableBytes;
       assert.ok(part.scratchBytes > rest && part.scratchBytes < rest + part.heaps.length * 1e6);
@@ -391,6 +400,19 @@ test('a heap one page smaller than the largest entry needs leaves the shard on o
   assert.equal(estimate.coordinator.hot, undefined);
   assert.equal(estimate.total, estimateKernelBytes(kernelSpot, { threads: 0 }).total);
   assert.ok(heapPlan(kernelSpot, entries, least));
+});
+
+test('the loops reach the last bytes of the largest heap', (t) => {
+  const { module } = hotModule();
+  let memory;
+  try { memory = new WebAssembly.Memory({ initial: HOT_LIMIT / PAGE, maximum: HOT_LIMIT / PAGE }); } catch { t.skip('no room for 2 GiB here'); return; }
+  const hot = hotOn(module, memory);
+  const [low, high] = [new Float64Array(memory.buffer, 0, 3), new Float64Array(memory.buffer, HOT_LIMIT - 24, 3)];
+  low.set([1, 2, 3]);
+  hot.copy(high.byteOffset, 0, 24);
+  hot.addTo(high.byteOffset, 0, 3);
+  hot.addTo(0, high.byteOffset, 3);
+  assert.deepEqual([[...low], [...high]], [[3, 6, 9], [2, 4, 6]]);
 });
 
 // ------------------------------------------------------------ where there is none

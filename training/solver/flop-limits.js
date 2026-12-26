@@ -86,7 +86,7 @@ export const FLOP_CHILD_BYTES = 256 * 1024 ** 2;
  * decisions and one node's, the values of that node's actions, and the reach they were asked with (kernel-view.js
  * VIEW_LIMITS); the main thread keeps them, and a second set while they arrive. A part that answers has the vectors it
  * answers with, and what it keeps from its first query on: its arena and its tables; of a shard in several heaps, each of
- * them (`shares`: the holders of kernel-split.js kernelBudget's `hot`, or null), and never less than one on ordinary arrays.
+ * them (`shares`: the holders of a shard in kernel-split.js kernelBudget's `hot`, or null), and never less than one on ordinary arrays.
  */
 export function flopQueryBytes(kernelSpot, threads, shares = null) {
   const { templateSet, layout } = kernelSpot;
@@ -115,7 +115,7 @@ export function flopQueryBytes(kernelSpot, threads, shares = null) {
 export function flopBytes(kernelSpot, threads, hot = FLOP_HOT) {
   if (!hot || !flopHot(kernelSpot)) return estimateKernelBytes(kernelSpot, { threads }).total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads);
   const budget = kernelBudget(kernelSpot, { threads, hot });
-  return budget.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads, budget.hot.workers);
+  return budget.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads, threads === 0 ? [budget.hot.coordinator] : budget.hot.workers);
 }
 /** Whether a flop solve of the spot can be hot at all: one in chips can, a tournament spot's cannot. */
 const flopHot = (kernelSpot) => hotEligible({ spot: kernelSpot, general: spotIcm(kernelSpot) !== null });
