@@ -6,6 +6,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { isRunning, skipOnWin32, waitExited } from './helpers/platform.js';
+import { readFinishedJsonl } from './helpers/jsonl-log.js';
 import {
   COMPARISON_CAVEATS,
   COMPARISON_LIMITS,
@@ -50,8 +51,7 @@ function fixture(t, { script = {}, deps = {}, slow = null } = {}) {
   const tmpRoot = path.join(dir, 'tmp');
   fs.mkdirSync(tmpRoot);
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const calls = () => (fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '')
-    .split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((record) => record.argv);
+  const calls = () => readFinishedJsonl(logPath).filter((record) => record.argv);
   const killAt = [];
   return {
     dir,
