@@ -2185,20 +2185,25 @@ test('REQ-010: the relay CLI accepts a trusted study link without printing or pe
 });
 
 // #508: the CLI does not await its start at the top level (server/server.js says why), so it has to end a start that fails itself, as Node did
-// for it: with code 1, and the reason on stderr. A relay inherits NODE_OPTIONS from whatever starts it. Here it ignores unhandled rejections; then
-// it loads a listener that writes the error's code itself, and ends the process only for an unhandled rejection, which this failure was while the
-// start was awaited there: now the code of 1 has to be there without it.
-test('#508: a relay CLI that cannot listen ends with code 1 and says why, as it did when its start was awaited at the top level', async () => {
+// for it: with code 1, and the reason on stderr. startServer() fails by a rejection (a port it cannot listen on) or by a throw (a study link it
+// does not take). A relay inherits NODE_OPTIONS from whatever starts it. Here it ignores unhandled rejections; then it loads a listener that writes
+// the error's message itself, and ends the process only for an unhandled rejection, which both failures were while the start was awaited there: now
+// the code of 1 has to be there without it.
+test('#508: a relay CLI that cannot start ends with code 1 and says why, as it did when its start was awaited at the top level', async () => {
   const taken = registerOwnedServer(http.createServer(), 'the port the relay CLI is given').listen(0, '127.0.0.1');
   await once(taken, 'listening');
+  const { port } = taken.address();
   for (const options of ['--unhandled-rejections=none',
-    "--import=data:text/javascript,process.on('uncaughtException',(e,origin)=>{console.error(e.code);if(origin==='unhandledRejection')process.exit(1)})"]) {
-    const { error, status, signal, stdout, stderr } = spawnSync(process.execPath, [path.resolve('server/server.js'),
-      '--game-dir', createOwnedTempDir('holdem-relay-cannot-listen'), '--port', String(taken.address().port), '--token', TOKEN],
-    { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', env: { ...process.env, NODE_OPTIONS: options } });
-    assert.ifError(error);
-    assert.deepEqual({ status, signal, stdout }, { status: 1, signal: null, stdout: '' }, `${options} ended with ${status ?? signal}: ${stderr}`);
-    assert.match(stderr, /EADDRINUSE/, `${options} gave no reason: ${stderr}`);
+    "--import=data:text/javascript,process.on('uncaughtException',(e,origin)=>{console.error(e.message);if(origin==='unhandledRejection')process.exit(1)})"]) {
+    for (const [link, reason] of [[[], `listen EADDRINUSE: address already in use 127.0.0.1:${port}`],
+      [['--study-url', 'http://example.invalid/'], 'Invalid study service URL']]) {
+      const { error, status, signal, stdout, stderr } = spawnSync(process.execPath, [path.resolve('server/server.js'),
+        '--game-dir', createOwnedTempDir('holdem-relay-cannot-start'), '--port', String(port), '--token', TOKEN, ...link],
+      { encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL', env: { ...process.env, NODE_OPTIONS: options } });
+      assert.ifError(error);
+      assert.deepEqual({ status, signal, stdout }, { status: 1, signal: null, stdout: '' }, `${options} ended with ${status ?? signal}: ${stderr}`);
+      assert.ok(stderr.includes(reason), `${options} gave no reason (${reason}): ${stderr}`);
+    }
   }
 });
 
