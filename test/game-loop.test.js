@@ -31,6 +31,7 @@ import { createTrainingControl } from '../tools/training-control.js';
 import { createProfileStore } from '../tools/training-stores.js';
 import { inspectStudyService, stopStudyService } from '../tools/study-service.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { readFinishedJsonl } from './helpers/jsonl-log.js';
 import {
   execFileAsync,
   ROOT,
@@ -9494,7 +9495,7 @@ test('#297 interruptDecision through the real codex adapter ends the launcher gr
   fs.writeFileSync(scriptPath,JSON.stringify({wrapper:true,matchers:[{argvIncludes:'resume',delayMs:30_000,reply:''}],default:{reply:ready}}));
   const adapter=createPlayerRuntime('codex',{env:{FAKE_CLI_SCRIPT:scriptPath,FAKE_CLI_LOG:logPath},terminateKillWaitMs:1000,
     exec:(spec)=>spawnCli({...spec,command:process.execPath,args:[path.join(ROOT,'test/helpers/fake-cli.js'),...spec.args]})});
-  const rows=()=>(fs.existsSync(logPath)?fs.readFileSync(logPath,'utf8'):'').split('\n').filter(Boolean).map(JSON.parse);
+  const rows=()=>readFinishedJsonl(logPath);
   const running=isRunning;
   const leafOf=()=>rows().find(row=>Array.isArray(row.argv)&&row.argv.includes('resume'));
   t.after(()=>{const leaf=leafOf();if(leaf&&running(leaf.pid)){try{process.kill(leaf.pid,'SIGKILL');}catch{}}});
