@@ -97,9 +97,10 @@ test('an analysis is started once, looked at every second and told as it goes; i
   assert.deepEqual([page.live().length, page.$('an-stop').hidden, page.$('an-start').disabled], [0, true, false]);
   assert.equal(svc.values(), 0);
   // How it ended stays until something else is started; what was read of it is beside it.
+  const looks = svc.sent('/api/lab/analysis-run').length;
   await page.read();
   assert.match(page.runLine(), /분석이 끝났습니다/);
-  assert.equal(page.an().record.gameId, A);
+  assert.deepEqual([page.an().record.gameId, svc.sent('/api/lab/analysis-run').length], [A, looks], 'one that is over is not looked at');
   await page.start();
   assert.match(page.runLine(), /분석 중/);
   assert.equal(page.an().record.gameId, A, 'the values on screen stay as another run of it begins');
@@ -458,6 +459,7 @@ test('a button left on screen by a paint that failed stops the run it was drawn 
   assert.equal(page.an().run.id, 'flop-run-2');
   assert.equal(page.$('an-stop').dataset.run, 'flop-run-1', 'the paint did fail');
   page.$('an-stop').click();
+  assert.equal(page.an().stopping, false, 'the second one can be stopped meanwhile');
   await page.settled();
   assert.deepEqual([svc.sent('/api/lab/analysis-stop').length, svc.an.run.state], [0, 'running']);
   mend();
@@ -696,4 +698,135 @@ test('a refused authorization heard by a look at the run: nothing of it stays, a
   await page.settled();
   assert.equal(page.svc.asked().filter((route) => route.startsWith('analysis-run')).length, 2, 'the looks before it, and no other');
   assert.ok(page.svc.requests.length - asked <= 1, 'the gate at most');
+});
+
+test('each thing the service’s gate let through is content by itself: a minute for it, a gate check while it is there, and it comes off', async (t) => {
+  const kinds = {
+    record: async (page) => { await page.read(); },
+    all: async (page) => { page.$('an-all').click(); await page.settled(); },
+    seen: async (page) => { await page.start(); },
+    ended: async (page) => { await page.start(); page.svc.an.end('done', null, { done: 10 }); await page.poll(); },
+    occupied: async (page) => { page.svc.an.holder = { solveId: 'other-1' }; await page.start(); },
+    error: async (page) => { page.svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LAB_ANALYSIS_NEWER' }; await page.read(); },
+  };
+  const held = (an) => [an.record && 'record', an.all && 'all', an.run?.seen && 'seen', an.ended && 'ended', an.occupied && 'occupied', an.error && 'error'].filter(Boolean);
+  for (const [name, make] of Object.entries(kinds)) {
+    const page = await analysisTab(t, { svc: recorded() });
+    const before = page.minutes();
+    await make(page);
+    assert.deepEqual(held(page.an()), [name], 'nothing else is there');
+    assert.ok(page.minutes() > before, `${name}: a minute`);
+    const checks = page.svc.sent('/api/lab/gate').length;
+    page.checkGate();
+    await page.settled();
+    assert.equal(page.svc.sent('/api/lab/gate').length, checks + 1, `${name}: the gate is asked`);
+    page.endMinute();
+    assert.deepEqual([page.controller.state.veiled, held(page.an())], [true, []], name);
+  }
+});
+
+test('what waits its turn is not sent once it is no longer wanted: a reading of a game left, a start behind an analysis that a reading found, a start of a page that is hidden', async (t) => {
+  const waiting = async (options) => {
+    const page = await analysisTab(t, { svc: recorded(options) });
+    const hold = page.svc.hold('/api/lab/analyses');
+    page.controller.anReadAll();
+    await hold.reached;
+    return { page, hold };
+  };
+  const read = await waiting();
+  void read.page.controller.anRead(A);
+  read.page.controller.anChoose(B);
+  read.hold.go();
+  await read.page.settled();
+  assert.deepEqual([read.page.svc.sent('/api/lab/analysis').length, read.page.an().record, read.page.an().all], [0, null, null], 'and no chart view goes on record for it');
+
+  const hidden = await waiting();
+  void hidden.page.controller.anStart(A);
+  hidden.page.hide();
+  hidden.hold.go();
+  await hidden.page.settled();
+  assert.deepEqual([hidden.page.svc.sent('/api/lab/analysis-start').length, hidden.page.an().starting], [0, false]);
+
+  const page = await analysisTab(t, { svc: recorded() });
+  page.svc.an.begin(B);
+  const hold = page.svc.hold('/api/lab/analysis');
+  void page.controller.anRead(B);
+  await hold.reached;
+  void page.controller.anStart(A);
+  hold.go();
+  await page.settled();
+  assert.deepEqual([page.svc.sent('/api/lab/analysis-start').length, page.an().run.id, page.an().starting], [0, 'flop-run-1', false], 'it is the one there is');
+});
+
+test('a look at a run, or a stop of it, that waits its turn while another run is found leaves that one alone', async (t) => {
+  for (const what of ['look', 'stop']) {
+    const page = await running(t, { svc: recorded() });
+    const { svc } = page;
+    svc.an.end('done', null, { done: 10 });
+    svc.an.begin(B);
+    const hold = svc.hold('/api/lab/analysis');
+    const looks = svc.sent('/api/lab/analysis-run').length;
+    void page.controller.anRead(B);
+    await hold.reached;
+    if (what === 'look') await page.poll({ wait: false }); else page.$('an-stop').click();
+    hold.go();
+    await page.settled();
+    assert.deepEqual([page.an().run?.id, svc.an.run.state, page.an().stopping], ['flop-run-2', 'running', false], what);
+    assert.deepEqual(svc.sent('/api/lab/analysis-stop').map(({ body }) => body), [], what);
+    assert.deepEqual(svc.sent('/api/lab/analysis-run').slice(looks).map(({ search }) => search), ['id=flop-run-2'], what);
+    page.$('an-stop').click();
+    await page.settled();
+    assert.equal(svc.an.run.state, 'stopped', what);
+  }
+});
+
+test('a start that is to close the solve on this page: what the views read of it goes as the start is sent, before its answer', async (t) => {
+  const svc = analysisService({ presets: { ...PRESETS, labViews: 1 }, answers: { '/api/lab/node': (body, query, _svc, base) => { const said = base(body, query); return said.ok ? { ...said, ...(body.extra ? { extra: { classes: [{ cls: 'AA', value: 1.5 }], categories: { made: [], draws: [] } } } : {}) } : said; } } });
+  const page = await open(t, { svc });
+  await riverThenFlopForm(page);
+  assert.ok(page.controller.state.more);
+  const { solveId } = page.controller.state.solve;
+  svc.an.holder = { solveId };
+  await page.controller.setMode('analysis');
+  await page.settled();
+  page.$('an-start').click();
+  await page.settled();
+  assert.ok(page.controller.state.more, 'not closed yet: the offer alone changes nothing of it');
+  const hold = svc.hold('/api/lab/analysis-start');
+  page.press('그 풀이를 닫고 분석 시작');
+  await hold.reached;
+  assert.equal(page.controller.state.more, null);
+  hold.go();
+  await page.settled();
+});
+
+test('the offer to close another solve is for the game whose start was asked for, whichever is picked since', async (t) => {
+  const svc = recorded();
+  svc.an.games = [gameRow(A, { completedHandCount: 10 }), gameRow(B, { completedHandCount: 11 })];
+  const page = await analysisTab(t, { svc });
+  page.svc.an.holder = { solveId: 'other-1' };
+  const hold = page.svc.hold('/api/lab/analysis-start');
+  page.$('an-start').click();
+  await hold.reached;
+  page.pick('an-games', B);
+  hold.go();
+  await page.settled();
+  assert.deepEqual(page.an().occupied, { id: 'other-1', gameId: A });
+  assert.match(page.view(), /10핸드 — 열려 있는 풀이가 있습니다/, 'and says which');
+  page.press('그 풀이를 닫고 분석 시작');
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/analysis-start').at(-1).body, { gameId: A, replace: 'other-1' });
+});
+
+test('a stop whose answer could not say what came of it: a run the page had given up looking at is looked at again', async (t) => {
+  const page = await running(t);
+  page.svc.refusals['/api/lab/analysis-run'] = HELD;
+  await page.poll();
+  assert.deepEqual([page.an().stalled, page.live().length], [true, 0]);
+  page.svc.refusals['/api/lab/analysis-stop'] = { ok: false, code: 'LOCKED' };
+  page.svc.an.end('stopped', 'USER');
+  page.$('an-stop').click();
+  await page.settled();
+  assert.deepEqual([page.an().run, page.an().stalled], [null, false]);
+  assert.match(page.runLine(), /중단했습니다/);
 });

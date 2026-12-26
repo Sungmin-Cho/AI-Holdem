@@ -41,9 +41,12 @@ test('the tab has a form of its own, and what the page says of postflop solves i
   const items = [...HTML.matchAll(/<li id="(help-[a-z-]+)"/g)].map(([, id]) => id);
   assert.ok(items.includes('help-an') && items.length > 1);
   assert.equal(page.$('help-an').hidden, false);
+  const postflop = items.filter((id) => id.startsWith('help-post-'));
+  assert.deepEqual([postflop.length, postflop.filter((id) => page.$(id).hidden === false)], [8, []]);
   await page.controller.setMode('spot');
   await page.settled();
   assert.deepEqual([page.$('an-panel').hidden, page.$('help-an').hidden, page.$('lab-honesty').textContent, page.$('spot-form').hidden], [true, true, LAB_HONESTY_KO, false]);
+  assert.deepEqual(postflop.filter((id) => page.$(id).hidden), []);
   assert.match(page.$('an-games').children[0].textContent, /2026.*6인 · 40핸드/);
 });
 

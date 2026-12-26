@@ -2456,8 +2456,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     anReads += 1;
     Object.assign(state.an, AN_EMPTY);
   }
+  // (Whoever calls it takes it off the screen in the same step: a cover, a lock, leaving the tab, a lost authorization.)
   function clearAn() {
-    if (anHas()) offScreen('tab');
     anGen += 1;
     anReads += 1;
     anUnwatch();
@@ -4336,7 +4336,7 @@ export function mountLab({ doc = document, location = window.location, history =
       const { id, gameId } = an.occupied;
       const b = button('그 풀이를 닫고 분석 시작', () => controller.anStart(gameId, id), 'ui-btn ui-btn--danger');
       b.disabled = !asking || an.starting || an.run !== null;
-      lab.append(el('p', analysisError('LAB_OCCUPIED'), 'ui-banner ui-banner--warn'), b);
+      lab.append(el('p', `${gameName(gameId)} — ${analysisError('LAB_OCCUPIED')}`, 'ui-banner ui-banner--warn'), b);
     }
     if (an.record) paintAnRecord(lab, asking);
     else if (an.all) paintAnAll(lab, asking);
