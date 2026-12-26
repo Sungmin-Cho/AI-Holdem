@@ -1242,7 +1242,8 @@ test('the first status after a measurement run closes is the full status', async
     const { status, ok, solve } = await json('GET', `solve?id=${before.solveId}`);
     assert.deepEqual([status, ok, solve], [200, true, before], mode);
   }
-  assert.deepEqual(Object.keys(before), Object.keys(river), 'the same as a river solve says');
+  assert.deepEqual(Object.keys(before).filter((key) => key !== 'engine'), Object.keys(river), 'the same as a river solve says, and how its loops run (#502)');
+  assert.equal(before.engine, 'wasm');
   assert.deepEqual([before.revision, before.hands], [before.iteration, [6, 3]]);
 });
 
@@ -1699,7 +1700,8 @@ test('the memory a flop solve may take is the share asked for; it runs on the th
   const two = await ask({ memoryShare: 0.6 });
   assert.deepEqual([two.fits, two.threads, two.bytes], [true, 2, flopBytes(kernelSpot, 2)]);
   const none = await ask({});
-  assert.deepEqual([none.fits, none.threads, none.bytes, none.limit], [false, 1, flopBytes(kernelSpot, 1), Math.floor(total * 0.4)]);
+  // (What it needs is what the JavaScript kernel takes on one thread: the least a solve starts with, #502.)
+  assert.deepEqual([none.fits, none.threads, none.bytes, none.limit], [false, 1, flopBytes(kernelSpot, 1, false), Math.floor(total * 0.4)]);
   const refused = await errorOf(service.solve({ spotId }));
   assert.deepEqual([refused.code, refused.reason, refused.needed, refused.limit, made.length], ['LAB_TOO_LARGE', 'memory', none.bytes, none.limit, 0]);
   await service.solve({ spotId, memoryShare: 0.6, iterations: 3 });

@@ -7,8 +7,8 @@
 import { NODE } from './kernel-base.js';
 import { spotIcm } from './icm-table.js';
 import { buildTemplates, layoutOf } from './kernel-spot.js';
-import { estimateKernelBytes, queryArenaVectors, queryTableBytes } from './kernel-split.js';
-import { laneChoice } from './kernel.js';
+import { HOT_LIMIT, hotEligible, laneChoice } from './kernel-heap.js';
+import { estimateKernelBytes, kernelBudget, queryArenaVectors, queryTableBytes } from './kernel-split.js';
 import { VIEW_LIMITS } from './kernel-view.js';
 import { TREE_PRESETS } from './presets.js';
 import { normalizeTreeConfig } from './tree.js';
@@ -67,6 +67,13 @@ export function kernelShape(kernelSpot, depth) {
 }
 
 /**
+ * Whether the flop solves of the lab run their hot loops in WebAssembly (kernel-hot.js), and how large a heap may be: what
+ * is solved, what is admitted and the time that is said all follow it. `false` puts all three back on the JavaScript
+ * kernel (a study service that is running keeps the numbers it loaded: it has to be started again).
+ */
+export const FLOP_HOT = Object.freeze({ limit: HOT_LIMIT });
+
+/**
  * What the solver child of a flop solve holds besides its solver and its queries: node itself, the watching thread, the
  * tree as far as it was read (tools/lab-solver-job.js FLOP_LAZY_NODES: 107 MiB at that many nodes), the tables of the hands
  * and the answers it keeps. Measured (#445, Node 22 and 26, one to five threads, 5BB to 100BB): at its largest, with six
@@ -78,9 +85,10 @@ export const FLOP_CHILD_BYTES = 256 * 1024 ** 2;
  * What the queries of a flop solve hold at most, on `threads` workers: an answer reads the strategies of a path's
  * decisions and one node's, the values of that node's actions, and the reach they were asked with (kernel-view.js
  * VIEW_LIMITS); the main thread keeps them, and a second set while they arrive. A part that answers has the vectors it
- * answers with, and what it keeps from its first query on: its arena and its tables.
+ * answers with, and what it keeps from its first query on: its arena and its tables; of a shard in several heaps, each of
+ * them (`shares`: the holders of kernel-split.js kernelBudget's `hot`, or null), and never less than one on ordinary arrays.
  */
-export function flopQueryBytes(kernelSpot, threads) {
+export function flopQueryBytes(kernelSpot, threads, shares = null) {
   const { templateSet, layout } = kernelSpot;
   const hands = Math.max(layout.counts[0], layout.counts[1]);
   let actions = 1;
@@ -91,26 +99,60 @@ export function flopQueryBytes(kernelSpot, threads) {
   const choice = laneChoice(templateSet.templates, null, spotIcm(kernelSpot) !== null);
   const part = (shard) => queryArenaVectors(kernelSpot, choice, shard) * reach + queryTableBytes(kernelSpot);
   const main = 2 * (VIEW_LIMITS.strategies + VIEW_LIMITS.valueDecisions) * answer + 3 * reach;
+  const shard = part(true);
+  const kept = (h) => Math.max(shard, shares?.[h]?.hot?.kept ?? 0);
   // One worker has both parts; of more, each has a shard and the main thread the upper part.
-  if (threads <= 1) return main + answer + part(false) + part(true) + 2 * reach;
-  return main + answer + part(false) + threads * (answer + part(true) + 2 * reach);
+  if (threads <= 1) return main + answer + part(false) + kept(0) + 2 * reach;
+  let bytes = main + answer + part(false);
+  for (let h = 0; h < threads; h += 1) bytes += answer + kept(h) + 2 * reach;
+  return bytes;
 }
 
-/** Everything a flop solve on `threads` workers holds at once, in bytes. No copy of the storage is made: the workers answer. */
-export const flopBytes = (kernelSpot, threads) => estimateKernelBytes(kernelSpot, { threads }).total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads);
+/**
+ * Everything a flop solve on `threads` workers holds at once, in bytes. No copy of the storage is made: the workers answer.
+ * With `hot`, what one that may be hot is admitted with (kernelBudget); without, what the JavaScript kernel takes.
+ */
+export function flopBytes(kernelSpot, threads, hot = FLOP_HOT) {
+  if (!hot || !flopHot(kernelSpot)) return estimateKernelBytes(kernelSpot, { threads }).total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads);
+  const budget = kernelBudget(kernelSpot, { threads, hot });
+  return budget.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads, budget.hot.workers);
+}
+/** Whether a flop solve of the spot can be hot at all: one in chips can, a tournament spot's cannot. */
+const flopHot = (kernelSpot) => hotEligible({ spot: kernelSpot, general: spotIcm(kernelSpot) !== null });
 
 /**
  * Whether a flop solve fits in `limit` bytes, on the most workers up to `threads` with which it does: { fits, threads,
- * bytes, limit }. One that does not fit on one says what one takes. (Of more workers than the flop deals cards none gets
- * a shard: kernel-split.js planSplit makes no more.)
+ * bytes, limit, hot }. Heaps are whole pages and take a little more than arrays, so one that may be hot is asked for twice:
+ * first as hot, on as many workers as that fits on, then, if it fits on none, as the JavaScript kernel solves it (`hot`
+ * false). What was admitted before there were heaps still is. One that does not fit on one worker says what one takes.
+ * (Of more workers than the flop deals cards none gets a shard: kernel-split.js planSplit makes no more.)
  */
-export function admitFlop(kernelSpot, { threads, limit }) {
-  for (let count = Math.min(threads, kernelSpot.templateSet.deck.length); count > 1; count -= 1) {
-    const bytes = flopBytes(kernelSpot, count);
-    if (bytes <= limit) return { fits: true, threads: count, bytes, limit };
+export function admitFlop(kernelSpot, { threads, limit, hot = FLOP_HOT }) {
+  const most = Math.max(1, Math.min(threads, kernelSpot.templateSet.deck.length));
+  for (const way of hot && flopHot(kernelSpot) ? [hot, false] : [false]) {
+    for (let count = most; count >= 1; count -= 1) {
+      const bytes = flopBytes(kernelSpot, count, way);
+      if (bytes <= limit) return { fits: true, threads: count, bytes, limit, hot: way !== false };
+      if (count === 1 && way === false) return { fits: false, threads: 1, bytes, limit, hot: false };
+    }
   }
-  const bytes = flopBytes(kernelSpot, 1);
-  return { fits: bytes <= limit, threads: 1, bytes, limit };
+  throw new Error('unreachable');
+}
+
+/**
+ * The same of a solve whose workers are chosen (the solver child, told how many by the service that admitted it):
+ * { fits, bytes, hot, reason }. `reason` is 'not-admitted' for one that could be hot and fits only as the JavaScript kernel
+ * solves it. A service that was started before this code admits by the numbers it loaded: here the limit is checked
+ * again with what will run, and fewer workers are never chosen.
+ */
+export function admitFlopAt(kernelSpot, { threads, limit, hot = FLOP_HOT }) {
+  const may = hot && flopHot(kernelSpot);
+  if (may) {
+    const bytes = flopBytes(kernelSpot, threads, hot);
+    if (bytes <= limit) return { fits: true, bytes, hot: true, reason: null };
+  }
+  const bytes = flopBytes(kernelSpot, threads, false);
+  return { fits: bytes <= limit, bytes, hot: false, reason: may ? 'not-admitted' : null };
 }
 
 // An iteration's time on this project's reference machine (an Apple M-series with five performance cores; #445): the
@@ -118,16 +160,20 @@ export function admitFlop(kernelSpot, { threads, limit }) {
 // for the light tree at 40BB and 100BB and the standard one at 20BB, the measurement every twentieth iteration included: on one
 // thread 10.3 to 17.1 ns a cell, on five 2.2 to 3.2. (A tree of ten million cells takes twice as long a cell.)
 const NS_PER_CELL = 12.5;
+// With the hot loops (#502, Node 26, the same spots and two smaller ones): 3.1 to 3.8 on one thread.
+const HOT_NS_PER_CELL = 3.6;
 const SPEEDUP = Object.freeze([1, 2, 2.9, 3.6, 4.4]);
 // A tournament spot's terminals are valued by its prize model and its kernel runs without lanes: about twice as long an
-// iteration as in chips (#445 PR-D, the ruling of the measurement that confirms it). A rougher number than the chips'.
+// iteration as chips take the JavaScript kernel, which solves it (#445 PR-D, the ruling of the measurement that confirms
+// it). A rougher number than the chips'.
 export const ICM_FACTOR = 2;
 /**
  * About how long one iteration over `cells` cells lasts on `threads` threads, in ms: an order of magnitude, not a promise.
- * `utility` 'icm' is a tournament spot's: the rounded number in chips, ICM_FACTOR times.
+ * `utility` 'icm' is a tournament spot's: the rounded number of the JavaScript kernel in chips, ICM_FACTOR times. In chips
+ * it is said as `hot` solves are, whoever asks: one that then runs on the JavaScript kernel takes longer.
  */
-export function perIterationMs(cells, threads, utility = 'chip') {
+export function perIterationMs(cells, threads, utility = 'chip', hot = FLOP_HOT) {
   const at = Math.min(threads, SPEEDUP.length) - 1;
-  const chips = Math.round(cells * NS_PER_CELL / SPEEDUP[at] / 1e6);
-  return utility === 'icm' ? chips * ICM_FACTOR : chips;
+  const rounded = (nanoseconds) => Math.round(cells * nanoseconds / SPEEDUP[at] / 1e6);
+  return utility === 'icm' ? rounded(NS_PER_CELL) * ICM_FACTOR : rounded(hot ? HOT_NS_PER_CELL : NS_PER_CELL);
 }

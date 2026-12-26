@@ -13,7 +13,7 @@
 import { randomInt } from 'node:crypto';
 import { prepareSpot } from '../training/solver/spot.js';
 import { createSolver } from '../training/solver/cfr.js';
-import { admitFlop } from '../training/solver/flop-limits.js';
+import { FLOP_HOT, admitFlopAt } from '../training/solver/flop-limits.js';
 import { estimateKernelBytes } from '../training/solver/kernel-split.js';
 import { bindTree, layLocks, layStorage, lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createKernelView } from '../training/solver/kernel-view.js';
@@ -271,20 +271,22 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
  *   nodes      how many nodes of the tree are held now
  *   solution   `node`, `nodeMore` and `grade`, each of which returns a promise, and `sampling` (a question drawn one
  *              strategy at a time: the steps of solution.js questionSteps, and how a strategy is fetched)
- * The service admitted it (tools/lab-service.js, with the same admitFlop) and says on how many workers; one that is not
- * admitted here on as many is a defect.
+ *   engine     how the hot loops of its shards run (solver-workers.js), or null for a tournament spot
+ * The service admitted it (tools/lab-service.js, with admitFlop) and says on how many workers; one that is not admitted
+ * here on as many is a defect.
  */
 async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, lazyNodes = FLOP_LAZY_NODES, utility }) {
   const kernelSpot = prepareKernelSpot(spec, { maxBytes: Infinity });
-  const { fits, threads, bytes } = admitFlop(kernelSpot, { threads: workers, limit: maxBytes });
-  if (!fits || threads !== workers) throw coded('SOLVER_INTERNAL', 'the solve is not the one that was admitted');
+  const { fits, bytes, hot, reason } = admitFlopAt(kernelSpot, { threads: workers, limit: maxBytes });
+  if (!fits) throw coded('SOLVER_INTERNAL', 'the solve is not the one that was admitted');
   let kernel;
   try {
-    kernel = await createWorkerSolver({ kernelSpot, threads, active, roundTripMs: Infinity, ...(createWorker ? { createWorker } : {}) });
+    kernel = await createWorkerSolver({ kernelSpot, threads: workers, active, roundTripMs: Infinity, hot: hot && FLOP_HOT, ...(createWorker ? { createWorker } : {}) });
   } catch (error) {
     if (error?.code === 'SOLVER_TOO_LARGE') throw coded('SOLVER_INTERNAL', 'an array could not be made as the kernel started');
     throw error;
   }
+  const engine = reason ? { name: 'js', reason } : kernel.engine;
   // What reads the solve: the tree, the view of the kernel over it, the solution over both. They go together.
   const read = () => {
     const lazy = lazyTree(kernelSpot);
@@ -295,7 +297,7 @@ async function createFlopSolve(spec, { workers, active, maxBytes, createWorker, 
   // Before each of them, the tree is let go of when it grew past its limit.
   const fresh = () => { if (reader.lazy.nodes > lazyNodes) reader = read(); return reader; };
   const answered = (ask) => { const { answer, solution } = fresh(); return answer(() => ask(solution)); };
-  return { decisions: kernelSpot.layout.decisionInstances, bytes, size: reader.size, hands: kernelSpot.hands, kernel, live: true, get nodes() { return reader.lazy.nodes; },
+  return { decisions: kernelSpot.layout.decisionInstances, bytes, size: reader.size, hands: kernelSpot.hands, kernel, engine, live: true, get nodes() { return reader.lazy.nodes; },
     settle: async () => {}, unsettle: () => {},
     solution: {
       node: (path, options) => answered((solution) => solution.node(path, options)),
@@ -355,6 +357,8 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       exploitabilityBb: job.gap, exploitabilityShare: job.gap === null ? null : job.icm ? job.icm.share : job.gap / job.spec.pot, measuredAt: job.measuredAt < 0 ? null : job.measuredAt,
       converged: job.gap !== null && (job.icm ? job.icm.share : job.gap / job.spec.pot) <= CONVERGED_SHARE, elapsedMs: job.elapsed + (job.running ? now() - job.since : 0),
       decisions: job.decisions, hands: [...job.size],
+      // How a flop solve in chips runs: for diagnosis only, the numbers do not depend on it.
+      ...(job.engine ? { engine: job.engine.name, ...(job.engine.reason ? { engineReason: job.engine.reason } : {}) } : {}),
       ...(job.potValues ? { icm: { potValues: [...job.potValues], gains: job.icm ? [...job.icm.gains] : null, gainShares: job.icm ? [...job.icm.gainShares] : null } } : {}),
       // What the solve is, and not what it found: a status is told without the checks a content answer passes in the service.
       ...(job.exploit ? { exploit: { method: job.exploit.method, hero: job.exploit.hero } } : {}),

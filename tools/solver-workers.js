@@ -19,10 +19,12 @@ import { addAbortListener } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { SOLVER_CODE, asCoded, isObject, listOf, plainTyped, textOf, wholeTyped } from '../training/solver/kernel-base.js';
 import { ownSpot } from '../training/solver/kernel-spot.js';
+import { hotEligible, hotOf } from '../training/solver/kernel-heap.js';
 import { checkLocks, createPart } from '../training/solver/kernel.js';
-import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, planSplit, strategyQuery, valuesQuery } from '../training/solver/kernel-split.js';
+import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, exportNeed, kernelBudget, planSplit, strategyQuery, valuesQuery } from '../training/solver/kernel-split.js';
 import { spotUtility } from '../training/solver/kernel-utility.js';
-import { PROTOCOL } from './solver-worker-thread.js';
+import { hotCheck } from './solver-hot-check.js';
+import { PROTOCOL, ownPage } from './solver-worker-thread.js';
 
 const WORKER_URL = new URL('./solver-worker-thread.js', import.meta.url);
 export const WORKER_LIMITS = Object.freeze({
@@ -100,6 +102,23 @@ function checkPages(holders) {
   return taken.map(([regrets, sums]) => ({ regrets, sums }));
 }
 
+// Why a shard that was to be hot is not, in the order one of several is told. The first four a worker finds as it makes
+// its part (kernel-heap.js openHeaps); the others are the coordinator's.
+const WORKER_REASONS = Object.freeze(['no-webassembly', 'not-compiled', 'no-memory', 'shape']);
+const REASONS = Object.freeze([...WORKER_REASONS, 'not-admitted', 'check-failed', 'pin-stale']);
+/** What the shards' engines are together: { name: 'wasm' | 'js' | 'mixed', reason }. `note` is what the check at the start noted. */
+function engineOf(engines, note = null) {
+  const names = new Set(engines.map(({ name }) => name));
+  const reasons = [...engines.map(({ reason }) => reason), note].filter((reason) => reason !== null);
+  return Object.freeze({ name: names.size === 1 ? [...names][0] : 'mixed', reason: REASONS.find((reason) => reasons.includes(reason)) ?? null });
+}
+/** The engine a worker says its shard runs on, read once: SOLVER_WORKER_FAILED for anything a worker cannot say. */
+function saidEngine(engine) {
+  const { name, reason } = isObject(engine) ? engine : {};
+  if (!(name === 'wasm' && reason === null) && !(name === 'js' && WORKER_REASONS.includes(reason))) throw coded('SOLVER_WORKER_FAILED', 'a worker does not say how it runs');
+  return { name, reason };
+}
+
 // The longest delay a Node timer keeps: a longer one (or Infinity) fires after 1 ms, with a warning.
 const MAX_TIMER_MS = 2 ** 31 - 1;
 /** Whether `count` workers may compute at once: a whole number, 1 or more (more than there are means all of them). */
@@ -110,7 +129,8 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  * A solver for a kernel spot (training/solver/kernel-tree.js prepareKernelSpot). Options:
  *   threads       0 (this thread), 1 (one whole worker) or more (shard workers, at most one per card)
  *   active        how many of the shard workers compute at once (all of them when omitted); see setActive
- *   maxBytes      SOLVER_TOO_LARGE, before any worker starts, when estimateKernelBytes says more
+ *   maxBytes      SOLVER_TOO_LARGE, before any worker starts, when estimateKernelBytes says more; and of a solve in heaps
+ *                 when its export, which copies them, would hold more (exportNeed: refused before it begins)
  *   utility       a general utility table (kernel-utility.js generalUtility); omitted, the spot's own: chip EV, or a
  *                 tournament spot's ICM table (spotUtility, which refuses one given for such a spot)
  *   signal        an AbortSignal: aborting closes the solver (SOLVER_CLOSED)
@@ -122,11 +142,16 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *   lanes         0 or LANES (kernel.js) forces the kernel's terminal lanes in every part (tests); null chooses per block
  *   locks         the decisions whose player does not choose (training/solver/locks.js packLocks), checked before any
  *                 worker starts; every part of the solve reads the one shared copy
+ *   hot           { limit } (kernel-heap.js hotOf) to run the shards' hot loops in WebAssembly, for a solve that is
+ *                 eligible (hotEligible: a flop in chips); false, and any other solve: the JavaScript kernel. The numbers
+ *                 are the same. `engine` of the solver then says how it runs: { name: 'wasm' | 'js' | 'mixed', reason };
+ *                 null when it was not asked or not eligible. Asked with a `maxBytes` that only the JavaScript kernel
+ *                 fits in, that is what solves it
  * A start that fails ends the workers it started and rejects; the error carries `close()` to retry an end that was
  * not confirmed. What these may be for the solve to be what it says: training/solver/kernel-base.js.
  */
 export async function createWorkerSolver({ kernelSpot, threads = 0, active = Infinity, maxBytes = Infinity, utility = null, signal = null,
-  roundTripMs = WORKER_LIMITS.roundTripMs, terminateMs = WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, lanes = null, locks: given = null } = {}) {
+  roundTripMs = WORKER_LIMITS.roundTripMs, terminateMs = WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, lanes = null, locks: given = null, hot: asked = false } = {}) {
   if (!(maxBytes > 0)) throw coded('SOLVER_SPEC_INVALID', 'maxBytes');
   if (!activeOk(active)) throw coded('SOLVER_SPEC_INVALID', 'active');
   if (!(roundTripMs === Infinity || timerOk(roundTripMs)) || !timerOk(terminateMs)) throw coded('SOLVER_SPEC_INVALID', 'timeouts');
@@ -136,17 +161,38 @@ export async function createWorkerSolver({ kernelSpot, threads = 0, active = Inf
   let plan;
   let estimate;
   let locks;
+  let hot;
+  let bytes;
+  let engine = null;
   try {
+    hot = hotOf(asked);
     spot = ownSpot(kernelSpot);
     internal = spotUtility(spot, utility);
     plan = planSplit(spot, { threads });
     locks = given === null ? null : checkLocks(spot, given);
-    estimate = estimateKernelBytes(spot, { threads, lanes, general: internal.general, locks });
+    const options = { threads, lanes, general: internal.general, locks };
+    if (hot && !hotEligible({ spot, general: internal.general, lanes, locks })) hot = false;
+    if (hot) {
+      const budget = kernelBudget(spot, { ...options, hot });
+      if (budget.total <= maxBytes) { estimate = budget.hot; bytes = budget.total; } else {
+        hot = false;
+        engine = engineOf([{ name: 'js', reason: 'not-admitted' }]);
+        estimate = budget.plain;
+      }
+    } else estimate = estimateKernelBytes(spot, options);
+    bytes ??= estimate.total;
   } catch (error) { throw asCoded(error); }
-  if (!(estimate.total <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
+  if (!(bytes <= maxBytes)) throw coded('SOLVER_TOO_LARGE', 'the solve needs more memory than the limit');
   if (abortedNow(signal)) throw coded('SOLVER_CLOSED', 'cancelled before the start');
-  if (threads === 0) return localSolver({ spot, internal, lanes, locks, estimate, signal });
-  return workerSolver({ spot, plan, internal, lanes, locks, estimate, signal, roundTripMs, terminateMs, createWorker, active });
+  let note = null;
+  if (hot) {
+    // Once for all the workers, before any memory of the solve is taken.
+    const check = hotCheck();
+    if (check.passed) note = check.reason; else { hot = false; engine = engineOf([{ name: 'js', reason: check.reason }]); }
+  }
+  const made = { spot, internal, lanes, locks, estimate, bytes, maxBytes, hot, engine, note, signal };
+  if (threads === 0) return localSolver(made);
+  return workerSolver({ ...made, plan, roundTripMs, terminateMs, createWorker, active });
 }
 
 // A promise, and what resolves it.
@@ -158,10 +204,13 @@ function notice() {
 
 const copyOf = (pages) => ({ regrets: pages.regrets.map((page) => page.slice()), sums: pages.sums.map((page) => page.slice()) });
 
+// The copies an export makes of what is in heaps do not fit: nothing was asked for yet, and the solve can go on.
+const tooLargeToExport = () => coded('SOLVER_TOO_LARGE', 'a copy of the storage needs more memory than the limit');
+
 // threads: 0. An operation runs to its end in the call: the kernel is synchronous and reads nothing of its caller's on
 // the way. Whatever still gets in between and asks for another one is refused with SOLVER_BUSY, and once it has ended the
 // solve the operation is refused and its iteration not counted. A failure leaves the solver broken.
-function localSolver({ spot, internal, lanes, locks, estimate, signal }) {
+function localSolver({ spot, internal, lanes, locks, estimate, bytes, maxBytes, hot, engine, note, signal }) {
   let local;
   let state = 'ready';
   let failure = null;
@@ -174,6 +223,9 @@ function localSolver({ spot, internal, lanes, locks, estimate, signal }) {
     failure = reason;
     state = reason.code === 'SOLVER_CLOSED' ? 'closed' : 'broken';
     local.solver.breakWith(reason);
+    // Heaps are let go of with the solve: what leaves of them is a copy, and nothing is read of an ended solve but how far
+    // it came. (Without heaps what leaves is the storage itself, and the handle keeps what it always did.)
+    if (inHeaps) local = { solver: { iteration: local.solver.iteration } };
     if (state === 'broken') tell();
     forget();
   };
@@ -181,7 +233,10 @@ function localSolver({ spot, internal, lanes, locks, estimate, signal }) {
   // operation and again as the last thing before its result is taken: an earlier listener of the signal can ask for
   // something before this one has run.
   const cancelled = () => { if (abortedNow(signal)) end(coded('SOLVER_CLOSED', 'cancelled')); };
-  try { local = createLocalSolver({ spot, utility: internal, lanes, check: cancelled, locks }); } catch (error) { throw asCoded(error); }
+  try { local = createLocalSolver({ spot, utility: internal, lanes, check: cancelled, locks, hot }); } catch (error) { throw asCoded(error); }
+  const { plan, parts } = local;
+  const inHeaps = parts.shard.engine?.name === 'wasm';
+  if (hot) engine = engineOf([parts.shard.engine], note);
   forget = onAbort(signal, cancelled);
   const refused = () => (failure ? refusal() : state === 'ready' ? null : coded('SOLVER_BUSY', 'another operation is running'));
   const operate = (run) => {
@@ -202,38 +257,43 @@ function localSolver({ spot, internal, lanes, locks, estimate, signal }) {
     description: spot.description,
     get state() { return state; },
     get iteration() { return local.solver.iteration; },
-    bytes: estimate.total,
+    bytes,
+    engine,
     threads: 0,
     broken,
     role: 'local',
-    diagnostics: { lanes: [lanesOf(local.parts.upper, 'upper'), lanesOf(local.parts.shard, 'shard')] },
+    diagnostics: { lanes: [lanesOf(parts.upper, 'upper'), lanesOf(parts.shard, 'shard')] },
     iterate: () => operate(() => local.solver.iterate()),
     exploitability: () => operate(() => local.solver.exploitability()),
     // Queries (kernel-split.js): checked before the operation, so a refusal leaves the solve as it was. What was read of
     // the addresses and the reach then is what the solver is given: nothing the caller holds is read twice.
     strategies(addresses) {
       let found;
-      try { found = strategyQuery(spot, local.plan, addresses); } catch (error) { return Promise.reject(asCoded(error)); }
+      try { found = strategyQuery(spot, plan, addresses); } catch (error) { return Promise.reject(asCoded(error)); }
       return operate(() => local.solver.strategies(found.map(({ address }) => address)));
     },
     valuesBelow(address, pl, opp) {
       let query;
-      try { query = valuesQuery(spot, local.plan, address, pl, opp); } catch (error) { return Promise.reject(asCoded(error)); }
+      try { query = valuesQuery(spot, plan, address, pl, opp); } catch (error) { return Promise.reject(asCoded(error)); }
       return operate(() => local.solver.valuesBelow(query.at.address, pl, query.opp));
     },
     /**
      * A copy of the storage in canonical order (tests compare checkpoints): later iterations do not change it. Refused
      * by pages() as an operation would be: end() breaks the solve below with the same failure.
      */
-    peekStorage: () => copyOf(local.pages()),
+    peekStorage() { if (failure) throw refusal(); return copyOf(local.pages()); },
     copyStorage: () => operate(() => copyOf(local.pages())),
     /** Nothing to choose here: this thread is the only one. */
     setActive(count) { if (!activeOk(count)) throw coded('SOLVER_SPEC_INVALID', 'active'); },
     exportFinal() {
+      const reason = refused();
+      if (reason) return Promise.reject(reason);
+      if (inHeaps && !(exportNeed(estimate, bytes, () => true) <= maxBytes)) return Promise.reject(tooLargeToExport());
       return operate(() => {
         const pages = local.pages();
+        const own = { regrets: pages.regrets.map(ownPage), sums: pages.sums.map(ownPage) };
         end(coded('SOLVER_CLOSED', 'the storage was exported'));
-        return pages;
+        return own;
       });
     },
     close() {
@@ -243,7 +303,7 @@ function localSolver({ spot, internal, lanes, locks, estimate, signal }) {
   };
 }
 
-async function workerSolver({ spot, plan, internal, lanes, locks, estimate, signal, roundTripMs, terminateMs, createWorker, active }) {
+async function workerSolver({ spot, plan, internal, lanes, locks, estimate, bytes, maxBytes, hot, engine, note, signal, roundTripMs, terminateMs, createWorker, active }) {
   const shards = plan.split;
   const size = [spot.hands[0].c1.length, spot.hands[1].c1.length];
   const records = [];
@@ -258,6 +318,7 @@ async function workerSolver({ spot, plan, internal, lanes, locks, estimate, sign
   let split = null;
   let iteration = 0;
   const lanesSeen = [];
+  let engines = []; // of each worker's shard, when they were asked to be hot
   const refusal = () => coded(failure.code, failure.message);
 
   // ------------------------------------------------------------ failure and the end of the workers
@@ -396,9 +457,13 @@ async function workerSolver({ spot, plan, internal, lanes, locks, estimate, sign
     const roles = shards ? plan.entries.map(() => 'shard') : ['whole'];
     // A cancellation (even one inside a worker's constructor) stops the start: no further worker is made.
     for (let index = 0; index < roles.length && !failure; index += 1) startWorker(roles[index], index);
-    const locked = locks === null ? {} : { locks };
+    const extra = { ...(locks === null ? {} : { locks }), ...(hot ? { hot } : {}) };
     const answers = await Promise.all(records.map((record, h) => request(record, 'init', 'ready',
-      shards ? { spot, utility: internal, entries: plan.entries[h], lanes, ...locked } : { spot, utility: internal, lanes, ...locked })));
+      shards ? { spot, utility: internal, entries: plan.entries[h], lanes, ...extra } : { spot, utility: internal, lanes, ...extra })));
+    if (hot) {
+      engines = answers.map(({ answer }) => saidEngine(answer.engine));
+      engine = engineOf(engines, note);
+    }
     answers.forEach(({ answer }, h) => {
       if (answer.bytes !== expected[h] || answer.cells !== expected[h] / 8) throw coded('SOLVER_INTERNAL', 'a worker holds other storage than the estimate');
       const names = shards ? ['shard'] : ['upper', 'shard'];
@@ -547,7 +612,8 @@ async function workerSolver({ spot, plan, internal, lanes, locks, estimate, sign
     // The coordinator's own count, published only by a completed operation (a split solver counts too, but a close
     // can land after its count and before the operation completes).
     get iteration() { return iteration; },
-    bytes: estimate.total,
+    bytes,
+    engine,
     threads: records.length,
     /** Resolves when the solver breaks, between two operations too (a worker that dies while nothing is asked of it). */
     broken,
@@ -602,6 +668,7 @@ async function workerSolver({ spot, plan, internal, lanes, locks, estimate, sign
     async exportFinal() {
       if (ended()) throw refusal();
       if (state !== 'ready') throw coded('SOLVER_BUSY', 'another operation is running');
+      if (engines.some(({ name }) => name === 'wasm') && !(exportNeed(estimate, bytes, (h) => engines[h].name === 'wasm') <= maxBytes)) throw tooLargeToExport();
       state = 'exporting';
       let pages;
       try {

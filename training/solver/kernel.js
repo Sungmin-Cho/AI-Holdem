@@ -15,35 +15,27 @@
 // shards evaluate what lies below them, kernel-split.js sums it), or a shard (entries: one child block of an exit for
 // one card each). Storage is either pages (Float32Array pairs, one per part root) or shared: the arrays of another
 // solver's decision nodes, by kernel ordinal (kernel-tree.js bindStorage), written in place.
+//
+// A shard of a flop solve in chips can be asked to run its loops over hands and terminals in WebAssembly (`hot`): the same
+// expressions in the same order (kernel-hot.js), over storage, tables and vectors laid out in one or more WebAssembly
+// memories (kernel-heap.js). The walk, the split and the queries stay here. Where that cannot be had, the shard is an
+// ordinary one and says why (`engine`).
 import { scoreCards } from '../../shared/poker-eval.js';
 import { NODE, isObject, listOf, plainTyped, textOf, typedLengthOf } from './kernel-base.js';
 import { ownSpot } from './kernel-spot.js';
 import { pairMass } from './cfr.js';
 import { checkBlocking, checkStrategy } from './locks.js';
 import { utilityOfPart } from './kernel-utility.js';
+import { LANES, LANE_THRESHOLDS, RUNOUT_KEYS, TABLE_BYTES_PER_HAND, hotChoice, hotEligible, hotOf, laneChoice, openHeaps, pagePlaces, runoutKey } from './kernel-heap.js';
+import { FRAME } from './kernel-hot.js';
+
+export { LANES, LANE_THRESHOLDS, TABLE_BYTES_PER_HAND, laneChoice, runoutKey };
 
 const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
 
 const ALPHA = 1.5;
 const GAMMA = 2;
 const NEGATIVE_DISCOUNT = 0.5;
-// Terminal batching: a block's showdowns are swept LANES at a time when it has at least LANE_THRESHOLDS.showdown of them.
-// A last group of fewer is swept one by one, since an empty lane costs as much as a full one. Folds are batched only when
-// lanes are forced.
-// Measured (shared lock, a new process per configuration, one worker, ms per iteration; turn: median of 3 interleaved
-// rounds, flop: one round), showdowns one by one / in eights (blocks of 5 or more) / in fours:
-//     turn standard, Node 22 (V8 12.4)       152 / 164 / 157
-//     turn standard, Node 26 (V8 14.6)       147 / 110 / 113
-//     flop light 40BB, Node 26             4,788 / 3,845 / 3,865
-//     flop minimal 20BB, Node 26           1,463 / 1,366 / 1,217
-//     flop minimal 100BB, Node 26          1,028 / 1,021 / 908
-//   Fours are never the slowest and close to the best in both versions, with half the code of eights. A fold sweep is one
-//   pass already: batched folds did not pay when they were measured in eights (flop light 40BB 8,264 against 7,866).
-export const LANES = 4;
-export const LANE_THRESHOLDS = Object.freeze({ showdown: 3 });
-// Bytes of one runout's strength table per hand: the order (Int32), the two bounds of its sweeps in that order (Uint16
-// each: a range has 1,326 hands at most) and its two cards in that order (Uint8 each).
-export const TABLE_BYTES_PER_HAND = 10;
 
 function coded(code, message) {
   const error = new Error(message);
@@ -178,33 +170,6 @@ export function discountsAfter(previous) {
   return { positive: power / (power + 1), sum: (previous / (previous + 1)) ** GAMMA };
 }
 
-/** Key of the runout `dealt` (the cards dealt below the root, as a set: a turn and river in either order are one). */
-export function runoutKey(dealt) {
-  if (dealt.length === 0) return 0;
-  if (dealt.length === 1) return 1 + dealt[0];
-  const a = dealt[0];
-  const b = dealt[1];
-  return 53 + (a < b ? a * 52 + b : b * 52 + a);
-}
-const RUNOUT_KEYS = 53 + 52 * 52;
-
-/**
- * Which blocks are walked in three passes, and with which lanes. A block is a template with decisions and no exit
- * (a river betting tree). `lanes`: 0 none, LANES every block (both kinds of terminal), null the showdowns of the blocks
- * with enough of them. A general utility walks every block recursively (P1 batches chip EV only).
- */
-export function laneChoice(templates, lanes, general) {
-  if (lanes !== null && lanes !== 0 && lanes !== LANES) throw coded('SOLVER_SPEC_INVALID', 'lanes');
-  if (general && lanes) throw coded('SOLVER_SPEC_INVALID', 'lanes with a general utility');
-  return templates.map((T) => {
-    if (T.exits !== 0 || T.decisions === 0 || general || lanes === 0) return null;
-    if (lanes === LANES) return { fold: true, showdown: true };
-    let shows = 0;
-    for (let node = 0; node < T.size; node += 1) if (T.kind[node] === SHOWDOWN) shows += 1;
-    return shows >= LANE_THRESHOLDS.showdown ? { fold: false, showdown: true } : null;
-  });
-}
-
 /**
  * One part of a solve. Arguments:
  *   spot     a kernel spot (kernel-tree.js prepareKernelSpot), taken as ownSpot takes it
@@ -217,10 +182,59 @@ export function laneChoice(templates, lanes, general) {
  *   binding  shared storage: what sealBinding (kernel-tree.js bindStorage) made for this spot, or null for pages
  *   locks    the locked decisions (see checkLocks), or null. A locked decision is on its strategy in every mode, as in
  *            cfr.js, and its storage stays zero
+ *   hot      false, or { limit } to run a shard's loops in WebAssembly, in heaps of at most `limit` bytes (kernel-heap.js
+ *            hotOf), where it is eligible (hotEligible: otherwise nothing is tried and nothing said)
+ * `engine` of the part: null, or how a shard that was to be hot runs: { name: 'wasm', reason: null }, or { name: 'js',
+ * reason } (openHeaps). The bytes and the values are the same. `heaps`: the bytes of each of its heaps.
  */
-export function createPart({ spot: given, utility, lanes = null, role, entries = [], binding = null, locks = null }) {
+export function createPart({ spot: given, utility, lanes = null, role, entries = [], binding = null, locks = null, hot: asked = false }) {
   const spot = ownSpot(given);
   utilityOfPart(spot, utility);
+  const hot = hotOf(asked);
+  const options = { spot, utility, lanes, role, binding, locks };
+  if (!hot || role !== 'shard' || entries.length === 0 || !hotEligible({ spot, general: utility.general, lanes, locks, binding })) return createOnePart({ ...options, entries });
+  const { heaps, reason } = openHeaps(spot, entries, hot.limit);
+  if (!heaps) return createOnePart({ ...options, entries, engine: { name: 'js', reason } });
+  const parts = heaps.map((heap) => createOnePart({ ...options, entries: entries.slice(heap.plan.from, heap.plan.from + heap.plan.count), heap, engine: { name: 'wasm', reason: null } }));
+  return parts.length === 1 ? parts[0] : joined(parts, heaps.map(({ plan }) => plan.from), entries.length);
+}
+
+// The parts of one shard's heaps as the one part they are: part h has the entries from starts[h] on.
+function joined(parts, starts, count) {
+  const [first] = parts;
+  const total = (key) => parts.reduce((sum, part) => sum + part[key], 0);
+  // The part of an entry, and its number there. What is not an entry is left for the part to refuse.
+  const placed = (address) => {
+    if (!isObject(address)) return [first, address];
+    const { entry, exit, next, node } = address;
+    if (!Number.isInteger(entry) || entry < 0 || entry >= count) return [first, { entry: -1, exit, next, node }];
+    let h = parts.length - 1;
+    while (starts[h] > entry) h -= 1;
+    return [parts[h], { entry: entry - starts[h], exit, next, node }];
+  };
+  return {
+    ...first,
+    get storageBytes() { return total('storageBytes'); },
+    get tableBytes() { return total('tableBytes'); },
+    get scratchBytes() { return total('scratchBytes'); },
+    heaps: parts.flatMap(({ heaps }) => heaps),
+    begin(previous) { for (const part of parts) part.begin(previous); },
+    evaluate(pl, mode, reach, outs, slots = null) {
+      const n = first.size[pl];
+      parts.forEach((part, h) => part.evaluate(pl, mode, reach, outs.subarray(starts[h] * n, (starts[h + 1] ?? count) * n), slots));
+    },
+    pages() {
+      const all = parts.map((part) => part.pages());
+      return { regrets: all.flatMap(({ regrets }) => regrets), sums: all.flatMap(({ sums }) => sums) };
+    },
+    averageAt(address) { const [part, at] = placed(address); return part.averageAt(at); },
+    valuesFrom(address, pl, opp) { const [part, at] = placed(address); return part.valuesFrom(at, pl, opp); },
+  };
+}
+
+// createPart's part of `spot`, its own copy. With `heap` (kernel-heap.js openHeaps) a shard whose storage, tables, levels
+// and arenas are in it.
+function createOnePart({ spot, utility, lanes, role, entries, binding, locks, heap = null, engine = null }) {
   if (binding !== null) {
     const sealed = SEALED.get(binding);
     if (sealed?.description !== spot.description) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
@@ -257,8 +271,11 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   // Pages: the upper part has one (the root block); a shard one per entry (the child block with everything below it).
   const pageCells = external ? [Ls[rootTemplate].cells]
     : entries.map(({ slot }) => Ls[templates[rootTemplate].exitTemplate[slot]].size);
-  const regretPages = binding ? null : pageCells.map((cells) => new Float32Array(cells));
-  const sumPages = binding ? null : pageCells.map((cells) => new Float32Array(cells));
+  const memory = heap ? heap.buffer : null;
+  const places = heap ? pagePlaces(heap.plan) : null;
+  const pagesOf = (which) => pageCells.map((cells, e) => (heap ? new Float32Array(memory, places[e][which], cells) : new Float32Array(cells)));
+  const regretPages = binding ? null : pagesOf(0);
+  const sumPages = binding ? null : pagesOf(1);
   const bindRegret = binding ? binding.regret : null;
   const bindSum = binding ? binding.sum : null;
   const storageBytes = binding ? 0 : pageCells.reduce((total, cells) => total + cells * 8, 0);
@@ -266,6 +283,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   // ------------------------------------------------------------ strength tables, built when a runout is first reached
   const tables = new Array(RUNOUT_KEYS).fill(null);
   let tableBytes = 0;
+  let tableCount = 0;
   const seven = new Array(7);
   function tableFor(dealt) {
     const key = runoutKey(dealt);
@@ -275,17 +293,20 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     for (let k = 0; k < 5; k += 1) seven[k + 2] = full[k];
     const n0 = size[0];
     const n1 = size[1];
-    const buffer = new ArrayBuffer((n0 + n1) * TABLE_BYTES_PER_HAND);
+    const bytes = (n0 + n1) * TABLE_BYTES_PER_HAND;
+    if (heap && tableCount >= heap.plan.runouts) throw coded('SOLVER_INTERNAL', 'a runout its heap has no place for');
+    const buffer = heap ? memory : new ArrayBuffer(bytes);
+    const base = heap ? heap.plan.layout.tables + tableCount * heap.shape.tableStride : 0;
     const words = n0 + n1;
     // Per player p, in strength order k: below[k] opponent hands are weaker, above[k] weaker or equal (counts into the
     // opponent's order). Its first `first` hands share a card with the board: no reach, so no sweep of p adds them.
     const table = {
-      order: [new Int32Array(buffer, 0, n0), new Int32Array(buffer, 4 * n0, n1)],
-      below: [new Uint16Array(buffer, 4 * words, n0), new Uint16Array(buffer, 4 * words + 2 * n0, n1)],
-      above: [new Uint16Array(buffer, 6 * words, n0), new Uint16Array(buffer, 6 * words + 2 * n0, n1)],
+      order: [new Int32Array(buffer, base, n0), new Int32Array(buffer, base + 4 * n0, n1)],
+      below: [new Uint16Array(buffer, base + 4 * words, n0), new Uint16Array(buffer, base + 4 * words + 2 * n0, n1)],
+      above: [new Uint16Array(buffer, base + 6 * words, n0), new Uint16Array(buffer, base + 6 * words + 2 * n0, n1)],
       first: [0, 0],
-      c1: [new Uint8Array(buffer, 8 * words, n0), new Uint8Array(buffer, 8 * words + n0, n1)],
-      c2: [new Uint8Array(buffer, 9 * words, n0), new Uint8Array(buffer, 9 * words + n0, n1)],
+      c1: [new Uint8Array(buffer, base + 8 * words, n0), new Uint8Array(buffer, base + 8 * words + n0, n1)],
+      c2: [new Uint8Array(buffer, base + 9 * words, n0), new Uint8Array(buffer, base + 9 * words + n0, n1)],
     };
     const strengths = []; // in strength order
     for (let p = 0; p < 2; p += 1) {
@@ -322,7 +343,8 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       while (table.first[p] < other.length && other[table.first[p]] < 0) table.first[p] += 1;
     }
     tables[key] = table;
-    tableBytes += buffer.byteLength;
+    tableBytes += bytes;
+    tableCount += 1;
     return table;
   }
 
@@ -634,7 +656,7 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   }
 
   // ------------------------------------------------------------ blocks (three passes)
-  const choice = laneChoice(templates, lanes, utility.general);
+  const choice = heap ? hotChoice(templates) : laneChoice(templates, lanes, utility.general);
   // Only those this part walks: the upper part the first street's, a shard the ones below it.
   const blocks = choice.map((chosen, t) => ((t === rootTemplate) === external ? chosen : null));
   let largest = 0;
@@ -660,8 +682,9 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     }
     placed = t;
   }
-  // Arenas with stride maxN: slot `largest` of reach is all zeros (spare lanes), of values a sink.
-  const blockOn = largest > 0;
+  // Arenas with stride maxN: slot `largest` of reach is all zeros (spare lanes), of values a sink. (A part on a heap has
+  // its own there.)
+  const blockOn = largest > 0 && !heap;
   const reachArena = new Float64Array(blockOn ? (largest + 1) * maxN : 0);
   const valArena = new Float64Array(blockOn ? (largest + 1) * maxN : 0);
   const reachViews = [];
@@ -902,6 +925,169 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     }
   }
 
+  // ------------------------------------------------------------ the walk of a part on a heap
+  // walkBlock, walk and what they call, with the loops of kernel-hot.js. The storage, the tables and every vector here are
+  // in the heap (a level vector, a slot of the arenas): the loops take addresses, in bytes. A block has every terminal in
+  // lanes. In mode 2 the player's own decisions are weighed by the functions above.
+  const hot = heap ? heap.hot : null;
+  const layout = heap ? heap.plan.layout : null;
+  const rowBytes = heap ? heap.shape.rowBytes : 0;
+  const hotLevels = heap ? heap.shape.levels.map((count, d) => Array.from({ length: count }, (_, k) => new Float64Array(memory, layout.levels[d] + k * rowBytes, maxN))) : [];
+  const hotValues = Array.from({ length: heap ? largest : 0 }, (_, s) => new Float64Array(memory, layout.values + s * rowBytes, maxN));
+  const frame = heap ? new Int32Array(memory, layout.frame, FRAME.bytes / 4) : null;
+  const amounts = heap ? new Float64Array(memory, layout.frame + FRAME.amount, 8) : null;
+  const zeroRow = heap ? layout.reach + largest * rowBytes : 0;
+  const sinkRow = heap ? layout.values + largest * rowBytes : 0;
+  const inFrame = (field, value) => { frame[FRAME[field] / 4] = value; };
+  if (heap) {
+    for (let p = 0; p < 2; p += 1) {
+      new Uint8Array(memory, layout.cards[p][0], size[p]).set(hands[p].c1);
+      new Uint8Array(memory, layout.cards[p][1], size[p]).set(hands[p].c2);
+      new Int32Array(memory, layout.twins[p], size[p]).set(same[p].map((t) => (t >= 0 ? t : maxN)));
+    }
+    inFrame('laneF', layout.laneBeaten);
+    inFrame('laneCs', layout.laneCards);
+  }
+  // What the terminals of one kind have in common: folds with the hands in the order of the range, showdowns in the order
+  // of the runout's table.
+  function frameFor(pl, table) {
+    const other = 1 - pl;
+    inFrame('n', size[pl]);
+    inFrame('m', size[other]);
+    const [mine, theirs] = table ? [pl, other].map((p) => [table.c1[p].byteOffset, table.c2[p].byteOffset]) : [layout.cards[pl], layout.cards[other]];
+    inFrame('c1M', mine[0]);
+    inFrame('c2M', mine[1]);
+    inFrame('c1O', theirs[0]);
+    inFrame('c2O', theirs[1]);
+    if (!table) { inFrame('twin', layout.twins[pl]); return; }
+    inFrame('order', table.order[pl].byteOffset);
+    inFrame('oO', table.order[other].byteOffset);
+    inFrame('below', table.below[pl].byteOffset);
+    inFrame('above', table.above[pl].byteOffset);
+    inFrame('first', table.first[pl]);
+  }
+  function lane(k, reachAt, valuesAt, amount) {
+    frame[FRAME.reach / 4 + k] = reachAt;
+    frame[FRAME.out / 4 + k] = valuesAt;
+    amounts[k] = amount;
+  }
+  // One terminal: two lanes, one of them spare.
+  function hotTerminal(t, node, pl, opp, out, table) {
+    frameFor(pl, table);
+    lane(0, opp.byteOffset, out.byteOffset, U[t][6 * node + 3 * pl]);
+    lane(1, zeroRow, sinkRow, 0);
+    inFrame('laneR', layout.laneReach[2]);
+    (table ? hot.showdown : hot.fold)[2](layout.frame);
+  }
+  // Those of one kind of a block, eight lanes at a time and what is left in the fewest that take it.
+  function hotTerminals(t, pl, list, count, table) {
+    if (count === 0) return;
+    frameFor(pl, table);
+    const loops = table ? hot.showdown : hot.fold;
+    for (let start = 0; start < count;) {
+      const left = count - start;
+      const width = left > 4 ? 8 : left > 2 ? 4 : 2;
+      for (let k = 0; k < width; k += 1) {
+        if (k < left) { const node = list[start + k]; lane(k, rp[node], layout.values + slot[node] * rowBytes, U[t][6 * node + 3 * pl]); } else lane(k, zeroRow, sinkRow, 0);
+      }
+      inFrame('laneR', layout.laneReach[width]);
+      loops[width](layout.frame);
+      start += width;
+    }
+  }
+  // (`rp` holds the address of a node's opponent reach.)
+  function hotBlock(t, R, S, off, pl, opp, out, mode) {
+    const { kids, childStart, childCount, kind, player, size: count } = templates[t];
+    const { cellOffset } = Ls[t];
+    place(t);
+    const n = size[pl];
+    const m = size[1 - pl];
+    const regrets = R.byteOffset + 4 * off;
+    const sums = S.byteOffset + 4 * off;
+    rp[0] = opp.byteOffset;
+    for (let li = 0; li < count; li += 1) {
+      if (kind[li] !== DECISION) continue;
+      const first = childStart[li];
+      const actions = childCount[li];
+      const here = rp[li];
+      if (player[li] === pl) { for (let a = 0; a < actions; a += 1) rp[kids[first + a]] = here; continue; }
+      const at = layout.reach + slot[kids[first]] * rowBytes;
+      const base = 4 * cellOffset[li];
+      if (mode === 0) hot.split[actions](regrets + base, sums + base, m, here, at, rowBytes, sumDiscount);
+      else hot.average[actions](regrets + base, sums + base, m, here, at, rowBytes);
+      for (let a = 0; a < actions; a += 1) rp[kids[first + a]] = at + a * rowBytes;
+    }
+    hotTerminals(t, pl, folds, foldCount, null);
+    hotTerminals(t, pl, shows, showCount, tableFor(dealt));
+    for (let li = count - 1; li >= 0; li -= 1) {
+      if (kind[li] !== DECISION) continue;
+      const actions = childCount[li];
+      const from = slot[kids[childStart[li]]];
+      const at = layout.values + from * rowBytes;
+      const to = li === 0 ? out : hotValues[slot[li]];
+      if (player[li] !== pl) hot.add[actions](at, rowBytes, n, to.byteOffset);
+      else if (mode === 0) hot.learn[actions](regrets + 4 * cellOffset[li], n, at, rowBytes, to.byteOffset, positiveDiscount);
+      else if (mode === 1) hot.best[actions](at, rowBytes, n, to.byteOffset);
+      else {
+        averageStrategy(R, S, off + cellOffset[li], actions, n, sigma);
+        weigh(actions, n, hotValues, from, to);
+      }
+    }
+  }
+  function hotWalk(t, node, R, S, off, pl, opp, out, depth, mode) {
+    if (blocks[t]) { hotBlock(t, R, S, off, pl, opp, out, mode); return; }
+    const T = templates[t];
+    const kind = T.kind[node];
+    if (kind === FOLD) { hotTerminal(t, node, pl, opp, out, null); return; }
+    if (kind === SHOWDOWN) { hotTerminal(t, node, pl, opp, out, tableFor(dealt)); return; }
+    const n = size[pl];
+    const m = size[1 - pl];
+    const level = hotLevels[depth];
+    if (kind === EXIT) {
+      const e = T.exitIndex[node];
+      const c = T.exitTemplate[e];
+      const [child, reach] = level;
+      const scale = 1 / (52 - board.length - dealt.length - 4);
+      out.fill(0, 0, n);
+      let childOff = off + Ls[t].exitBase[e];
+      for (let x = 0; x < deck.length; x += 1) {
+        const card = deck[x];
+        if (dealt.includes(card)) continue;
+        hot.copy(reach.byteOffset, opp.byteOffset, 8 * m);
+        const blockedOpp = withCard[1 - pl][card];
+        for (let b = 0; b < blockedOpp.length; b += 1) reach[blockedOpp[b]] = 0;
+        dealt.push(card);
+        hotWalk(c, 0, R, S, childOff, pl, reach, child, depth + 1, mode);
+        dealt.pop();
+        const blockedMine = withCard[pl][card];
+        for (let b = 0; b < blockedMine.length; b += 1) child[blockedMine[b]] = 0;
+        hot.addTo(out.byteOffset, child.byteOffset, n);
+        childOff += Ls[c].size;
+      }
+      for (let i = 0; i < n; i += 1) out[i] *= scale;
+      return;
+    }
+    const actions = T.childCount[node];
+    const first = T.childStart[node];
+    const base = off + Ls[t].cellOffset[node];
+    if (T.player[node] === pl) {
+      for (let a = 0; a < actions; a += 1) hotWalk(t, T.kids[first + a], R, S, off, pl, opp, level[a], depth + 1, mode);
+      if (mode === 0) hot.learn[actions](R.byteOffset + 4 * base, n, level[0].byteOffset, rowBytes, out.byteOffset, positiveDiscount);
+      else if (mode === 1) hot.best[actions](level[0].byteOffset, rowBytes, n, out.byteOffset);
+      else {
+        averageStrategy(R, S, base, actions, n, sigma);
+        weigh(actions, n, level, 0, out);
+      }
+      return;
+    }
+    if (mode === 0) hot.split[actions](R.byteOffset + 4 * base, S.byteOffset + 4 * base, m, opp.byteOffset, level[0].byteOffset, rowBytes, sumDiscount);
+    else hot.average[actions](R.byteOffset + 4 * base, S.byteOffset + 4 * base, m, opp.byteOffset, level[0].byteOffset, rowBytes);
+    for (let a = 0; a < actions; a += 1) hotWalk(t, T.kids[first + a], R, S, off, pl, level[a], level[actions + a], depth + 1, mode);
+    hot.add[actions](level[actions].byteOffset, rowBytes, n, out.byteOffset);
+  }
+  // Where a walk of the heap starts: an array elsewhere has an address too, and the loops would take it for one of theirs.
+  function fromHeap(...views) { if (!views.every((view) => view?.buffer === memory)) throw coded('SOLVER_INTERNAL', 'a vector that is not in the heap'); }
+
   // ------------------------------------------------------------ the recursive walk (cfr.js walk)
   // mode: 0 = DCFR update, 1 = best response of `pl` to the average strategy, 2 = both players on their average
   // strategy (values only). (R, S, off) is the page and offset of the instance, `ord` its first decision's ordinal.
@@ -1130,11 +1316,22 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     // depths as lines lead to it. A query that starts inside one walks below every level a traversal makes, at the depth
     // of each node under the block's root, wherever the block was met: the query arena (kernel-split.js
     // queryArenaVectors counts it).
+    // A part on a heap walks a block's rest there too, with the functions above (the storage and the tables are views like
+    // any other); a query that starts above a block walks the heap, from the vectors of the decision's own level, which
+    // nothing below it uses: the reach in the first, what each child gives in the second.
+    const onHeap = heap && !blocks[at.t];
     const depth = blocks[at.t] ? queryBase() + depths()[at.t].below[at.node] : at.depth;
     const outs = [];
+    const [from, to] = onHeap ? hotLevels[depth] : [];
+    if (onHeap) { fromHeap(from, to, at.R, at.S); from.set(opp); }
     for (const card of at.cards) dealt.push(card);
     try {
       for (let a = 0; a < T.childCount[at.node]; a += 1) {
+        if (onHeap) {
+          hotWalk(at.t, T.kids[first + a], at.R, at.S, at.off, pl, from, to, depth + 1, 2);
+          outs.push(to.slice(0, size[pl]));
+          continue;
+        }
         const out = new Float64Array(size[pl]);
         walk(at.t, T.kids[first + a], at.R, at.S, at.off, at.ord, pl, opp, out, depth + 1, 2);
         outs.push(out);
@@ -1159,8 +1356,10 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   const upperR = external ? (binding ? null : regretPages[0]) : null;
   const upperS = external ? (binding ? null : sumPages[0]) : null;
   // The scratch arrays made so far: all there is but the pages and the spot this part made for itself. The vectors of the
-  // levels come on top, as a traversal reaches them: estimateKernelBytes (kernel-split.js) counts both.
-  const scratchBytes = [...same, ...withCard.flat(), cardSum, sweepW, sweepL, sweepC, sigma, reachArena, valArena, rp, slot, folds, shows,
+  // levels come on top, as a traversal reaches them: estimateKernelBytes (kernel-split.js) counts both. (Of a part on a
+  // heap also what the heap has besides its pages and tables: the levels, the arenas, the lanes and what is left over.)
+  const heapRest = heap ? heap.plan.bytes - storageBytes - heap.plan.runouts * (size[0] + size[1]) * TABLE_BYTES_PER_HAND : 0;
+  const scratchBytes = heapRest + [...same, ...withCard.flat(), cardSum, sweepW, sweepL, sweepC, sigma, reachArena, valArena, rp, slot, folds, shows,
     laneR, laneF, laneCs, laneReach, laneOut, laneAmount, ...rootReach, ...rootOut]
     .reduce((total, { byteLength }) => total + byteLength, 0);
   const checkMode = (mode) => { if (mode !== 0 && mode !== 1 && mode !== 2) throw coded('SOLVER_INTERNAL', 'traversal mode'); };
@@ -1172,6 +1371,8 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
     scratchBytes,
     lanes: { forced: lanes, blocks: blocks.filter(Boolean).length, fold: blocks.filter((b) => b?.fold).length,
       showdown: blocks.filter((b) => b?.showdown).length },
+    engine,
+    heaps: heap ? [heap.plan.bytes] : [],
     /** The discounts of the iteration after `previous` (cfr.js iterate does this first). */
     begin(previous) {
       const discounts = discountsAfter(previous);
@@ -1204,8 +1405,8 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
       checkMode(mode);
       const n = size[pl];
       const m = size[1 - pl];
-      const opp = scratch(0, 1);
-      const child = scratch(0, 0);
+      const [child, opp] = heap ? hotLevels[0] : [scratch(0, 0), scratch(0, 1)];
+      if (heap) fromHeap(child, opp, ...regretPages, ...sumPages);
       const exits = templates[rootTemplate].exitTemplate;
       const wanted = slots === null ? null : new Set(slots);
       for (let e = 0; e < entries.length; e += 1) {
@@ -1216,7 +1417,8 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
         for (let b = 0; b < blockedOpp.length; b += 1) opp[blockedOpp[b]] = 0;
         dealt.push(card);
         try {
-          walk(exits[slot], 0, binding ? null : regretPages[e], binding ? null : sumPages[e], 0, ord, pl, opp, child, 1, mode);
+          if (heap) hotWalk(exits[slot], 0, regretPages[e], sumPages[e], 0, pl, opp, child, 1, mode);
+          else walk(exits[slot], 0, binding ? null : regretPages[e], binding ? null : sumPages[e], 0, ord, pl, opp, child, 1, mode);
         } finally { dealt.pop(); }
         const blockedMine = withCard[pl][card];
         for (let b = 0; b < blockedMine.length; b += 1) child[blockedMine[b]] = 0;
