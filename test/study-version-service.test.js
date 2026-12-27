@@ -28,17 +28,35 @@ async function appOn(t, storeDir) {
   return app;
 }
 
-// What the client before #446 accepted of a running service, kept as it was (tools/study-service.js `verified()` and
-// `descriptorFields` at 59099149), run against a live service and its real descriptor. `change` rewrites the health
-// answer the way a different service would, so the negative controls show this function is not a function that accepts all.
-async function oldClientAccepts(storeDir, change = (body) => body) {
-  const read = () => fs.readFileSync(descriptorPath(storeDir), 'utf8');
-  const text = read();
-  const value = JSON.parse(text);
-  assert.deepEqual(Object.keys(value).sort(), [...OLD_DESCRIPTOR_KEYS].sort(), 'the old reader reads exactly eight keys');
+// What the client before #446 accepted of a running service, kept as it was (tools/study-service.js at 59099149:
+// `descriptorFields`, `verified()`, the owner checks of `descriptorMatches`/`sameLock`), run against a live service and its real
+// descriptor and lock. `change.health` rewrites the health answer, `change.descriptor` the descriptor as it is read and
+// `change.owner` the owner record read the second time, the way a different service would: the negative controls show this
+// function is not one that accepts all.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const HEX_RE = /^[0-9a-f]{64}$/;
+function oldDescriptorFields(value) {
+  const keys = ['schemaVersion', 'pid', 'startTime', 'instanceId', 'storeIdentity', 'port', 'drillToken', 'controlToken'];
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key))
+    && value.schemaVersion === 1 && Number.isSafeInteger(value.pid) && value.pid > 0
+    && typeof value.startTime === 'string' && value.startTime.length > 0 && value.startTime.length <= 128
+    && UUID_RE.test(value.instanceId) && HEX_RE.test(value.storeIdentity)
+    && Number.isSafeInteger(value.port) && value.port > 0 && value.port <= 65535
+    && HEX_RE.test(value.drillToken) && HEX_RE.test(value.controlToken) && value.drillToken !== value.controlToken;
+}
+async function oldClientAccepts(storeDir, change = {}) {
+  const readText = () => fs.readFileSync(descriptorPath(storeDir), 'utf8');
+  const readOwner = () => parseOwnedLockIdentity(fs.readFileSync(path.join(lockPath(storeDir), 'pid'), 'utf8'));
+  const text = readText();
+  const value = (change.descriptor ?? ((v) => v))(JSON.parse(text));
+  assert.ok(oldDescriptorFields(value), 'the old reader reads exactly these eight keys and values');
+  const owner = readOwner();
+  assert.equal(value.pid, owner.pid, 'the descriptor names the lock owner');
+  assert.equal(value.startTime, owner.startTime);
   const ask = async (token) => {
     const response = await fetch(`http://127.0.0.1:${value.port}/api/health`, { headers: { 'x-drill-token': token } });
-    return { status: response.status, body: change(await response.json()) };
+    return { status: response.status, body: (change.health ?? ((body) => body))(await response.json()) };
   };
   const denied = await ask('invalid-study-health-probe');
   const health = await ask(value.drillToken);
@@ -48,10 +66,10 @@ async function oldClientAccepts(storeDir, change = (body) => body) {
   assert.equal(health.body.protocolVersion, 1);
   assert.equal(health.body.capabilities?.study, true);
   for (const key of ['pid', 'startTime', 'instanceId', 'storeIdentity', 'port']) assert.equal(health.body[key], value[key], key);
-  assert.equal(read(), text, 'the descriptor read again is the one read first');
-  const owner = parseOwnedLockIdentity(fs.readFileSync(path.join(lockPath(storeDir), 'pid'), 'utf8'));
-  assert.equal(owner.pid, value.pid);
-  assert.equal(owner.startTime, value.startTime);
+  assert.equal(readText(), text, 'the descriptor read again is the one read first');
+  const after = (change.owner ?? ((o) => o))(readOwner());
+  assert.equal(after.pid, owner.pid, 'the same lock owner before and after the answer');
+  assert.equal(after.startTime, owner.startTime);
   return value;
 }
 
@@ -87,11 +105,20 @@ test('#446: a new service answers an old client as before, and the old client\'s
   const { storeDir, handle } = await launch(t);
   const value = await oldClientAccepts(storeDir);
   assert.equal(value.instanceId, handle.instanceId);
-  // Negative controls: the frozen function refuses a different protocol, another identity and a missing capability.
-  await assert.rejects(oldClientAccepts(storeDir, (body) => ({ ...body, protocolVersion: 2 })));
-  await assert.rejects(oldClientAccepts(storeDir, (body) => ({ ...body, pid: body.pid + 1 })));
-  await assert.rejects(oldClientAccepts(storeDir, (body) => ({ ...body, instanceId: '00000000-0000-4000-8000-000000000000' })));
-  await assert.rejects(oldClientAccepts(storeDir, (body) => ({ ...body, capabilities: { ...body.capabilities, study: false } })));
+  // Negative controls: the frozen function refuses what the old reader refused - a different protocol, another identity, a
+  // missing capability, a descriptor of another schema or with another key, and an owner that changed during the exchange.
+  const bad = [
+    { health: (body) => ({ ...body, protocolVersion: 2 }) },
+    { health: (body) => ({ ...body, pid: body.pid + 1 }) },
+    { health: (body) => ({ ...body, instanceId: '00000000-0000-4000-8000-000000000000' }) },
+    { health: (body) => ({ ...body, capabilities: { ...body.capabilities, study: false } }) },
+    { descriptor: (v) => ({ ...v, schemaVersion: 2 }) },
+    { descriptor: (v) => ({ ...v, studyCodeVersion: OTHER_VERSION }) },
+    { descriptor: (v) => { const { controlToken, ...rest } = v; return rest; } },
+    { owner: (o) => ({ ...o, pid: o.pid + 1 }) },
+    { owner: (o) => ({ ...o, startTime: `${o.startTime}x` }) },
+  ];
+  for (const change of bad) await assert.rejects(oldClientAccepts(storeDir, change), JSON.stringify(Object.keys(change)) + String(change.descriptor ?? change.health ?? change.owner));
   // The same instance is still the one running: nothing in that exchange touched it.
   assert.equal(readDescriptor(storeDir).instanceId, handle.instanceId);
 });
@@ -193,3 +220,14 @@ function spawnForStderr(file, args) {
   const result = spawnSync(file, args, { cwd: REPO_ROOT, encoding: 'utf8', timeout: 120_000 });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
+
+test('#446: a stderr that cannot be written never changes what `open` and `npm run study` print on stdout or their exit status', async (t) => {
+  if (process.platform === 'win32') { t.skip('the closed descriptor is a POSIX shell redirect'); return; }
+  const stale = await launch(t, { testOptions: { codeVersion: OTHER_VERSION } });
+  const script = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')).scripts.study;
+  for (const command of [`node tools/study-service.js open "$1" 2>&-`, `${script} "$1" 2>&-`]) {
+    const result = spawnSync('sh', ['-c', command, 'sh', stale.storeDir], { cwd: REPO_ROOT, encoding: 'utf8', timeout: 120_000 });
+    assert.equal(result.status, 0, `${command}: ${result.stderr}`);
+    assert.equal(result.stdout, `${stale.handle.studyUrl}\n`, command);
+  }
+});

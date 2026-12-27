@@ -25,10 +25,19 @@ const UNKNOWN_ID = '00000000-0000-4000-8000-000000000000';
 const SPOT = { spotKey: '6max-100bb-btn-rfi-unopened', handClass: 'AJo' };
 const sessionFile = (storeDir) => path.join(storeDir, '.training', 'drill-session.json');
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const gone = (pid) => until(() => !alive(pid));
+const gone = (pid, ms) => until(() => !alive(pid), ms);
 
-async function appOn(t, storeDir) {
-  const app = await startAppService(storeDir);
+// The three calls the app makes of the study service, counted: a refusal must not reach `ensure`.
+function countingStudy() {
+  const calls = { ensure: 0, inspect: 0, stop: 0 };
+  return { calls, studyService: {
+    ensure: (...args) => { calls.ensure += 1; return ensureStudyService(...args); },
+    inspect: (...args) => { calls.inspect += 1; return inspectStudyService(...args); },
+    stop: (...args) => { calls.stop += 1; return stopStudyService(...args); },
+  } };
+}
+async function appOn(t, storeDir, extra = {}) {
+  const app = await startAppService(storeDir, extra);
   t.after(() => app.close());
   return app;
 }
@@ -167,29 +176,38 @@ test('#446: a run that cannot be ruled out is "not known" (null): the drill lock
   assert.ok(alive(handle.pid));
 });
 
-test('#446: a refusal whose drill lock cannot be released is its own error: nothing stopped, nothing started; a confirmed restart recovers', async (t) => {
-  if (skipOnWin32(t, 'POSIX lock semantics and signals; the injected release fault and the preload marker are POSIX-only')) return;
+test('#446: a refusal whose drill lock cannot be released is its own error: nothing stopped, nothing ensured; a confirmed restart recovers', async (t) => {
+  if (skipOnWin32(t, 'POSIX lock semantics; the injected release fault is POSIX-only')) return;
   const { storeDir, handle } = await staleService(t, { lockFault: true });
   stopAfter(t, storeDir);
-  const app = await appOn(t, storeDir);
+  const counted = countingStudy();
+  const app = await appOn(t, storeDir, { studyService: counted.studyService });
   await openRun(storeDir);
   const refused = await post(app, '/api/study/restart', { expectedInstanceId: handle.instanceId });
   assert.equal(refused.body.code, 'STUDY_RESTART_RELEASE_FAILED', JSON.stringify(refused.body));
   assert.equal(readDescriptor(storeDir).instanceId, handle.instanceId, 'not stopped, and no other service ensured');
   assert.ok(alive(handle.pid));
+  // The app asked once to stop (the guarded stop that was refused) and never to ensure: a service reused by an ensure would
+  // leave every other observation here the same, so this is what pins it.
+  assert.deepEqual(counted.calls, { ensure: 0, inspect: 1, stop: 1 });
   // The release failed: the lock still names the live service, and what takes it meets LOCKED (the stated limit).
   assert.equal(lockOwner(storeDir)?.split('\n')[0].trim(), String(handle.pid));
   const descriptor = readDescriptor(storeDir);
   // (the service waits out its own lock's budget, about three seconds, before it says so)
   const stuck = await fetch(`http://127.0.0.1:${descriptor.port}/api/current`, { headers: { 'x-drill-token': descriptor.drillToken }, signal: AbortSignal.timeout(60_000) });
   assert.equal((await stuck.json()).code, 'LOCKED');
-  // Recovery: the confirmed restart takes the service down and the new one takes over the dead owner\'s lock.
+  // Recovery: the confirmed restart takes the service down and the new one takes over the dead owner's lock.
   const confirmed = await post(app, '/api/study/restart', { expectedInstanceId: handle.instanceId, confirmOpenRun: true });
   assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  assert.deepEqual(counted.calls, { ensure: 1, inspect: 2, stop: 2 }, 'ensure only after the confirmed stop');
   const next = readDescriptor(storeDir);
   assert.notEqual(next.instanceId, handle.instanceId);
+  // Before the new service's first drill request the lock is still the dead service's: that request is what reclaims it.
+  assert.equal(alive(handle.pid), false);
+  assert.equal(lockOwner(storeDir)?.split('\n')[0].trim(), String(handle.pid), 'the stranded lock still names the dead owner');
   const current = await request(next.port, next.drillToken, '/api/current');
   assert.equal(current.status, 200, JSON.stringify(current.body));
+  assert.notEqual(lockOwner(storeDir)?.split('\n')[0].trim(), String(handle.pid), 'taken over and let go');
 });
 
 test('#446: a commit whose lock release fails still stops the service, and the next service and the next start are fine', async (t) => {
@@ -210,9 +228,15 @@ test('#446: the shutdown is scheduled whether or not its answer can be read: a d
   const gate = new Promise((resolve) => { open = resolve; });
   let entered;
   const inside = new Promise((resolve) => { entered = resolve; });
+  let open2, entered2;
+  const gate2 = new Promise((resolve) => { open2 = resolve; });
+  const inside2 = new Promise((resolve) => { entered2 = resolve; });
   const scheduled = [];
   const server = await startDrillServer({ storeDir, token: 'ack-token', parentRegistry: { controlToken: 'ack-control', attach() {},
-    async shutdown(body) { entered(); await gate; return () => scheduled.push(body); } } });
+    async shutdown(body) {
+      if (body.guard === undefined && scheduled.length >= 2) { entered2(); await gate2; } else { entered(); await gate; }
+      return () => scheduled.push(body);
+    } } });
   t.after(() => server.close());
   const instanceId = randomUUID();
   const req = http.request({ host: '127.0.0.1', port: server.port, method: 'POST', path: '/internal/shutdown', agent: false,
@@ -232,6 +256,18 @@ test('#446: the shutdown is scheduled whether or not its answer can be read: a d
   await until(() => scheduled.length === 2);
   await wait(100);
   assert.equal(scheduled.length, 2);
+  // The unguarded stop (the CLI's `stop`) is what it always was: its callback, which a destroyed answer never calls.
+  const unguarded = http.request({ host: '127.0.0.1', port: server.port, method: 'POST', path: '/internal/shutdown', agent: false,
+    headers: { 'x-study-control': 'ack-control', 'content-type': 'application/json' } });
+  unguarded.on('error', () => {});
+  unguarded.end(JSON.stringify({ expectedInstanceId: instanceId }));
+  await inside2;
+  unguarded.destroy();
+  await until(() => unguarded.destroyed);
+  await wait(100);
+  open2();
+  await wait(300);
+  assert.equal(scheduled.length, 2, 'not scheduled for an answer nobody could read');
   // A guard that is not one of the two is a usage error, and nothing is scheduled.
   const bad = await request(server.port, undefined, '/internal/shutdown', { body: { expectedInstanceId: instanceId, guard: 'whenever' }, headers: { 'x-study-control': 'ack-control' } });
   assert.equal(bad.status, 400);
@@ -301,6 +337,22 @@ test('#446: a slow disposal of the lab does not keep the listener open or the lo
   fs.writeFileSync(disposeHold, '');
   assert.equal((await stopping).stopped, true);
   await gone(handle.pid);
+});
+
+test('#446: a disposal that outlasts its bound is left behind: the replacement comes up, the listener and the lock were let go earlier', async (t) => {
+  if (skipOnWin32(t, 'POSIX lock semantics and signals; the disposal hold is POSIX-only')) return;
+  const dir = createOwnedTempDir('holdem-study-dispose-late');
+  const disposeHold = path.join(dir, 'dispose-hold');
+  const { storeDir, handle } = await staleService(t, { disposeHoldFile: disposeHold });
+  stopAfter(t, storeDir);
+  const app = await appOn(t, storeDir);
+  await openRun(storeDir);
+  // Held for as long as the client's whole budget could be: the restart must not wait for it.
+  const confirmed = await post(app, '/api/study/restart', { expectedInstanceId: handle.instanceId, confirmOpenRun: true });
+  assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+  assert.notEqual(readDescriptor(storeDir).instanceId, handle.instanceId);
+  await gone(handle.pid, 30_000);
+  fs.writeFileSync(disposeHold, '');
 });
 
 test('#446: a listener whose close is not confirmed leaves the drill lock held', async (t) => {

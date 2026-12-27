@@ -52,6 +52,10 @@ export const HTTP_WAIT_MS = process.platform === 'win32' ? 30_000 : 3_000;
 // when that process closes it, well under a second for every holder seen. The client waits
 // WAIT_MS for the whole stop. POSIX never meets the condition, so one attempt there.
 const STOP_CLEANUP_MS = process.platform === 'win32' ? 10_000 : 0;
+// #446: how long a guarded (restart) stop waits for the lab's disposal once the listener is closed. A disposal that outlasts it
+// is left behind: the descriptor and the lock are cleaned and the process ends, so the replacement is not kept waiting on a solver
+// child that is not confirmed gone (tools/lab-solver-watch.js ends it with its parent). Inside the client's stop budget.
+const GUARDED_DISPOSE_MS = process.platform === 'win32' ? 20_000 : 5_000;
 const STOP_CLEANUP_RETRY_MS = 50;
 const HEX = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -1501,7 +1505,18 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     // The listener is closed either way; a solver child of the lab that could not be confirmed gone does not outlive
     // this process (tools/lab-solver-watch.js) and does not hold it. Say so and go on: the descriptor and the lock must
     // not be left behind for that.
-    try { await server?.close(); } catch (error) {
+    let disposalLeft = false;
+    try {
+      if (guarded && server) {
+        const disposal = Promise.resolve(server.close());
+        disposal.catch(() => {});
+        let timer;
+        const outlasted = await Promise.race([disposal.then(() => false), new Promise((resolve) => { timer = setTimeout(() => resolve(true), GUARDED_DISPOSE_MS); })]);
+        clearTimeout(timer);
+        if (outlasted) { disposalLeft = true; try { process.stderr.write(`STUDY_CHILD_CLOSE disposal-outlasted pid=${own.pid}\n`); } catch { /* closed stdio */ } }
+        else await disposal;
+      } else await server?.close();
+    } catch (error) {
       try { process.stderr.write(`STUDY_CHILD_CLOSE ${error?.code ?? error?.name ?? 'unknown'} pid=${own.pid}\n`); } catch { /* closed stdio */ }
     }
     const cleanupDeadline = platformNow() + STOP_CLEANUP_MS;
@@ -1528,7 +1543,11 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     try {
       if (sameInode(exactInode(path.join(ctx.training, LOCK)), own)) process.stderr.write('STUDY_CHILD_CLEANUP_LEFT lock\n');
     } catch { /* unreadable now: nothing more to report */ }
-    } finally { if (keepAlive) clearInterval(keepAlive); }
+    } finally {
+      if (keepAlive) clearInterval(keepAlive);
+      // The metadata is cleaned: what still holds the loop is the disposal that outlasted its bound, so the process ends here.
+      if (disposalLeft) process.exit(0);
+    }
   };
   const checkpoint = () => {
     if (stopping) return;
@@ -1645,7 +1664,8 @@ async function runStudyCommand(verb, store) {
     const handle = await ensureStudyService(store);
     fs.writeSync(1, `${handle.studyUrl}\n`);
     const notice = studyRestartNotice(handle, store);
-    if (notice) fs.writeSync(2, `${notice}\n`);
+    // Advisory only: a stderr that cannot be written never changes the exit status or the URL printed above.
+    if (notice) { try { fs.writeSync(2, `${notice}\n`); } catch { /* closed stderr */ } }
   } else {
     const handle = await inspectStudyService(store);
     if (handle.status === 'running') await stopStudyService(store, { expectedInstanceId: handle.instanceId });

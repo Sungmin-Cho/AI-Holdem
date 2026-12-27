@@ -26,7 +26,7 @@ export const STUDY_CODE_LAUNCHED = Object.freeze([
   'tools/lab-solver-relay.js', 'tools/lab-solver-child.js', 'tools/lab-solver-watch.js',
   'tools/pushfold-lab-worker.js', 'tools/lab-analysis-worker.js',
   'tools/lab-icm-child.js', 'tools/lab-icm-serve.js', 'tools/lab-icm-compute.js',
-  'tools/lab-solver-preflop-job.js',
+  'tools/lab-solver-preflop-job.js', 'tools/lab-solver-preflop-thread.js',
 ]);
 
 function unresolvable(detail) { throw Object.assign(new Error(`study code closure: ${detail}`), { code: 'STUDY_CODE_UNRESOLVED' }); }

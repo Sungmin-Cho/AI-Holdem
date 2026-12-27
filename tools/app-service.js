@@ -141,6 +141,7 @@ export async function startAppService(
     tlsKey = null,
     remoteHost = null,
     tlsReloadMs,
+    studyService,
   } = {},
 ) {
   const dir = appDir(store),
@@ -181,6 +182,7 @@ export async function startAppService(
       tlsKey,
       remoteHost: remoteHost ? { ...remoteHost, appDir: dir } : null,
       ...(tlsReloadMs === undefined ? {} : { tlsReloadMs }),
+      ...(studyService === undefined ? {} : { studyService }),
       onStop: () => void close(),
     });
     const identity = readOwnedLock(store, LOCK);

@@ -373,13 +373,18 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // `confirmed` is the user's explicit go-ahead with one open.
           typedBody(body, { expectedInstanceId: string(128), guard: (value) => value === 'unless-open-run' || value === 'confirmed' }, ['expectedInstanceId']);
           const shutdown = await parentRegistry.shutdown(body);
-          // The stop is scheduled once the answer is out, or at once when its socket is already gone: it never waits on
-          // a response nobody can read (a callback of `res.end` is skipped when the response is destroyed).
-          let scheduled = false;
-          const schedule = () => { if (!scheduled) { scheduled = true; shutdown(); } };
-          res.once('finish', schedule); res.once('close', schedule);
-          sendJson(res, 200, { ok: true });
-          if (res.destroyed) schedule();
+          if (body.guard === undefined) sendJson(res, 200, { ok: true }, shutdown);
+          else {
+            // A restart the user asked for is committed (the service refuses what it is asked from now on): the stop is
+            // scheduled once the answer is out, or at once when its socket is already gone, and never waits on a response
+            // nobody can read (a callback of `res.end` is skipped when the response is destroyed). The unguarded stop above
+            // is what it always was: its callback.
+            let scheduled = false;
+            const schedule = () => { if (!scheduled) { scheduled = true; shutdown(); } };
+            res.once('finish', schedule); res.once('close', schedule);
+            sendJson(res, 200, { ok: true });
+            if (res.destroyed) schedule();
+          }
         }
         return;
       }

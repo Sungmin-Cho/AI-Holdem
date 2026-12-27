@@ -18,9 +18,10 @@ const between = (source, from, to) => {
 };
 const SLICE = between(lobbySource, '// #446: the study service\'s version notice', '$("study").onclick = ');
 
-function page(answers) {
+function page(answers, { without = [] } = {}) {
   const elements = new Map();
   const element = (id) => {
+    if (without.includes(id)) return null;
     if (!elements.has(id)) elements.set(id, { id, hidden: true, disabled: false, textContent: '', onclick: null });
     return elements.get(id);
   };
@@ -42,7 +43,7 @@ function page(answers) {
   return { element, calls, errors, tab, study: context.__study, click: (id) => element(id).onclick() };
 }
 const refusal = (code, extra = {}) => Object.assign(new Error(code), { status: 409, ...extra });
-const visible = (page_) => ({
+const visible = (page_) => page_.element('study-version') === null ? null : ({
   box: !page_.element('study-version').hidden,
   text: page_.element('study-version-text').textContent,
   restart: page_.element('study-restart').hidden ? null : page_.element('study-restart').textContent,
@@ -159,4 +160,27 @@ test('#446: the notice has a place of its own: outside the notice list that is r
   const paint = between(lobbySource, 'function paintNotices', '\nfunction ');
   assert.ok(!paint.includes('study-version') && !paint.includes('studyVersion'), 'paintNotices never touches it');
   assert.match(lobbySource, /\$\("study-restart"\)\.onclick = /);
+});
+
+test('#446: an older lobby.html (no notice markup) loaded with this lobby.js: nothing throws and nothing is shown', () => {
+  const p = page(async () => ({}), { without: ['study-version', 'study-version-text', 'study-restart', 'study-restart-cancel'] });
+  assert.doesNotThrow(() => p.study.note({ state: 'stale', instanceId: STALE }));
+  assert.doesNotThrow(() => p.study.note(undefined));
+  assert.equal(visible(p), null);
+  assert.equal(p.errors.length, 0);
+});
+
+test('#446: opening the study room while a restart is being answered neither resets it nor allows a second request', async () => {
+  let finish;
+  const waiting = new Promise((resolve) => { finish = resolve; });
+  const p = page(async () => { await waiting; return { version: { state: 'current' } }; });
+  p.study.note({ state: 'stale', instanceId: STALE });
+  const first = p.click('study-restart');
+  p.study.note({ state: 'stale', instanceId: STALE });
+  assert.equal(p.element('study-restart').disabled, true, 'still busy');
+  await p.click('study-restart');
+  assert.equal(p.calls.length, 1);
+  finish();
+  await first;
+  assert.equal(visible(p).text, '학습 서비스를 다시 시작했습니다.');
 });

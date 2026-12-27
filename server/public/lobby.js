@@ -1151,6 +1151,8 @@ const STUDY_TEXT = {
 let studyVersion = null; // { instanceId, step: "stale" | "open" | "unknown" | "release" | "gone" | "done", busy }
 function paintStudyVersion() {
   const box = $("study-version");
+  // A page whose markup does not have the notice (an older lobby.html served for a moment during an update) shows none.
+  if (!box) return;
   if (!studyVersion) { box.hidden = true; return; }
   const { step, busy } = studyVersion;
   box.hidden = false;
@@ -1163,6 +1165,9 @@ function paintStudyVersion() {
   cancel.disabled = busy === true;
 }
 function noteStudyVersion(version) {
+  // A restart that is being answered stays what it is until its answer comes: opening the study room meanwhile does not
+  // reset it (a second click would send a second request).
+  if (studyVersion?.busy) return;
   studyVersion = version?.state === "stale" && typeof version.instanceId === "string"
     ? { instanceId: version.instanceId, step: "stale", busy: false }
     : null;
@@ -1193,8 +1198,8 @@ async function restartStudy(confirmOpenRun) {
     paintStudyVersion();
   }
 }
-$("study-restart").onclick = () => restartStudy(studyVersion?.step !== "stale");
-$("study-restart-cancel").onclick = () => {
+if ($("study-restart")) $("study-restart").onclick = () => restartStudy(studyVersion?.step !== "stale");
+if ($("study-restart-cancel")) $("study-restart-cancel").onclick = () => {
   if (!studyVersion || studyVersion.busy) return;
   studyVersion.step = "stale";
   paintStudyVersion();

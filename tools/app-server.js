@@ -309,6 +309,8 @@ export async function startAppServer({
   progressWaitMs = 2500,
   progressWorkMs = 60_000,
   progressFreshMs = 15_000,
+  // #446: the three calls of the study service this server makes, so a test can count them (only in-process callers pass it).
+  studyService = { ensure: ensureStudyService, inspect: inspectStudyService, stop: stopStudyService },
 }) {
   if ((tlsCert && !tlsKey) || (!tlsCert && tlsKey)) {
     usage("--tls-cert와 --tls-key는 함께 필요합니다.");
@@ -963,7 +965,7 @@ export async function startAppServer({
       return;
     }
     if (req.method === "POST" && pathname === "/api/study") {
-      const service = await ensureStudyService(storeDir);
+      const service = await studyService.ensure(storeDir);
       json(res, 200, { url: service.studyUrl, version: studyVersionOf(service) });
       return;
     }
@@ -978,20 +980,20 @@ export async function startAppServer({
         throw Object.assign(new Error(), { code: "USAGE" });
       }
       const stale = () => Object.assign(new Error(), { code: "STALE_SERVICE" });
-      const running = await inspectStudyService(storeDir);
+      const running = await studyService.inspect(storeDir);
       if (running.status !== "running" || running.instanceId !== body.expectedInstanceId) throw stale();
       // A service that says no version is not one this flow restarts: the guard is a field it would not know.
       if (running.serviceCodeVersion === null) throw Object.assign(new Error(), { code: "UNVERSIONED_SERVICE" });
       let stopped;
       try {
-        stopped = await stopStudyService(storeDir, { expectedInstanceId: body.expectedInstanceId, guard: body.confirmOpenRun === true ? "confirmed" : "unless-open-run" });
+        stopped = await studyService.stop(storeDir, { expectedInstanceId: body.expectedInstanceId, guard: body.confirmOpenRun === true ? "confirmed" : "unless-open-run" });
       } catch (error) {
         if (error?.code === "STUDY_IDENTITY_MISMATCH") throw stale();
         throw error;
       }
       // Never start one after a stop that did not happen as asked: the service was gone already, or another's.
       if (stopped?.stopped !== true || stopped.alreadyStopped === true) throw stale();
-      const service = await ensureStudyService(storeDir);
+      const service = await studyService.ensure(storeDir);
       json(res, 200, { url: service.studyUrl, version: studyVersionOf(service) });
       return;
     }
