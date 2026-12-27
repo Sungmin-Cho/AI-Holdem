@@ -1313,23 +1313,30 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       } finally { fs.closeSync(fd); }
     },
   };
+  // The game watch of a live solve, run as its timer would be were it let (DESIGN §11.5 ①): between two synchronous steps of a preflop
+  // start, which holds the service's thread (and with it the timers) for longer than one step. The timer's own condition (`follow`):
+  // the last notice heard; and, as from progress, no sooner than gameEveryMs after the last look. (#498 PR-B2b implementation review
+  // r4: the admission stays synchronous, as B2a's, so nothing else comes in between its steps.)
+  function lookForGame() {
+    for (const entry of [solve, pre]) {
+      if (entry && entry.game && !entry.retired && entry.heard === entry.notices && performance.now() - entry.lookedAt >= limits.gameEveryMs) share(entry);
+    }
+  }
   // What the solve is let have (PREFLOP_ALLOWANCE times its estimate), on the most threads it fits on: from those there are, one at a
-  // time down to one. It runs on the service's own thread, which looks for a game on a timer for a live solve (`follow`): it gives
-  // the listener and the timers their turn before each of its steps — the estimator, made once, then each count — so a game is
-  // looked for no later than the end of the step then running (DESIGN §11.5 ①; #498 PR-B2b implementation review r3). No other
-  // start comes in between: this is in its own start's turn.
-  async function preflopAdmit(parsed) {
+  // time down to one; the memory and the threads there are, each read once. It runs on the service's own thread, synchronously, and
+  // looks for a game before each of its steps — the estimator, made once, then each count (DESIGN §11.5 ①; #498 PR-B2b
+  // implementation review r3–r4).
+  function preflopAdmit(parsed) {
     // (the model of an ICM solve holds more: the estimate counts it, as the child's does — #498 PR-B2b)
     const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) }, { icm: parsed.utility !== undefined });
     const limit = memory();
+    const most = Math.max(1, threadsNow());
     let needed = null;
-    await yieldTurn();
-    open();
+    lookForGame();
     // (one estimator for every count: an ICM solve's end-state values are made once — #498 PR-B2b implementation review r2)
     const estimate = preflopEstimator(parsed.spec, parsed.tables, descriptor);
-    for (let count = Math.max(1, threadsNow()); count >= 1; count -= 1) {
-      await yieldTurn();
-      open();
+    for (let count = most; count >= 1; count -= 1) {
+      lookForGame();
       const allowance = Math.ceil(PREFLOP_ALLOWANCE * estimate({ threads: count }).total);
       if (allowance <= limit) return { threads: count, allowance };
       needed = allowance;
@@ -1986,13 +1993,14 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       }
       const turn = () => turnOf(forFlop, send, async () => {
         open();
-        if (forFlop) {
-          const done = finishedRecord(parsed);
-          if (done !== null) return done;
-        }
+        // (a result of the same spec committed while this start waited for its turn: a flop's or not — #498 PR-B2b review r4)
+        const done = finishedRecord(parsed);
+        if (done !== null) return done;
         if (pre && pre.specHash === parsed.hash) return pre.solveId;
         preflopTablesThere(parsed.request.seats);
-        const admitted = await preflopAdmit(parsed);
+        const admitted = preflopAdmit(parsed);
+        // (the tables are read and checked in a step of their own)
+        lookForGame();
         const tables = loadVerifiedPushFoldTables({ seats: parsed.request.seats, ...tablesOptions(), fsApi: tablesRead });
         await clearPlace(replace, send);
         // (The flop's solver took its time to be gone.)

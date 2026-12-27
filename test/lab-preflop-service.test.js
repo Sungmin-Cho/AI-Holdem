@@ -23,6 +23,7 @@ import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 import { pushFoldTablesStatus } from '../tools/pushfold-tables.js';
 import { writeCachedResult } from '../tools/preflop-cache.js';
+import { solverThreads } from '../tools/solver-resources.js';
 import { icmResults } from './helpers/preflop-icm-results.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
@@ -1270,62 +1271,125 @@ test('B2b: a nine-seat admission in prize money tries its thread counts on end-s
   assert.ok(i < 2.5 * c, `the admission in prize money took ${Math.round(i)} ms, in chips ${Math.round(c)} ms`);
 });
 
-// (implementation review r3) The admission runs on the service's thread, which looks for a game on a timer while a solve lives
-// (DESIGN §11.5 ①): it gives the listener and the timers their turn before the estimator is made and before each count it tries.
-test('B2b: an admission gives the service its turn before each of its steps: once for the estimator, once for each count it tries', async (t) => {
+// (implementation review r3–r4) The admission runs on the service's thread, which looks for a game on a timer while a solve lives
+// (DESIGN §11.5 ①). It stays synchronous, as B2a's (nothing else comes in between its steps), and looks for a game itself before each
+// step: the estimator, each count it tries, and the reading of the tables. A live solve on five threads, the watch always due
+// (gameEveryMs 0) and no game: every look asks whether a game is under way, and nothing else of this start does.
+const sparseTriple = () => {
   const tables = fresh('tables');
   const file = path.join(tables, 'allin3-v1.bin');
   fs.writeFileSync(file, '');
   fs.truncateSync(file, tableBytes(3));
-  const SIX_ICM = { seats: 6, stacksBb: Array(6).fill(40), anteBbPercent: 100, payouts: 'sng-50-30-20' };
-  const turns = (memory) => {
-    let given = 0;
-    const yieldTurn = () => { given += 1; return new Promise((resolve) => { setImmediate(resolve); }); };
-    return { it: lab(t, { pushFoldTablesDir: tables, memory, threads: () => 5, yieldTurn }), given: () => given };
+  return tables;
+};
+async function lookingLab(t, memory, extra = {}) {
+  const counts = { looks: 0, memory: 0, counting: false };
+  const it = lab(t, { pushFoldTablesDir: sparseTriple(), solver: { preflopJob: stalled }, threads: () => 5, limits: { ...LAB_LIMITS, gameEveryMs: 0 },
+    // (the start's first read is the memory: from then on, until its answer, the asks are its looks — its admission is synchronous, so
+    // no timer runs before the answer is had)
+    memory: () => { counts.memory += 1; counts.counting = true; counts.looks = 0; return memory(); },
+    playing: () => { if (counts.counting) counts.looks += 1; return false; }, ...extra });
+  // the live solve, heads-up on five threads (all of them fit)
+  const big = () => 2 ** 50;
+  const live = memory;
+  memory = big;
+  const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+  await until(async () => (await it.service.preflopStatus(solveId, () => {})).preflop.state === 'running', 'the live solve runs');
+  memory = live;
+  const ask = async (body) => {
+    counts.memory = 0;
+    counts.looks = 0;
+    const error = await errorOf(it.service.preflopSolve(body, () => {}));
+    counts.counting = false;
+    return { code: error.code, looks: counts.looks, memory: counts.memory };
   };
-  // none of five counts fits: the estimator, then five counts
-  const refused = turns(() => 1000);
-  assert.equal((await errorOf(refused.it.service.preflopSolve(SIX_ICM, () => {}))).code, 'LAB_TOO_LARGE');
-  assert.equal(refused.given(), 1 + 5);
-  // one thread fits, not two: the estimator and five counts; all five fit: the estimator and the first count. (Admitted, the
-  // tables are read next: this one is not the committed table, so nothing starts.)
+  return { it, ask, solveId };
+}
+test('B2b: an admission looks for a game before each of its steps (the estimator, each count it tries, the tables), and reads the memory once', async (t) => {
+  const SIX_ICM = { seats: 6, stacksBb: Array(6).fill(40), anteBbPercent: 100, payouts: 'sng-50-30-20' };
   assert.ok(allowanceOf(SIX_ICM, 2) > allowanceOf(SIX_ICM, 1));
-  for (const [memory, steps] of [[allowanceOf(SIX_ICM, 1), 1 + 5], [2 ** 50, 1 + 1]]) {
-    const admitted = turns(() => memory);
-    assert.equal((await errorOf(admitted.it.service.preflopSolve(SIX_ICM, () => {}))).code, 'PFLAB_TABLE_MISMATCH');
-    assert.deepEqual([admitted.given(), admitted.it.made.length], [steps, 0]);
-  }
-  // the service closed during a turn it gave: the admission goes no further (the tables are not read: they would be refused)
-  for (const at of [1, 2]) {
-    let given = 0;
-    let it = null;
-    const yieldTurn = () => { given += 1; if (given === at) void it.service.dispose(); return new Promise((resolve) => { setImmediate(resolve); }); };
-    it = lab(t, { pushFoldTablesDir: tables, memory: () => 2 ** 50, threads: () => 5, yieldTurn });
-    assert.equal((await errorOf(it.service.preflopSolve(SIX_ICM, () => {}))).code, 'LAB_NOT_FOUND', `closed at turn ${at}`);
-    assert.deepEqual([given, it.made.length], [at, 0], `closed at turn ${at}`);
+  // none of five counts fits: the estimator, then five counts; one thread fits, not two: the estimator, five counts and the tables
+  // (this one is not the committed table: nothing starts); all five fit: the estimator, the first count and the tables
+  for (const [memory, code, looks] of [[1000, 'LAB_TOO_LARGE', 1 + 5], [allowanceOf(SIX_ICM, 1), 'PFLAB_TABLE_MISMATCH', 1 + 5 + 1], [2 ** 50, 'PFLAB_TABLE_MISMATCH', 1 + 1 + 1]]) {
+    const { it, ask, solveId } = await lookingLab(t, () => memory);
+    assert.deepEqual(await ask(SIX_ICM), { code, looks, memory: 1 }, `memory ${memory}`);
+    // (the live solve is not touched: the start was refused before the place was looked at)
+    assert.equal(it.made.length, 1);
+    assert.equal((await it.service.preflopStatus(solveId, () => {})).preflop.state, 'running');
   }
 });
 
-test('B2b: while a nine-seat admission in prize money estimates its five counts, the service\'s timers run between its steps', async (t) => {
-  const tables = fresh('tables');
-  const file = path.join(tables, 'allin3-v1.bin');
-  fs.writeFileSync(file, '');
-  fs.truncateSync(file, tableBytes(3));
+test('B2b: an admission\'s looks leave alone a live solve with no game watch (a turn or river solve): its child is told nothing', async (t) => {
+  // a game under way, the watch always due: a look that took a river solve for a watched one would tell its child to go on one thread
+  const it = lab(t, { playing: () => true, limits: { ...LAB_LIMITS, gameEveryMs: 0 }, memory: () => 2 ** 50 });
+  const river = (await it.service.spot(RIVER, () => {})).spotId;
+  await it.service.solve({ spotId: river, iterations: 1000 });
+  await until(() => it.made[0]?.posted.length > 0, 'the river solve is started');
+  // admitted, its tables read; the place is the river solve's, not named: refused
+  assert.equal(await codeOf(it.service.preflopSolve(HU, () => {})), 'LAB_OCCUPIED');
+  await ticks();
+  assert.equal(it.made.length, 1);
+  assert.deepEqual(it.made[0].types().filter((type) => type === 'threads'), []);
+});
+
+test('B2b: the threads there are are read once by an admission: a lookup that answers while it runs does not change the start it makes', async (t) => {
+  // A cold service: the threads there are are the formula's until the lookup answers. It answers as the admission begins (when the
+  // memory is read): the start carries the formula's count all the same, and its allowance is that count's.
+  let answer = null;
+  const counted = new Promise((resolve) => { answer = resolve; });
+  const it = lab(t, { threads: () => counted, memory: () => { answer(solverThreads() + 1); return 2 ** 50; } });
+  const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+  await until(() => it.made[0]?.posted.length > 0, 'the start is posted');
+  const start = it.made[0].posted[0];
+  assert.deepEqual([start.type, start.workers, start.maxBytes], ['preflopStart', solverThreads(), allowanceOf(HU, solverThreads())]);
+  await it.service.preflopStop(solveId);
+  // (the lookup answered: the next start takes its count)
+  await it.over(solveId);
+  await counted;
+  const again = (await it.service.preflopSolve({ ...HU, stacksBb: [20, 20] }, () => {})).preflop;
+  await until(() => it.made[1]?.posted.length > 0, 'the second start is posted');
+  assert.equal(it.made[1].posted[0].workers, solverThreads() + 1);
+  await it.service.preflopStop(again.solveId);
+});
+
+test('B2b: while a nine-seat admission in prize money runs, a live solve\'s game watch is looked at between its steps, not only after it', async (t) => {
   const NINE_ICM = { seats: 9, stacksBb: Array(9).fill(100), anteBbPercent: 100, payouts: 'mtt-ft-9' };
-  const it = lab(t, { pushFoldTablesDir: tables, memory: () => 1000, threads: () => 5 });
-  // a timer of 10 ms, as the game is looked for on one: the longest it went unrun while the admission ran
-  let last = performance.now();
-  let longest = 0;
-  const timer = setInterval(() => { const at = performance.now(); longest = Math.max(longest, at - last); last = at; }, 10);
+  const times = [];
+  const { ask } = await lookingLab(t, () => 1000, { playing: () => { times.push(performance.now()); return false; } });
+  times.length = 0;
   const startedAt = performance.now();
-  try {
-    assert.equal((await errorOf(it.service.preflopSolve(NINE_ICM, () => {}))).code, 'LAB_TOO_LARGE');
-  } finally { clearInterval(timer); }
-  const took = performance.now() - startedAt;
-  longest = Math.max(longest, performance.now() - last);
-  t.diagnostic(`nine-seat admission in prize money: ${Math.round(took)} ms, the timer unrun for ${Math.round(longest)} ms at most`);
+  assert.equal((await ask(NINE_ICM)).code, 'LAB_TOO_LARGE');
+  const endedAt = performance.now();
+  const during = times.filter((at) => at >= startedAt && at <= endedAt);
+  const marks = [startedAt, ...during, endedAt];
+  const longest = Math.max(...marks.slice(1).map((at, k) => at - marks[k]));
+  t.diagnostic(`nine-seat admission in prize money: ${Math.round(endedAt - startedAt)} ms, ${during.length} looks, the longest without one ${Math.round(longest)} ms`);
   // one step at a time: the estimator (the tree, its end-state values) or one count, not the whole of them (six steps)
-  assert.ok(longest < 0.75 * took, `the timer went unrun for ${Math.round(longest)} ms of ${Math.round(took)} ms`);
+  assert.ok(during.length >= 6 && longest < 0.75 * (endedAt - startedAt), `${during.length} looks, the longest gap ${Math.round(longest)} ms of ${Math.round(endedAt - startedAt)} ms`);
+});
+
+// (implementation review r4) A start that waited for its turn while a result of its spec was committed (by this service's solve, or,
+// as here, by another store's service: the cache is the user's, store or not) is answered with that result: the same as it would have
+// been had it come a moment later, and nothing is solved again.
+test('B2b: a start that waited for its turn while a result of its spec was committed is answered with it, not solved again', async (t) => {
+  const it = lab(t, { pushFoldTablesDir: fresh('none') });
+  let open = null;
+  const held = new Promise((resolve) => { open = resolve; });
+  it.gate.before = () => held;
+  // first in line: a start that names a flop, held at the gate as its turn comes (it is refused then: no three-seat table here)
+  const first = codeOf(it.service.preflopSolve({ seats: 3, stacksBb: [15, 15, 15], anteBbPercent: 0, payouts: null, replace: 'flop-x' }, it.send));
+  await ticks();
+  // then the heads-up start: no result yet as it comes, so it waits in line
+  const second = it.service.preflopSolve(HU, () => {});
+  await ticks();
+  // meanwhile, the result is committed (as another service would)
+  assert.equal(writeCachedResult(hashOf(HU), resultBytes(HU), { dir: it.cache }), true);
+  open();
+  assert.notEqual(await first, null);
+  const { preflop } = await second;
+  assert.deepEqual([preflop.state, preflop.limitMs, it.made.length], ['done', null, 0]);
+  // (the same as a start that comes now)
+  assert.equal((await it.service.preflopSolve(HU, () => {})).preflop.state, 'done');
 });
 
 // ---------------------------------------------------------------- what is told of a solve, and what is held (mutations that lived)
