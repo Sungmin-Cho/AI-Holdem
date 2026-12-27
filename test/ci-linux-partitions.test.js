@@ -256,6 +256,17 @@ test('a NAMED shard with no named partition fails every partition instead of dro
   for (const name of LINUX_PARTITION_NAMES) assert.doesNotThrow(() => linuxPartition(realInventory(), name));
 });
 
+test('a NAMED shard mapped to a name that is no partition fails every partition instead of dropping its files', () => {
+  const saved = LINUX_NAMED_PARTITION.recovery;
+  LINUX_NAMED_PARTITION.recovery = 'servcies';
+  try {
+    for (const name of LINUX_PARTITION_NAMES) assert.throws(() => linuxPartition(realInventory(), name), /NAMED shard has no linux partition: recovery/, name);
+  } finally {
+    LINUX_NAMED_PARTITION.recovery = saved;
+  }
+  for (const name of LINUX_PARTITION_NAMES) assert.doesNotThrow(() => linuxPartition(realInventory(), name));
+});
+
 test('a share of the hash range that names no partition fails every partition instead of dropping its files', () => {
   LINUX_SPREAD.gone = 1;
   try {
@@ -333,12 +344,16 @@ test('main propagates a nonzero exit code, a signal as failure, and a spawn erro
   assert.match(stderr.chunks.join(''), /spawn ENOENT/);
 });
 
-// Runs `run <name>` against a scripted child and a clock that reports `elapsed` minutes.
+// Runs `run <name>` against a scripted child that takes `elapsed` minutes: half of them pass while it is
+// started and half before it ends, and reading the clock does not move it.
 async function runWithClock({ name = 'services', elapsed, env = { GITHUB_ACTIONS: 'true' }, outcome = { code: 0 }, late = null }) {
   const writes = [];
   const child = new EventEmitter();
+  let clock = 1000;
   const spawnFn = () => {
+    clock += elapsed * 30_000;
     setImmediate(() => {
+      clock += elapsed * 30_000;
       if (outcome.error) child.emit('error', outcome.error);
       else child.emit('exit', outcome.code ?? null, outcome.signal ?? null);
       if (late === 'exit') child.emit('exit', 0, null);
@@ -346,9 +361,8 @@ async function runWithClock({ name = 'services', elapsed, env = { GITHUB_ACTIONS
     });
     return child;
   };
-  const times = [1000, 1000 + elapsed * 60_000];
   const sink = { write: (text) => writes.push(text) };
-  const code = await main(['run', name], { cwd: ROOT, root: ROOT, spawnFn, env, now: () => times.shift(), stdout: sink, stderr: sink });
+  const code = await main(['run', name], { cwd: ROOT, root: ROOT, spawnFn, env, now: () => clock, stdout: sink, stderr: sink });
   return { code, output: writes.join('') };
 }
 
@@ -362,7 +376,8 @@ test('a partition over 35 minutes writes one warning on Actions when it ends, an
     }
   }
   for (const elapsed of [34, 35]) assert.deepEqual(await runWithClock({ elapsed, outcome: { code: 3 } }), { code: 3, output: '' });
-  assert.match((await runWithClock({ elapsed: 35.01 })).output, /^::warning /);
+  // Over the line by a millisecond is over: the minutes are compared as measured, not rounded.
+  for (const elapsed of [35 + 1 / 60_000, 35.01]) assert.match((await runWithClock({ elapsed })).output, /^::warning /, String(elapsed));
   for (const env of [{}, { GITHUB_ACTIONS: 'false' }]) assert.equal((await runWithClock({ elapsed: 36, env })).output, '');
   const signal = await runWithClock({ elapsed: 36, outcome: { signal: 'SIGTERM' } });
   assert.equal(signal.code, 1);
