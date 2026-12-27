@@ -319,6 +319,9 @@ jobs:
       # #445 PR-D: the lab's views, a flop's trainer and a played hand's flop decision (a 40BB flop of the smallest tree, 1.5 GB).
       - name: Solver lab views browser journey
         run: node test/browser/lab-views-journey.mjs --out-dir output/playwright/ui-journey/lab-views
+      # #545: a finished heads-up tournament of three hands, analysed on the lab's own tab (push/fold solves, seconds).
+      - name: Tournament analysis browser journey
+        run: node test/browser/lab-analysis-journey.mjs --out-dir output/playwright/ui-journey/lab-analysis
       - name: Short phone screen browser journey
         run: node test/browser/short-phone-journey.mjs --out-dir output/playwright/ui-journey/short-phone
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5

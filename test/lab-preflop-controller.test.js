@@ -660,7 +660,7 @@ test('a push/fold start queued behind a preflop start that replaces the page\'s 
   await h.controller.settled();
   assert.deepEqual(h.sent('POST', '/api/lab/pushfold-solve').map((r) => r.body.replace), [undefined, 'pf-held'], 'sent, naming the solve it meant to replace');
   assert.deepEqual([h.state.pf.solve, h.state.pf.starting, h.state.pf.busy, h.state.pf.error], [null, false, false, 'LAB_OCCUPIED']);
-  assert.deepEqual(h.state.pf.occupied, { id: ID, input: { ...PF_INPUT, stacksBb: [20, 20] } });
+  assert.deepEqual(h.state.pf.occupied, { id: ID, input: { ...PF_INPUT, stacksBb: [20, 20] }, kind: 'preflop' });
   assert.equal(h.state.pre.solve.solveId, ID, 'the preflop solve stands');
   // the push/fold solve that was replaced is no longer the page's: the next start names the preflop solve the page holds
   await h.controller.pfStart({ ...PF_INPUT, stacksBb: [12, 12] });

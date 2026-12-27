@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { chartForKey } from '../training/ranges/charts-v3.js';
 import { createReplayLibrary } from '../tools/replay-library.js';
+import { analysisOutcome } from '../server/drill-public/lab-format.js';
 import { ANALYSIS_REASONS, leaksOf, rowOf, rowOk, totalsOf } from '../training/solver/analysis-record.js';
 import { REFUSALS, handInput, planDecision, stackCents } from '../training/solver/analysis-plan.js';
 import { INELIGIBLE } from '../training/solver/from-replay.js';
@@ -349,6 +350,9 @@ test('a preflop decision is a push/fold node only when the chips at stake are th
   assert.equal(verdict(await pushPlan({ stacks: { 'BTN/SB': 1000, BB: 1500 }, hero: 'BB', script: { 'BTN/SB': ALL, BB: 'call' } })), '1:1 call 1');
   // A small blind that is not half the big one is another game.
   assert.equal(verdict(await pushPlan({ stacks: three(1000, 1500, 2000), hero: 'BTN', script: { BTN: ALL }, blinds0: [40, 100] })), 'line-not-in-tree');
+  // (The host was the first to act: the page says no more than that something of the line or the blinds is not in the game.)
+  const first = await pushPlan({ stacks: { 'BTN/SB': 1000, BB: 1000 }, hero: 'BTN/SB', script: { 'BTN/SB': ALL, BB: 'fold' }, blinds0: [40, 100] });
+  assert.match(analysisOutcome(rowOf(1, 0, 'd', first)), /블라인드/);
 });
 
 test('three all-ins before the host are more than the solved game has, table or not', async () => {

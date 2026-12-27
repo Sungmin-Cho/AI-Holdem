@@ -113,13 +113,14 @@ test('the lab\'s child solves a tournament river, turn and flop, and answers in 
   for (const where of ['river inside', 'river outside', 'turn inside', 'turn outside']) assert.ok(seen.graded[where] >= 2, `${where}: ${JSON.stringify(seen.graded)}`);
 });
 
-test('a tournament flop\'s time estimate is twice the rounded chip one (#445 PR-D design 6); the same flop in chips has the one it had', async (t) => {
+test('a tournament flop\'s time estimate is twice the rounded chip one of the JavaScript kernel, which solves it (#445 PR-D design 6); the same flop in chips has the hot loops\' (#502)', async (t) => {
   const { service } = lab(t, { threads: () => 1 });
   const icm = await service.spot({ ...FLOP, depth: 10, icm: ICM }, () => {});
   const chips = await service.spot({ ...FLOP, depth: 10 }, () => {});
   assert.equal(typeof chips.estimate.perIterationMs, 'number');
   assert.equal(chips.estimate.perIterationMs, perIterationMs(chips.estimate.cells, chips.estimate.threads));
-  assert.equal(icm.estimate.perIterationMs, 2 * chips.estimate.perIterationMs);
+  assert.equal(icm.estimate.perIterationMs, 2 * perIterationMs(chips.estimate.cells, chips.estimate.threads, 'chip', false));
+  assert.ok(chips.estimate.perIterationMs < icm.estimate.perIterationMs / 5);
   // And asked again (the estimate route), the same.
   const again = await service.estimate({ spotId: icm.spotId }, () => {});
   assert.equal(again.estimate.perIterationMs, icm.estimate.perIterationMs);

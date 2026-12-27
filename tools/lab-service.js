@@ -41,8 +41,8 @@ import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
 import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
 import { readCachedResult, writeCachedResult } from './preflop-cache.js';
-import { ANALYSIS_LIMITS, leaksOf, mergeRows, notSolved, postflopCause, postflopRow, postflopUnsolved, pushFoldRow, totalsOf } from '../training/solver/analysis-record.js';
-import { readAnalysis, writeAnalysis } from './lab-analysis-store.js';
+import { ANALYSIS_LIMITS, counts, leaksOf, mergeRows, notSolved, postflopCause, postflopRow, postflopUnsolved, pushFoldRow, totalsOf } from '../training/solver/analysis-record.js';
+import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from './lab-analysis-store.js';
 import { analysisHands, planRows, runAnalysis, startAnalysisWorker, toSolve } from './lab-analysis.js';
 
 
@@ -132,6 +132,8 @@ export const LAB_LIMITS = Object.freeze({
   // The analysis of a tournament (#545): its question to a push/fold thread evaluates the whole profile anew, of four or more
   // seats on a second model.
   analysis: Object.freeze({ gridMs: 300_000 }),
+  // How much of the analyses on record is read to add them up.
+  analyses: ANALYSES_LIMITS,
 });
 /** A preflop solve in prize money (#498 PR-B2b, DESIGN §13.7) may take this many times a chip solve's deadline: its §8 target is
  * twice the chip one's, so this deadline is not shorter than that target. */
@@ -2329,6 +2331,28 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
         content = { analysis: { gameId, outdated: false, meta: doc.meta, game: doc.game, decisions }, summary: { totals: totalsOf(doc.decisions), leaks: leaksOf(doc.decisions) } };
       }
       return say([...spotKeys], send, () => ({ ...content, run: told }));
+    },
+
+    /**
+     * What is on record of every game's analysis, as one sum: which games there are, and the sums of those that can be added. No
+     * decision is told, nor the largest loss of a cell: a decision is named within its game only. The views that go on record are
+     * those of the charts behind the losses that are in the sum; the other decisions have no value here.
+     */
+    async analyses(send) {
+      open();
+      const { read, unread } = await readAnalyses(trainerRoot, limits.analyses ?? LAB_LIMITS.analyses, async () => {
+        await yieldTurn();
+        open();
+        if (send?.gone?.()) throw coded('CLIENT_GONE', 'nobody is waiting for the answer');
+      }).catch((error) => { throw error?.code === 'UNAVAILABLE' ? coded('LAB_ANALYSIS_UNAVAILABLE', 'the records on disk cannot be listed') : error; });
+      const docs = read.filter(({ state }) => state === 'ok').map(({ doc }) => doc);
+      const rows = docs.flatMap(({ decisions }) => decisions);
+      const spotKeys = new Set(rows.filter(counts).flatMap(({ value }) => value.spotKeys ?? []));
+      const summary = docs.length === 0 ? null : { totals: totalsOf(rows),
+        leaks: Object.fromEntries(Object.entries(leaksOf(rows)).map(([axis, cells]) => [axis, cells.map(({ largest: _within, ...cell }) => cell)])),
+        unreadableHands: docs.reduce((sum, { game }) => sum + game.unreadableHands, 0) };
+      const games = read.map(({ gameId, state, doc }) => ({ gameId, state, savedAt: doc?.meta.savedAt ?? null }));
+      return say([...spotKeys], send, () => ({ games, summary, unread }));
     },
 
     // ---- Large-field ICM and the game simulation (#472 PR-C) -----------------------------------------------

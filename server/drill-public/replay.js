@@ -20,13 +20,14 @@ export async function mountReplayLibrary({ doc = document, location = window.loc
   const button = (text, action) => { const b = node('button', text, 'ui-btn ui-btn--quiet'); b.type = 'button'; b.addEventListener('click', action); return b; };
   let player = null, authenticated = true, lastFocus = null, gameOffset = 0, gameLimit = 25, pendingFocus = false, closed = false, stopHeartbeat = () => {};
   // The solver lab is linked from a hand only when this study service offers it (an older service does not).
-  let labOffered = false;
-  const labLink = $('lab-hand-link');
+  // So is its analysis of the whole tournament, from a hand of one that is over: the page it opens reads nothing of it by itself.
+  let labOffered = false, analysisOffered = false;
+  const labLink = $('lab-hand-link'), analysisLink = $('lab-analysis-link');
+  const linkTo = (link, query) => { if (!link) return; link.hidden = !query; if (query) link.href = `/lab.html?${new URLSearchParams(query)}#${new URLSearchParams({ token: entry.token })}`; };
   function showLabLink(state) {
-    if (!labLink) return;
-    const hand = labOffered && state.kind === 'ready' && state.page === 'hand' ? state : null;
-    labLink.hidden = !hand;
-    if (hand) labLink.href = `/lab.html?${new URLSearchParams({ game: hand.gameId, hand: String(hand.handNo) })}#${new URLSearchParams({ token: entry.token })}`;
+    const hand = state.kind === 'ready' && state.page === 'hand' ? state : null;
+    linkTo(labLink, labOffered && hand ? { game: hand.gameId, hand: String(hand.handNo) } : null);
+    linkTo(analysisLink, analysisOffered && hand?.value.game?.mode === 'tournament' && hand.value.game.status === 'completed' ? { analysis: hand.gameId } : null);
   }
   const pageAbort = new AbortController();
   status.setAttribute('tabindex','-1');
@@ -122,9 +123,12 @@ export async function mountReplayLibrary({ doc = document, location = window.loc
       if (closed) return;
       if (!health.ok) { status.textContent=ERRORS[health.code] ?? ERRORS.CONNECTION; nav.append(button('다시 확인',start)); return; }
       labOffered = health.capabilities?.solverLab === 1;
+      analysisOffered = health.capabilities?.labAnalysis === 1;
       if (health.capabilities?.replayLibrary !== 1) { status.textContent='구버전 학습 서비스가 실행 중입니다. 서버에서 학습 서비스를 종료한 뒤 다시 열어 주세요.'; nav.append(button('다시 확인',start)); return; }
       stopHeartbeat(); stopHeartbeat=heartbeatFactory({api,visible:()=>authenticated && doc.visibilityState!=='hidden',onError:code=>{status.textContent=ERRORS[code] ?? ERRORS.CONNECTION;}});
-      await selection.games();
+      // (A link of the lab names the hand it is about. The lists are a step back from it: the page of hands it is on.)
+      const { gameId, handNo } = entry.hand ?? {};
+      if (entry.hand) await selection.hand(gameId, handNo, Math.floor((handNo - 1) / 50) * 50); else await selection.games();
     } catch { if (closed) return; status.textContent=ERRORS.CONNECTION; nav.append(button('다시 확인',start)); }
   }
   const dispose=()=>{closed=true;pageAbort.abort();stopHeartbeat();selection.dispose();};
