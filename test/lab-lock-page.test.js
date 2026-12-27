@@ -500,51 +500,54 @@ test('a lock let go of from the list is that lock, whatever node is on the scree
 });
 
 test('why a lock was refused, when it says something of the basis\'s reaches, goes with a cover or a lock, and is not put on the screen when heard while covered (c2)', async (t) => {
+  // Each case on a page of its own: a solve that stands, and a lock of its first decision that the service refuses so.
+  const solved = async () => { const page = await open(t, { svc: lockService() }); await riverSolved(page); return page; };
+  const lockRefused = async (page, refusal) => {
+    lockButton(page).click();
+    await page.settled();
+    write(page, ['100', '0']);
+    page.svc.refusals['/api/lab/solve'] = refusal;
+    page.press('고정하고 다시 풀기');
+  };
+  // (Its code alone, without the refusal it came with, is said as the code is: words of another refusal.)
+  const bare = labError('LAB_SPEC_INVALID');
   for (const refusal of [{ ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-unreached' }, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 9000, limit: 4000 }]) {
     const words = labError(refusal.code, refusal);
     const what = refusal.reason;
-    // Each case on a page of its own: a solve that stands, and a lock of its first decision that the service refuses so.
-    const solved = async () => { const page = await open(t, { svc: lockService() }); await riverSolved(page); return page; };
-    const lockRefused = async (page) => {
-      lockButton(page).click();
-      await page.settled();
-      write(page, ['100', '0']);
-      page.svc.refusals['/api/lab/solve'] = refusal;
-      page.press('고정하고 다시 풀기');
-    };
     const said = (page) => page.status().includes(words);
-    // Said; the page is covered: it goes, and does not come back with the content.
+    const coded = (page) => page.status().includes(bare);
+    // Said; the page is covered: it goes, its code too, and does not come back with the content.
     {
       const page = await solved();
-      await lockRefused(page);
+      await lockRefused(page, refusal);
       await page.settled();
       assert.equal(said(page), true, `${what}: said`);
       page.hide();
       await page.settled();
-      assert.equal(said(page), false, `${what}: gone with the cover`);
+      assert.deepEqual([said(page), coded(page)], [false, false], `${what}: gone with the cover`);
       page.back();
       await page.settled();
-      assert.equal(said(page), false, `${what}: not said again`);
+      assert.deepEqual([said(page), coded(page)], [false, false], `${what}: not said again`);
     }
     // Heard while the page is covered: not put on the screen, then or after.
     {
       const page = await solved();
       const held = page.svc.hold((route, body) => route === '/api/lab/solve' && Array.isArray(body?.locks));
-      await lockRefused(page);
+      await lockRefused(page, refusal);
       await held.reached;
       page.hide();
       held.go();
       await page.settled();
       assert.equal(page.svc.sent('/api/lab/solve', 'POST').filter((request) => Array.isArray(request.body.locks)).length, 1, `${what}: the lock was asked for`);
-      assert.deepEqual([said(page), page.controller.state.spotRefused], [false, null], `${what}: heard while covered`);
+      assert.deepEqual([said(page), coded(page), page.controller.state.spotRefused], [false, false, null], `${what}: heard while covered`);
       page.back();
       await page.settled();
-      assert.equal(said(page), false, `${what}: nor after`);
+      assert.deepEqual([said(page), coded(page)], [false, false], `${what}: nor after`);
     }
     // Said; a measurement run opens: it goes, and is not kept to be said again.
     {
       const page = await solved();
-      await lockRefused(page);
+      await lockRefused(page, refusal);
       await page.settled();
       assert.equal(said(page), true, `${what}: said again`);
       page.svc.locked = 'GRID_LOCKED';
@@ -556,6 +559,17 @@ test('why a lock was refused, when it says something of the basis\'s reaches, go
       await page.settled();
       assert.equal(said(page), false, `${what}: not said after the lock`);
     }
+  }
+  // A refusal that says nothing of a solve's reaches (the two ranges block each other: of the spot) stays under a cover, as
+  // the page's other refusals do.
+  {
+    const refusal = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-blocking' };
+    const page = await solved();
+    await lockRefused(page, refusal);
+    await page.settled();
+    page.hide();
+    await page.settled();
+    assert.equal(page.status().includes(labError(refusal.code, refusal)), true, 'lock-blocking: kept under the cover');
   }
 });
 
@@ -587,6 +601,12 @@ test('a lock filled from a tendency is said to be of it only while that tendency
   await fill();
   assert.match(page.view(), FROM);
   await read();
+  assert.doesNotMatch(page.view(), FROM);
+  // Filled, then a pair let go of from the list of those picked: the same.
+  await fill();
+  assert.match(page.view(), FROM);
+  [...page.$('lab-view').querySelectorAll('button')].find((node) => node.textContent === '빼기').click();
+  await page.settled();
   assert.doesNotMatch(page.view(), FROM);
   // Filled, then a reading again that is refused (its game was resumed since): the table it was of goes too.
   await fill();
