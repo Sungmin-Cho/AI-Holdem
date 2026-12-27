@@ -3,7 +3,7 @@
 // shapes of tools/lab-service.js. What the screen says of a record is test/lab-analysis-page.test.js.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ANALYSIS_FOUND_KO, ANALYSIS_LIVE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNKNOWN_KO, ANALYSIS_UNSEEN_KO, ANALYSIS_UNSURE_KO } from '../server/drill-public/lab-format.js';
+import { ANALYSIS_FOUND_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNKNOWN_KO, ANALYSIS_UNSEEN_KO, ANALYSIS_UNSURE_KO } from '../server/drill-public/lab-format.js';
 import { GAMES, allOf, analysisService, analysisTab, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
 import { PRESETS, open, riverThenFlopForm, stoppedFlop } from './helpers/lab-page-harness.mjs';
 import { solvedRow } from './helpers/lab-analysis-rows.mjs';
@@ -486,6 +486,26 @@ test('a button left on screen by a paint that failed stops the run it was drawn 
   assert.deepEqual(svc.sent('/api/lab/analysis-stop').map(({ body }) => body), [{ solveId: 'flop-run-2' }]);
 });
 
+test('nor does one that a paint left halfway: it is of the new run only once the whole of it is painted', async (t) => {
+  const page = await running(t, { svc: recorded() });
+  const { svc } = page;
+  const button = page.$('an-stop');
+  let broken = true;
+  Object.defineProperty(button, 'hidden', { configurable: true, get: () => false, set: () => { if (broken) throw new Error('a paint that fails'); } });
+  svc.an.end('done', null, { done: 10 });
+  svc.an.begin(B);
+  await page.controller.anRead(B);
+  await page.settled();
+  assert.deepEqual([page.an().run.id, button.dataset.run], ['flop-run-2', 'flop-run-1'], 'the paint did fail');
+  button.click();
+  await page.settled();
+  assert.deepEqual([svc.sent('/api/lab/analysis-stop').length, svc.an.run.state], [0, 'running']);
+  broken = false;
+  page.clearPaintErrors();
+  page.controller.repaint();
+  assert.equal(button.dataset.run, 'flop-run-2');
+});
+
 test('a refused authorization empties the tab, the list of games too, and nothing more is asked', async (t) => {
   for (const [route, act] of [['/api/lab/analysis', (page) => page.$('an-read').click()], ['/api/lab/analyses', (page) => page.$('an-all').click()], ['/api/lab/analysis-stop', (page) => page.$('an-stop').click()],
     ['/api/lab/analysis-run', (page) => page.poll()], ['/api/replays/games', (page) => { page.an().next = 25; return page.controller.anMoreGames(); }]]) {
@@ -850,6 +870,172 @@ test('an analysis found by a reading, or as the holder of the place: what the vi
     page.$(id).click();
     await page.settled();
     assert.deepEqual([page.controller.state.more, page.controller.state.an.run?.id], [null, 'flop-run-1'], id);
+  }
+});
+
+test('an analysis another window started, found by a reading or as the holder of the place: the solve this page held is over, what a bot’s said and its “더 풀기” with it', async (t) => {
+  const BOT = { policyId: 'tag-v3', side: 0 };
+  const FOUND = { value: 1.234, valueSe: 0.056, eqValue: 1, eqVsBot: 1.1, gain: 0.432, gainSe: 0.012, indistinguishable: false, eq: { converged: true, gapShare: 0.002 }, blocks: 16, sizes: { mapped: 0, unmapped: 0 }, shares: { value: 0.2, gain: 0.08 } };
+  // (A solve that found its best response, and one that stands still between two of its phases: only that one can go on.)
+  for (const phase of ['done', 'solve']) for (const id of ['an-read', 'an-start']) {
+    const said = `${phase}, ${id}`;
+    const svc = analysisService({ answers: { '/api/lab/node': (body, query, _svc, base) => { const answer = base(body, query); return answer.ok && phase === 'done' ? { ...answer, exploit: FOUND } : answer; } } });
+    const page = await open(t, { svc });
+    const { state } = page.controller;
+    page.pick('f-street', 'river');
+    page.$('spot-form').dispatch('submit');
+    await page.settled();
+    svc.at(40, 'done', { exploit: { ...BOT, phase } });
+    await page.poll();
+    state.spot.exploit = BOT;
+    await page.controller.setMode('trainer');
+    await page.controller.setMode('spot');
+    await page.settled();
+    assert.deepEqual([state.solve.solveId, state.botSummary !== null, /봇 공략 결과/.test(page.view()), page.$('solve-more').hidden], ['solve-1', phase === 'done', phase === 'done', phase === 'done'], said);
+    svc.solve = null;
+    svc.an.begin(A);   // (another window's: it closed the solve on this page)
+    await page.controller.setMode('analysis');
+    await page.settled();
+    page.$(id).click();
+    await page.settled();
+    assert.deepEqual([page.controller.state.an.run?.id, state.solve, state.botSummary, state.node], ['flop-run-1', null, null, null], said);
+    // Nor is it there once the analysis is over.
+    svc.an.end('done', null, { done: 10 });
+    await page.poll();
+    await page.controller.setMode('spot');
+    await page.settled();
+    assert.deepEqual([page.$('solve-more').hidden, /봇 공략 결과|40001BB/.test(page.view())], [true, false], said);
+    assert.equal(svc.sent('/api/lab/solve', 'POST').length, 1, said);
+  }
+});
+
+test('an analysis found by a reading takes no saved preflop result off, which holds no place', async (t) => {
+  const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: {
+    '/api/lab/preflop-solve': (body) => ({ ok: true, preflop: PRE_META('done', { elapsedMs: null, limitMs: null }), ...(body === undefined ? { summary: PRE_SUMMARY } : {}) }), '/api/lab/preflop-node': () => ({ ok: true, node: PRE_NODE }) } }) });
+  await page.controller.setMode('preflop');
+  await page.settled();
+  page.$('pre-form').dispatch('submit');
+  await page.settled();
+  assert.equal(page.controller.state.pre.summary?.converged, true);
+  const { solve } = page.controller.state.pre;
+  page.svc.an.begin(A);
+  await page.controller.setMode('analysis');
+  await page.settled();
+  page.$('an-read').click();
+  await page.settled();
+  assert.deepEqual([page.controller.state.an.run?.id, page.controller.state.pre.solve], ['flop-run-1', solve]);
+});
+
+test('an analysis found by a reading closed the preflop or push/fold solve this page held: it is not on its tab any more', async (t) => {
+  for (const [mode, form, route, answer] of [
+    ['preflop', 'pre-form', '/api/lab/preflop-solve', () => ({ ok: true, preflop: PRE_META('running') })],
+    ['pushfold', 'pf-form', '/api/lab/pushfold-solve', () => PF_LIVE],
+  ]) {
+    const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: { [route]: answer } }) });
+    const held = () => (mode === 'preflop' ? page.controller.state.pre : page.controller.state.pf).solve;
+    await page.controller.setMode(mode);
+    await page.settled();
+    page.$(form).dispatch('submit');
+    await page.settled();
+    assert.ok(held(), mode);
+    page.svc.an.begin(A);
+    await page.controller.setMode('analysis');
+    await page.settled();
+    page.$('an-read').click();
+    await page.settled();
+    assert.deepEqual([page.controller.state.an.run?.id, held()], ['flop-run-1', null], mode);
+  }
+});
+
+test('that nothing is on record of a game is not said on beside the analysis of it that was made since', async (t) => {
+  const page = await analysisTab(t);
+  await page.read();
+  assert.ok(page.view().includes(ANALYSIS_NONE_KO));
+  await page.start();
+  page.svc.an.end('done', null, { done: 10 });
+  await page.poll();
+  assert.match(page.runLine(), /분석이 끝났습니다/);
+  assert.equal(page.view().includes(ANALYSIS_NONE_KO), false);
+  assert.equal(page.svc.values(), 1, 'and nothing is read unasked');
+  // Of another game it is still so.
+  await page.controller.anRead(B);
+  await page.settled();
+  page.svc.an.begin(A);
+  await page.controller.anStart(A);
+  await page.settled();
+  assert.equal(page.an().record?.gameId, B);
+});
+
+test('the two buttons of the form are of the game the list shows, also where a paint that failed left it at another than the one picked', async (t) => {
+  for (const [id, asked] of [['an-start', (svc) => svc.sent('/api/lab/analysis-start').map(({ body }) => body)], ['an-read', (svc) => svc.asked().filter((route) => route.startsWith('analysis?')).slice(1)]]) {
+    const svc = recorded();
+    const page = await analysisTab(t, { svc });
+    page.$('an-all').click();
+    await page.settled();
+    const ofB = [...page.$('lab-view').querySelectorAll('button')].filter((node) => node.textContent === '결과 보기')[1];
+    const late = svc.hold('/api/lab/analysis');
+    const mend = page.breakPaint();
+    ofB.click();
+    await late.reached;
+    assert.deepEqual([page.an().gameId, page.$('an-games').value], [B, A], 'the paint did fail');
+    page.$(id).click();
+    late.go();
+    await page.settled();
+    assert.deepEqual(asked(svc), id === 'an-start' ? [{ gameId: A }] : [`analysis?game=${A}`], id);
+    mend();
+  }
+});
+
+test('a look that is answered after one that was not: the page says no more that it stopped looking', async (t) => {
+  const page = await running(t);
+  const { svc } = page;
+  // Two looks are on their way: one of the page's own, and one of a reading that found the run going on.
+  const read = svc.hold('/api/lab/analysis');
+  page.$('an-read').click();
+  await read.reached;
+  const polled = page.poll();
+  svc.refusals['/api/lab/analysis-run'] = HELD;
+  svc.an.at(6);
+  read.go();
+  await polled;
+  await page.settled();
+  assert.deepEqual([page.an().stalled, page.an().run.seen?.done], [false, 6]);
+  assert.match(page.runLine(), /6\/10개/);
+});
+
+test('a stop answered by a measurement run after the authorization was refused breaks nothing', async (t) => {
+  const page = await running(t);
+  const { svc } = page;
+  const late = svc.hold('/api/lab/analysis-stop', { answered: false });
+  const stopped = page.controller.anStop();
+  await late.reached;
+  page.controller.heard('UNAUTHORIZED');   // (the keepalive's, which waits for nothing)
+  svc.locked = 'GRID_LOCKED';
+  late.go();
+  await assert.doesNotReject(stopped);
+  await page.settled();
+  assert.deepEqual([page.an().run, page.an().record], [null, null]);
+});
+
+test('an offer to end an analysis goes as a reading says that one is over, also where this page never held it', async (t) => {
+  const svc = analysisService({ answers: { '/api/lab/solve': (body, query, { an }, base) => (body && an.holder ? { ok: false, code: 'LAB_OCCUPIED', solve: an.holder } : base(body, query)) } });
+  svc.an.begin(A);
+  const page = await open(t, { svc });
+  page.pick('f-street', 'river');
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.deepEqual([page.controller.state.occupied?.solveId, page.controller.state.an.run], ['flop-run-1', null]);
+  const other = await open(t, { svc });
+  other.pick('f-street', 'river');
+  other.$('spot-form').dispatch('submit');
+  await other.settled();
+  for (const [window, over] of [[page, false], [other, true]]) {
+    if (over) svc.an.end('stopped', 'USER');
+    await window.controller.setMode('analysis');
+    await window.settled();
+    window.$('an-read').click();
+    await window.settled();
+    assert.deepEqual([window.controller.state.occupied?.solveId, window.controller.state.an.run?.id], over ? [undefined, undefined] : ['flop-run-1', 'flop-run-1'], 'it stays an offer while the run goes on');
   }
 });
 
