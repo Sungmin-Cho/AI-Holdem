@@ -33,6 +33,10 @@ const REPLY_MS = 40_000;
 const GATE_MS = 30_000;
 // Content is shown for at most this long after the gate last said, conclusively, that it may be.
 const VIEW_LIMIT_MS = 2 * GATE_MS;
+// How many pairs of a game and a seat the tendency count takes (tools/lab-service.js TENDENCY_SEATS), and how many played games
+// the panel lists to add seats from (the replay library's page of games at its largest).
+const TENDENCY_PICKS = 20;
+const TENDENCY_GAME_PAGE = 50;
 
 /**
  * The page's state machine, without a DOM. `api(path, { method, body })`
@@ -141,7 +145,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     more: null, filter: null, feedbackMore: null, mineRefused: null, flopHand: null, spotRefused: null, equityRefused: null,
     // Locks set by hand (#487 PR-C): the lock being written for the node on screen ({ at, path, percents, error, revision,
     // iteration, gapShare, filled }), and an opponent's observed tendencies ({ gameId, seats, picked, result, error, reading }).
-    lockDraft: null, tendency: { gameId: null, seats: null, picked: [], result: null, error: null, reading: false } };
+    lockDraft: null, tendency: { gameId: null, seats: null, picked: [], games: null, gamesError: null, result: null, error: null, reading: false } };
   let queue = Promise.resolve();
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view
@@ -941,43 +945,74 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return Number.isSafeInteger(at) ? at : null;
   };
   // ---- an opponent's observed tendencies (#487 PR-C) --------------------------------------------------------------
+  // Pairs of a game and one of its seats, of one game or several (design 4.7): a pick stays as another game's seats are looked
+  // at, and a result is of the pairs it was read for, so it goes when they change. What restricts the page is heard whatever
+  // was asked for since, and only an answer the gate let through renews the minute (`opened`).
+  const pickedKey = (picked) => JSON.stringify(picked.map(({ gameId, playerId }) => [gameId, playerId]));
+  /** The played games of the replay library, to add another game's seats from (design 4.7; the replay page's own list). */
+  function tendencyGames() {
+    const t = state.tendency;
+    t.gamesError = null;
+    emit();
+    return enqueue(async () => {
+      // (Not the lab's: the list is not said through its gate, and renews nothing.)
+      const answer = usable(await ask(`/api/replays/games?offset=0&limit=${TENDENCY_GAME_PAGE}`));
+      if (!answer.ok) { t.gamesError = answer; emit(); return; }
+      // Those that have finished hands (a game the library cannot read has no count).
+      t.games = (Array.isArray(answer.games) ? answer.games : []).filter((game) => game.completedHandCount > 0)
+        .map(({ gameId, savedAt, completedHandCount }) => ({ gameId, savedAt, hands: completedHandCount }));
+      emit();
+    });
+  }
   /** The seats of a played game one may count, for the tendency panel. */
   function tendencyGame(gameId) {
     const t = state.tendency;
-    Object.assign(t, { gameId, seats: null, picked: [], error: null });
+    Object.assign(t, { gameId, seats: null, error: null });
     emit();
     if (!gameId) return Promise.resolve();
     return enqueue(async () => {
       if (t.gameId !== gameId) return;
       const answer = usable(await ask(`/api/lab/tendency-seats?game=${encodeURIComponent(gameId)}`));
-      opened();
+      if (!answer.ok && hidesContent(answer.code)) { failure(answer.code); emit(); }
       if (t.gameId !== gameId) return;
-      if (!answer.ok) { t.error = answer; if (hidesContent(answer.code)) failure(answer.code); emit(); return; }
+      if (!answer.ok) { t.error = answer; emit(); return; }
+      opened();
       t.seats = { list: answer.seats, hands: answer.hands, running: answer.running === true };
       emit();
     });
   }
   function pickTendencySeat(playerId, on) {
     const t = state.tendency;
-    if (!t.gameId) return;
-    const key = { gameId: t.gameId, playerId };
-    t.picked = t.picked.filter((seat) => !(seat.gameId === key.gameId && seat.playerId === key.playerId));
-    if (on) t.picked.push(key);
+    const seat = t.seats?.list.find((one) => one.playerId === playerId);
+    if (!t.gameId || !seat) return;
+    const rest = t.picked.filter((one) => !(one.gameId === t.gameId && one.playerId === playerId));
+    if (on && rest.length >= TENDENCY_PICKS) return;
+    t.picked = on ? [...rest, { gameId: t.gameId, playerId, name: seat.name }] : rest;
+    t.result = null;
+    emit();
+  }
+  function dropTendencySeat(gameId, playerId) {
+    const t = state.tendency;
+    t.picked = t.picked.filter((one) => !(one.gameId === gameId && one.playerId === playerId));
+    t.result = null;
     emit();
   }
   /** Counts the public actions of the seats picked (POST /api/lab/tendency). */
   function readTendency() {
     const t = state.tendency;
     if (t.picked.length === 0 || t.reading) return Promise.resolve();
-    const seats = t.picked.map((seat) => ({ ...seat }));
+    const seats = t.picked.map(({ gameId, playerId }) => ({ gameId, playerId }));
+    const key = pickedKey(t.picked);
     t.reading = true;
     t.error = null;
     emit();
     return enqueue(async () => {
       try {
         const answer = usable(await ask('/api/lab/tendency', { method: 'POST', body: { seats } }));
+        if (!answer.ok && hidesContent(answer.code)) failure(answer.code);
+        if (pickedKey(t.picked) !== key) return;
+        if (!answer.ok) { t.error = answer; return; }
         opened();
-        if (!answer.ok) { t.error = answer; if (hidesContent(answer.code)) failure(answer.code); return; }
         const { ok: _ok, ...result } = answer;
         t.result = result;
       } finally { t.reading = false; emit(); }
@@ -2624,7 +2659,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const refusal = () => (authLost() ? lostBy : null);
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
     readViews, readHand, viewWait, viewsMissing,
-    lockable, heldLocks, heldAt, lockedFrom, lockDraft, openLock, closeLock, setLockPercent, fillLock, lockNode, unlockNode, tendencyGame, pickTendencySeat, readTendency,
+    lockable, heldLocks, heldAt, lockedFrom, lockDraft, openLock, closeLock, setLockPercent, fillLock, lockNode, unlockNode, tendencyGames, tendencyGame, pickTendencySeat,
+    dropTendencySeat, readTendency,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, flopStartable, estimateAgain, setFilter, viewsOn, flopTab, relistFlop,
@@ -3554,11 +3590,17 @@ export function mountLab({ doc = document, location = window.location, history =
     if (state.presets?.tendency === true && controller.lockable()) renderTendency(box);
     if (box.children.length > 0) parent.append(box);
   }
+  // A played game as the list names it: when it was last saved (local time) and the start of its id.
+  function tendencyGameLabel({ gameId, savedAt }) {
+    const at = new Date(savedAt);
+    const when = Number.isFinite(at.getTime()) ? `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')} ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '저장 시각 모름';
+    return `${when} · ${gameId.slice(0, 8)}`;
+  }
   function renderTendency(box) {
     const t = state.tendency;
     const panel = el('details', null, 'lab-tendency');
     panel.dataset.lab = 'tendency';
-    if (t.gameId || t.result) panel.open = true;
+    if (t.gameId || t.result || t.games || t.gamesError || t.picked.length > 0) panel.open = true;
     panel.append(el('summary', '상대의 관측 성향'));
     panel.append(el('p', LAB_TENDENCY_NOTE_KO, 'ui-caption'));
     const pick = el('div', null, 'ui-row');
@@ -3569,8 +3611,24 @@ export function mountLab({ doc = document, location = window.location, history =
     game.dataset.lab = 'tendency-game';
     const look = button('좌석 보기', () => controller.tendencyGame(game.value.trim()), 'ui-btn ui-btn--quiet');
     look.dataset.lab = 'tendency-seats';
-    pick.append(game, look);
+    // Another game's seats are added from the replay library's list (design 4.7).
+    const others = button('다른 게임 목록', () => controller.tendencyGames(), 'ui-btn ui-btn--quiet');
+    others.dataset.lab = 'tendency-games';
+    pick.append(game, look, others);
     panel.append(pick);
+    if (t.gamesError) panel.append(el('p', labError(t.gamesError.code, t.gamesError), 'ui-banner ui-banner--warn'));
+    if (t.games) {
+      const list = el('div', null, 'ui-row');
+      list.dataset.lab = 'tendency-game-list';
+      if (t.games.length === 0) list.append(el('p', '끝난 핸드가 있는 게임이 없습니다.', 'ui-caption'));
+      for (const one of t.games) {
+        const b = button(`${tendencyGameLabel(one)} · 핸드 ${one.hands}개`, () => controller.tendencyGame(one.gameId), 'ui-btn ui-btn--quiet');
+        b.dataset.lab = 'tendency-pick-game';
+        b.setAttribute('aria-pressed', String(one.gameId === t.gameId));
+        list.append(b);
+      }
+      panel.append(list);
+    }
     if (t.seats) {
       if (t.seats.running) panel.append(el('p', '이 게임은 진행 중이라 행동을 세지 않습니다. 게임을 멈추거나 끝낸 뒤 읽어 주세요.', 'ui-banner ui-banner--warn'));
       panel.append(el('p', `끝난 핸드 ${t.seats.hands}개`, 'ui-caption'));
@@ -3579,12 +3637,25 @@ export function mountLab({ doc = document, location = window.location, history =
         const box2 = doc.createElement('input');
         box2.type = 'checkbox';
         box2.checked = t.picked.some((one) => one.gameId === t.gameId && one.playerId === seat.playerId);
+        box2.disabled = !box2.checked && t.picked.length >= TENDENCY_PICKS;
         box2.addEventListener('change', () => controller.pickTendencySeat(seat.playerId, box2.checked));
         label.append(box2, el('span', seat.name));
         panel.append(label);
       }
     }
-    if (t.picked.length > 0) panel.append(el('p', `고른 좌석 ${t.picked.length}개`, 'ui-caption'));
+    if (t.picked.length > 0) {
+      panel.append(el('p', `고른 좌석 ${t.picked.length}개${t.picked.length >= TENDENCY_PICKS ? ` (최대 ${TENDENCY_PICKS}개)` : ''}`, 'ui-caption'));
+      const chosen = el('ul', null, 'lab-tendency-picked');
+      chosen.dataset.lab = 'tendency-picked';
+      for (const one of t.picked) {
+        const item = el('li', `${one.name} · 게임 ${one.gameId.slice(0, 8)}`);
+        const drop = button('빼기', () => controller.dropTendencySeat(one.gameId, one.playerId), 'ui-btn ui-btn--quiet');
+        drop.dataset.lab = 'tendency-drop';
+        item.append(drop);
+        chosen.append(item);
+      }
+      panel.append(chosen);
+    }
     const read = button(t.reading ? '읽는 중' : '성향 읽기', () => controller.readTendency(), 'ui-btn ui-btn--secondary');
     read.dataset.lab = 'tendency-read';
     read.disabled = t.reading || t.picked.length === 0;

@@ -174,3 +174,44 @@ test('admitLocks says a solve with locks fits exactly where its start does: the 
   const count = prepareSpot(blocked).hands[0].c1.length;
   assert.throws(() => admitLocks(blocked, [{ path: [], strategy: always(count, 0) }], { limit: Infinity }), { code: 'LAB_SPEC_INVALID', message: /block each other/ });
 });
+
+// The example of the design (v8, 4.4): river 2c 7d 9h 3s 4c, OOP AA and QQ, IP KK and AKs. An AA meets 8 of IP's combos (it holds
+// the ace of two of the AKs), a QQ all 10.
+const V8 = normalizeSpec(spotOf({ street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 10, stack: 10,
+  ranges: [{ AA: 1, QQ: 1 }, { KK: 1, AKs: 1 }], tree: { bet: [1], raise: [], maxRaises: 0 } }));
+
+test('a hand of a fill is weighed by its reach times the opponent reach it meets: the design\'s 50% is 54 of 108, not the six aces (c1)', async () => {
+  const { hands } = prepareSpot(V8);
+  const oop = hands[0].c1.length;
+  const met = Array.from({ length: oop }, (_, i) => {
+    const mine = [hands[0].c1[i], hands[0].c2[i]];
+    let sum = 0;
+    for (let j = 0; j < hands[1].c1.length; j += 1) if (!mine.includes(hands[1].c1[j]) && !mine.includes(hands[1].c2[j])) sum += hands[1].weight[j];
+    return sum;
+  });
+  assert.deepEqual([...new Set(met)].sort((a, b) => a - b), [8, 10]);
+  const lab = drive();
+  const reply = await lab.ask('start', { ...START, spec: V8, target: 40 });
+  assert.equal(reply.ok, true, reply.code);
+  const done = await lab.settled();
+  const filled = await lab.ask('fill', { path: [], frequencies: [0.5, 0.5], revision: done.status.revision });
+  assert.equal(filled.ok, true, filled.code);
+  const bet = filled.result.strategy[1];
+  const share = bet.reduce((sum, x, i) => sum + x * met[i], 0) / met.reduce((sum, w) => sum + w, 0);
+  assert.ok(Math.abs(share - 0.5) < 1e-12, `the bet takes ${share} of the weight`);
+  assert.ok(Array.from({ length: oop }, (_, i) => i).every((i) => hands[0].c1[i] >> 2 !== ACE || bet[i] === 1), 'every ace bets');
+  assert.ok(bet.some((x, i) => hands[0].c1[i] >> 2 !== ACE && x > 0), 'and some of the queens');
+});
+
+test('a hand that does not reach the decision is valued too: aces that all bet before are the strongest where the queens face a bet (c1)', async () => {
+  // OOP bets its aces and checks its queens (locked); IP bets after the check (locked). Facing that bet only the queens are
+  // there, but the aces are valued as well (a solve that goes on from the lock may bring them): the strongest, they call.
+  const { hands } = prepareSpot(V8);
+  const [oop, ip] = [hands[0].c1.length, hands[1].c1.length];
+  const aces = Array.from({ length: oop }, (_, i) => hands[0].c1[i] >> 2 === ACE);
+  const { lab, revision } = await standing(V8, [{ path: [], strategy: [aces.map((x) => (x ? 0 : 1)), aces.map((x) => (x ? 1 : 0))] }, { path: [0], strategy: always(ip, 1) }]);
+  const filled = await lab.ask('fill', { path: [0, 1], frequencies: [0.5, 0.5], revision });
+  assert.equal(filled.ok, true, filled.code);
+  const [fold, call] = filled.result.strategy;
+  assert.ok(aces.every((ace, i) => !ace || (fold[i] === 0 && call[i] === 1)), `the aces call: ${call}`);
+});

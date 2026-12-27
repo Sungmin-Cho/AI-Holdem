@@ -136,14 +136,19 @@ export function fillByStrength({ actions, frequencies, strength, weight }) {
   if (!(total > 0)) throw bad('no hand reaches the decision');
   const bands = actions.map((_, a) => a).sort((x, y) => FILL_ORDER[actions[x].kind] - FILL_ORDER[actions[y].kind]
     || (FILL_ORDER[actions[x].kind] === 0 ? actions[y].to - actions[x].to : 0) || x - y);
-  // Where each band starts and ends; the last one ends where the hands do.
+  // Where each band starts and ends, as shares of the frequencies summed in the bands' own order: the last band that has a
+  // frequency ends where the hands do (its end is `total` exactly), and one of no frequency has no width, wherever it stands.
+  // (Summed in the order of the actions, the sum may differ in its last bit, and a band of no frequency at the end would
+  // take a sliver of the hands, and every hand of no weight placed there.)
+  let inOrder = 0;
+  for (const a of bands) inOrder += frequencies[a];
   const edges = [];
   let reached = 0;
-  bands.forEach((a, k) => {
-    const start = (reached / sum) * total;
+  for (const a of bands) {
+    const start = (reached / inOrder) * total;
     reached += frequencies[a];
-    edges.push({ a, start, end: k === bands.length - 1 ? total : (reached / sum) * total });
-  });
+    edges.push({ a, start, end: (reached / inOrder) * total });
+  }
   const wide = edges.filter(({ start, end }) => end > start);
   const at = (c) => (wide.find(({ start, end }) => start <= c && c < end) ?? wide[wide.length - 1]).a;
   const key = (i) => (Number.isNaN(strength[i]) ? -Infinity : strength[i]);

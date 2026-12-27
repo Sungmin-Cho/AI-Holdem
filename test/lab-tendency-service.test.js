@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createLabService, ROSTER_READ_BYTES } from '../tools/lab-service.js';
+import { labGate } from '../tools/drill-cli.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { observeTendency, tendencyView } from '../training/exploit/observed.js';
 
@@ -160,6 +161,30 @@ test('a game whose loop may be running is refused before it is read, after it is
     assert.deepEqual(await reasonOf(service.tendency({ seats }, send)), ['LAB_SPEC_INVALID', 'tendency-running'], what);
     assert.deepEqual(send.told, [{ refused: 'LAB_SPEC_INVALID', reason: 'tendency-running' }], what);
     assert.ok(looks >= from, `${what}: looked ${looks} times`);
+  }
+});
+
+test('of the games asked for, one that may run is found wherever it stands among them, before the reading and in the gate (c1)', async (t) => {
+  const seats = [{ gameId: GAME_A, playerId: 'p1' }, { gameId: GAME_B, playerId: 'p1' }];
+  const games = () => library({ [GAME_A]: { hands: HANDS }, [GAME_B]: { hands: [HANDS[1]] } });
+  // B, asked for second, is the current game while the loop lock is there: refused before anything is read.
+  {
+    const lib = games();
+    const { service } = lab(t, lib, { playing: () => true, current: () => ({ gameId: GAME_B }) });
+    const send = sender();
+    assert.deepEqual(await reasonOf(service.tendency({ seats }, send)), ['LAB_SPEC_INVALID', 'tendency-running']);
+    assert.deepEqual([lib.reads, send.told], [[], [{ refused: 'LAB_SPEC_INVALID', reason: 'tendency-running' }]]);
+  }
+  // Another game is current until the answer is at the gate, and B is then: refused there, nothing counted said.
+  {
+    const lib = games();
+    let now = { gameId: '33333333-3333-4333-8333-cccccccccccc' };
+    const gate = (dir, hooks) => { now = { gameId: GAME_B }; return labGate(dir, hooks); };
+    const { service } = lab(t, lib, { playing: () => true, current: () => now, gate });
+    const send = sender();
+    assert.deepEqual(await reasonOf(service.tendency({ seats }, send)), ['LAB_SPEC_INVALID', 'tendency-running']);
+    assert.deepEqual(send.told, [{ refused: 'LAB_SPEC_INVALID', reason: 'tendency-running' }]);
+    assert.equal(lib.reads.filter((read) => read[0] === 'report').length, 2, 'both were read');
   }
 });
 

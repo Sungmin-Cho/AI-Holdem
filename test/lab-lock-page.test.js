@@ -220,6 +220,138 @@ test('a lock waiting its turn behind a check that finds a measurement run open i
   assert.equal(page.controller.state.locked, true);
 });
 
+test('a tendency answer that restricts the page takes the content off whatever was asked for since; only one let through renews the minute (c1)', async (t) => {
+  const page = await open(t, { svc: lockService({ presets: { ...LOCKS, tendency: true }, answers: {
+    '/api/lab/tendency-seats': () => ({ ok: true, seats: [{ playerId: 'p2', name: '봇 2' }], hands: 12, running: false }),
+    '/api/lab/tendency': () => ({ ok: true, seats: [{ name: '봇 2' }], games: 1, hands: 12, skipped: 0, streets: {} }),
+  } }) });
+  await riverSolved(page);
+  // A lost connection, the drill lock not to be had, a refusal: nothing says that the gate let anything through.
+  for (const code of ['CONNECTION', 'LOCKED', 'LAB_BUSY']) {
+    const minutes = page.minutes();
+    page.svc.refusals['/api/lab/tendency-seats'] = { ok: false, code };
+    await page.controller.tendencyGame(GAME);
+    await page.settled();
+    assert.equal(page.minutes(), minutes, `seats: ${code}`);
+  }
+  let minutes = page.minutes();
+  await page.controller.tendencyGame(GAME);
+  await page.settled();
+  assert.equal(page.minutes(), minutes + 1, 'the seats came through the gate');
+  page.controller.pickTendencySeat('p2', true);
+  for (const code of ['CONNECTION', 'LOCKED', 'LAB_BUSY']) {
+    minutes = page.minutes();
+    page.svc.refusals['/api/lab/tendency'] = { ok: false, code };
+    await page.controller.readTendency();
+    await page.settled();
+    assert.equal(page.minutes(), minutes, `counts: ${code}`);
+  }
+  minutes = page.minutes();
+  await page.controller.readTendency();
+  await page.settled();
+  assert.equal(page.minutes(), minutes + 1, 'the counts came through the gate');
+  // A game's seats are asked for, and another game (none) before the answer comes: the answer is that a measurement run is
+  // open, and the strategy comes off all the same.
+  const held = page.svc.hold('/api/lab/tendency-seats');
+  page.svc.refusals['/api/lab/tendency-seats'] = { ok: false, code: 'GRID_LOCKED' };
+  const asked = page.controller.tendencyGame(GAME);
+  await held.reached;
+  await page.controller.tendencyGame('');
+  held.go();
+  await asked;
+  await page.settled();
+  assert.equal(page.controller.state.locked, true);
+  assert.ok(page.view().includes(labError('GRID_LOCKED')));
+  gone(lockButton(page), 'the lock button');
+});
+
+test('the seats picked are pairs of a game and a seat, of games from the replay library; a result is of the pairs it was read for (c1)', async (t) => {
+  const OTHER = '9f8e7d6c-1111-4222-8333-444455556666';
+  const BIG = '5a5a5a5a-1111-4222-8333-444455556666';
+  const counts = { flop: { first: { headsUp: cellOf(25, { check: 0.6, bet: 0.4 }), all: cellOf(25, { check: 0.6, bet: 0.4 }) } } };
+  const page = await open(t, { svc: lockService({ presets: { ...LOCKS, tendency: true }, answers: {
+    '/api/lab/tendency-seats': (_, query) => (query.get('game') === BIG
+      ? { ok: true, seats: Array.from({ length: 21 }, (_, k) => ({ playerId: `p${k + 1}`, name: `봇 ${k + 1}` })), hands: 3, running: false }
+      : { ok: true, seats: [{ playerId: 'p2', name: 'Ari' }], hands: 12, running: false }),
+    '/api/lab/tendency': (body) => ({ ok: true, seats: body.seats.map(() => ({ name: 'Ari' })), games: new Set(body.seats.map((seat) => seat.gameId)).size, hands: 12, skipped: 0, streets: counts }),
+    '/api/replays/games': () => ({ ok: true, schemaVersion: 1, nextOffset: null, legacyPresent: false, games: [
+      { gameId: GAME, savedAt: '2026-12-01T10:00:00.000Z', mode: 'cash-training', status: 'completed', seatCount: 6, completedHandCount: 12, unavailableCode: null },
+      { gameId: OTHER, savedAt: '2026-12-02T10:00:00.000Z', mode: 'tournament', status: 'completed', seatCount: 6, completedHandCount: 30, unavailableCode: null },
+      { gameId: BIG, savedAt: '2026-12-03T10:00:00.000Z', mode: 'cash-training', status: 'paused', seatCount: 22, completedHandCount: 3, unavailableCode: null },
+      { gameId: '1b1b1b1b-1111-4222-8333-444455556666', savedAt: '2026-12-04T10:00:00.000Z', mode: 'cash-training', status: 'paused', seatCount: 6, completedHandCount: 0, unavailableCode: null },
+      { gameId: '2c2c2c2c-1111-4222-8333-444455556666', savedAt: null, mode: null, status: 'unavailable', seatCount: null, completedHandCount: null, unavailableCode: 'REPLAY_CORRUPT' },
+    ] }),
+  } }) });
+  await riverSolved(page);
+  // The games to add seats from: the replay library's own list, those that have finished hands (a refusal of it, in its words).
+  const unread = { ok: false, code: 'REPLAY_UNAVAILABLE' };
+  page.svc.refusals['/api/replays/games'] = unread;
+  inTendency(page, 'tendency-games').click();
+  await page.settled();
+  assert.ok(page.view().includes(labError(unread.code, unread)), page.view());
+  inTendency(page, 'tendency-games').click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/replays/games').map((request) => request.search), ['offset=0&limit=50', 'offset=0&limit=50']);
+  const games = () => [...tendencyOf(page).querySelectorAll('[data-lab="tendency-pick-game"]')];
+  assert.equal(games().length, 3);
+  assert.match(games()[0].textContent, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} · 0a1b2c3d · 핸드 12개$/);
+  const tick = (k = 0) => { const box = tendencyOf(page).querySelectorAll('.lab-tendency-seat')[k].querySelector('input'); box.checked = !box.checked; box.dispatch('change'); };
+  // A seat of one game, then the same name in another: two seats, both picked, the first kept as the second game is looked at.
+  games()[0].click();
+  await page.settled();
+  assert.deepEqual(games().map((game) => game.getAttribute('aria-pressed')), ['true', 'false', 'false']);
+  tick();
+  games()[1].click();
+  await page.settled();
+  tick();
+  const picked = () => [...tendencyOf(page).querySelectorAll('[data-lab="tendency-drop"]')];
+  assert.equal(picked().length, 2);
+  assert.match(tendencyOf(page).querySelector('[data-lab="tendency-picked"]').textContent, /Ari · 게임 0a1b2c3d.*Ari · 게임 9f8e7d6c/);
+  inTendency(page, 'tendency-read').click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/tendency').at(-1).body, { seats: [{ gameId: GAME, playerId: 'p2' }, { gameId: OTHER, playerId: 'p2' }] });
+  assert.notEqual(inTendency(page, 'tendency-table'), null);
+  // A seat ticked off: the result goes; ticked again and read again, it is back.
+  tick();
+  await page.settled();
+  gone(inTendency(page, 'tendency-table'), 'a result of seats no longer picked');
+  tick();
+  inTendency(page, 'tendency-read').click();
+  await page.settled();
+  assert.notEqual(inTendency(page, 'tendency-table'), null);
+  // One of them let go of: the result, of both, goes.
+  picked()[0].click();
+  await page.settled();
+  gone(inTendency(page, 'tendency-table'), 'a result of seats no longer picked');
+  // A reading whose seats change before its answer comes: the answer is not shown as theirs.
+  const held = page.svc.hold('/api/lab/tendency');
+  const read = page.controller.readTendency();
+  await held.reached;
+  tick();
+  held.go();
+  await read;
+  await page.settled();
+  gone(inTendency(page, 'tendency-table'), 'a result read for other seats');
+  // Twenty pairs at most: the twenty-first seat cannot be ticked.
+  games()[2].click();
+  await page.settled();
+  for (let k = 0; k < 21; k += 1) tick(k);
+  await page.settled();
+  assert.equal(picked().length, 20);
+  assert.equal(tendencyOf(page).querySelectorAll('.lab-tendency-seat')[20].querySelector('input').disabled, true);
+  // A reading of seats that changed before its answer, which is that a measurement run is open: the content comes off all the same.
+  page.svc.refusals['/api/lab/tendency'] = { ok: false, code: 'GRID_LOCKED' };
+  const late = page.svc.hold('/api/lab/tendency');
+  const locked = page.controller.readTendency();
+  await late.reached;
+  tick();
+  late.go();
+  await locked;
+  await page.settled();
+  assert.equal(page.controller.state.locked, true);
+  gone(lockButton(page), 'the lock button');
+});
+
 const QUESTION = { side: 0, hand: ['As', 'Ad'], path: [], history: [],
   node: { kind: 'decision', street: 'river', player: 0, pot: 5.5, toCall: 0, commit: [0, 0], base: 0, board: ['Ks', '9d', '4c', '7h', '2s'], actions: [{ kind: 'check', to: null }, { kind: 'bet', to: 2.75 }] } };
 const graded = (action) => ({ node: { ...QUESTION.node, actions: [{ kind: 'check', to: null, supported: true }, { kind: 'bet', to: 2.75, supported: true }], overall: [0.5, 0.5], classes: [], opponent: [],

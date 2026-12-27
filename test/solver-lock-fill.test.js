@@ -79,6 +79,21 @@ test('a hand of no weight takes the action of its place in the order; an action 
   assert.deepEqual(first.map((row) => row[0]), [0, 0, 1]);
 });
 
+test('an action of no frequency takes no hand however its frequencies sum in the order of the bands (c1)', () => {
+  // Fold 0, call 0.1, raise 0.2, all-in 0.7: 1 summed in the order of the actions, 0.9999999999999999 in the order of the bands
+  // (all-in, raise, call, fold). The fold has no width: the two hands of no weight, the weakest, take the call (the last band
+  // that has one), and no hand takes any of the fold.
+  const actions = [{ kind: 'fold', to: null }, { kind: 'call', to: null }, { kind: 'raise', to: 20 }, { kind: 'allin', to: 100 }];
+  const frequencies = [0, 0.1, 0.2, 0.7];
+  assert.equal(frequencies.reduce((sum, x) => sum + x, 0), 1);
+  assert.notEqual(0.7 + 0.2 + 0.1 + 0, 1);
+  const weight = f64([1, 1, 1, 1, 0, 0]);
+  const rows = fillByStrength({ actions, frequencies, strength: f64([0.9, 0.8, 0.7, 0.6, 0.2, 0.1]), weight });
+  assert.ok(rows[0].every((x) => x === 0), `no fold: ${rows[0]}`);
+  assert.deepEqual([rows[1][4], rows[1][5]], [1, 1]);
+  assert.ok(Math.abs(overall(rows, weight)[1] - 0.1) < 1e-15);
+});
+
 test('every row sums to 1 within the lock check\'s rounding', () => {
   const rows = fillByStrength({ actions: FACING, frequencies: [0.1, 0.7, 0.2], strength: f64([0.3, 0.6, 0.9, 0.1, 0.45]), weight: f64([0.1, 0.7, 1e-9, 2.5, 1 / 3]) });
   for (let i = 0; i < 5; i += 1) assert.ok(Math.abs(rows.reduce((s, row) => s + row[i], 0) - 1) <= LOCK_LIMITS.rowSum);

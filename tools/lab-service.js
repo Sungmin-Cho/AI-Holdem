@@ -910,7 +910,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
    * its turn comes, before anything is done for it, here and nowhere else. (What is done after a wait of its own, for the old
    * solver to be gone say, comes after a gate again: `clearPlace`, `startFlop` and the makers of another solve below.)
    */
-  const turnOf = (flop, send, run) => inTurn(flop ? async () => { await passes(send, () => {}); return run(); } : run);
+  // (`judge`: what keeps it out, looked at in that hold of the gate and said as it is by then.)
+  const turnOf = (flop, send, run, judge = () => {}) => inTurn(flop ? async () => { await passes(send, judge); return run(); } : run);
   // Makes a solver for a spot and owns it: nothing that can still fail comes between the two. (The id first, as in main.) A
   // solver that cannot be made throws as main's did (the HTTP route answers it as an internal error).
   function own(spotId, entry, state, bot = null) {
@@ -2508,10 +2509,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       open();
       let mine = null;
       try {
+        // What holds the place is told inside the gate its turn passes, as it stands then: a solve with locks set by hand that
+        // failed while this waited for the gate has nothing it measured to say (#487 PR-C design 4.3).
+        const free = () => { const held = occupied(replace); if (held) throw held; };
         return await turnOf(true, send, async () => {
           open();
-          const held = occupied(replace);
-          if (held) throw held;
           const { planned, savedAt, game } = await plannedGame(gameId, send);
           await clearPlace(replace, send, true);
           return say([], send, () => {
@@ -2531,7 +2533,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
             run = mine;
             return { run: runRecord(mine) };
           });
-        });
+        }, free);
       } finally { if (mine !== null) void driveRun(mine); }
     },
 

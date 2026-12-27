@@ -13,6 +13,7 @@ import { prepareSpot } from '../training/solver/spot.js';
 import { nodeAt } from '../training/solver/solution.js';
 import { LOCK_LIMITS, lockDigest } from '../training/solver/locks.js';
 import { cardStr } from '../shared/poker-eval.js';
+import { labGate } from '../tools/drill-cli.js';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -213,10 +214,54 @@ test('a solve with locks that failed says where it stood and nothing it measured
   assert.equal(plain.service.status(plain.solveId).exploitabilityBb, 1.697);
 });
 
+test('an analysis asked for while a solve with locks holds the place hears of it as it stands when told: one that failed, nothing it measured (c1)', async (t) => {
+  // The hold of the gate the analysis waits at (counted from when it is asked for) waits until the test lets it go, as when
+  // another process holds the drill lock: the first is its turn's own, the second any that comes after it.
+  for (const waitAt of [1, 2]) {
+    let armed = false;
+    let holds = 0;
+    let letGo = () => {};
+    let heldUp;
+    const waiting = new Promise((resolve) => { heldUp = resolve; });
+    const gate = async (dir, hooks) => {
+      if (armed && (holds += 1) === waitAt) await new Promise((resolve) => { letGo = resolve; heldUp(); });
+      return labGate(dir, hooks);
+    };
+    const { service, workers, spot, solveId, facing } = await basis(t, { service: { gate } });
+    const started = await service.solve({ spotId: spot.spotId, replace: solveId, locks: [lockAt(facing, [0, 1, 0])], basis: { revision: 40 } }, sender());
+    // It runs, and has measured the gap of a revision.
+    workers[1].event({ event: 'progress', status: status({ iteration: 20, revision: 20, measuredAt: 20, exploitabilityBb: 0.5, exploitabilityShare: 0.1, running: true, stopped: null }) });
+    await until(() => service.status(started.solveId).measuredAt === 20, 'it measured');
+    armed = true;
+    const told = [];
+    const send = (payload) => { told.push({ said: payload }); };
+    send.refuse = (error) => { told.push({ refused: error.code, solve: error.solve, now: service.status(started.solveId) }); };
+    // As the HTTP route does: what the service threw without saying it is said through the gate.
+    const asked = service.analysisStart({ gameId: '11111111-1111-4111-8111-aaaaaaaaaaaa' }, send).catch((error) => service.refuse(error, send).catch(() => {}));
+    // Held at the gate: the solve fails meanwhile (before the revision it measured could be read again: cd3).
+    const failed = await Promise.race([asked.then(() => false), waiting.then(() => true)]);
+    if (failed) {
+      workers[1].event({ event: 'failed', code: 'SOLVER_FAILED', status: status({ iteration: 21, revision: 21, measuredAt: 21, exploitabilityBb: 0.4, exploitabilityShare: 0.08, running: false }) });
+      await until(() => service.status(started.solveId).state === 'failed', 'it failed');
+      letGo();
+    }
+    await asked;
+    assert.equal(told.length, 1, `waiting at hold ${waitAt}`);
+    assert.equal(told[0].refused, 'LAB_OCCUPIED');
+    assert.deepEqual(told[0].solve, told[0].now, `the solve as it stood when the refusal left (waiting at hold ${waitAt})`);
+    // Its own turn held up: it is the failed solve that is told, with nothing it measured.
+    if (waitAt === 1) {
+      assert.equal(failed, true);
+      assert.equal(told[0].solve.state, 'failed');
+      assert.deepEqual(['exploitabilityBb', 'exploitabilityShare', 'measuredAt', 'converged'].filter((key) => Object.hasOwn(told[0].solve, key)), []);
+    }
+  }
+});
+
 test('the locks a solve holds are its identity: kept as they are it goes on, changed it is another solve, and each lock keeps its own basis', async (t) => {
   // The second solve stands at revision 80 with another gap.
   let reading = status();
-  const { service, workers, spot, solveId, root, facing } = await basis(t, { make: () => childOf({ at: () => reading }) });
+  const { service, workers, spot, solveId, root, facing, all } = await basis(t, { make: () => childOf({ at: () => reading }) });
   const first = await service.solve({ spotId: spot.spotId, replace: solveId, locks: [lockAt(facing, [0.2, 0.3, 0.5])], basis: { revision: 40 } }, sender());
   reading = status({ iteration: 80, revision: 80, exploitabilityShare: 0.01 });
   workers[1].event({ event: 'done', status: reading });
@@ -252,11 +297,18 @@ test('the locks a solve holds are its identity: kept as they are it goes on, cha
   assert.equal(workers.length, 3);
   workers[2].event({ event: 'done', status: reading });
   await until(() => service.status(second.solveId).state === 'done', 'it stands again');
-  // Letting go of one: the other is kept as it was; of all: a solve without locks.
+  // As many locks as it holds, all kept, one of them a decision it has no lock at: not this solve, and nothing goes on (c1).
+  const third = all.find((one) => one.path.length > 0 && JSON.stringify(one.path) !== JSON.stringify(facing.path));
+  const goneOn = workers[2].posted.filter((message) => message.type === 'more').length;
+  assert.deepEqual(await reasonOf(service.solve({ spotId: spot.spotId, replace: second.solveId, locks: [...kept, { path: third.path, frequencies: null }], iterations: 900 }, sender())),
+    ['LAB_STALE', 'lock-basis']);
+  assert.deepEqual([workers[2].posted.filter((message) => message.type === 'more').length, workers.length], [goneOn, 3]);
+  // Letting go of one: the other is kept as it was, and so is the basis it was made from (c1); of all: a solve without locks.
   const one = await service.solve({ spotId: spot.spotId, replace: second.solveId, locks: [{ path: root.path, frequencies: null }] }, sender());
   assert.deepEqual(workers[3].posted.find((message) => message.type === 'start').locks, [secondStart.locks[1]]);
   workers[3].event({ event: 'done', status: reading });
   await until(() => service.status(one.solveId).state === 'done', 'it stands');
+  assert.deepEqual((await service.node({ solveId: one.solveId, path: [] }, () => {})).lockBases, [{ path: root.path, iteration: 80, gapShare: 0.01 }]);
   const none = await service.solve({ spotId: spot.spotId, replace: one.solveId }, sender());
   assert.equal(Object.hasOwn(workers[4].posted.find((message) => message.type === 'start'), 'locks'), false);
   assert.equal(Object.hasOwn(none, 'locks'), false);
