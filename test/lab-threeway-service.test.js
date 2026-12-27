@@ -370,6 +370,15 @@ test('while a game is played no flop of three starts or goes on, by its spot or 
   assert.equal((await json('POST', 'solve', { spotId: flop, solveId, iterations: stopped.iteration + 1 })).status, 200);
 });
 
+test('whether a flop of three may start is asked again as it starts: a game that began since it was first asked keeps it from starting', async (t) => {
+  let looks = null;
+  const { json, few, made } = await served(t, { playing: () => { if (looks === null) return false; looks += 1; return looks > 1; } });
+  const spotId = await few(FLOP);
+  looks = 0;
+  assert.deepEqual(await json('POST', 'solve', { spotId }), { status: 413, ok: false, code: 'LAB_TOO_LARGE', reason: 'threeway-game' });
+  assert.deepEqual([looks, made.length], [2, 0]);
+});
+
 test('a solve of three that would not fit in memory ends nothing and starts nothing', async (t) => {
   let bytes = 4 * GIB;
   const { json, few, solved, made } = await served(t, { memory: () => bytes });
@@ -465,6 +474,19 @@ test('nodes of three are read one at a time, and one whose turn comes after a ru
   assert.equal((await json('POST', 'node', { solveId, path: [0], revision })).status, 200);
 });
 
+test('a node is told only of the revision it was asked at, by a solver that does not look at it too', async (t) => {
+  const { json, few, solved, made } = await served(t);
+  const { solveId, revision } = await solved(await few());
+  const earlier = async () => (await json('POST', 'node', { solveId, path: [], revision: revision - 1 })).code;
+  assert.equal(await earlier(), 'LAB_STALE');
+  assert.equal(made[0].said.at(-1).ok, false, 'the solver refused it');
+  const { postMessage } = made[0];
+  made[0].postMessage = (message) => postMessage({ ...message, revision: null });
+  assert.equal(await earlier(), 'LAB_STALE');
+  assert.equal(made[0].said.at(-1).result.status.revision, revision, 'the solver answered, as it stands');
+  assert.equal((await json('POST', 'node', { solveId, path: [], revision })).status, 200);
+});
+
 test('a solver that does not say it solves three players is let go of', async (t) => {
   let old = true;
   const heard = (message) => { if (!old || !message.ok || !message.result?.status) return message; const { players: _none, ...status } = message.result.status; return { ...message, result: { ...message.result, status } }; };
@@ -499,6 +521,30 @@ test('threads and memory are asked for on every street, and a solve with others 
     await over(next.solveId);
   }
   assert.deepEqual(targets.map(({ target }) => target), [300, 1000]);
+});
+
+test('how many iterations a solve of three has are the limits of three, not those of a flop', async (t) => {
+  const threeway = { defaultIterations: 3, maxIterations: 5 };
+  const { json, few, over, made } = await served(t, { limits: { ...LAB_LIMITS, threeway }, gains: () => [1, 1, 1] });
+  const spotId = await few();
+  const { solve } = await json('POST', 'solve', { spotId });
+  assert.deepEqual([solve.target, (await over(solve.solveId)).iteration], [3, 3]);
+  assert.equal((await json('POST', 'solve', { spotId, iterations: 1000 })).status, 200);
+  assert.deepEqual([(await over(solve.solveId)).iteration, made.length], [5, 1]);
+});
+
+test('a solve of three told to go on is one that starts, for whoever asks, while the solver has yet to answer: it is of three, and how it stood is not said', async (t) => {
+  const { json, few, solved, over, made } = await served(t, { gains: () => [1, 1, 1] });
+  const spotId = await few();
+  const { solveId, gains } = await solved(spotId);
+  assert.deepEqual(gains, [1, 1, 1]);
+  const letOut = made[0].hold();
+  const more = json('POST', 'solve', { spotId, iterations: 40 });
+  await until(() => made[0].types().includes('more'), 'it is told to go on');
+  assert.deepEqual((await json('GET', `solve?id=${solveId}`)).solve, { solveId, spotId, players: 3, state: 'starting' });
+  letOut();
+  assert.equal((await more).status, 200);
+  assert.equal((await over(solveId)).iteration, 40);
 });
 
 test('a solve of two takes the place of one of three that it names, and the other way round', async (t) => {
