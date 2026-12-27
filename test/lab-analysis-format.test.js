@@ -445,6 +445,7 @@ test('the reasons of the ante and of the prizes say no more than is so now, and 
   assert.match(words('payouts'), /\$EV 풀이를 만들 수 없음/);
   assert.deepEqual([words('ante', true), words('payouts', true)], ['앤티가 있는 핸드', '여러 순위에 상금이 있는 토너먼트']);
   const rows = [excluded('ante'), excluded('payouts'), excluded('multiway')];
+  assert.deepEqual(analysisReasonRows(totalsOf(rows)).map(({ reason, label }) => [reason, label]).sort(), ['ante', 'multiway', 'payouts'].map((name) => [name, format.ANALYSIS_REASON_LABELS[name]]));
   const { by: _by, lossPool: _pool, anteRanges: _ante, ...sums } = totalsOf(rows);
   assert.deepEqual(analysisReasonRows(sums).map(({ reason, label }) => [reason, label]).sort(), [['ante', '앤티가 있는 핸드'], ['multiway', '플랍을 세 명 이상이 봄'], ['payouts', '여러 순위에 상금이 있는 토너먼트']]);
   assert.match(analysisDecisionView(before(excluded('ante'))).result[0], /^값 없음 — 앤티가 있는 핸드\.$/);
