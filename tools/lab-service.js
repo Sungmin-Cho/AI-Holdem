@@ -25,6 +25,7 @@ import { checkPolicyCalls, EXPLOIT_POLICY_IDS, exploitRequestHash, policyCalls, 
 import { admitThreeway, THREEWAY_DEADLINES, threewayMostEnds } from '../training/solver/threeway-limits.js';
 import { editedThreewayContext, threewayPresetOptions, threewayPresetSpot } from '../training/solver/threeway-presets.js';
 import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
+import { threewayModel } from '../training/solver/threeway-utility.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { startLabSolver } from './lab-solver-process.js';
 import { createPushFoldLab } from './pushfold-lab-service.js';
@@ -227,27 +228,41 @@ const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const isRecord = (value) => value !== null && typeof value === 'object';
 const threeOf = (list, is) => Array.isArray(list) && list.length === 3 && list.every(is);
 /**
- * What a solver of three players says of its solve (tools/lab-solver-job.js threewayStatus): a copy with the fields such a
- * status has and no other, or null when no solver of three could say it. `last`: what it said before (null: its first word).
- * It runs until something stopped it, and an iteration only grows, and only while it runs. What was found is there until the
- * solve is lost, was measured of strategies it had, and says of the ones it has now alone whether they converged.
+ * What the service knows of a solve of three players without its solver, from the spot (threeway-spot.js): what the starting pot
+ * is worth to each player (`worth`: what a gain is a share of), and what every status of the solve says besides.
  */
-function threewayStatus(status, last) {
+function threewayFacts(spot) {
+  const model = threewayModel(spot);
+  const worth = [0, 1, 2].map((p) => model.potValue(p));
+  return { worth, approximate: spot.approximate, icm: spot.utility === null ? {} : { icm: { potValues: worth } },
+    size: { decisions: spot.layout.decisionInstances, hands: spot.hands.map((h) => h.c1.length) } };
+}
+/**
+ * What a solver of three players says of its solve (tools/lab-solver-job.js threewayStatus): one with the fields such a
+ * status has and no other, or null when no solver of this spot could say it. `last`: what it said before (null: its first word).
+ * Its own words are how far it is, why it stopped and what each player could gain; everything else follows from these and from
+ * the spot (threewayFacts), is worked out here, and has to be what it said.
+ * It runs until something stopped it, and an iteration only grows, and only while it runs. What was found is there until the
+ * solve is lost, and one that stands was measured as it came to stand, unless it has yet to iterate.
+ */
+function threewayStatus(status, last, { worth, approximate, icm, size }) {
   if (!isRecord(status)) return null;
-  const { players, iteration, revision, target, running, stopped, approximate, icm, elapsedMs, decisions, hands } = status;
-  if (players !== 3 || ![iteration, target, decisions].every(isCount) || !threeOf(hands, isCount) || revision !== iteration || running !== (stopped === null)
-    || !THREEWAY_STOPS.includes(stopped) || !Number.isFinite(elapsedMs) || typeof approximate?.sidePot !== 'boolean') return null;
-  if (icm !== undefined && !threeOf(icm?.potValues, Number.isFinite)) return null;
+  const { iteration, target, running, stopped, gains, measuredAt, elapsedMs } = status;
+  if (![iteration, target].every(isCount) || running !== (stopped === null) || !THREEWAY_STOPS.includes(stopped) || !Number.isFinite(elapsedMs)) return null;
   const stood = last?.iteration ?? 0;
   if (last?.running ? iteration < stood : iteration !== stood) return null;
-  const { gains, gainShares, maxGainShare, measuredAt, converged } = status;
-  const found = THREEWAY_FOUND.some((key) => Object.hasOwn(status, key));
-  if (found ? stopped === 'failed' : !running && stopped !== 'failed') return null;
-  if (found && measuredAt === null && [gains, gainShares, maxGainShare, converged].some((value) => value !== null)) return null;
-  if (found && measuredAt !== null && !(isCount(measuredAt) && measuredAt <= iteration && threeOf(gains, Number.isFinite) && threeOf(gainShares, Number.isFinite)
-    && maxGainShare === Math.max(...gainShares) && converged === (measuredAt === iteration ? maxGainShare <= CONVERGED_SHARE : null))) return null;
-  return structuredClone({ players, iteration, revision, target, running, stopped, ...(found ? { gains, gainShares, maxGainShare, measuredAt, converged } : {}),
-    approximate: { sidePot: approximate.sidePot }, ...(icm === undefined ? {} : { icm: { potValues: icm.potValues } }), elapsedMs, decisions, hands });
+  let found = {};
+  if (THREEWAY_FOUND.some((key) => Object.hasOwn(status, key))) {
+    if (stopped === 'failed') return null;
+    if (running ? measuredAt !== null && !(isCount(measuredAt) && measuredAt <= iteration) : measuredAt !== (iteration || null)) return null;
+    if (measuredAt !== null && !threeOf(gains, Number.isFinite)) return null;
+    const gainShares = measuredAt === null ? null : gains.map((gain, p) => gain / worth[p]);
+    const maxGainShare = gainShares === null ? null : Math.max(...gainShares);
+    // (Whether that is little enough is said of the strategies it has now, not of earlier ones.)
+    found = { gains: gainShares === null ? null : gains, gainShares, maxGainShare, measuredAt, converged: measuredAt === iteration ? maxGainShare <= CONVERGED_SHARE : null };
+  } else if (!running && stopped !== 'failed') return null;
+  const told = { players: 3, iteration, revision: iteration, target, running, stopped, ...found, approximate, ...icm, elapsedMs, ...size };
+  return Object.keys(told).every((key) => isDeepStrictEqual(status[key], told[key])) ? told : null;
 }
 // The one event such a status is told with.
 const threewayEvent = ({ running, stopped }) => (running ? 'progress' : stopped === 'failed' ? 'failed' : 'done');
@@ -787,17 +802,18 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
   const dismiss = (entry) => { if (entry.flop && entry.failed && entry.pending.size === 0) void retire(entry, 'failed'); };
   // What a solver of three players says, with what it says of its solve looked at (threewayStatus), or null when that, or its
   // place, is none it could have: its start is answered before anything else is told, an event is the one its status is told with,
-  // and a node comes from a solve that stands. Everything it is asked is answered with how its solve stands.
+  // and a node comes with the very status the solve stood with. Everything it is asked is answered with how its solve stands; that
+  // it has heard of a game is the one word that says nothing of it.
   function heardOfThree(entry, message) {
-    if (message.event === 'heard') return message;
+    if (message.event === 'heard') return { event: 'heard', notices: message.notices };
     if (message.event) {
-      const status = entry.status === null ? null : threewayStatus(message.status, entry.status);
+      const status = entry.status === null ? null : threewayStatus(message.status, entry.status, entry.facts);
       return status !== null && message.event === threewayEvent(status) ? { ...message, status } : null;
     }
     const waiter = entry.pending.get(message.id);
     if (!waiter || !message.ok) return message;
-    const status = threewayStatus(message.result?.status, entry.status);
-    if (status === null || (waiter.type === 'node' && (status.running || !isRecord(message.result.node)))) return null;
+    const status = threewayStatus(message.result?.status, entry.status, entry.facts);
+    if (status === null || (waiter.type === 'node' && !(isDeepStrictEqual(status, entry.status) && isRecord(message.result.node)))) return null;
     return { ...message, result: { ...message.result, status } };
   }
   function attach(entry) {
@@ -891,7 +907,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
     // A flop solve that stood and was told to go on is, until its solver has answered, one that is starting: how it stood is
     // over, and may be so for as long as an iteration takes. (A turn's or river's is said as it always was.)
     if (entry.flop && entry.moving && entry.state === 'done' && !entry.failed) return { solveId, spotId, ...(entry.three ? { players: 3 } : {}), state: 'starting' };
-    // (What the time of one that runs may come to: each time it is told to go on it is given the whole of it again.)
+    // (What the time of one that runs may come to: each time one that stood is told to go on it is given the whole of it again.)
     const limited = entry.flop && !entry.failed && entry.state === 'running' && entry.status ? { limitMs: entry.stoodMs + entry.bounds.deadlineMs } : {};
     if (entry.bot) return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...botStatus(entry.status, entry.bot) };
     if (entry.three) return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...threewayProgress(entry.status, entry.failed), ...limited };
@@ -1288,6 +1304,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
         const { threads: count, limit } = admitted;
         const three = ofThree(entry.spec);
         fresh = own(spotId, entry, 'starting', null, three ? threewayBounds(kernelSpot) : undefined);
+        if (three) fresh.facts = threewayFacts(kernelSpot);
         fresh.settings = settings;
         fresh.workers = count;
         fresh.active = playing() ? 1 : count;
