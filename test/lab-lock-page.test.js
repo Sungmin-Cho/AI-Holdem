@@ -503,44 +503,59 @@ test('why a lock was refused, when it says something of the basis\'s reaches, go
   for (const refusal of [{ ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-unreached' }, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 9000, limit: 4000 }]) {
     const words = labError(refusal.code, refusal);
     const what = refusal.reason;
-    const page = await open(t, { svc: lockService() });
-    await riverSolved(page);
-    const lockAgain = async () => { lockButton(page).click(); await page.settled(); write(page, ['100', '0']); page.press('고정하고 다시 풀기'); };
-    const said = () => page.status().includes(words);
-    page.svc.refusals['/api/lab/solve'] = refusal;
+    // Each case on a page of its own: a solve that stands, and a lock of its first decision that the service refuses so.
+    const solved = async () => { const page = await open(t, { svc: lockService() }); await riverSolved(page); return page; };
+    const lockRefused = async (page) => {
+      lockButton(page).click();
+      await page.settled();
+      write(page, ['100', '0']);
+      page.svc.refusals['/api/lab/solve'] = refusal;
+      page.press('고정하고 다시 풀기');
+    };
+    const said = (page) => page.status().includes(words);
     // Said; the page is covered: it goes, and does not come back with the content.
-    await lockAgain();
-    await page.settled();
-    assert.equal(said(), true, `${what}: said`);
-    page.hide();
-    await page.settled();
-    assert.equal(said(), false, `${what}: gone with the cover`);
-    page.back();
-    await page.settled();
-    assert.equal(said(), false, `${what}: not said again`);
+    {
+      const page = await solved();
+      await lockRefused(page);
+      await page.settled();
+      assert.equal(said(page), true, `${what}: said`);
+      page.hide();
+      await page.settled();
+      assert.equal(said(page), false, `${what}: gone with the cover`);
+      page.back();
+      await page.settled();
+      assert.equal(said(page), false, `${what}: not said again`);
+    }
     // Heard while the page is covered: not put on the screen, then or after.
-    const held = page.svc.hold('/api/lab/solve');
-    await lockAgain();
-    await held.reached;
-    page.hide();
-    held.go();
-    await page.settled();
-    assert.equal(said(), false, `${what}: heard while covered`);
-    page.back();
-    await page.settled();
-    assert.equal(said(), false, `${what}: nor after`);
-    // Said; a measurement run opens: it goes, and is not kept to be said again (the lock takes the spot off too).
-    await lockAgain();
-    await page.settled();
-    assert.equal(said(), true, `${what}: said again`);
-    page.svc.locked = 'GRID_LOCKED';
-    page.checkGate();
-    await page.settled();
-    assert.deepEqual([said(), page.controller.state.spotRefused], [false, null], `${what}: gone with the lock`);
-    page.svc.locked = null;
-    page.checkGate();
-    await page.settled();
-    assert.equal(said(), false, `${what}: not said after the lock`);
+    {
+      const page = await solved();
+      const held = page.svc.hold((route, body) => route === '/api/lab/solve' && Array.isArray(body?.locks));
+      await lockRefused(page);
+      await held.reached;
+      page.hide();
+      held.go();
+      await page.settled();
+      assert.equal(page.svc.sent('/api/lab/solve', 'POST').filter((request) => Array.isArray(request.body.locks)).length, 1, `${what}: the lock was asked for`);
+      assert.deepEqual([said(page), page.controller.state.spotRefused], [false, null], `${what}: heard while covered`);
+      page.back();
+      await page.settled();
+      assert.equal(said(page), false, `${what}: nor after`);
+    }
+    // Said; a measurement run opens: it goes, and is not kept to be said again.
+    {
+      const page = await solved();
+      await lockRefused(page);
+      await page.settled();
+      assert.equal(said(page), true, `${what}: said again`);
+      page.svc.locked = 'GRID_LOCKED';
+      page.checkGate();
+      await page.settled();
+      assert.deepEqual([said(page), page.controller.state.spotRefused], [false, null], `${what}: gone with the lock`);
+      page.svc.locked = null;
+      page.checkGate();
+      await page.settled();
+      assert.equal(said(page), false, `${what}: not said after the lock`);
+    }
   }
 });
 
