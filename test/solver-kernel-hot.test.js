@@ -403,6 +403,10 @@ test('a heap one page smaller than the largest entry needs leaves the shard on o
   assert.equal(estimate.coordinator.hot, undefined);
   assert.equal(estimate.total, estimateKernelBytes(kernelSpot, { threads: 0 }).total);
   assert.ok(heapPlan(kernelSpot, entries, least));
+  // The arenas are for the blocks, which have decisions: with everything in there is none, and only the row beside them.
+  const allIn = prepareKernelSpot({ ...FLOP, stack: 0 });
+  const { shape, heaps: [{ layout }] } = heapPlan(allIn, planSplit(allIn, { threads: 0 }).entries[0], HOT_LIMIT);
+  assert.equal(layout.values - layout.reach, Math.ceil(shape.rowBytes / 64) * 64);
 });
 
 test('the loops reach the last bytes of the largest heap', (t) => {

@@ -10,7 +10,7 @@
 // and ties. Decisions of more actions are the tests' to check.
 import { createHash } from 'node:crypto';
 import { HOT_LIMIT } from '../training/solver/kernel-heap.js';
-import { createLocalSolver } from '../training/solver/kernel-split.js';
+import { BASE_BYTES, createLocalSolver, kernelBudget } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 
 /** The spot, written out (no chart is read), how it is solved, and what the JavaScript kernel says: a hash of the storage and the two exploitabilities. */
@@ -38,6 +38,16 @@ export function checkAnswer(local) {
 let known = null;
 /** Forgets what was found, so that the next call checks again (tests). */
 export function forgetHotCheck() { known = null; }
+
+/**
+ * What this process holds at most while hotCheck runs, counted as a solve on no worker is (kernelBudget): the solve in a
+ * heap and, when its answer is not the written one, the JavaScript kernel's beside it. 0 once it is known: nothing is run.
+ */
+export function hotCheckBytes() {
+  if (known) return 0;
+  const { total, plain } = kernelBudget(prepareKernelSpot(CHECK.spec), { threads: 0, hot: { limit: HOT_LIMIT } });
+  return total + plain.total - BASE_BYTES.process;
+}
 
 /**
  * { passed, reason }. Passed: the answer is the written one, or (`reason` 'pin-stale') it is not and yet the one the

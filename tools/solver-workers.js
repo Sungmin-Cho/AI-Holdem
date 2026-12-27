@@ -23,7 +23,7 @@ import { hotEligible, hotOf } from '../training/solver/kernel-heap.js';
 import { checkLocks, createPart } from '../training/solver/kernel.js';
 import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, exportNeed, kernelBudget, planSplit, strategyQuery, valuesQuery } from '../training/solver/kernel-split.js';
 import { spotUtility } from '../training/solver/kernel-utility.js';
-import { hotCheck } from './solver-hot-check.js';
+import { hotCheck, hotCheckBytes } from './solver-hot-check.js';
 import { PROTOCOL, ownPage } from './solver-worker-thread.js';
 
 const WORKER_URL = new URL('./solver-worker-thread.js', import.meta.url);
@@ -146,7 +146,7 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *                 eligible (hotEligible: a flop in chips); false, and any other solve: the JavaScript kernel. The numbers
  *                 are the same. `engine` of the solver then says how it runs: { name: 'wasm' | 'js' | 'mixed', reason };
  *                 null when it was not asked or not eligible. Asked with a `maxBytes` that only the JavaScript kernel
- *                 fits in, that is what solves it
+ *                 fits in, or that the check of the machine, not made yet, does not fit in, that is what solves it
  * A start that fails ends the workers it started and rejects; the error carries `close()` to retry an end that was
  * not confirmed. What these may be for the solve to be what it says: training/solver/kernel-base.js.
  */
@@ -174,7 +174,8 @@ export async function createWorkerSolver({ kernelSpot, threads = 0, active = Inf
     if (hot && !hotEligible({ spot, general: internal.general, lanes, locks })) hot = false;
     if (hot) {
       const budget = kernelBudget(spot, { ...options, hot });
-      if (budget.total <= maxBytes) { estimate = budget.hot; bytes = budget.total; } else {
+      // The check of the machine is within the limit too (a solve of the lab says no limit here: tools/lab-solver-job.js).
+      if (budget.total <= maxBytes && (maxBytes === Infinity || hotCheckBytes() <= maxBytes)) { estimate = budget.hot; bytes = budget.total; } else {
         hot = false;
         engine = engineOf([{ name: 'js', reason: 'not-admitted' }]);
         estimate = budget.plain;

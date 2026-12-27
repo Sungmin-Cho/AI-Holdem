@@ -9,12 +9,12 @@ import { FLOP_CHILD_BYTES, FLOP_HOT, admitFlop, admitFlopAt, flopBytes, flopQuer
 import { HOT_LIMIT, heapPlan, hotChoice, laneChoice } from '../training/solver/kernel-heap.js';
 import { NODE } from '../training/solver/kernel-base.js';
 import { forgetHotModule } from '../training/solver/kernel-hot.js';
-import { estimateKernelBytes, exportNeed, kernelBudget, planSplit, queryArenaVectors, queryTableBytes } from '../training/solver/kernel-split.js';
+import { BASE_BYTES, estimateKernelBytes, exportNeed, kernelBudget, planSplit, queryArenaVectors, queryTableBytes } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { packLocks } from '../training/solver/locks.js';
 import { normalizeSpec } from '../training/solver/spot.js';
 import { createLabSolve } from '../tools/lab-solver-job.js';
-import { CHECK, checkAnswer, forgetHotCheck, hotCheck } from '../tools/solver-hot-check.js';
+import { CHECK, checkAnswer, forgetHotCheck, hotCheck, hotCheckBytes } from '../tools/solver-hot-check.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { createWorkerSolver } from '../tools/solver-workers.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
@@ -87,6 +87,7 @@ test('what leaves a hot solve is a copy on buffers of its own, and the solve goe
 });
 
 test('an export whose copy does not fit the limit is refused before anything is asked for, and the solve goes on; at the limit it is given', async () => {
+  hotCheck(); // (made: these limits are for the solve)
   const kernelSpot = prepareKernelSpot(FLOP);
   for (const threads of [0, 1, 2]) {
     const budget = kernelBudget(kernelSpot, { threads, general: false, hot: HOT });
@@ -337,7 +338,34 @@ test('a solve that is not a flop in chips is not touched: no check, no engine, t
   assert.equal(compiled, 0);
 });
 
+test('a limit the check of the machine does not fit in is not exceeded by making it: the JavaScript kernel solves, until the check was made within one that holds it', async () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const { total, plain } = kernelBudget(kernelSpot, { threads: 0, hot: HOT });
+  let made = 0;
+  await withWasm((real) => ({ Memory: function Memory(...args) { made += 1; return new real.Memory(...args); } }), async () => {
+    const need = hotCheckBytes();
+    // The check's heap, and beside it the JavaScript kernel's solve of the same spot: more than this small solve takes.
+    const check = kernelBudget(prepareKernelSpot(CHECK.spec), { threads: 0, hot: HOT });
+    assert.equal(need, check.total + check.plain.total - BASE_BYTES.process);
+    assert.ok(total < need && need < FLOP_CHILD_BYTES, `${total} ${need}: what the lab admits always holds it`);
+    for (const maxBytes of [total, need - 1]) {
+      const { solver } = await solve(kernelSpot, { hot: HOT, maxBytes }, 1);
+      engineIs(solver, 'js', 'not-admitted');
+      assert.equal(solver.bytes, plain.total);
+    }
+    assert.equal(made, 0, 'no heap was made');
+    const checked = await createWorkerSolver({ kernelSpot, hot: HOT, maxBytes: need });
+    engineIs(checked, 'wasm');
+    await checked.close();
+    assert.equal(made, 2, 'the check\'s and the solve\'s');
+    assert.equal(hotCheckBytes(), 0);
+    const known = await createWorkerSolver({ kernelSpot, hot: HOT, maxBytes: total });
+    engineIs(known, 'wasm');
+    await known.close();
+  });
+});
 test('a limit that holds only the JavaScript kernel is solved by it: the lab chooses fewer workers first, a solve with its workers chosen does not', async () => {
+  hotCheck(); // (made: these limits are for the solve)
   const kernelSpot = prepareKernelSpot(FLOP);
   for (const threads of [1, 2]) {
     const { total, plain } = kernelBudget(kernelSpot, { threads, general: false, hot: HOT });
