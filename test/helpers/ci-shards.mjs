@@ -56,7 +56,12 @@ export const NAMED = {
   // 12.0 median over the runs behind #470) and gave loop the solver kernel and lab-trainer-log instead.
   // lab-trainer-log (8.8 / 6.0 min on Windows / Linux) was hashed into learning-a; solver-kernel (#412) came from recovery.
   // game-loop-identity-changed (3.5 / 3.9 min on Windows) came from study-b (#489).
-  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js'],
+  // lab-analysis-service: the tournament analysis (#545) over the lab's service, a few whole solves in it: 1.9 / 3.6 min on Windows
+  // Node 20 / 22 and 1.5 / 1.8 on Linux. It came from loop-b at #502. Over the PR's run 52049680240 and six of main (52049443347,
+  // 52022992292, 52007081111, 51994046688, 51965747416, 51953038624), Windows median/max minutes, Node 20 | Node 22: loop-b 30.5/35.8 |
+  // 33.1/39.1 with it and the hot loops' files, and 27.2/32.5 | 27.7/33.5 without; loop 27.7/33.6 | 28.7/33.2 with it; recovery
+  // 28.5/30.3 | 24.6/32.1 with the hot loops' files. Linux loops is then at most 31.2, mixed 30.5.
+  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js'],
   // game-loop-finalize (13.7 / 14.6 min on Windows) went to study-c; participant-api joined (#470).
   // lab-solver-differential (#445) was the room #470 kept here and took loop-b to 28.3 / 29.1 min on Node 20 and 35.4 once on
   // Node 22 (#489, four runs); it joined the other lab files in study-c. policy-v3-gates (3.0 / 4.2 min) came from study-b.
@@ -77,14 +82,9 @@ export const NAMED = {
     'lab-solver-threeway.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
     'solver-threeway-terminals.test.js',
-    // the tournament analysis (#545) over the lab's service, a few whole solves in it: 2.2 min on Windows Node 20 and 0.8 on Linux in its
-    // PR's run 51930799876, where it was hashed into rest and took that to 35.5 on Windows. Over the five main runs and PR 529's named
-    // above, Linux rest is the one row over 35 (36.9 on Node 20) without it; loop-b has the lowest Windows max there, 28.9 / 27.7, and Linux mixed 23.3 / 24.1.
-    'lab-analysis-service.test.js',
-    // The flop's hot loops in WebAssembly (#502): 2.0 / 1.6 min together on Windows Node 20 / 22 and 1.3 / 1.8 on Linux in its
-    // PR's run 52016801149, where they were unnamed (in learning-b and learning-a, 34 / 30 and 25 / 35 min in all; Linux rest,
-    // 28 / 36). There loop-b had the lowest Windows max, 23 / 28, and Linux mixed took 22 / 20.
-    'solver-hot-workers.test.js', 'solver-kernel-hot.test.js'],
+    // (lab-analysis-service (#545) and the two files of the flop's hot loops (#502) were here together for one run, 52049680240, which
+    // took 37.5 min on Windows Node 22: see loop and recovery.)
+  ],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
@@ -104,7 +104,10 @@ export const NAMED = {
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
   // reason; the lighter solver-kernel-* files spread by name. solver-kernel itself moved to loop at #470.
   // server-security-gates left for loop-b at #514.
-  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js'],
+  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js',
+    // The flop's hot loops in WebAssembly (#502), on up to five worker threads: 1.5 / 1.8 min together on Windows Node 20 / 22 and
+    // 1.5 / 1.9 on Linux. The Windows shard with the lowest max over the seven runs named at loop; on Linux it is in mixed.
+    'solver-hot-workers.test.js', 'solver-kernel-hot.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land. lab-service was hashed into
   // study-b (2.5 min on Windows). lab-solver-process (#445): the solver child's relay and lifetime with real processes,
   // 1.7 / 1.8 min on Windows Node 20 / 22 and 1.4 / 1.5 on Linux in its PR's run 50255218647 (attempt 1, in study-a).
