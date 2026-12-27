@@ -143,7 +143,7 @@ test('the number of players is said by a spot to make, and a request that says o
   assert.deepEqual(await ask('POST', 'spot-edit', { players: 3, spotId: 'a'.repeat(24), ranges: FEW }), form);
   // Three have a caller and no defender, two the other way round; and three say their tree, by its name, and their depth.
   for (const body of [{ ...RIVER, defender: 'BB' }, { ...RIVER, caller: undefined }, { ...HEADSUP, caller: 'BB' }, { ...RIVER, flopLine: undefined }, { ...RIVER, board: BOARD.slice(0, 3) },
-    { ...RIVER, tree: undefined }, { ...RIVER, depth: undefined }, { ...RIVER, tree: { bet: [0.5], raise: [], maxRaises: 0 } }]) assert.deepEqual(await ask('POST', 'spot', body), form, JSON.stringify(body));
+    { ...RIVER, tree: undefined }, { ...RIVER, depth: undefined }, { ...RIVER, seated: undefined }, { ...RIVER, opener: undefined }, { ...RIVER, street: undefined }, { ...RIVER, tree: { bet: [0.5], raise: [], maxRaises: 0 } }]) assert.deepEqual(await ask('POST', 'spot', body), form, JSON.stringify(body));
   session(store, openRun());
   for (const players of [2, 3, 4, '3', null, [3]]) {
     assert.deepEqual(await ask('POST', 'spot', { ...RIVER, players }), LOCKED, JSON.stringify(players));
@@ -443,12 +443,16 @@ test('no question is dealt, graded or recorded of three, no other view is made, 
   assert.deepEqual(await json('POST', 'solve', { spotId, replace: solveId, exploit: { policyId: EXPLOIT_POLICY_IDS[0], side: 0 } }), refused('exploit-spot'));
   assert.deepEqual([made.length, made[0].terminated, made[0].posted.length], [1, false, posted]);
   // The third player is asked about as the two others are; of two players there is no third.
-  const third = await json('POST', 'node', { solveId, path: [0, 0], side: 2, hand: ['8h', '8c'], revision });
-  assert.deepEqual([third.status, third.node.player, third.node.hand.cards.length], [200, 2, 2]);
+  const asked = [];
+  for (const [side, hand] of [['Ah', 'Ad'], ['Kh', 'Qh'], ['8h', '8c']].entries()) {
+    const { status, node } = await json('POST', 'node', { solveId, path: Array(side).fill(0), side, hand, revision });
+    asked.push([status, node?.player, node?.hand?.cards?.length]);
+  }
+  assert.deepEqual(asked, [[200, 0, 2], [200, 1, 2], [200, 2, 2]]);
   // A class of the player who acts is told hand by hand when it is asked for, and not otherwise.
   const classed = await json('POST', 'node', { solveId, path: [], detail: 'AA', revision });
   assert.deepEqual([classed.status, classed.node.detail.length, classed.node.detail.every(({ cards }) => cards.every((card) => card[0] === 'A'))], [200, 6, true]);
-  assert.equal(Object.hasOwn(third.node, 'detail'), false);
+  assert.equal(Object.hasOwn((await json('POST', 'node', { solveId, path: [], revision })).node, 'detail'), false);
   assert.deepEqual(await json('POST', 'node', { solveId: 'a'.repeat(24), path: [], side: 2, hand: ['8h', '8c'], revision }), { status: 400, ok: false, code: 'USAGE' });
 });
 
@@ -565,6 +569,7 @@ test('what a solver of three says of its solve is looked at as it is heard: one 
     'as it runs, measured before it began': said('progress', () => measured(-1)),
     'measured and not when': said('done', () => ({ measuredAt: null })),
     'two gains': said('done', ({ gains }) => ({ gains: gains.slice(1) })),
+    'four gains, and their shares': said('done', ({ gains, gainShares }) => ({ gains: [...gains, 0], gainShares: [...gainShares, NaN], maxGainShare: NaN, converged: false })),
     'two gains, and their shares': said('done', () => ({ gains: [pot, pot], gainShares: [1, 1], maxGainShare: 1, converged: false })),
     'a gain that is no number': said('done', () => ({ gains: [null, 0, 0], gainShares: [0, 0, 0], maxGainShare: 0, converged: true })),
     'no gains, and when they were measured': said('done', () => ({ gains: null })),
@@ -595,6 +600,7 @@ test('what a solver of three says of its solve is looked at as it is heard: one 
     'an event there is none of': (message) => (message.event === 'done' ? { ...message, event: 'over', status: { ...message.status, elapsedMs: WRONG } } : message),
     // The start is answered before anything else is said, of a solve that has yet to begin.
     'done before it began': answer((message) => ({ event: 'done', status: { ...message.result.status, running: false, stopped: 'stopped' }, notices: 0 })),
+    'begun by failing': answer((message) => ({ event: 'failed', code: 'SOLVER_INTERNAL', status: { ...changed(message.result.status, () => none(undefined)), running: false, stopped: 'failed' }, notices: 0 })),
     'begun further on': answer((message) => ({ ...message, result: { ...message.result, status: { ...message.result.status, iteration: 5, revision: 5 } } })),
     'begun as a solve of two': answer((message) => ({ ...message, result: { ...message.result, status: { ...message.result.status, players: 2, exploitabilityBb: 1.6, exploitabilityShare: 0.2 } } })),
     'begun, and not said to run': answer((message) => ({ ...message, result: { ...message.result, status: changed(message.result.status, () => ({ running: undefined })) } })),
@@ -649,6 +655,7 @@ test('a node is told, and its charts go on record, only when the solver answers 
   const spotId = await few();
   const status = (edit) => ({ result, ...message }) => ({ ...message, result: { ...result, status: edit(result.status) } });
   const cases = {
+    'a node that is null': ({ result, ...message }) => ({ ...message, result: { ...result, node: null } }),
     'no node': ({ result, ...message }) => ({ ...message, result: { status: result.status } }),
     'not a node': ({ result, ...message }) => ({ ...message, result: { ...result, node: 'check' } }),
     'no word of the solve': status(() => undefined),
@@ -695,7 +702,7 @@ test('a solve of three comes to stand, fails and sets out again by its events, o
   };
   for (const [label, edit] of Object.entries(cases)) {
     session(store, null);
-    const { solveId, revision } = await solved(spotId);
+    const { solveId, revision, stopped } = await solved(spotId);
     session(store, PRACTICE);
     const rows = ledger(store).length;
     const worker = made.at(-1);
@@ -716,7 +723,7 @@ test('a solve of three comes to stand, fails and sets out again by its events, o
     change = null;
     assert.equal(ledger(store).length, rows, `${label}: nothing was shown`);
     const { solve } = await json('GET', `solve?id=${solveId}`);
-    assert.deepEqual([solve.state, solve.stopped, FOUND.filter((key) => Object.hasOwn(solve, key))], ['failed', 'target', []], label);
+    assert.deepEqual([solve.state, solve.stopped, FOUND.filter((key) => Object.hasOwn(solve, key))], ['failed', stopped, []], label);
     await until(() => worker.terminated, label);
   }
   // Nor is an event told of one that stands, unless it failed.
@@ -769,7 +776,7 @@ test('a solve of three that ran out of time stands at what it came to, measured 
   assert.deepEqual([late.state, late.stopped, late.iteration, late.measuredAt, late.gains.length, late.elapsedMs], ['done', 'deadline', 1, 1, 3, THREEWAY_DEADLINES.river]);
   assert.equal((await lab.json('POST', 'node', { solveId: late.solveId, path: [], revision: 1 })).status, 200);
   const done = await lab.solved(spotId);
-  assert.deepEqual([done.solveId, done.state, done.stopped, done.iteration], [late.solveId, 'done', 'target', 20]);
+  assert.deepEqual([done.solveId, done.state, done.stopped, done.iteration], [late.solveId, 'done', 'goal', 20]);
 });
 
 test('what a solver says as it has heard of a game is how many notices it has heard: nothing of its solve is taken from that', async (t) => {
@@ -932,6 +939,17 @@ test('a solve of three and the analysis of a tournament have the one place betwe
   made[1].unconfirmed = false;
   const { solve } = await json('POST', 'solve', { spotId, iterations: 20 });
   assert.deepEqual([(await over(solve.solveId)).state, made.length, made[1].terminated], ['done', 3, true]);
+});
+
+test('a lab that is closed says so, whatever was asked of a solve of three and whatever run is open', async (t) => {
+  const { store, service, few, solved } = await served(t);
+  const { solveId, revision } = await solved(await few());
+  await service.dispose();
+  session(store, openRun());
+  const node = { solveId, path: [], revision };
+  for (const [label, asked] of Object.entries({ node, extra: { ...node, extra: true }, equity: { ...node, equity: true } })) assert.deepEqual(await refusal(service.node(asked, () => {})), ['LAB_NOT_FOUND', null], label);
+  assert.deepEqual(await refusal(service.grade({ ...node, side: 0, hand: ['Ah', 'Ad'], action: 0 }, () => {})), ['LAB_NOT_FOUND', null]);
+  assert.deepEqual(await refusal(service.deal({ solveId, revision }, () => {})), ['LAB_NOT_FOUND', null]);
 });
 
 test('solved in the real child, with its own threads, for prize money too: the answers are those of its job in this process', async (t) => {

@@ -809,7 +809,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
   // place, is none it could have. Its start is answered before anything else is told, and an event is the one its status is told with;
   // that it has heard of a game is the one word that says nothing of its solve. A solve comes to stand, and fails, by an event alone;
   // one that stands sets out when it is told to go on, and no event is told of it but that it failed. So any other answer says
-  // what was said last, a node's always.
+  // what was said last. A node is of one that stands.
   function heardOfThree(entry, message) {
     if (message.event === 'heard') return { event: 'heard', notices: message.notices };
     if (message.event) {
@@ -821,8 +821,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
     if (!waiter || !message.ok) return message;
     const { type } = waiter;
     const status = threewayStatus(message.result?.status, entry.status, entry.facts);
-    if (status === null || (type === 'node' && !isRecord(message.result.node))) return null;
-    const runs = status.running && (type === 'more' || (type !== 'node' && entry.status?.running !== false));
+    if (status === null || (type === 'node' && (status.running || !isRecord(message.result.node)))) return null;
+    const runs = status.running && (type === 'more' || entry.status?.running !== false);
     if (!runs && !isDeepStrictEqual(status, entry.status)) return null;
     return { ...message, result: { ...message.result, status } };
   }
