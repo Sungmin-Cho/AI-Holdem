@@ -1260,6 +1260,15 @@ function icmOutcomeLine(summary) {
   return `${ICM_LINEAR_KO} ${seats === 2 ? '그래서 값은 칩 EV의 상수배입니다.' : '다만 3인 플랍 끝의 음의 몫은 ICM에서만 0에서 잘라 다시 나누므로 값이 칩 EV의 상수배와 조금 다를 수 있습니다.'}`;
 }
 
+// (#498 PR-B2b, the coordinator's ruling on the B10 time targets) Six seats in prize money take the caps table icm-v1, where chip EV
+// keeps three seats at every level: the sentence names the first level that keeps two, from the result's own caps.
+const CAPS_LEVELS_KO = ['블라인드', '오픈', '3벳', '4벳'];
+function icmSixCapsLine(digits) {
+  const level = [...digits].findIndex((cap) => Number(cap) < 3);
+  const from = CAPS_LEVELS_KO[level] ?? '4벳';
+  return `ICM 6인은 칩 EV 6인(단계마다 3명)과 달리 ${from}부터 두 좌석까지만 팟에 남깁니다. 세 좌석이 남는 끝은 ICM 계산이 무거워 풀이 시간을 맞추려고 줄였고, 이 상한이 ICM 값을 얼마나 바꾸는지는 재지 않았습니다.`;
+}
+
 /**
  * The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. `summary`, the
  * result's: some labels say more of a result in prize money (#498 PR-B2b, DESIGN §13.8); without it a label is said as for chip EV.
@@ -1273,7 +1282,7 @@ export function abstractionLine(label, summary = null) {
   if (label === 'tree-v2') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나(크기 표 v1), 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 레이즈 뒤에는 레이즈가 없습니다. 짧은 스택이 콜로 올인한 뒤에도 남은 좌석은 레이즈할 수 있고, 팟에 두 좌석 이상이 남은 채 한 좌석이라도 칩을 다 넣고 베팅이 끝나면 남은 좌석도 더 걸지 않고 바로 쇼다운합니다. 예를 들어 100·100·100·15BB(앤티 100%)에서 두 좌석이 30.36BB씩 넣은 뒤 15BB인 BB가 콜로 올인해 베팅이 끝나면, 두 좌석은 69.64BB씩 남긴 채 쇼다운합니다.';
   const caps = /^caps-([0-9]+)$/.exec(label);
   // (DESIGN §7, J4: what the caps change, as the prototype before the design measured it, and what it did not measure)
-  if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다. 설계 전 시제품에서 3벳부터 2명으로 줄이면 상한 3과 견줘 블라인드 밖 좌석의 EV가 6인 100BB에서 최대 0.018BB, 9인 100BB에서 최대 0.032BB 달라졌습니다(블라인드의 차이와 상한 3 자체의 효과는 재지 않았습니다).`;
+  if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다. 설계 전 시제품에서 3벳부터 2명으로 줄이면 상한 3과 견줘 블라인드 밖 좌석의 EV가 6인 100BB에서 최대 0.018BB, 9인 100BB에서 최대 0.032BB 달라졌습니다(블라인드의 차이와 상한 3 자체의 효과는 재지 않았습니다).${icm && summary?.seats === 6 ? ` ${icmSixCapsLine(caps[1])}` : ''}`;
   if (label === 'independent-seats') return '좌석 사이의 카드 제거를 무시한 독립 좌석 근사입니다.';
   if (label === 'triple-table-sampled') return '3인 쇼다운 확률은 표본으로 만든 표에서 옵니다(몬테카를로 잡음 RMS 0.45%p). 3인 테이블에서는 한 좌석이 접은 뒤 두 좌석의 올인도 이 표에서 옵니다. 4인 이상에서 두 좌석만 남은 올인은 정확한 2인 표의 값입니다.';
   const rank = /^three-way-rank-([0-9]+)$/.exec(label);

@@ -14,6 +14,8 @@ import { encodeResult } from '../training/preflop-solver/result.js';
 import { jointModel } from '../training/preflop-solver/model.js';
 import { pairSource } from '../training/pushfold/pf-source.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
+import { buildTree } from '../training/preflop-solver/tree.js';
+import { CAPS_TABLES, capsTableHash } from '../training/preflop-solver/caps.js';
 import {
   ENCODING_VERSION, KERNEL_VERSION, LOWRANK_ICM_VERSION, LOWRANK_VERSION, RESULT_SCHEMA, TREE_VERSION,
 } from '../training/preflop-solver/versions.js';
@@ -139,4 +141,71 @@ test('O11 (request): every seat paid the same is PREFLOP_UNSUPPORTED icm-flat; a
   assert.equal(codeOf(() => preflopLabRequest({ seats: 8, stacksBb: Array(8).fill(30), anteBbPercent: 0, payouts: 'mtt-ft-9' })), 'PAYOUTS_INVALID');
   // an invalid request is invalid before it is unsupported
   assert.equal(codeOf(() => preflopLabRequest({ seats: 2, stacksBb: [40, 14], anteBbPercent: 0, payouts: [5000, 5000] })), 'PREFLOP_SPEC_INVALID');
+});
+
+// (#498 PR-B2b, the coordinator's ruling on the B10 time targets) A spec in prize money of six seats takes the caps table icm-v1:
+// two seats in the pot from the four-bet, where v1 keeps three (an end of three seats is what ICM pays most for, and six seats under
+// v1 have the most of them). Chip EV and every other seat count keep v1: their trees, tables and spec hashes are those of before.
+const ICM_SIX_CAPS = [3, 3, 3, 2];
+const LAB_PIN = (name) => fs.readFileSync(new URL(`../training/data/${name}`, import.meta.url), 'utf8').split(/\s+/)[0];
+const REAL_PINS = { pair: LAB_PIN('allin2-v1.sha256'), triple: LAB_PIN('allin3-v1.sha256') };
+const labOf = (stacksBb, payouts = null, ante = 100) => labSpecOf(preflopLabRequest({ seats: stacksBb.length, stacksBb, anteBbPercent: ante, payouts }), { pins: REAL_PINS });
+const PRIZES_OF = (seats) => (seats === 2 ? [6000, 4000] : 'sng-50-30-20');
+
+test('B2b caps: six seats in prize money take icm-v1 ([3,3,3,2]), its id and content hash in the spec; chip EV and other seat counts keep v1', () => {
+  assert.deepEqual(Object.keys(CAPS_TABLES), ['v1', 'icm-v1']);
+  const icmTable = CAPS_TABLES['icm-v1'];
+  assert.deepEqual(JSON.parse(JSON.stringify(icmTable)), { id: 'icm-v1', rows: [{ seats: [6, 6], caps: ICM_SIX_CAPS }] });
+  for (let seats = 2; seats <= 9; seats += 1) {
+    const stacksBb = Array(seats).fill(100);
+    const chip = labOf(stacksBb).spec.tree.caps;
+    const prize = labOf(stacksBb, PRIZES_OF(seats)).spec.tree.caps;
+    assert.equal(chip.table, 'v1', `chip ${seats}`);
+    assert.equal(chip.tableHash, capsTableHash(CAPS_TABLES.v1), `chip ${seats}`);
+    if (seats === 6) {
+      assert.deepEqual(prize, { table: 'icm-v1', tableHash: capsTableHash(icmTable), values: ICM_SIX_CAPS });
+    } else {
+      assert.deepEqual(prize, chip, `prizes ${seats}: v1's`);
+    }
+  }
+  // the normal form resolves to itself, and an ICM spec may still name v1 (as a test does to compare the trees)
+  const six = labOf(Array(6).fill(100), 'sng-50-30-20').spec;
+  assert.deepEqual(resolveSpec({ ...six }).spec, six);
+  assert.deepEqual(resolveSpec({ ...six, tree: { ...six.tree, caps: 'v1' } }).spec.tree.caps.values, [3, 3, 3, 3]);
+});
+
+test('B2b caps: the spec hashes of chip EV and of other seat counts in prize money are those of before the ICM table (pinned)', () => {
+  // computed at 189b77e1, before icm-v1: the B10 rows measured on those specs stay those specs
+  assert.equal(labOf(Array(6).fill(100)).hash, 'a49edd99f9ec4c08742acc4360e1d12f6339f195acfca97003178a5211f087d8');
+  assert.equal(labOf([15, 100, 100, 100, 100, 100]).hash, 'f9e790171e265b7efd720da98ede567835dad977d0b1a34fe45c1876bc426805');
+  assert.equal(labOf(Array(5).fill(100), 'sng-50-30-20').hash, '4c8187ab0f9e147ac64588b83c8e00b3125b4fa776ee5830b5e4ca28902aeaab');
+  assert.equal(labOf(Array(7).fill(100), 'sng-50-30-20').hash, '026e95315274ba075802ad84b7a42c04f8abd49405c958d602f5e0e83794dc75');
+  // six seats in prize money: another hash than before (8b57a5d3…, under v1)
+  assert.notEqual(labOf(Array(6).fill(100), 'sng-50-30-20').hash, '8b57a5d3c044f9bdebd15c7ae880aebb5fcc1829b51bfdfc1b8430f70d18c76c');
+});
+
+test('B2b caps: the trees: chip six seats keep v1\'s (pinned counts); six seats in prize money keep at most two seats from the four-bet', () => {
+  const count = ({ spec, tables }) => {
+    const tree = buildTree(spec, tables);
+    return [tree.nodes.length, tree.terminals.length, tree.terminals.filter((t) => t.inSeats.length >= 3).length];
+  };
+  assert.deepEqual(count(labOf(Array(6).fill(100))), [6403, 7604, 2874]);
+  assert.deepEqual(count(labOf([15, 100, 100, 100, 100, 100])), [4807, 5770, 2259]);
+  const six = labOf(Array(6).fill(100), 'sng-50-30-20');
+  assert.deepEqual(count(six), [3543, 4400, 286]);
+  // the same tree as the chip spec with these caps given: the caps are all the table changes
+  const given = resolveSpec({ ...labOf(Array(6).fill(100)).spec, tree: { sizes: 'v1', shape: 'full', caps: ICM_SIX_CAPS } });
+  assert.deepEqual(count(given), [3543, 4400, 286]);
+  // seven seats in prize money: v1's tree
+  assert.deepEqual(count(labOf(Array(7).fill(100), 'sng-50-30-20')), count(labOf(Array(7).fill(100))));
+});
+
+test('B2b caps: icm-v1 with another hash, or named for a seat count it has no row for, is PREFLOP_SPEC_INVALID; an injected table may not take its id', () => {
+  const six = labOf(Array(6).fill(100), 'sng-50-30-20').spec;
+  const messageOf = (fn) => { try { fn(); return null; } catch (error) { return `${error.code}: ${error.message}`; } };
+  assert.match(messageOf(() => resolveSpec({ ...six, tree: { ...six.tree, caps: { ...six.tree.caps, tableHash: 'c'.repeat(64) } } })), /^PREFLOP_SPEC_INVALID: .*caps table icm-v1 has another hash/);
+  assert.match(messageOf(() => resolveSpec({ ...six, tree: { ...six.tree, caps: { ...six.tree.caps, values: [3, 3, 3, 3] } } })), /^PREFLOP_SPEC_INVALID: .*caps table icm-v1 gives other values/);
+  const five = labOf(Array(5).fill(100), 'sng-50-30-20').spec;
+  assert.match(messageOf(() => resolveSpec({ ...five, tree: { ...five.tree, caps: 'icm-v1' } })), /^PREFLOP_SPEC_INVALID: .*caps table icm-v1 has no row for 5 seats/);
+  assert.match(messageOf(() => resolveSpec({ ...six, tree: { ...six.tree, caps: 'icm-v1' } }, { capsTable: { id: 'icm-v1', rows: [{ seats: [6, 6], caps: [3, 3, 2, 2] }] } })), /^PREFLOP_SPEC_INVALID: .*needs an id other than icm-v1/);
 });

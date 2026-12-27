@@ -284,3 +284,24 @@ test('O19: the decomposition\'s sentence in prize money says the order families\
   assert.doesNotMatch(line, /주 팟 몫|사이드 팟 몫|분해한 몫의 최소/);
   assert.match(abstractionLine('three-way-rank-16'), /주 팟 몫은 무게 RMS 0\.67%p/, 'chip EV: the shares\' errors as before');
 });
+
+// (#498 PR-B2b, the coordinator's ruling on the B10 time targets) Six seats in prize money take the caps table icm-v1: the caps
+// sentence says so, from the result's own caps, for those results only.
+test('B2b caps: the caps sentence of six seats in prize money says they keep two seats from the four-bet; chip EV and other seat counts do not', () => {
+  const six = summaryFrom('six');
+  const sixChip = summaryFrom('sixChip');
+  assert.ok(six.abstraction.includes('caps-3332'), six.abstraction.join());
+  assert.ok(sixChip.abstraction.includes('caps-3333'), sixChip.abstraction.join());
+  const said = /ICM 6인은 칩 EV 6인\(단계마다 3명\)과 달리 4벳부터 두 좌석까지만 팟에 남깁니다\. 세 좌석이 남는 끝은 ICM 계산이 무거워 풀이 시간을 맞추려고 줄였고, 이 상한이 ICM 값을 얼마나 바꾸는지는 재지 않았습니다\.$/;
+  assert.match(abstractionLine('caps-3332', six), said);
+  // the level it names is the result's: a result of three-bet caps would say the three-bet
+  assert.match(abstractionLine('caps-3322', six), /3벳부터 두 좌석까지만/);
+  assert.doesNotMatch(abstractionLine('caps-3333', sixChip), /ICM 6인/);
+  assert.doesNotMatch(abstractionLine('caps-3332'), /ICM 6인/, 'no summary: the chip sentence');
+  // four seats in prize money (v1, no caps below their seats but the label of a test) and seven: not said
+  const four = summaryFrom('four');
+  assert.doesNotMatch(abstractionLine('caps-3322', four), /ICM 6인/);
+  assert.doesNotMatch(abstractionLine('caps-3322', { ...four, seats: 7 }), /ICM 6인/);
+  // the sentence of the label as before, then this one
+  assert.ok(abstractionLine('caps-3332', six).startsWith(abstractionLine('caps-3332')), 'the chip sentence first');
+});

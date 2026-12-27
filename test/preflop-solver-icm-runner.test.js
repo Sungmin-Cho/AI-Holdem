@@ -439,11 +439,13 @@ const labPin = (name) => fs.readFileSync(new URL(`../training/data/${name}`, imp
 const LAB_PINS = { pair: labPin('allin2-v1.sha256'), triple: labPin('allin3-v1.sha256') };
 const labTableBytes = (table) => HEADER_BYTES + tableSpec(table).cells * tableSpec(table).recordBytes;
 const labEstimators = new Map();
-function labEstimate(stacksBb, ante, payouts, threads) {
-  const key = `${stacksBb} ${ante} ${payouts}`;
+// (`caps`: a caps table the spec names instead of the one the lab gives it, as v1 for six seats in prize money, to compare one tree)
+function labEstimate(stacksBb, ante, payouts, threads, { caps } = {}) {
+  const key = `${stacksBb} ${ante} ${payouts} ${caps}`;
   if (!labEstimators.has(key)) {
     const request = preflopLabRequest({ seats: stacksBb.length, stacksBb, anteBbPercent: ante, payouts });
-    const { spec, tables } = labSpecOf(request, { pins: LAB_PINS });
+    const lab = labSpecOf(request, { pins: LAB_PINS });
+    const { spec, tables } = caps === undefined ? lab : resolveSpec({ ...lab.spec, tree: { ...lab.spec.tree, caps } });
     labEstimators.set(key, preflopEstimator(spec, tables, labDescriptor(stacksBb.length, { pair: labTableBytes(2), triple: labTableBytes(3) }, { icm: payouts !== null })));
   }
   return labEstimators.get(key)({ threads });
@@ -499,8 +501,9 @@ const PIN_CASES = [
 ];
 
 test('B10 (DESIGN §13.6): a chip lab estimate keeps its bytes; an ICM one is never below them and counts its workers\' native bytes only from seven seats (pinned)', () => {
+  // (six seats in prize money compared on v1's tree, the tree of 189b77e1: the lab gives them icm-v1's since, a smaller tree)
   const cases = PIN_CASES.flatMap(([stacksBb, ante, payouts]) => [1, 5].map((threads) => ({
-    stacksBb, threads, chip: labEstimate(stacksBb, ante, null, threads), icm: labEstimate(stacksBb, ante, payouts, threads), name: (kind) => `${kind} ${stacksBb} ${ante} t${threads}`,
+    stacksBb, threads, chip: labEstimate(stacksBb, ante, null, threads), icm: labEstimate(stacksBb, ante, payouts, threads, stacksBb.length === 6 ? { caps: 'v1' } : {}), name: (kind) => `${kind} ${stacksBb} ${ante} t${threads}`,
   })));
   assert.equal(cases.length, 16);
   // the totals first: a chip one the same bytes, an ICM one the same below seven seats and above from seven
@@ -519,5 +522,16 @@ test('B10 (DESIGN §13.6): a chip lab estimate keeps its bytes; an ICM one is ne
     assert.equal(icm.native, stacksBb.length < ICM_WORKER_NATIVE.seats ? 0 : Math.ceil(ICM_WORKER_NATIVE.share * workers), `${name('icm')}: its workers' native bytes`);
     assert.equal(icm.total, Math.max(icm.phases.prepare, icm.phases.decompose + icm.resident, icm.phases.result + icm.resident + icm.native), name('icm'));
     assert.ok(icm.phases.run < icm.phases.result, `${name('icm')}: the run phase within the result phase`);
+  }
+});
+
+test('B2b caps: six seats in prize money are estimated on icm-v1\'s tree, below v1\'s, and the same bytes as v1\'s tree with those caps given', () => {
+  for (const threads of [1, 5]) {
+    const lab = labEstimate(Array(6).fill(100), 100, 'sng-50-30-20', threads);
+    const v1 = labEstimate(Array(6).fill(100), 100, 'sng-50-30-20', threads, { caps: 'v1' });
+    const given = labEstimate(Array(6).fill(100), 100, 'sng-50-30-20', threads, { caps: [3, 3, 3, 2] });
+    assert.ok(lab.total < v1.total, `t${threads}: ${lab.total} against ${v1.total}`);
+    assert.equal(lab.total, given.total, `t${threads}`);
+    assert.equal(v1.total, BEFORE_NATIVE[`icm 100,100,100,100,100,100 100 t${threads}`], `t${threads}: v1's tree as before`);
   }
 });
