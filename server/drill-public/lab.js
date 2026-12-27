@@ -19,7 +19,7 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
-  LAB_LOCK_HONESTY_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows } from './lab-format.js';
+  LAB_LOCK_HONESTY_KO, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -5066,6 +5066,12 @@ export function mountLab({ doc = document, location = window.location, history =
       const held = el('p', null, 'lab-node-head');
       held.append(el('span', '내 패 '), cards(state.spot.hero.hand));
       lab.append(held, el('p', labError(state.mineRefused.code, state.mineRefused), 'ui-banner ui-banner--warn'));
+    }
+    // A decision of the host's that is locked by hand is not compared (design 4.5): said so, above its node (c2).
+    if (state.spot.hero && controller.heldAt(state.spot.hero.path)) {
+      const held = el('p', null, 'lab-node-head');
+      held.append(el('span', '내 패 '), cards(state.spot.hero.hand));
+      lab.append(held, el('p', LAB_LOCK_UNGRADED_KO, 'ui-banner lab-lock-ungraded'));
     }
     if (state.mine) {
       const held = el('p', null, 'lab-node-head');

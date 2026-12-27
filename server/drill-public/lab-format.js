@@ -124,6 +124,8 @@ const LOCK_REASONS_KO = {
 // ---- locks set by hand and observed tendencies (#487 PR-C) ----------------------------------------------------
 /** What a solve with locks set by hand is, and is not. */
 export const LAB_LOCK_HONESTY_KO = '직접 고정한 노드가 있는 풀이입니다. 고정은 강도 순으로 채워 블러프가 없고, 빈도는 고정할 때 풀이의 도달 기준입니다. 최적 대응은 착취 전략이라 상대가 바뀌면 손해일 수 있습니다.';
+/** What a decision of the host's in a played hand says when it is locked by hand (design 4.5): it is not compared. */
+export const LAB_LOCK_UNGRADED_KO = '고정한 노드는 채점하지 않습니다. 이 결정의 전략은 풀어서 나온 것이 아니라 직접 정한 것이라 내 선택과 견주지 않습니다.';
 /** What a decision whose strategy was set by hand says of itself (`basis`: the iterations of the solve it was made from, when known), or ''. */
 export function manualNodeLine(node, basis = null) {
   if (!node?.locked) return '';

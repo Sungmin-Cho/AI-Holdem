@@ -398,17 +398,19 @@ test('an answer in the trainer on a solve with locks set by hand is kept apart f
   assert.match(page.view(), /이 창의 연습: 문제 0개 · 견줄 수 있었던 답 0개 · 고정한 상대로 답한 1개는 이 평균과 따로입니다/);
 });
 
-test('a decision of the host\'s locked by hand is not compared again: its node is read in its place, said as set by hand', async (t) => {
+test('a decision of the host\'s locked by hand is not compared again: its node is read in its place, said as set by hand and not graded (c2)', async (t) => {
   const page = await open(t, { svc: lockService({ answers: PLAYED }), search: `?game=${GAME}&hand=3` });
   await page.settled();
   await page.controller.pick(DECISION.decisionId, 'light', null);
   await page.settled();
+  assert.doesNotMatch(page.view(), /채점하지 않습니다/);
   page.svc.at(40, 'done');
   await page.poll();
   await page.settled();
   const grades = () => page.svc.sent('/api/lab/grade').length;
   assert.equal(grades(), 1);
   assert.deepEqual(page.controller.state.path, [0]);
+  assert.doesNotMatch(page.view(), /채점하지 않습니다/);
   lockButton(page).click();
   await page.settled();
   write(page, ['100', '0']);
@@ -421,6 +423,8 @@ test('a decision of the host\'s locked by hand is not compared again: its node i
   assert.equal(grades(), 1, 'not compared');
   assert.deepEqual(page.controller.state.path, [0]);
   assert.match(page.view(), /직접 정한 고정입니다/);
+  assert.match(page.view(), /고정한 노드는 채점하지 않습니다/);
+  assert.equal(page.$('lab-view').querySelectorAll('.lab-lock-ungraded').length, 1);
 });
 
 const cellOf = (n, shares) => ({ n, actions: Object.fromEntries(Object.entries(shares).map(([kind, share]) => [kind, { k: Math.round(share * n), share, low: 0, high: 1 }])) });
