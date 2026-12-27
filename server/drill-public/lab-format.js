@@ -1415,7 +1415,7 @@ export function analysisRunLine(run) {
 }
 
 // A service of before the prizes (its answers name no `rules`) solves no ante hand and no tournament of several paid places: what it
-// has a value for is winner-take-all, and the two reasons are wider ones. The page reads both (`old`).
+// has a value for is winner-take-all, and the two reasons are wider ones. The page reads both, each for what it is.
 /** Why a decision has no value, in the order of the record's closed list: each says no more than is so of every decision it is said of. */
 export const ANALYSIS_REASON_LABELS = Object.freeze({
   'legacy-record': '옛 규칙으로 기록된 핸드', unreadable: '기록이 불완전하거나 서로 맞지 않음',
@@ -1424,6 +1424,7 @@ export const ANALYSIS_REASON_LABELS = Object.freeze({
   'rarely-played': '풀이에서 이 라인·패·행동이 거의 나오지 않음',
 });
 const REASONS_BEFORE = Object.freeze({ ...ANALYSIS_REASON_LABELS, ante: '앤티가 있는 핸드', payouts: '여러 순위에 상금이 있는 토너먼트' });
+// (What was said before the prizes is known by the fields it does not have: the sums `by` basis, and a decision's `prizes`.)
 const reasonsOf = (old) => (old ? REASONS_BEFORE : ANALYSIS_REASON_LABELS);
 /** Why a decision was not solved, and whether trying again can change it. */
 export const ANALYSIS_CAUSE_LABELS = Object.freeze({
@@ -1449,7 +1450,7 @@ function summedLoss({ counted, lossBb, lossPool, by }) {
   const unseen = lossBb.prize === 0 && lossPool > 0 ? '(결정마다 반올림한 값의 합입니다. 0으로 반올림된 손실이 있었습니다)' : '';
   return `${both(lossBb)}${unseen} · 전체 상금의 ${ofPool(lossPool)}${by['winner-take-all'] === counted ? ' (승자 독식이라 두 값이 같습니다)' : ''}.`;
 }
-const partOf = (share) => `${Math.round(share * 1e4) / 1e2}%`;
+const partOf = (share) => (share > 0 && Math.round(share * 1e4) === 0 ? '0.01% 미만' : `${Math.round(share * 1e4) / 1e2}%`);
 /** What a tournament was played for and where the host finished, in a line. */
 export function analysisTermsLine({ shares, result }) {
   const paid = shares.length === 1 ? '승자 독식' : `1위부터 ${shares.map((share) => partOf(share / 1e4)).join(' · ')}`;
@@ -1459,9 +1460,10 @@ export function analysisTermsLine({ shares, result }) {
 /**
  * The sums of one record, or of several (`merged`), as text: `head` how much of the tournament they speak of, `loss` what the
  * counted decisions lost, `lines` what is not in the sum. `causes` names why decisions were not solved and `terms` what the
- * tournament was played for (one record only). `old`: of a service of before the prizes.
+ * tournament was played for (one record only).
  */
-export function analysisSummaryView({ totals, unreadableHands = 0, causes = null, terms = null, merged = false, old = false }) {
+export function analysisSummaryView({ totals, unreadableHands = 0, causes = null, terms = null, merged = false }) {
+  const old = totals.by === undefined;
   const { decisions, counted, hypothetical, uncompared, notSolved, pending, lossBb } = totals;
   const lines = [];
   if (merged && !old && counted > 0) lines.push('전체 상금의 비율은 토너먼트마다 그 상금 전체를 100%로 본 손실의 합입니다.');
@@ -1477,8 +1479,8 @@ export function analysisSummaryView({ totals, unreadableHands = 0, causes = null
   };
 }
 /** Of the decisions without a value, how many there are for each reason (those there are; the most first, then the list's order). */
-export function analysisReasonRows(totals, old = false) {
-  return Object.entries(reasonsOf(old)).map(([reason, label]) => ({ reason, label, count: totals.excluded[reason] ?? 0 })).filter((row) => row.count > 0).sort((a, b) => b.count - a.count);
+export function analysisReasonRows(totals) {
+  return Object.entries(reasonsOf(totals.by === undefined)).map(([reason, label]) => ({ reason, label, count: totals.excluded[reason] ?? 0 })).filter((row) => row.count > 0).sort((a, b) => b.count - a.count);
 }
 /** Of the decisions that were not solved, how many there are for each cause. */
 export function analysisCauseRows(decisions) {
@@ -1526,10 +1528,10 @@ const chipText = ({ value }) => (value.lossBb.chip === 0 && !sameStep(value.chos
 const prizeText = (row) => (basisOf(row) === 'winner-take-all' ? chipText(row) : row.value.lossBb.prize === 0 && row.value.lossPool > 0 ? SMALL_LOSS : amountBb(row.value.lossBb.prize));
 const lossText = (row) => (basisOf(row) === 'flat' ? `칩 EV 손실 ${chipText(row)} · $EV 손실 없음(남은 상금이 모두 같음)` : `칩 EV 손실 ${chipText(row)} · $EV 손실 ${prizeText(row)}`);
 /** What the record says of a decision, in a few words: its loss, or why it has none. */
-export function analysisOutcome(row, old = false) {
+export function analysisOutcome(row) {
   if (row.status === 'pending') return '이 기록에 아직 결과가 없습니다';
   if (row.status === 'not-solved') return ANALYSIS_CAUSE_LABELS[row.cause] ?? '풀이 결과가 없습니다';
-  if (row.status === 'excluded') return reasonsOf(old)[row.reason] ?? '분석하지 않는 결정';
+  if (row.status === 'excluded') return reasonsOf(row.prizes === undefined)[row.reason] ?? '분석하지 않는 결정';
   if (!compares(row)) {
     // (Of two solves, whichever had nothing to compare it with.)
     const { compared, prize } = row.value;
@@ -1584,7 +1586,7 @@ function solvedLines(row) {
     `${name}푼 게임: ${modelName(model)} · 이 모델에서 한 자리가 혼자 바꿔 얻는 이득은 최대 ${measureOf(measured.maxGainBb, GAIN_BOUND, gainBb)} · 반복 ${measured.iterations}번. ${ANALYSIS_WHOLE_KO}`,
     ...(prize === null ? [] : [`${PRIZE_SOLVE} — 같은 모델 · 이득은 최대 ${measureOf(prize.maxGainBb, GAIN_BOUND, gainBb)}(다투는 상금을 100%로 본 BB) · 반복 ${prize.iterations}번. ${ANALYSIS_WHOLE_KO}`]),
     `스택(빅 블라인드 ${whole(stacks.bb)}칩): ${stacks.played.map((chips, k) => `${names[k]} ${whole(chips)}칩 → 푼 스택 ${(stacks.solved[k] / 100).toFixed(2)}BB`).join(' · ')}`,
-    ...(stacks.rounded ? ['푼 스택은 0.01BB로 반올림했습니다.'] : []), ...(stacks.tied ? ['반올림으로 서로 다른 두 스택이 같아졌습니다.'] : [])];
+    ...(stacks.rounded ? ['푼 스택은 0.01BB로 반올림했습니다.'] : []), ...(stacks.tied ? [`반올림으로 서로 다른 두 스택이 같아졌습니다${Number.isFinite(shown.anteBb) ? '(BB는 앤티를 낸 뒤의 스택으로도 견줍니다)' : ''}.`] : [])];
 }
 // What INCOMPARABLE says of a board, of a game that has none yet.
 const PUSHFOLD_INCOMPARABLE = {
@@ -1619,13 +1621,13 @@ function valueLines(row) {
   return [bestText(value.chosen, value.best, say), ...lost, ...(basisOf(row) === 'linear' ? [`이 자리에서 $EV의 변화는 칩에 비례합니다(다투는 상금은 전체의 ${partOf(prizes.contested / 1e4)}).`] : []), comparedText(value, value.actions)];
 }
 /** One decision: `title`, the `cards` and the situation it was made in, `result` (what the comparison says), and how it was solved. */
-export function analysisDecisionView(row, old = false) {
+export function analysisDecisionView(row) {
   const { shown, value } = row;
   const situation = [shown.position, Number.isSafeInteger(shown.seats) && shown.seats > 0 ? `${shown.seats}인` : null, Number.isFinite(shown.potBb) ? `팟 ${bb(shown.potBb)}BB` : null,
     Number.isFinite(shown.toCallBb) ? `콜 금액 ${fineAmount(shown.toCallBb, 'BB')}` : null, Number.isFinite(shown.depthBb) ? `결정 때의 유효 스택 ${fineAmount(shown.depthBb, 'BB')}` : null, Number.isFinite(shown.anteBb) ? `BB 앤티 ${fineAmount(shown.anteBb, 'BB')}` : null, shown.potType ? potTypeLabel(shown.potType) : null];
   const result = [];
   if (value === null) {
-    const outcome = analysisOutcome(row, old);
+    const outcome = analysisOutcome(row);
     result.push(row.status === 'excluded' || row.status === 'not-solved' ? `값 없음 — ${outcome}.` : `${outcome}.`);
     if (row.side && basisOf(row) === 'icm') result.push(...sideLines(row));
     else if (row.reason === 'rarely-played') result.push(rareText(row));
