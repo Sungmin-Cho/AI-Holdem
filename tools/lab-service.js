@@ -226,7 +226,8 @@ const THREEWAY_FOUND = ['gains', 'gainShares', 'maxGainShare', 'measuredAt', 'co
 const THREEWAY_STOPS = [null, 'goal', 'target', 'stopped', 'deadline', 'failed'];
 const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const isRecord = (value) => value !== null && typeof value === 'object';
-const threeOf = (list, is) => Array.isArray(list) && list.length === 3 && list.every(is);
+// (Each by its place: a place left empty is passed over by `every`.)
+const threeNumbers = (list) => Array.isArray(list) && list.length === 3 && [0, 1, 2].every((p) => Number.isFinite(list[p]));
 /**
  * What the service knows of a solve of three players without its solver, from the spot (threeway-spot.js): what the starting pot
  * is worth to each player (`worth`: what a gain is a share of), and what every status of the solve says besides.
@@ -255,8 +256,10 @@ function threewayStatus(status, last, { worth, approximate, icm, size }) {
   if (THREEWAY_FOUND.some((key) => Object.hasOwn(status, key))) {
     if (stopped === 'failed') return null;
     if (running ? measuredAt !== null && !(isCount(measuredAt) && measuredAt <= iteration) : measuredAt !== (iteration || null)) return null;
-    if (measuredAt !== null && !threeOf(gains, Number.isFinite)) return null;
+    if (measuredAt !== null && !threeNumbers(gains)) return null;
     const gainShares = measuredAt === null ? null : gains.map((gain, p) => gain / worth[p]);
+    // (The pot may be worth next to nothing to a player: a gain that is a number may have a share that is none.)
+    if (gainShares !== null && !threeNumbers(gainShares)) return null;
     const maxGainShare = gainShares === null ? null : Math.max(...gainShares);
     // (Whether that is little enough is said of the strategies it has now, not of earlier ones.)
     found = { gains: gainShares === null ? null : gains, gainShares, maxGainShare, measuredAt, converged: measuredAt === iteration ? maxGainShare <= CONVERGED_SHARE : null };
@@ -801,19 +804,24 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
   // soon as what was asked of it is answered. What is said of the solve stays: it failed.
   const dismiss = (entry) => { if (entry.flop && entry.failed && entry.pending.size === 0) void retire(entry, 'failed'); };
   // What a solver of three players says, with what it says of its solve looked at (threewayStatus), or null when that, or its
-  // place, is none it could have: its start is answered before anything else is told, an event is the one its status is told with,
-  // and a node comes with the very status the solve stood with. Everything it is asked is answered with how its solve stands; that
-  // it has heard of a game is the one word that says nothing of it.
+  // place, is none it could have. Its start is answered before anything else is told, and an event is the one its status is told with;
+  // that it has heard of a game is the one word that says nothing of its solve. A solve comes to stand, and fails, by an event alone;
+  // one that stands sets out when it is told to go on, and no event is told of it but that it failed. So any other answer says
+  // what was said last, a node's always.
   function heardOfThree(entry, message) {
     if (message.event === 'heard') return { event: 'heard', notices: message.notices };
     if (message.event) {
-      const status = entry.status === null ? null : threewayStatus(message.status, entry.status, entry.facts);
+      const last = entry.status;
+      const status = last !== null && (last.running || message.event === 'failed') ? threewayStatus(message.status, last, entry.facts) : null;
       return status !== null && message.event === threewayEvent(status) ? { ...message, status } : null;
     }
     const waiter = entry.pending.get(message.id);
     if (!waiter || !message.ok) return message;
+    const { type } = waiter;
     const status = threewayStatus(message.result?.status, entry.status, entry.facts);
-    if (status === null || (waiter.type === 'node' && !(isDeepStrictEqual(status, entry.status) && isRecord(message.result.node)))) return null;
+    if (status === null || (type === 'node' && !isRecord(message.result.node))) return null;
+    const runs = status.running && (type === 'more' || (type !== 'node' && entry.status?.running !== false));
+    if (!runs && !isDeepStrictEqual(status, entry.status)) return null;
     return { ...message, result: { ...message.result, status } };
   }
   function attach(entry) {

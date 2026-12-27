@@ -260,10 +260,11 @@ test('what is of two players alone is refused, with the reason, before a worker 
   assert.equal((await lab.ask('start', { ...body, spec: presetSpec('river', 'light'), exploit: exploit('river'), maxBytes: 1 })).code, 'SOLVER_TOO_LARGE');
   assert.deepEqual(refusal(await lab.ask('start', { ...body, locks })), [false, 'LAB_SPEC_INVALID', 'threeway-locks']);
   assert.deepEqual(refusal(await lab.ask('start', { ...body, spec: ICM, locks })), [false, 'LAB_SPEC_INVALID', 'threeway-locks']);
-  for (const spec of [RIVER, TURN]) assert.equal((await lab.ask('start', { ...body, spec, exploit: exploit(spec.street) })).code, 'LAB_SPEC_INVALID', spec.street);
+  // (Against a bot: refused as it is of any spot that is not two players' in chips. The service says `exploit-spot` before that.)
+  for (const spec of [RIVER, TURN]) assert.deepEqual(refusal(await lab.ask('start', { ...body, spec, exploit: exploit(spec.street) })), [false, 'LAB_SPEC_INVALID', null], spec.street);
   await assert.rejects(createLabSolve(RIVER, { locks, createWorker: () => assert.fail('a worker was made') }), { code: 'LAB_SPEC_INVALID', reason: 'threeway-locks' });
   assert.equal(lab.workers.length, 0);
-  // The next start is taken; while it runs and once it stands, no question is dealt or graded and no other view is made.
+  // The next start is taken; once it stands, no question is dealt or graded and no other view is made.
   const ended = lab.ends(0);
   await begin(lab, RIVER);
   await ended;
