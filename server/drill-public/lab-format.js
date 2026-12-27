@@ -433,7 +433,8 @@ export function flopEstimateLines(estimate) {
 /** What is said under a flop solve's estimate: how far its time is to be taken, and of a tournament spot's, that it is rougher still. */
 export function flopEstimateNotes({ icm = false } = {}) {
   return ['시간은 크기의 차수이지 약속이 아닙니다(이 컴퓨터의 다른 일과 수렴 속도에 따라 달라집니다).',
-    ...(icm ? ['토너먼트($EV) 스팟의 시간은 칩보다 거친 추정입니다(칩 스팟의 2배로 어림합니다).'] : [])];
+    ...(icm ? ['토너먼트($EV) 스팟의 시간은 칩보다 거친 추정이고 실제보다 길게 나올 수 있습니다.',
+      '기준 컴퓨터에서 잰 토너먼트 스팟(JavaScript)의 반복 시간은 플랍이 WebAssembly로 푼 칩 스팟의 약 4배, 턴·리버가 JavaScript로 푼 칩 스팟의 약 1.3~1.6배였습니다.'] : [])];
 }
 
 // ---- the lab's views (#445 PR-D) -----------------------------------------------------------------------------------
