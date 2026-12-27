@@ -2261,13 +2261,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state.pre, { solve: null, summary: null, node: null, trail: [], picked: null, stalled: false, starting: false, solveError: answer.code, solveAnswer: answer });
   }
   const preUsable = () => pfUsable();
-  // A solve of another kind took the place: the push/fold and the postflop solve this page held were replaced by it, and an offer to
-  // replace the solve that held the place is no one's now.
-  function placeTaken() {
+  // Another solve holds the place: the push/fold and the postflop solve this page held were replaced by it.
+  function heldOver() {
     if (pfHeld !== null || state.pf.solve) pfReplaced();
     if (isFlop() && state.solve) flopLost(null);
     else if (ownSolveId !== null || state.solve) { unwatch(); staleRuns = 0; state.stalled = false; clearContent(); Object.assign(state, { solve: null, occupied: null, progressError: null }); }
     ownSolveId = null;
+  }
+  // A solve of another kind that this page started took the place: an offer to replace the one that held it is no one's now, either.
+  function placeTaken() {
+    heldOver();
     state.pf.occupied = null;
     state.occupied = null;
   }
@@ -2530,10 +2533,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (answer.code === 'DISPOSED') return;
       if (!answer.ok && pfPageWide(answer.code)) { failure(answer.code, 'readError'); return; }
       // An analysis of the game goes on, this window's or another's: it can be stopped from here, however late this answer is. The place
-      // for a solve is its: what the lab's views read of a postflop solve of this page is of one that is gone (as a refused start hears).
-      if (answer.ok && answer.run?.state === 'running') { anFound(answer.run.id, answer.run.gameId); dropViews(); anFollow(); }
+      // for a solve is its: one this page held is gone (as a refused start hears).
+      if (answer.ok && answer.run?.state === 'running') { anCame(answer.run.id, answer.run.gameId); anFollow(); }
       // The run this page holds is over: told here as a look at it would tell it (the page may have stopped looking).
       else if (answer.ok && gen === anGen && answer.run && answer.run.id === state.an.run?.id) anHear(answer.run);
+      if (answer.ok && answer.run && answer.run.state !== 'running') anOffersOver(answer.run.id);
       if (mine !== anReads) return;
       state.an.reading = false;
       if (!answer.ok) { anFail(answer.code); return; }
@@ -2566,21 +2570,34 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (state.an.run) anOver();
     Object.assign(state.an, { run: { id, gameId, seen: null, stopSent: false }, ended: null, stalled: false });
   }
-  // The run is over, or the service knows it no more: it can be stopped no more, and an offer to end it is no one's, on whichever tab.
+  // One that this page did not know of: it closed whatever solve the page held, as one started here does. (A preflop result that was
+  // saved holds no place, and stays. So does an offer to end this very run.)
+  function anCame(id, gameId = null) {
+    if (state.an.run?.id !== id) { heldOver(); if (preHeld !== null) preReplaced(); }
+    anFound(id, gameId);
+  }
+  // An offer to end the run `id`, which is over, is no one's, on whichever tab.
+  function anOffersOver(id) {
+    if (state.occupied?.solveId === id) state.occupied = null;
+    for (const tab of [state.pf, state.pre]) if (tab.occupied?.id === id) tab.occupied = null;
+  }
+  // The run is over, or the service knows it no more: it can be stopped no more.
   function anOver() {
     const { id } = state.an.run;
     anUnwatch();
     Object.assign(state.an, { run: null, stalled: false });
     if (state.an.error === 'ANALYSIS_FOUND') state.an.error = null;
-    if (state.occupied?.solveId === id) state.occupied = null;
-    for (const tab of [state.pf, state.pre]) if (tab.occupied?.id === id) tab.occupied = null;
+    anOffersOver(id);
   }
   // Where the run stands, as the service just said to a page that may show it.
   function anHear(told) {
-    const { run } = state.an;
+    const { run, record } = state.an;
     opened();
+    // (That nothing of its game is on record, or only what is to be made again, was so before it.)
+    if (record && record.gameId === told.gameId && !record.summary) state.an.record = null;
     if (told.state === 'running') {
       Object.assign(run, { gameId: told.gameId, seen: told, stopSent: false });
+      state.an.stalled = false;
       anWatch();
       return;
     }
@@ -2659,7 +2676,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // (A postflop solve this page showed is not the one in the place: what the views read of it goes — design 10 of #445 PR-D.)
         if (holder && holder.solveId !== state.solve?.solveId) dropViews(answer);
         // An analysis goes on already (another window's, this one's from before it was loaded again, or one whose start was not heard of).
-        if (holder?.kind === 'analysis') { anFound(holder.solveId); anFollow(); }
+        if (holder?.kind === 'analysis') { anCame(holder.solveId); anFollow(); }
         if (gen !== anGen) { if (serviceLost(answer.code)) lose(answer.code); return; }
         if (holder && holder.kind !== 'analysis') { state.an.occupied = { id: holder.solveId, gameId }; opened(); return; }
         if (serviceLost(answer.code)) lose(answer.code);
@@ -2683,6 +2700,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (gen === anGen && anOpen() && (answer.ok || answer.code === 'LAB_NOT_FOUND')) { anHear(answer.ok ? answer.run : { id, gameId: state.an.run.gameId, state: 'unknown' }); return; }
         // The service ends it whatever it may say of that. What it did say is not for the screen, or it could not say it.
         if (hidesContent(answer.code)) failure(answer.code);
+        // (An authorization refused meanwhile took the run off the page too.)
+        if (state.an.run?.id !== id) return;
         state.an.run.stopSent = true;
         state.an.stalled = false;
         anFollow();
@@ -3262,8 +3281,9 @@ export function mountLab({ doc = document, location = window.location, history =
   $('tab-analysis').addEventListener('click', () => controller.setMode('analysis'));
   anBoxes.games.addEventListener('change', () => { if (anBoxes.games.value) controller.anChoose(anBoxes.games.value); });
   $('an-more').addEventListener('click', () => controller.anMoreGames());
-  $('an-read').addEventListener('click', () => controller.anRead());
-  $('an-start').addEventListener('click', () => controller.anStart());
+  // (Of the game the list shows: where a painting failed, that may not be the one picked last.)
+  $('an-read').addEventListener('click', () => controller.anRead(anBoxes.games.value || null));
+  $('an-start').addEventListener('click', () => controller.anStart(anBoxes.games.value || null));
   $('an-all').addEventListener('click', () => controller.anReadAll());
   // (The run the button was drawn for.)
   anBoxes.stop.addEventListener('click', () => controller.anStop(anBoxes.stop.dataset.run));
@@ -4260,9 +4280,9 @@ export function mountLab({ doc = document, location = window.location, history =
     // (Which game it is goes with how it stands: both were said inside the gate.)
     writeLine(anBoxes.line, run ? (an.stalled ? ANALYSIS_STALLED_KO : run.stopSent ? ANALYSIS_STOP_SENT_KO : run.seen ? `${gameName(run.gameId)} — ${analysisRunLine(run.seen)}` : ANALYSIS_UNSEEN_KO)
       : an.ended ? `${an.ended.gameId ? `${gameName(an.ended.gameId)} — ` : ''}${analysisRunLine(an.ended)}` : an.starting ? '분석을 시작하고 있습니다.' : '');
-    anBoxes.stop.dataset.run = run?.id ?? '';
     anBoxes.stop.hidden = !run;
     anBoxes.stop.disabled = !asking || an.stopping;
+    anBoxes.stop.dataset.run = run?.id ?? '';
     $('an-recheck').hidden = !an.stalled || !usable;
   }
   // (Written anew only when it says something else: it is read out as it changes, and the page is painted every second.)
