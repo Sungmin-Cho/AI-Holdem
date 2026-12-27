@@ -103,9 +103,9 @@ test('a condition is evaluated for the leg: matrix equality, always(), and nothi
   }
 });
 
-test('the real workflow expands to 8 Linux legs, 20 Windows legs and the three required checks', () => {
+test('the real workflow expands to 10 Linux legs, 20 Windows legs and the three required checks', () => {
   const wf = wfOf(TEXT);
-  assert.equal(jobLegs(wf, 'test').length, 8);
+  assert.equal(jobLegs(wf, 'test').length, 10);
   assert.equal(jobLegs(wf, 'windows').length, 20);
   assert.deepEqual(jobLegs(wf, 'linux-suite').map((leg) => leg.name), ['Node 20.x (ubuntu-latest)', 'Node 22.x (ubuntu-latest)']);
   assert.deepEqual(jobLegs(wf, 'windows-suite').map((leg) => leg.name), ['Windows suite']);
@@ -163,7 +163,7 @@ const FRESH = "      - name: Verify fresh retry recovery before the long study s
 const WIN_RUN = '      - name: Run tests\n        run: npm run test:ci:windows -- ${{ matrix.shard }}\n';
 const LINUX_RUN_STEP = '      - name: Run tests\n        run: node test/helpers/ci-linux-partitions.mjs run ${{ matrix.partition }}\n';
 const WIN_SHARDS_END = '          - recovery\n          - study-c\n          - rest\n    steps:\n';
-const TEST_PARTITIONS = '        partition:\n          - services\n          - loops\n          - mixed\n          - rest\n';
+const TEST_PARTITIONS = '        partition:\n          - services\n          - loops\n          - mixed\n          - mixed-b\n          - rest\n';
 
 const UI_STUDY_INSTALL = '      - name: Install pinned browser and dependencies\n';
 
