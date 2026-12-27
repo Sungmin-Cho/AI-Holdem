@@ -59,7 +59,8 @@ async function oldClientAccepts(storeDir, change = {}) {
   const real = fs.realpathSync(storeDir), stat = fs.statSync(real);
   const storeIdentity = createHash('sha256').update(JSON.stringify([real, Number(stat.dev), Number(stat.ino)])).digest('hex');
   const lockBefore = lockFiles();
-  const aliveOwner = (id) => (change.liveness ?? ((status) => status))(ownedIdentityStatus(id.pid, id.startTime));
+  // The old reader judged an owner with the Linux evidence line of its lock record when the record has one.
+  const aliveOwner = (id) => (change.liveness ?? ((status) => status))(ownedIdentityStatus(id.pid, id.startTime, undefined, id.evidence ?? null));
   const text = readText();
   const value = (change.descriptor ?? ((v) => v))(JSON.parse(text));
   assert.ok(oldDescriptorFields(value), 'the old reader reads exactly these eight keys and values');
@@ -133,6 +134,10 @@ test('#446: a new service answers an old client as before, and the old client\'s
     { descriptor: (v) => { const { controlToken, ...rest } = v; return rest; } },
     { owner: (o) => ({ ...o, pid: o.pid + 1 }) },
     { owner: (o) => ({ ...o, startTime: `${o.startTime}x` }) },
+    // On Linux the lock record carries an evidence line (start tick, namespaces): the same pid and start time with other
+    // evidence is another process. (A record without the line - macOS, Windows - has nothing to change.)
+    ...(parseOwnedLockIdentity(fs.readFileSync(path.join(lockPath(storeDir), 'pid'), 'utf8')).evidence
+      ? [{ owner: (o) => ({ ...o, evidence: `${o.evidence}0` }) }] : []),
     // An owner whose liveness is not proved.
     { liveness: () => 'dead' },
     { liveness: () => 'unknown' },
