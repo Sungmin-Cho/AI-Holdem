@@ -2265,7 +2265,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
      * An opponent seat's observed tendencies (#487 PR-C, design §4.7): the public actions of the chosen seats (`[{ gameId,
      * playerId }]`, 1–20, never the host's), counted from the host's replay of every completed hand of their games, each game
      * read once with one budget for the request (the play report's). A game whose loop may be running is refused, as it is
-     * found before the reading, after it, and as the answer leaves. Nothing is written, and no chart is read: what leaves, a
+     * found before the reading, just before and just after each game is read (a game may run and stop between two looks at
+     * the others: c2), after the reading, and as the answer leaves. Nothing is written, and no chart is read: what leaves, a
      * refusal included, passes the gate as content does. One reading at a time.
      */
     async tendency({ seats } = {}, send) {
@@ -2290,8 +2291,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         const counts = emptyTendency();
         const names = new Map();
         for (const gameId of games) {
+          still();
           let read;
           try { read = await library.readReportGame(gameId, { budget }); } catch (error) { throw unreadable(error); }
+          still();
           const replaysOf = read.hands.map((hand) => hand.replay);
           const roster = await rosterOf(gameId, replaysOf[0]?.handNo);
           const ofGame = chosen.filter((one) => one.gameId === gameId);

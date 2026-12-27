@@ -475,3 +475,106 @@ test('an opponent\'s observed tendency: a game in play is said so, a refusal say
   assert.deepEqual([input(page, 0).value, input(page, 1).value], ['60', '40']);
   assert.match(page.view(), /관측 성향으로 채웠습니다\(헤즈업, 25번\)/);
 });
+
+test('a lock let go of from the list is that lock, whatever node is on the screen: the others are kept (c2)', async (t) => {
+  const page = await open(t, { svc: lockService() });
+  await riverSolved(page);
+  lockButton(page).click();
+  await page.settled();
+  write(page, ['100', '0']);
+  page.press('고정하고 다시 풀기');
+  await page.settled();
+  // It holds the first decision and the one after a check (as a second lock made since says); the first is on the screen.
+  page.svc.at(80, 'done', { locks: lockOf([[], [0]]) });
+  await page.poll();
+  assert.deepEqual(page.controller.state.path, []);
+  const items = [...page.$('lab-view').querySelectorAll('.lab-lock-item')];
+  assert.deepEqual(items.map((item) => item.querySelector('span').textContent), ['고정 1: 첫 결정', '고정 2: 0']);
+  items[1].querySelector('button').click();
+  await page.settled();
+  assert.deepEqual(starts(page).at(-1), { spotId: 'spot-1', replace: 'locked-1', locks: [{ path: [], frequencies: null }] });
+});
+
+test('why a lock was refused, when it says something of the basis\'s reaches, goes with a cover or a lock, and is not put on the screen when heard while covered (c2)', async (t) => {
+  for (const refusal of [{ ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-unreached' }, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 9000, limit: 4000 }]) {
+    const words = labError(refusal.code, refusal);
+    const what = refusal.reason;
+    const page = await open(t, { svc: lockService() });
+    await riverSolved(page);
+    const lockAgain = async () => { lockButton(page).click(); await page.settled(); write(page, ['100', '0']); page.press('고정하고 다시 풀기'); };
+    const said = () => page.status().includes(words);
+    page.svc.refusals['/api/lab/solve'] = refusal;
+    // Said; the page is covered: it goes, and does not come back with the content.
+    await lockAgain();
+    await page.settled();
+    assert.equal(said(), true, `${what}: said`);
+    page.hide();
+    await page.settled();
+    assert.equal(said(), false, `${what}: gone with the cover`);
+    page.back();
+    await page.settled();
+    assert.equal(said(), false, `${what}: not said again`);
+    // Heard while the page is covered: not put on the screen, then or after.
+    const held = page.svc.hold('/api/lab/solve');
+    await lockAgain();
+    await held.reached;
+    page.hide();
+    held.go();
+    await page.settled();
+    assert.equal(said(), false, `${what}: heard while covered`);
+    page.back();
+    await page.settled();
+    assert.equal(said(), false, `${what}: nor after`);
+    // Said; a measurement run opens: it goes, and is not kept to be said again (the lock takes the spot off too).
+    await lockAgain();
+    await page.settled();
+    assert.equal(said(), true, `${what}: said again`);
+    page.svc.locked = 'GRID_LOCKED';
+    page.checkGate();
+    await page.settled();
+    assert.deepEqual([said(), page.controller.state.spotRefused], [false, null], `${what}: gone with the lock`);
+    page.svc.locked = null;
+    page.checkGate();
+    await page.settled();
+    assert.equal(said(), false, `${what}: not said after the lock`);
+  }
+});
+
+test('a lock filled from a tendency is said to be of it only while that tendency is on the screen; a reading again that is refused takes the table off (c2)', async (t) => {
+  const page = await open(t, { svc: lockService({ presets: { ...LOCKS, tendency: true }, answers: {
+    '/api/lab/tendency-seats': () => ({ ok: true, seats: [{ playerId: 'p2', name: '봇 2' }, { playerId: 'p3', name: '봇 3' }], hands: 30, running: false }),
+    '/api/lab/tendency': (body) => ({ ok: true, seats: body.seats.map(() => ({ name: '봇 2' })), games: 1, hands: 30, skipped: 0,
+      streets: { flop: { first: { headsUp: cellOf(25, { check: 0.6, bet: 0.4 }), all: cellOf(25, { check: 0.6, bet: 0.4 }) } } } }),
+  } }) });
+  await riverSolved(page);
+  inTendency(page, 'tendency-game').value = GAME;
+  inTendency(page, 'tendency-seats').click();
+  await page.settled();
+  const tick = (k) => { const box = tendencyOf(page).querySelectorAll('.lab-tendency-seat')[k].querySelector('input'); box.checked = !box.checked; box.dispatch('change'); };
+  const read = async () => { inTendency(page, 'tendency-read').click(); await page.settled(); };
+  const fill = async () => { await read(); page.press('관측 성향으로 채우기'); await page.settled(); };
+  const FROM = /관측 성향으로 채웠습니다/;
+  tick(0);
+  lockButton(page).click();
+  await page.settled();
+  await fill();
+  assert.match(page.view(), FROM);
+  // Another seat picked: the table goes, and with it what the lock says it was filled from; its numbers stay.
+  tick(1);
+  await page.settled();
+  assert.doesNotMatch(page.view(), FROM);
+  assert.deepEqual([input(page, 0).value, input(page, 1).value], ['60', '40']);
+  // Filled, then read again: the reading on the screen is another one.
+  await fill();
+  assert.match(page.view(), FROM);
+  await read();
+  assert.doesNotMatch(page.view(), FROM);
+  // Filled, then a reading again that is refused (its game was resumed since): the table it was of goes too.
+  await fill();
+  const refusal = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'tendency-running' };
+  page.svc.refusals['/api/lab/tendency'] = refusal;
+  await read();
+  assert.ok(page.view().includes(labError(refusal.code, refusal)), page.view());
+  gone(page.$('lab-view').querySelector('[data-lab="tendency-table"]'), 'the table of a reading refused again');
+  assert.doesNotMatch(page.view(), FROM);
+});

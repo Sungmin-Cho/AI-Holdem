@@ -94,6 +94,19 @@ test('an action of no frequency takes no hand however its frequencies sum in the
   assert.ok(Math.abs(overall(rows, weight)[1] - 0.1) < 1e-15);
 });
 
+test('hands of no weight placed exactly where one band ends take the band that starts there, as the frequencies say (c2)', () => {
+  // The largest raise is 50% of a weight of 72: it ends at 36, where the two hands of no weight lie (after a hand of 36), and
+  // the smaller raise starts there. The same of 70% all-in of a weight of 1, ending at 0.7. (Divided by the frequencies summed
+  // in the order of the bands, 0.9999999999999999, the edges fell at 36.00000000000001 and 0.7000000000000001, and those hands
+  // took the largest bet: both c2 seats.)
+  const raises = [{ kind: 'fold', to: null }, { kind: 'call', to: null }, { kind: 'raise', to: 20 }, { kind: 'raise', to: 40 }];
+  const rows = fillByStrength({ actions: raises, frequencies: [0.01, 0.08, 0.41, 0.5], strength: f64([0.9, 0.5, 0.4, 0.1]), weight: f64([36, 0, 0, 36]) });
+  assert.deepEqual(rows.map((row) => [row[1], row[2]]), [[0, 0], [0, 0], [1, 1], [0, 0]]);
+  const allin = [{ kind: 'fold', to: null }, { kind: 'call', to: null }, { kind: 'raise', to: 20 }, { kind: 'allin', to: 100 }];
+  const again = fillByStrength({ actions: allin, frequencies: [0, 0.1, 0.2, 0.7], strength: f64([0.9, 0.5, 0.1]), weight: f64([0.7, 0, 0.3]) });
+  assert.deepEqual(again.map((row) => row[1]), [0, 0, 1, 0]);
+});
+
 test('every row sums to 1 within the lock check\'s rounding', () => {
   const rows = fillByStrength({ actions: FACING, frequencies: [0.1, 0.7, 0.2], strength: f64([0.3, 0.6, 0.9, 0.1, 0.45]), weight: f64([0.1, 0.7, 1e-9, 2.5, 1 / 3]) });
   for (let i = 0; i < 5; i += 1) assert.ok(Math.abs(rows.reduce((s, row) => s + row[i], 0) - 1) <= LOCK_LIMITS.rowSum);

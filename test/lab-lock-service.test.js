@@ -264,6 +264,57 @@ test('an analysis asked for while a solve with locks holds the place hears of it
   }
 });
 
+test('a basis that ends while the gate that would let it go waits is no basis: no solve of its fill is started (c2)', async (t) => {
+  // After a fill that succeeded, the hold of the gate in which the basis is let go of waits until the test lets it go, as when
+  // another process holds the drill lock; the basis's child ends meanwhile. (Asked there only whether the lab is open, the
+  // fill of a basis that is gone would be started: c2.)
+  let armed = false;
+  let letGo = () => {};
+  let heldUp;
+  const waiting = new Promise((resolve) => { heldUp = resolve; });
+  const gate = async (dir, hooks) => {
+    if (armed) { armed = false; await new Promise((resolve) => { letGo = resolve; heldUp(); }); }
+    return labGate(dir, hooks);
+  };
+  const { service, workers, spot, solveId, root } = await basis(t, { service: { gate },
+    make: (k) => (k > 0 ? childOf() : childOf({ fill: (message, worker) => { armed = true; return { ok: true, result: { strategy: filled(worker.spec, message.path, message.frequencies), status: status() } }; } })) });
+  const send = sender();
+  const asked = service.solve({ spotId: spot.spotId, replace: solveId, locks: [lockAt(root)], basis: { revision: 40 } }, send);
+  await waiting;
+  workers[0].emit('exit', 1);
+  letGo();
+  assert.deepEqual(await reasonOf(asked), ['LAB_STALE', 'lock-basis']);
+  assert.deepEqual(send.told, [{ refused: 'LAB_STALE', reason: 'lock-basis' }]);
+  assert.equal(workers.length, 1, 'no solve was started');
+});
+
+test('a solve whose place another tab took with the same decisions locked is not gone on with by its own id; a fill from a solve with locks is checked as its content is (c2)', async (t) => {
+  let reading = status();
+  // (The third solver says, of a fill, locks other than those it was started with.)
+  const { service, workers, spot, solveId, root, facing } = await basis(t, { make: (k) => childOf({ at: () => reading,
+    ...(k === 2 ? { fill: (message, worker) => ({ ok: true, result: { strategy: filled(worker.spec, message.path, message.frequencies), locked: { nodes: 1, hash: 'f'.repeat(64) }, status: { ...reading, revision: message.revision } } }) } : {}) }) });
+  // Tab A locks the first decision; tab B, from A's solve (whose solver says A's locks with the fill), locks it again otherwise.
+  const a = await service.solve({ spotId: spot.spotId, replace: solveId, locks: [lockAt(root, [1, 0])], basis: { revision: 40 } }, sender());
+  reading = status({ iteration: 80, revision: 80 });
+  workers[1].event({ event: 'done', status: reading });
+  await until(() => service.status(a.solveId).state === 'done', 'A stands');
+  const b = await service.solve({ spotId: spot.spotId, replace: a.solveId, locks: [lockAt(root, [0.3, 0.7])], basis: { revision: 80 } }, sender());
+  assert.notEqual(b.solveId, a.solveId);
+  assert.deepEqual(workers[2].posted.find((message) => message.type === 'start').locks, [{ path: root.path, strategy: filled(spot.spec, root.path, [0.3, 0.7]) }]);
+  workers[2].event({ event: 'done', status: reading });
+  await until(() => service.status(b.solveId).state === 'done', 'B stands');
+  // Tab A asks for more of its solve, its lock kept: B holds the same decision, and is not A. Refused, B as it was.
+  assert.deepEqual(await reasonOf(service.solve({ spotId: spot.spotId, replace: a.solveId, locks: [{ path: root.path, frequencies: null }], iterations: 900 }, sender())),
+    ['LAB_STALE', 'lock-basis']);
+  assert.deepEqual([workers[2].posted.filter((message) => message.type === 'more').length, service.status(b.solveId).target, workers.length], [0, reading.target, 3]);
+  // A fill from B whose answer says locks B was not started with: B is let go of, as on a content answer that does; it is then
+  // no basis, and no solve is started of the fill.
+  assert.deepEqual(await reasonOf(service.solve({ spotId: spot.spotId, replace: b.solveId, locks: [{ path: root.path, frequencies: null }, lockAt(facing)], basis: { revision: 80 } }, sender())),
+    ['LAB_STALE', 'lock-basis']);
+  await until(() => workers[2].terminated === 1, 'B is let go of');
+  assert.equal(workers.length, 3);
+});
+
 test('the locks a solve holds are its identity: kept as they are it goes on, changed it is another solve, and each lock keeps its own basis', async (t) => {
   // The second solve stands at revision 80 with another gap.
   let reading = status();

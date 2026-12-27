@@ -438,6 +438,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // A measurement run is open (or the drill's state cannot be read): everything comes off the screen.
   function lockScreen(code) {
     unwatch();
+    dropReachRefusal();
     clearContent();
     dropFlopHand();
     clearHistory();
@@ -855,6 +856,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         refuse(started.code, again, valid);
         // (Why locks were refused, as the service said: #487 PR-C.)
         if (locks && !retryable(started.code) && typeof started.reason === 'string') state.spotRefused = started;
+        if (state.veiled || state.locked) dropReachRefusal();
       }
       // A solve that was not continued is still what it was: followed if it runs (another tab may have continued
       // it), shown if it stands.
@@ -925,10 +927,22 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     emit();
   }
   const lockKey = () => `${state.solve?.solveId}|${state.solve?.revision}|${JSON.stringify(state.path)}`;
+  // Why a lock was refused, when it says something of the basis's reaches (no hand of it reaches the decision, how long the
+  // decision's equities would take): content, as a refusal of the views is (`dropViews`). It goes with a cover or a lock, and
+  // one heard while the page is covered or locked is not put on the screen (c2).
+  const reachRefusal = (answer) => answer?.reason === 'lock-unreached' || answer?.reason === 'equity-cost';
+  function dropReachRefusal() {
+    if (!reachRefusal(state.spotRefused)) return;
+    if (state.error === state.spotRefused.code) state.error = null;
+    state.spotRefused = null;
+  }
   // The lock being written, while it is of the node on screen, of the solve and revision it was opened on.
   const lockDraft = () => (state.lockDraft && state.lockDraft.at === lockKey() ? state.lockDraft : null);
   function closeLock() { state.lockDraft = null; emit(); }
   function setLockPercent(a, text) { const draft = lockDraft(); if (!draft) return; draft.percents[a] = text; draft.error = null; draft.filled = null; }
+  // The tendency read is no longer the one a lock being written was filled from (seats picked or let go of, a reading again,
+  // refused or not): the numbers stay as they are, and are no longer said to be of it (c2).
+  function tendencyGone() { if (state.lockDraft) state.lockDraft.filled = null; }
   /** Fills the lock being written with the opponent's observed tendency (design 4.7): an input, to be changed before it is set. */
   function fillLock() {
     const draft = lockDraft();
@@ -1013,12 +1027,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (on && rest.length >= TENDENCY_PICKS) return;
     t.picked = on ? [...rest, { gameId: t.gameId, playerId, name: seat.name }] : rest;
     t.result = null;
+    tendencyGone();
     emit();
   }
   function dropTendencySeat(gameId, playerId) {
     const t = state.tendency;
     t.picked = t.picked.filter((one) => !(one.gameId === gameId && one.playerId === playerId));
     t.result = null;
+    tendencyGone();
     emit();
   }
   /** Counts the public actions of the seats picked (POST /api/lab/tendency). */
@@ -1035,7 +1051,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         const answer = usable(await ask('/api/lab/tendency', { method: 'POST', body: { seats } }));
         if (!answer.ok && hidesContent(answer.code)) failure(answer.code);
         if (pickedKey(t.picked) !== key) return;
-        if (!answer.ok) { t.error = answer; return; }
+        // (A reading again that is refused takes off the one before: the game may have been resumed since — c2.)
+        tendencyGone();
+        if (!answer.ok) { t.error = answer; t.result = null; return; }
         opened();
         const { ok: _ok, ...result } = answer;
         t.result = result;
@@ -1934,6 +1952,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Asks whether content may still be shown; another tab may have opened a measurement run. */
   function cover() {
     revokeEditor();
+    dropReachRefusal();
     clearHistory();
     clearPfContent();
     clearPreContent();

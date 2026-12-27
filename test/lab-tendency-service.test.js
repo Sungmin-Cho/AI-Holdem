@@ -245,6 +245,30 @@ test('a game\'s seats to pick are its replay\'s names, the host\'s left out, wit
   assert.equal((await reasonOf(none.tendency({ seats: [{ gameId: GAME_A, playerId: 'p1' }] }, sender())))[0], 'NOT_FOUND');
 });
 
+test('a game that runs between two looks at the others is found: each game is looked for just before it is read and just after (c2)', async (t) => {
+  const seats = [{ gameId: GAME_A, playerId: 'p1' }, { gameId: GAME_B, playerId: 'p1' }];
+  const OTHER = '33333333-3333-4333-8333-cccccccccccc';
+  // B runs (is the current game while the loop lock is there) from one step of the reading to another, and before and after
+  // it not: from A's roster until B is asked for (seen just before B is read), and from B asked for until its roster (seen
+  // just after). (Looked for only before the reading, after it and in the gate, B was counted as it ran: c2.)
+  for (const [what, from, to, read] of [['just before it is read', ['hand', GAME_A], ['report', GAME_B], [GAME_A]], ['just after it is read', ['report', GAME_B], ['hand', GAME_B], [GAME_A, GAME_B]]]) {
+    const lib = library({ [GAME_A]: { hands: HANDS }, [GAME_B]: { hands: [HANDS[1]] } });
+    let running = false;
+    const step = (kind, gameId) => {
+      if (kind === from[0] && gameId === from[1]) running = true;
+      if (kind === to[0] && gameId === to[1]) running = false;
+    };
+    const watched = { ...lib,
+      async readReportGame(gameId, options) { step('report', gameId); return lib.readReportGame(gameId, options); },
+      async readHand(gameId, handNo) { step('hand', gameId); return lib.readHand(gameId, handNo); } };
+    const { service } = lab(t, watched, { playing: () => true, current: () => ({ gameId: running ? GAME_B : OTHER }) });
+    const send = sender();
+    assert.deepEqual(await reasonOf(service.tendency({ seats }, send)), ['LAB_SPEC_INVALID', 'tendency-running'], what);
+    assert.deepEqual(send.told, [{ refused: 'LAB_SPEC_INVALID', reason: 'tendency-running' }], what);
+    assert.deepEqual(lib.reads.filter((one) => one[0] === 'report').map((one) => one[1]), read, `${what}: the games read`);
+  }
+});
+
 test('the presets are main\'s with `locks: 1`, and `tendency: true` only where played games are; nothing else is added', async (t) => {
   // The keys of main's presets (before #487 PR-C), in their order.
   const MAIN = ['seated', 'pairs', 'potTypes', 'streets', 'lines', 'trees', 'stackBb', 'streetTrees', 'flopTrees', 'flopDepths', 'streetDepths', 'positions', 'custom',
@@ -261,6 +285,16 @@ test('the presets are main\'s with `locks: 1`, and `tendency: true` only where p
   const { locks: _a, tendency: _b, replay: _c, ...restWith } = withGames;
   const { locks: _d, replay: _e, ...restBare } = bare;
   assert.equal(JSON.stringify(restWith), JSON.stringify(restBare));
+});
+
+test('the presets say `tendency: true` only where both the replay library and a reader of hands are given (c2)', async (t) => {
+  const lib = library({});
+  for (const [what, options] of [['a reader of hands only', { readHand: (...args) => lib.readHand(...args) }], ['the library only', { replays: async () => lib }]]) {
+    const service = createLabService({ storeDir: createOwnedTempDir('lab-tendency-presets'), ...options });
+    t.after(() => service.dispose());
+    const presets = service.presets();
+    assert.deepEqual([Object.hasOwn(presets, 'tendency'), presets.locks], [false, 1], what);
+  }
 });
 
 test('the host\'s seat and a request of another form are refused before anything is read', async (t) => {
