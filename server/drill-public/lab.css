@@ -10,8 +10,10 @@
   --lab-allin: var(--c-danger);
 }
 .lab-grid { display: grid; grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); gap: var(--sp-5); padding: var(--sp-4); align-items: start; max-width: 1280px; margin: 0 auto; }
-.lab-setup { display: grid; gap: var(--sp-3); }
-.lab-tabs { justify-self: start; }
+.lab-setup { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); min-width: 0; }
+/* The tabs take as many lines as they need: a name is never broken, and the last one never reaches over the view beside them. */
+.lab-tabs { justify-self: start; flex-wrap: wrap; max-width: 100%; }
+.lab-tabs > button { white-space: nowrap; }
 .lab-status { min-height: 1.5em; color: var(--c-text-2); }
 .lab-form { display: grid; gap: var(--sp-3); }
 .lab-solve { display: grid; gap: var(--sp-2); padding: var(--sp-3); }
@@ -129,3 +131,11 @@
 .lab-pre-freq { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-1); font-variant-numeric: tabular-nums; }
 .lab-gray { color: var(--c-text-2); }
 #fi-form textarea { width: 100%; font-family: inherit; }
+/* The analysis of a tournament: the axis of its sums, and one decision under its row. */
+.lab-an-axes { display: flex; flex-wrap: wrap; gap: var(--sp-1); }
+.lab-an-axes [aria-pressed="true"] { border-color: var(--c-focus); font-weight: 600; }
+.lab-an-wide { overflow-x: auto; }
+.lab-an-wide th, .lab-an-wide td:first-child { white-space: nowrap; }
+.lab-an-loss { font-weight: 600; }
+.lab-an-row { white-space: normal; padding-block: var(--sp-2); overflow-wrap: anywhere; }
+.lab-an-decision { display: grid; gap: var(--sp-1); padding: var(--sp-3); }

@@ -27,12 +27,15 @@ export function createReplaySelection({ api, onState = () => {}, disposePlayer =
     dispose() { disposed = true; generation++; pending?.abort(); disposePlayer(); },
   };
 }
+/** The page's entry from the address: the token (moved to the fragment), and the hand a link names, or null: both parts of it, in their one form. */
 export function readReplayEntry(location) {
   const url = new URL(location.href);
   const token = new URLSearchParams(url.hash.slice(1)).get('token') ?? url.searchParams.get('token') ?? '';
   url.searchParams.delete('token');
   url.hash = token ? new URLSearchParams({ token }).toString() : '';
-  return { token, cleanUrl: url.href, studyUrl: `/drill.html#${new URLSearchParams({ token })}` };
+  const game = url.searchParams.get('game') ?? '', no = url.searchParams.get('hand') ?? '';
+  const hand = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(game) && /^[1-9][0-9]{0,8}$/.test(no) ? { gameId: game, handNo: Number(no) } : null;
+  return { token, cleanUrl: url.href, studyUrl: `/drill.html#${new URLSearchParams({ token })}`, hand };
 }
 export function startReplayHeartbeat({ api, visible, setInterval: every = globalThis.setInterval, clearInterval: stop = globalThis.clearInterval, onError = () => {} }) {
   let disposed = false, busy = false;

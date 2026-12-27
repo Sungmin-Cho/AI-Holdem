@@ -96,6 +96,9 @@ export async function runLabViewsJourney(outDir) {
     assert.equal(checks.includes(name), false, `duplicate journey check: ${name}`);
     checks.push(name); evidence[name] = details;
   };
+  // A button that stands across the lower edge of the window is pressed at its middle, below the edge, where nothing hears it: it is
+  // brought into the window first.
+  const click = async (selector) => { await evaluate(`document.querySelector(${JSON.stringify(selector)})?.scrollIntoView({ block: 'center' })`); await browser(['click', selector]); };
   // Presses the first button under `selector` whose text matches (found and pressed in one step: the page may draw it anew).
   const press = (selector, pattern) => evaluate(`(() => { for (const node of document.querySelectorAll(${JSON.stringify(selector)})) {
     if (!${pattern}.test(node.textContent) || node.disabled) continue; node.click(); return true; } return false; })()`);
@@ -118,7 +121,7 @@ export async function runLabViewsJourney(outDir) {
     await setForm({ '#f-street': 'river', '#f-tree': 'light' });
     await evaluate(`(() => { const random = document.querySelector('#f-random'); random.checked = false; random.dispatchEvent(new Event('change'));
       document.querySelector('#f-board').value = ${JSON.stringify(RIVER_BOARD)}; return true; })()`);
-    await browser(['click', '#spot-submit']);
+    await click('#spot-submit');
     const river = await waitUi((value) => value.more && value.iteration > 0 && isStrategy(value), 'the river solve and its first node', SOLVE_MS);
     assert.deepEqual(river.segments.map(([text]) => text), ['전략', 'EV', '에퀴티', '상대 레인지']);
     check('river-solve-finishes', { line: river.line, segments: river.segments });
@@ -138,12 +141,12 @@ export async function runLabViewsJourney(outDir) {
     // The trainer of a flop: a 5BB flop of the smallest tree, solved; a question of it on the trainer tab, answered.
     await setForm({ '#f-street': 'flop', '#f-depth': '5', '#f-tree': 'minimal' });
     await evaluate(`(() => { document.querySelector('#f-board').value = ${JSON.stringify(FLOP_BOARD)}; return true; })()`);
-    await browser(['click', '#spot-submit']);
+    await click('#spot-submit');
     await waitUi((value) => value.mayStart && /메모리/.test(value.estimate), 'the flop spot and what it takes');
-    await browser(['click', '#flop-solve']);
+    await click('#flop-solve');
     const flop = await waitUi((value) => value.more && value.iteration > 0 && isStrategy(value), 'the flop solve and its first node', SOLVE_MS);
     check('flop-solve-finishes', { line: flop.line });
-    await browser(['click', '#tab-trainer']);
+    await click('#tab-trainer');
     const dealt = await waitUi((value) => value.choices.length > 1 && value.choices.every(([, disabled]) => !disabled) && value.view.includes('내 패'), 'a flop question');
     check('flop-question-dealt', { choices: dealt.choices.map(([text]) => text) });
     assert.equal(await press('#lab-view .lab-choices button', '/./'), true, 'an answer');
@@ -161,13 +164,13 @@ export async function runLabViewsJourney(outDir) {
     assert.equal(await press('#flop-hand-panel button', '/./'), true, 'the flop decision');
     const estimate = await waitUi((value) => value.mayStart && /메모리/.test(value.estimate), 'what solving the played flop takes');
     check('played-flop-estimate-shown', { estimate: estimate.estimate });
-    await browser(['click', '#flop-solve']);
+    await click('#flop-solve');
     // The trainer's flop solve is still the service's, and this page (another document) did not start it: it is asked to take
     // that solve's place.
     const placed = await waitUi((value) => value.occupied || value.iteration > 0, 'the played flop solve, or the solve in its place', SOLVE_MS);
-    if (placed.occupied) await browser(['click', '#occupied-replace']);
+    if (placed.occupied) await click('#occupied-replace');
     await waitUi((value) => value.iteration > 0 && value.mayStop, 'the played flop solve under way', SOLVE_MS);
-    await browser(['click', '#solve-stop']);
+    await click('#solve-stop');
     const compared = await waitUi((value) => value.view.includes('내 선택:'), 'the host\'s action compared', SOLVE_MS);
     check('played-flop-compared', { line: compared.line, graded: compared.view.slice(compared.view.indexOf('내 선택:'), compared.view.indexOf('내 선택:') + 120) });
     await browser(['screenshot', path.join(outDir, 'played-flop-compared.png')]);

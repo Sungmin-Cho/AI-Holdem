@@ -232,8 +232,8 @@ test('a spot is made, solved, and its root shown; a path is walked forward and b
   await h.controller.start();
   await h.controller.build({ seated: 6, street: 'river' });
   assert.equal(h.state.solve.state, 'running');
-  assert.deepEqual(h.requests.map((request) => request.path), ['/api/lab/presets', '/api/lab/spot', '/api/lab/solve']);
-  assert.deepEqual(h.requests[2].body, { spotId: SPOT.spotId }, 'the first solve of a page replaces nothing');
+  assert.deepEqual(h.requests.map((request) => request.path), ['/api/lab/presets', '/api/health', '/api/lab/spot', '/api/lab/solve']);
+  assert.deepEqual(h.requests[3].body, { spotId: SPOT.spotId }, 'the first solve of a page replaces nothing');
   await h.tick();
   assert.equal(h.state.solve.state, 'done');
   assert.deepEqual(h.requests.at(-1).body, { solveId: A, revision: 60, path: [] });
@@ -820,7 +820,7 @@ test('a service that could not be reached is "lost" until it answers again; a pa
   await building;
   await h2.controller.build({});
   await h2.controller.checkGate();
-  assert.deepEqual([h2.posts('/api/lab/solve').length, h2.timers.length, h2.states.length, h2.requests.length], [0, 0, painted, 2], 'nothing sent, nothing scheduled, nothing painted');
+  assert.deepEqual([h2.posts('/api/lab/solve').length, h2.timers.length, h2.states.length, h2.requests.length], [0, 0, painted, 3], 'nothing sent, nothing scheduled, nothing painted');
   // Leaving while the solve is being started: its answer schedules no poll.
   const starting = deferred();
   const h3 = harness(usual({ '/api/lab/solve': () => starting.promise }));
