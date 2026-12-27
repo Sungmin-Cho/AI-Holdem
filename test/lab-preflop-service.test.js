@@ -1371,6 +1371,96 @@ test('B2b: while a nine-seat admission in prize money runs, a live solve\'s game
   assert.ok(during.length >= 6 && longest < 0.75 * (endedAt - startedAt), `${during.length} looks, the longest gap ${Math.round(longest)} ms of ${Math.round(endedAt - startedAt)} ms`);
 });
 
+// (implementation review r5) Which live solve an admission looks at, and when: a flop's or a preflop's with a game watch, when its watch
+// is due as the timer has it (the child heard the last notice; the watch not looked at for `gameEveryMs`); not a turn or river solve's,
+// not one let go of.
+const threadsTold = (child) => child.types().filter((type) => type === 'threads').length;
+test('B2b: an admission\'s looks leave alone a river solve that started before the game: its child is told nothing', async (t) => {
+  let game = false;
+  const it = lab(t, { playing: () => game, limits: { ...LAB_LIMITS, gameEveryMs: 0 }, memory: () => 2 ** 50 });
+  const river = (await it.service.spot(RIVER, () => {})).spotId;
+  await it.service.solve({ spotId: river, iterations: 1000 });
+  await until(() => it.made[0]?.posted.length > 0, 'the river solve is started');
+  const [child] = it.made;
+  // (on more than one thread: told of a game, it would be told to go on one)
+  assert.ok(child.posted[0].workers > 1);
+  // (its progress is held: that is the river solve's own way to hear of a game; this is the admission's)
+  child.hold((message) => message.event === 'progress');
+  await ticks();
+  const before = threadsTold(child);
+  game = true;
+  assert.equal(await codeOf(it.service.preflopSolve(HU, () => {})), 'LAB_OCCUPIED');
+  await ticks();
+  assert.deepEqual([it.made.length, threadsTold(child)], [1, before]);
+});
+
+async function runningFlop(t, options) {
+  const it = lab(t, { limits: { ...LAB_LIMITS, gameEveryMs: 0 }, ...options });
+  const spot = (await it.service.spot(FLOP, () => {})).spotId;
+  const flop = (await it.service.editSpot({ spotId: spot, ranges: QUICK }, () => {})).spotId;
+  const flopId = (await it.service.solve({ spotId: flop, iterations: 1000 })).solveId;
+  await until(async () => (await it.service.status(flopId)).state === 'running', 'the flop runs');
+  return { it, flopId, child: it.made[0] };
+}
+test('B2b: an admission\'s looks leave alone a flop solve that failed and was let go of, still the one in the place', async (t) => {
+  let game = false;
+  const { it, flopId, child } = await runningFlop(t, { playing: () => game, memory: () => 2 ** 50 });
+  assert.ok(child.posted[0].workers > 1);
+  child.hold((message) => message.event === 'progress');
+  // it fails: asked nothing, it is let go of at once (its child ended, its game timer cleared), and stays the one in the place
+  child.emit('message', { event: 'failed', code: 'LAB_FAILED', status: { phase: 'iterating', iteration: 1, maxIterations: 1000, elapsedMs: 1 } });
+  await until(() => child.terminated, 'the failed flop\'s child is ended');
+  assert.equal((await it.service.status(flopId)).state, 'failed');
+  const before = threadsTold(child);
+  game = true;
+  await codeOf(it.service.preflopSolve(HU, () => {}));
+  await ticks();
+  assert.equal(threadsTold(child), before);
+});
+
+test('B2b: an admission looks at a live flop solve\'s game watch as at a preflop one\'s, step by step', async (t) => {
+  const counts = { looks: 0, counting: false };
+  let memory = 2 ** 50;
+  const { it, flopId } = await runningFlop(t, { threads: () => 5, memory: () => { counts.counting = true; counts.looks = 0; return memory; },
+    playing: () => { if (counts.counting) counts.looks += 1; return false; } });
+  memory = 1000;
+  // (a preflop start that does not name the flop is refused as it comes: the place is the flop's) none of five counts fits: the
+  // estimator and five counts, each looked before
+  assert.equal(await codeOf(it.service.preflopSolve({ ...HU, replace: flopId }, () => {})), 'LAB_TOO_LARGE');
+  counts.counting = false;
+  assert.equal(counts.looks, 1 + 5);
+});
+
+test('B2b: an admission looks at a game watch only when it is due: not before `gameEveryMs`, not while the child has not heard the last notice', async (t) => {
+  // not due yet: looked at as the solve started, a minute is not over
+  {
+    const { ask } = await lookingLab(t, () => 1000, { limits: { ...LAB_LIMITS, gameEveryMs: 60_000 } });
+    assert.deepEqual(await ask({ ...HU, stacksBb: [20, 20] }), { code: 'LAB_TOO_LARGE', looks: 0, memory: 1 });
+  }
+  // a notice its child has not heard (a child that never says it heard one): the watch waits for it
+  {
+    let game = false;
+    let counting = false;
+    let looks = 0;
+    let memory = 2 ** 50;
+    const deaf = (post) => ({ handle(message) {
+      if (message.type === 'preflopStart') post({ id: message.id, ok: true, result: { status: { phase: 'iterating', iteration: 0, maxIterations: 3000, elapsedMs: 1 } }, notices: 0 });
+    } });
+    const it = lab(t, { solver: { preflopJob: deaf }, threads: () => 5, limits: { ...LAB_LIMITS, gameEveryMs: 0 },
+      memory: () => { counting = true; looks = 0; return memory; }, playing: () => { if (counting) looks += 1; return game; } });
+    const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+    await until(async () => (await it.state(solveId)) === 'running', 'the live solve runs');
+    // a game: its watch tells the child once, and the child does not say it heard
+    game = true;
+    await until(() => threadsTold(it.made[0]) === 1, 'the child is told of the game');
+    game = false;
+    memory = 1000;
+    assert.equal(await codeOf(it.service.preflopSolve({ ...HU, stacksBb: [20, 20] }, () => {})), 'LAB_TOO_LARGE');
+    counting = false;
+    assert.deepEqual([looks, threadsTold(it.made[0])], [0, 1]);
+  }
+});
+
 // (implementation review r4) A start that waited for its turn while a result of its spec was committed (by this service's solve, or,
 // as here, by another store's service: the cache is the user's, store or not) is answered with that result: the same as it would have
 // been had it come a moment later, and nothing is solved again.
@@ -1393,6 +1483,28 @@ test('B2b: a start that waited for its turn while a result of its spec was commi
   assert.deepEqual([preflop.state, preflop.limitMs, it.made.length], ['done', null, 0]);
   // (the same as a start that comes now)
   assert.equal((await it.service.preflopSolve(HU, () => {})).preflop.state, 'done');
+});
+
+test('B2b: a start that cleared the place while a result of its spec was committed is answered with it as a start that took the place, not solved again', async (t) => {
+  const it = lab(t, { solver: { preflopJob: stalled }, limits: { ...LAB_LIMITS, terminateMs: 60_000 } });
+  const old = (await it.service.preflopSolve({ ...HU, stacksBb: [20, 20] }, () => {})).preflop.solveId;
+  await until(async () => (await it.state(old)) === 'running', 'the solve in the place runs');
+  // its child takes its time to be gone once it is asked to
+  const [child] = it.made;
+  let gone = null;
+  const going = new Promise((resolve) => { gone = resolve; });
+  child.terminate = async () => { child.terminateCalls += 1; await going; child.terminated = true; return 1; };
+  const start = it.service.preflopSolve({ ...HU, replace: old }, () => {});
+  await until(() => child.terminateCalls === 1, 'the child in the place is asked to end');
+  // meanwhile, the result of the start's spec is committed (as the service of another store, on the same cache, would)
+  assert.equal(writeCachedResult(hashOf(HU), resultBytes(HU), { dir: it.cache }), true);
+  gone();
+  const { preflop } = await start;
+  // No child for it: its answer is the result, as a start that took the place and was over at once (its deadline said, as any start
+  // that took the place says it), so that the page lets go of what the place held, as for a start.
+  assert.deepEqual([preflop.state, preflop.limitMs, it.made.length], ['done', LAB_LIMITS.preflop.deadlineMs.headsUp, 1]);
+  assert.equal(await codeOf(it.service.preflopStatus(old, () => {})), 'LAB_NOT_FOUND');
+  assert.equal((await it.service.preflopStatus(preflop.solveId, () => {})).summary.seats, 2);
 });
 
 // ---------------------------------------------------------------- what is told of a solve, and what is held (mutations that lived)

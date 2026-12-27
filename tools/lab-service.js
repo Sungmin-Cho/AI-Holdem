@@ -1267,12 +1267,13 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
       throw error;
     }
   }
-  // A finished result of the request, as a record of a new id (nothing is solved, nothing live is looked at), or null.
-  function finishedRecord(parsed) {
+  // A finished result of the request, as a record of a new id (nothing is solved, nothing live is looked at), or null. `limitMs`: null
+  // for a hit that took nothing; a start that took the place says the deadline it had (#498 PR-B2b review r5).
+  function finishedRecord(parsed, limitMs = null) {
     const result = finishedResult(parsed.hash, parsed.identity, parsed.request.seats, parsed.utility);
     if (result === null) return null;
     const solveId = `${PREFLOP_MARK}${id()}`;
-    keepRecord({ solveId, specHash: parsed.hash, request: parsed.request, identity: parsed.identity, limitMs: null,
+    keepRecord({ solveId, specHash: parsed.hash, request: parsed.request, identity: parsed.identity, limitMs,
       status: { iteration: result.iterations, maxIterations: parsed.spec.maxIterations, elapsedMs: null } }, 'done', null);
     return solveId;
   }
@@ -1979,7 +1980,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     /**
      * Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts, replace }` (DESIGN §11.4). A request whose result is held
      * or in the cache is answered with a record of it, done, and nothing live is looked at; a live solve of the same spec is that
-     * solve. Otherwise its tables are checked, then what it is let have, then the tables are read, and only then is the place cleared
+     * solve. (The result is looked for again once the start has its turn, and once the place is cleared: #498 PR-B2b reviews r4, r5.) Otherwise its tables are checked, then what it is let have, then the tables are read, and only then is the place cleared
      * (when `replace` names what holds it). Nothing waits for the child.
      */
     async preflopSolve({ replace = null, ...body }, send) {
@@ -2006,6 +2007,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         // (The flop's solver took its time to be gone.)
         if (forFlop) await passes(send, () => {});
         open();
+        // A result of the same spec committed while the place was cleared (by the service of another store, on the same cache) is
+        // that result: no child is made for it. It is told as a start that took the place and was over at once, its deadline said,
+        // so that what the place held is let go of on the page as for any start (#498 PR-B2b review r5).
+        const late = finishedRecord(parsed, preflopDeadlineMs(preLimits, parsed.request.seats, parsed.utility));
+        if (late !== null) return late;
         return startPreflop(parsed, admitted, tables).solveId;
       });
       if (!forFlop) return { preflop: preflopMetaOf(await turn()) };
