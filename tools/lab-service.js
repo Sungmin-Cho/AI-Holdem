@@ -1314,16 +1314,22 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     },
   };
   // What the solve is let have (PREFLOP_ALLOWANCE times its estimate), on the most threads it fits on: from those there are, one at a
-  // time down to one.
-  function preflopAdmit(parsed) {
+  // time down to one. It runs on the service's own thread, which looks for a game on a timer for a live solve (`follow`): it gives
+  // the listener and the timers their turn before each of its steps — the estimator, made once, then each count — so a game is
+  // looked for no later than the end of the step then running (DESIGN §11.5 ①; #498 PR-B2b implementation review r3). No other
+  // start comes in between: this is in its own start's turn.
+  async function preflopAdmit(parsed) {
     // (the model of an ICM solve holds more: the estimate counts it, as the child's does — #498 PR-B2b)
     const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) }, { icm: parsed.utility !== undefined });
     const limit = memory();
     let needed = null;
-    // (one estimator for every count: an ICM solve's end-state values are made once — this runs on the service's own thread,
-    // which also looks for a game on its timer: #498 PR-B2b implementation review r2)
+    await yieldTurn();
+    open();
+    // (one estimator for every count: an ICM solve's end-state values are made once — #498 PR-B2b implementation review r2)
     const estimate = preflopEstimator(parsed.spec, parsed.tables, descriptor);
     for (let count = Math.max(1, threadsNow()); count >= 1; count -= 1) {
+      await yieldTurn();
+      open();
       const allowance = Math.ceil(PREFLOP_ALLOWANCE * estimate({ threads: count }).total);
       if (allowance <= limit) return { threads: count, allowance };
       needed = allowance;
@@ -1986,7 +1992,7 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
         }
         if (pre && pre.specHash === parsed.hash) return pre.solveId;
         preflopTablesThere(parsed.request.seats);
-        const admitted = preflopAdmit(parsed);
+        const admitted = await preflopAdmit(parsed);
         const tables = loadVerifiedPushFoldTables({ seats: parsed.request.seats, ...tablesOptions(), fsApi: tablesRead });
         await clearPlace(replace, send);
         // (The flop's solver took its time to be gone.)

@@ -33,9 +33,10 @@ export function outcomeRanks(kind, k) {
  * The utility of every seat under each outcome of an end: `end` = { stacks (chips at the start), live (live chips put
  * in), ante (what the big blind paid), bbSeat, inSeats (the seats in the pot, in the order the ranks are given), kind };
  * `prizes` whole units by place. Returns { O, V: Float64Array(O * n) (V[o * n + seat]), B: Float64Array(n) (the mean
- * over the outcomes: the baseline of DESIGN §13.3) }.
+ * over the outcomes: the baseline of DESIGN §13.3) }. `memo`: utilities already found for end stacks of the same start stacks
+ * and prizes (valueTable), or null; `value`: P2's icmUtility (a test counts its calls).
  */
-export function endUtilities(end, prizes, memo = null) {
+export function endUtilities(end, prizes, memo = null, value = icmUtility) {
   const { stacks, live, ante, bbSeat, inSeats, kind } = end;
   const n = stacks.length;
   if (live.length !== n) throw internal('an end has one contribution per seat');
@@ -63,7 +64,7 @@ export function endUtilities(end, prizes, memo = null) {
     const key = memo === null ? null : after.join(',');
     let u = key === null ? undefined : memo.get(key);
     if (u === undefined) {
-      u = icmUtility(stacks, after, prizes);
+      u = value(stacks, after, prizes);
       if (key !== null) memo.set(key, u);
     }
     for (let seat = 0; seat < n; seat += 1) V[o * n + seat] = u[seat];
@@ -80,10 +81,11 @@ export function endUtilities(end, prizes, memo = null) {
 /**
  * The utilities of every end state of a tree (its terminals' order). End stacks that more than one outcome reaches (of one end
  * or of several) are valued once (#498 PR-B2b, implementation review r2: a third of a nine-seat tree's outcomes repeat).
+ * `value`: P2's icmUtility (a test counts its calls: one for each end stack).
  */
-export function valueTable(tree, prizes) {
+export function valueTable(tree, prizes, value = icmUtility) {
   const memo = new Map();
   return tree.terminals.map((t) => endUtilities({
     stacks: tree.stacks, live: t.live, ante: tree.ante, bbSeat: tree.seats - 1, inSeats: t.inSeats, kind: t.kind,
-  }, prizes, memo));
+  }, prizes, memo, value));
 }

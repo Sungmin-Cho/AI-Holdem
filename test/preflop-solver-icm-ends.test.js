@@ -210,7 +210,10 @@ test('the value table values each end stack once: the same utilities, bit for bi
   for (const [stacks, ante, prizes] of cases) {
     const { spec, tables } = resolveSpec({ schema: 1, seats: stacks.length, stacks, ante });
     const tree = buildTree(spec, tables);
-    const table = valueTable(tree, prizes);
+    // (implementation review r3) P2's icmUtility, its calls counted by the end stacks it is asked for: the table asks once for each
+    const asked = new Map();
+    const counted = (start, end, money) => { const key = end.join(','); asked.set(key, (asked.get(key) ?? 0) + 1); return icmUtility(start, end, money); };
+    const table = valueTable(tree, prizes, counted);
     const seen = new Map();
     let outcomes = 0;
     tree.terminals.forEach((t, i) => {
@@ -229,5 +232,8 @@ test('the value table values each end stack once: the same utilities, bit for bi
     });
     // (not vacuous: the reuse kept the end stacks it valued, and some repeat)
     assert.ok(seen.size > 0 && seen.size < outcomes, `${stacks}: ${seen.size} end stacks for ${outcomes} outcomes`);
+    // the table asked P2 once for each end stack, the same ones
+    assert.deepEqual([...asked.keys()].sort(), [...seen.keys()].sort(), `${stacks}: the end stacks the table asked for`);
+    for (const [key, times] of asked) assert.equal(times, 1, `${stacks}: ${key} asked ${times} times`);
   }
 });

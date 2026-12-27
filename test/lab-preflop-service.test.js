@@ -22,6 +22,8 @@ import { pairSource } from '../training/pushfold/pf-source.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 import { pushFoldTablesStatus } from '../tools/pushfold-tables.js';
+import { writeCachedResult } from '../tools/preflop-cache.js';
+import { icmResults } from './helpers/preflop-icm-results.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { fakeWorkerFactory } from './helpers/preflop-workers.mjs';
@@ -483,6 +485,44 @@ test('B2b: clipping figures that are not 0 reach the summary as they are: over H
   // another service holding nothing: the same figures from the disk
   const reader = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
   const hit = await reader.service.preflopSolve(HU_ICM, () => {});
+  assert.deepEqual([hit.preflop.state, reader.made.length], ['done', 0]);
+  assert.deepEqual((await reader.service.preflopStatus(hit.preflop.solveId, () => {})).summary.icmClip, figures, 'from the disk');
+  reader.gate.closed = true;
+  assert.equal(await codeOf(reader.service.preflopStatus(hit.preflop.solveId, () => {})), 'GRID_LOCKED', 'locked on the disk reader');
+});
+
+// (implementation review r3) Clipping happens at three-seat flop ends only: a three-seat result in prize money that clipped (solved here
+// on a synthetic source of three classes, its blocks widened to the lab's classes and its hashes the lab request's — all the cache
+// checks of a result — since a three-seat solve needs the user's built table) reaches the summary with its figures, read from the
+// disk by a service on the HTTP route and by another holding nothing, and not past a measurement run.
+test('B2b: a three-seat result in prize money that clipped reaches the summary with its figures, from the disk over HTTP and alone, locked by a measurement run', async (t) => {
+  const THREE_ICM = { seats: 3, stacksBb: [15, 22, 18], anteBbPercent: 0, payouts: 'sng-50-30-20' };
+  const request = preflopLabRequest(THREE_ICM);
+  const { hash, identity } = labSpecOf(request, { pins: PINS });
+  const { result: solvedHere } = icmResults().three;
+  const C = identity.classes;
+  const nodes = solvedHere.nodes;
+  const edges = nodes.reduce((sum, node) => sum + node.actions.length, 0);
+  const strategy = new Float64Array(edges * C);
+  let start = 0;
+  for (const node of nodes) { strategy.fill(1 / node.actions.length, start * C, (start + node.actions.length) * C); start += node.actions.length; }
+  const result = { ...solvedHere, hashes: { ...solvedHere.hashes, spec: hash, model: identity }, strategy,
+    ownReach: new Float64Array(nodes.length * C).fill(1), cfMass: new Float64Array(nodes.length * C), classValue: new Float64Array(nodes.length * C) };
+  assert.deepEqual(result.utility, labUtilityOf(request.prizes));
+  const { keys, ...figures } = result.icmClip;
+  // (not vacuous: it clipped)
+  assert.ok(figures.cells > 0 && figures.clippedMass > 0 && figures.correction > 0 && figures.clippedShare > 0, JSON.stringify(figures));
+  const it = await served(t);
+  assert.equal(writeCachedResult(hash, encodeResult(result), { dir: it.cache }), true);
+  const { solveId } = (await it.json('POST', 'preflop-solve', THREE_ICM)).preflop;
+  const done = await it.json('GET', `preflop-solve?id=${solveId}`);
+  assert.deepEqual([done.preflop.state, done.summary.seats, done.summary.utility.kind, it.made.length], ['done', 3, 'icm', 0]);
+  assert.deepEqual(done.summary.icmClip, figures, 'over HTTP');
+  it.gate.closed = true;
+  assert.deepEqual(await it.json('GET', `preflop-solve?id=${solveId}`), { status: 409, ok: false, code: 'GRID_LOCKED' }, 'locked');
+  it.gate.closed = false;
+  const reader = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
+  const hit = await reader.service.preflopSolve(THREE_ICM, () => {});
   assert.deepEqual([hit.preflop.state, reader.made.length], ['done', 0]);
   assert.deepEqual((await reader.service.preflopStatus(hit.preflop.solveId, () => {})).summary.icmClip, figures, 'from the disk');
   reader.gate.closed = true;
@@ -1228,6 +1268,55 @@ test('B2b: a nine-seat admission in prize money tries its thread counts on end-s
   const [c, i] = [Math.min(...chip), Math.min(...icm)];
   t.diagnostic(`admission of nine seats on five counts: chip ${chip.map(Math.round)} ms, prize money ${icm.map(Math.round)} ms`);
   assert.ok(i < 2.5 * c, `the admission in prize money took ${Math.round(i)} ms, in chips ${Math.round(c)} ms`);
+});
+
+// (implementation review r3) The admission runs on the service's thread, which looks for a game on a timer while a solve lives
+// (DESIGN §11.5 ①): it gives the listener and the timers their turn before the estimator is made and before each count it tries.
+test('B2b: an admission gives the service its turn before each of its steps: once for the estimator, once for each count it tries', async (t) => {
+  const tables = fresh('tables');
+  const file = path.join(tables, 'allin3-v1.bin');
+  fs.writeFileSync(file, '');
+  fs.truncateSync(file, tableBytes(3));
+  const SIX_ICM = { seats: 6, stacksBb: Array(6).fill(40), anteBbPercent: 100, payouts: 'sng-50-30-20' };
+  const turns = (memory) => {
+    let given = 0;
+    const yieldTurn = () => { given += 1; return new Promise((resolve) => { setImmediate(resolve); }); };
+    return { it: lab(t, { pushFoldTablesDir: tables, memory, threads: () => 5, yieldTurn }), given: () => given };
+  };
+  // none of five counts fits: the estimator, then five counts
+  const refused = turns(() => 1000);
+  assert.equal((await errorOf(refused.it.service.preflopSolve(SIX_ICM, () => {}))).code, 'LAB_TOO_LARGE');
+  assert.equal(refused.given(), 1 + 5);
+  // one thread fits, not two: the estimator and five counts; all five fit: the estimator and the first count. (Admitted, the
+  // tables are read next: this one is not the committed table, so nothing starts.)
+  assert.ok(allowanceOf(SIX_ICM, 2) > allowanceOf(SIX_ICM, 1));
+  for (const [memory, steps] of [[allowanceOf(SIX_ICM, 1), 1 + 5], [2 ** 50, 1 + 1]]) {
+    const admitted = turns(() => memory);
+    assert.equal((await errorOf(admitted.it.service.preflopSolve(SIX_ICM, () => {}))).code, 'PFLAB_TABLE_MISMATCH');
+    assert.deepEqual([admitted.given(), admitted.it.made.length], [steps, 0]);
+  }
+});
+
+test('B2b: while a nine-seat admission in prize money estimates its five counts, the service\'s timers run between its steps', async (t) => {
+  const tables = fresh('tables');
+  const file = path.join(tables, 'allin3-v1.bin');
+  fs.writeFileSync(file, '');
+  fs.truncateSync(file, tableBytes(3));
+  const NINE_ICM = { seats: 9, stacksBb: Array(9).fill(100), anteBbPercent: 100, payouts: 'mtt-ft-9' };
+  const it = lab(t, { pushFoldTablesDir: tables, memory: () => 1000, threads: () => 5 });
+  // a timer of 10 ms, as the game is looked for on one: the longest it went unrun while the admission ran
+  let last = performance.now();
+  let longest = 0;
+  const timer = setInterval(() => { const at = performance.now(); longest = Math.max(longest, at - last); last = at; }, 10);
+  const startedAt = performance.now();
+  try {
+    assert.equal((await errorOf(it.service.preflopSolve(NINE_ICM, () => {}))).code, 'LAB_TOO_LARGE');
+  } finally { clearInterval(timer); }
+  const took = performance.now() - startedAt;
+  longest = Math.max(longest, performance.now() - last);
+  t.diagnostic(`nine-seat admission in prize money: ${Math.round(took)} ms, the timer unrun for ${Math.round(longest)} ms at most`);
+  // one step at a time: the estimator (the tree, its end-state values) or one count, not the whole of them (six steps)
+  assert.ok(longest < 0.75 * took, `the timer went unrun for ${Math.round(longest)} ms of ${Math.round(took)} ms`);
 });
 
 // ---------------------------------------------------------------- what is told of a solve, and what is held (mutations that lived)
