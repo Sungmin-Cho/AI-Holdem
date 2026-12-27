@@ -39,6 +39,15 @@ const ICM_FAMILY_MATRICES = 8;
 const ICM_FAMILY_VALUES = 5;
 // (ICM) a bound on the result header's utility, clipping totals and ICM factor hash, and on each clipping key's entry
 export const ICM_HEADER = Object.freeze({ base: 512, perKey: 128 });
+// (ICM, from seven seats: #498 PR-B2b, DESIGN §13.6, measured) what the workers of an ICM solve hold beyond what is counted here, a
+// share of their estimated bytes. On macOS (Node 26, this machine, in the heavy-run lock) a nine-seat 100BB ICM solve's resident set
+// rose by 1350 to 2000 MiB as its five workers started, of which V8 counted about 1100 MiB (heaps and buffers, as a chip solve's
+// workers); the rest is native memory outside V8's count, and two runs of one request differed by up to 735 MiB of it. A chip solve's
+// workers take less (they reuse what the model's build let go of). Of the seven- to nine-seat ICM runs measured (B10 at 9d3c8d29 and
+// the traces of its review, 189b77e1), the largest max RSS / estimate was 1.82 without this term (3516 MiB against 1931); the share
+// that brings every one within 1.7 / 1.15 (DESIGN §12.5) is 0.542, rounded up to 0.6 (that run is then at 1.449). Below seven seats
+// the measured ICM runs were at most 1.30 without it, and it is not counted. Measured on macOS only; elsewhere it may be less.
+export const ICM_WORKER_NATIVE = Object.freeze({ seats: 7, share: 0.6 });
 
 /** The bytes of a part's typed arrays from its footprint counts (kernel.js createPart footprint). */
 export function partBytes(fp, C, r) {
@@ -352,10 +361,15 @@ function estimateOf(spec, tables, descriptor, {
   // bytes included — stays in the process for the phases after the build: on macOS the allocator keeps the freed blocks
   // (a full GC frees the arrays and mostly leaves the RSS where it was). Measured there only; elsewhere it may be less.
   const resident = model.peak - model.kept;
+  // (ICM, from seven seats) the workers' native bytes (ICM_WORKER_NATIVE), from their start to their close: through the run and the
+  // result, which holds the run's bytes and more
+  const workerBytes = perHolder.slice(1).reduce((s, x) => s + x.bytes + x.base, 0);
+  const native = icm && spec.seats >= ICM_WORKER_NATIVE.seats ? Math.ceil(ICM_WORKER_NATIVE.share * workerBytes) : 0;
   return {
-    total: Math.max(phases.prepare, phases.decompose + resident, phases.run + resident, phases.result + resident),
+    total: Math.max(phases.prepare, phases.decompose + resident, phases.run + resident, phases.result + resident + native),
     phases,
     resident,
+    ...(icm ? { native } : {}),
     holders: perHolder.map((x) => x.bytes + x.base),
     typed: perHolder.map((x) => x.typed), // the typed arrays each holder allocates itself (exact; kernel.js bytes())
     objects: perHolder.map((x) => x.objects), // each holder's tree and part objects (the whole tree in every holder)

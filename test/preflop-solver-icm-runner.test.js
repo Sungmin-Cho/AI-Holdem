@@ -5,14 +5,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { independentModel, jointModel, orderRowsOf } from '../training/preflop-solver/model.js';
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
-import { BASE_BYTES, estimatePreflopBytes, modelBytes } from '../training/preflop-solver/footprint.js';
+import {
+  BASE_BYTES, estimatePreflopBytes, modelBytes, preflopEstimator,
+} from '../training/preflop-solver/footprint.js';
+import * as footprint from '../training/preflop-solver/footprint.js';
+import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 import { CLIP_CELLS_MAX, CLIP_WIDTH } from '../training/preflop-solver/icm-prep.js';
-import { labDescriptor } from '../training/preflop-solver/request.js';
+import { labDescriptor, labSpecOf, preflopLabRequest } from '../training/preflop-solver/request.js';
 import { buildEqrTable } from '../training/preflop-solver/eqr.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
 import { createPreflopWorkerSolver, descriptorOf, startPreflopSolve } from '../tools/lab-solver-preflop.js';
@@ -426,4 +431,93 @@ test('O18: a chip estimate is B2a\'s, byte for byte (estimates, the lab descript
   for (const kind of ['joint2', 'joint3', 'independent']) out[`modelBytes ${kind}`] = modelBytes(descriptorOf(models[kind]()));
   assert.equal(Object.keys(out).length, 91);
   assert.equal(createHash('sha256').update(JSON.stringify(out)).digest('hex'), CHIP_ESTIMATES);
+});
+
+// (#498 PR-B2b, DESIGN §8, §13.6, §13.9; the coordinator's ruling on B10) The lab's estimates of real requests, as the admission
+// makes them: the lab descriptor (169 classes, the table files' sizes from their format) and the committed table pins.
+const labPin = (name) => fs.readFileSync(new URL(`../training/data/${name}`, import.meta.url), 'utf8').split(/\s+/)[0];
+const LAB_PINS = { pair: labPin('allin2-v1.sha256'), triple: labPin('allin3-v1.sha256') };
+const labTableBytes = (table) => HEADER_BYTES + tableSpec(table).cells * tableSpec(table).recordBytes;
+const labEstimators = new Map();
+function labEstimate(stacksBb, ante, payouts, threads) {
+  const key = `${stacksBb} ${ante} ${payouts}`;
+  if (!labEstimators.has(key)) {
+    const request = preflopLabRequest({ seats: stacksBb.length, stacksBb, anteBbPercent: ante, payouts });
+    const { spec, tables } = labSpecOf(request, { pins: LAB_PINS });
+    labEstimators.set(key, preflopEstimator(spec, tables, labDescriptor(stacksBb.length, { pair: labTableBytes(2), triple: labTableBytes(3) }, { icm: payouts !== null })));
+  }
+  return labEstimators.get(key)({ threads });
+}
+const NINE_100 = Array(9).fill(100);
+const MIXED_9 = [30, 100, 50, 15, 100, 70, 20, 100, 40];
+
+// The largest child max RSS measured for each seven- to nine-seat ICM configuration on five workers: B10 at 9d3c8d29 (two runs a
+// configuration and target 0.01) and the traces of the B10 ICM review (rsstrace at 9d3c8d29, diag at 189b77e1: nine seats at 100BB),
+// Node 26, this machine, in the heavy-run lock. Every one of them is within 1.7 / 1.15 of the estimate it is admitted on.
+const MEASURED_ICM = [
+  [Array(7).fill(100), 100, 'sng-50-30-20', 5, 1571602432],
+  [Array(8).fill(100), 100, 'sng-50-30-20', 5, 2181906432],
+  [NINE_100, 100, 'sng-50-30-20', 5, 3558244352], // diag (B10's largest 3529588736)
+  [NINE_100, 100, 'mtt-ft-9', 5, 3686809600], // rsstrace (B10's largest 3445424128)
+  [[...Array(8).fill(100), 15], 100, 'sng-50-30-20', 5, 2625028096],
+  [Array(9).fill(15), 100, 'sng-50-30-20', 5, 1452638208],
+  [Array(9).fill(40), 100, 'sng-50-30-20', 5, 2460057600],
+  [Array(9).fill(40), 0, 'sng-50-30-20', 5, 2541125632],
+  [MIXED_9, 100, 'sng-50-30-20', 5, 2154708992],
+  [MIXED_9, 100, 'mtt-ft-9', 5, 2210119680],
+];
+
+test('B10 (DESIGN §13.6): a seven- to nine-seat ICM estimate covers the largest max RSS measured of each configuration, 115 x RSS <= 170 x estimate', () => {
+  for (const [stacksBb, ante, payouts, threads, rss] of MEASURED_ICM) {
+    const estimate = labEstimate(stacksBb, ante, payouts, threads);
+    assert.ok(115 * rss <= 170 * estimate.total, `${stacksBb} ${ante} ${payouts} on ${threads} workers: ${rss} bytes measured, ${estimate.total} estimated (${(rss / estimate.total).toFixed(4)})`);
+  }
+});
+
+// The estimates of 189b77e1 (before the workers' native bytes were counted), lab-scale: a chip estimate stays these bytes; an ICM
+// one is never below them, and above them only from seven seats.
+const BEFORE_NATIVE = {
+  'chip 100,100 100 t1': 98926626, 'chip 100,100 100 t5': 207112866, 'icm 100,100 100 t1': 100362018, 'icm 100,100 100 t5': 212209378,
+  'chip 100,100,100 100 t1': 963938858, 'chip 100,100,100 100 t5': 1070707738, 'icm 100,100,100 100 t1': 1658896234, 'icm 100,100,100 100 t5': 1767551866,
+  'chip 100,100,100,100,100,100 100 t1': 1135692773, 'chip 100,100,100,100,100,100 100 t5': 1317394461,
+  'icm 100,100,100,100,100,100 100 t1': 1239617499, 'icm 100,100,100,100,100,100 100 t5': 1434815955,
+  'chip 100,100,100,100,100,100,100 100 t1': 975958943, 'chip 100,100,100,100,100,100,100 100 t5': 1140109399,
+  'icm 100,100,100,100,100,100,100 100 t1': 1018610671, 'icm 100,100,100,100,100,100,100 100 t5': 1190022215,
+  'chip 100,100,100,100,100,100,100,100 100 t1': 1227388636, 'chip 100,100,100,100,100,100,100,100 100 t5': 1434864404,
+  'icm 100,100,100,100,100,100,100,100 100 t1': 1281099115, 'icm 100,100,100,100,100,100,100,100 100 t5': 1500267555,
+  'chip 40,40,40,40,40,40,40,40,40 0 t1': 1255638112, 'chip 40,40,40,40,40,40,40,40,40 0 t5': 1467021256,
+  'icm 40,40,40,40,40,40,40,40,40 0 t1': 1318124396, 'icm 40,40,40,40,40,40,40,40,40 0 t5': 1542766996,
+  'chip 100,100,100,100,100,100,100,100,100 100 t1': 1654574222, 'chip 100,100,100,100,100,100,100,100,100 100 t5': 1935615118,
+  'icm 100,100,100,100,100,100,100,100,100 100 t1': 1724105424, 'icm 100,100,100,100,100,100,100,100,100 100 t5': 2025291856,
+  'chip 30,100,50,15,100,70,20,100,40 100 t1': 1163877457, 'chip 30,100,50,15,100,70,20,100,40 100 t5': 1376815153,
+  'icm 30,100,50,15,100,70,20,100,40 100 t1': 1228840863, 'icm 30,100,50,15,100,70,20,100,40 100 t5': 1453099199,
+};
+const PIN_CASES = [
+  [[100, 100], 100, [6000, 4000]], [[100, 100, 100], 100, 'sng-50-30-20'], [Array(6).fill(100), 100, 'sng-50-30-20'],
+  [Array(7).fill(100), 100, 'sng-50-30-20'], [Array(8).fill(100), 100, 'sng-50-30-20'], [Array(9).fill(40), 0, 'sng-50-30-20'],
+  [NINE_100, 100, 'mtt-ft-9'], [MIXED_9, 100, 'sng-50-30-20'],
+];
+
+test('B10 (DESIGN §13.6): a chip lab estimate keeps its bytes; an ICM one is never below them and counts its workers\' native bytes only from seven seats (pinned)', () => {
+  const cases = PIN_CASES.flatMap(([stacksBb, ante, payouts]) => [1, 5].map((threads) => ({
+    stacksBb, threads, chip: labEstimate(stacksBb, ante, null, threads), icm: labEstimate(stacksBb, ante, payouts, threads), name: (kind) => `${kind} ${stacksBb} ${ante} t${threads}`,
+  })));
+  assert.equal(cases.length, 16);
+  // the totals first: a chip one the same bytes, an ICM one the same below seven seats and above from seven
+  for (const { stacksBb, chip, icm, name } of cases) {
+    assert.equal(chip.total, BEFORE_NATIVE[name('chip')], name('chip'));
+    const before = BEFORE_NATIVE[name('icm')];
+    if (stacksBb.length < 7) assert.equal(icm.total, before, name('icm'));
+    else assert.ok(icm.total > before, `${name('icm')}: ${icm.total} against ${before}`);
+  }
+  // then what the ICM ones add: their workers' native bytes, to the result phase (the run phase is part of it); a chip one has none
+  const { ICM_WORKER_NATIVE } = footprint;
+  assert.deepEqual(ICM_WORKER_NATIVE, { seats: 7, share: 0.6 });
+  for (const { stacksBb, chip, icm, name } of cases) {
+    assert.equal('native' in chip, false, `${name('chip')}: no native bytes`);
+    const workers = icm.holders.slice(1).reduce((s, x) => s + x, 0);
+    assert.equal(icm.native, stacksBb.length < ICM_WORKER_NATIVE.seats ? 0 : Math.ceil(ICM_WORKER_NATIVE.share * workers), `${name('icm')}: its workers' native bytes`);
+    assert.equal(icm.total, Math.max(icm.phases.prepare, icm.phases.decompose + icm.resident, icm.phases.result + icm.resident + icm.native), name('icm'));
+    assert.ok(icm.phases.run < icm.phases.result, `${name('icm')}: the run phase within the result phase`);
+  }
 });

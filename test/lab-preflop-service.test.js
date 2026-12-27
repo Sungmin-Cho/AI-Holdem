@@ -1275,6 +1275,27 @@ test('B2b: a nine-seat admission in prize money tries its thread counts on end-s
   assert.ok(i < 2.5 * c, `the admission in prize money took ${Math.round(i)} ms, in chips ${Math.round(c)} ms`);
 });
 
+// (#498 PR-B2b, the coordinator's ruling on B10, DESIGN §13.6) A seven- to nine-seat ICM estimate counts its workers' native bytes:
+// a nine-seat solve in prize money that one thread fitted on before (1.7 x the estimate of 189b77e1) is refused now, with what one
+// thread needs by the new estimate and the limit it was held to.
+test('B2b: a nine-seat solve in prize money that one thread fitted before is refused with what one thread needs now and the limit', async (t) => {
+  const tables = fresh('tables');
+  const file = path.join(tables, 'allin3-v1.bin');
+  fs.writeFileSync(file, '');
+  fs.truncateSync(file, tableBytes(3));
+  const NINE_ICM = { seats: 9, stacksBb: Array(9).fill(100), anteBbPercent: 100, payouts: 'mtt-ft-9' };
+  const before = Math.ceil(1.7 * 1724105424); // one thread, 189b77e1's estimate
+  const needed = allowanceOf(NINE_ICM, 1);
+  assert.ok(needed > before, `${needed} bytes now against ${before} before`);
+  const it = lab(t, { pushFoldTablesDir: tables, memory: () => before, threads: () => 5 });
+  const refused = await errorOf(it.service.preflopSolve(NINE_ICM, () => {}));
+  assert.deepEqual([refused.code, refused.reason, refused.needed, refused.limit, it.made.length], ['LAB_TOO_LARGE', 'memory', needed, before, 0]);
+  // a chip solve of the same table is admitted on the limit as before (its estimate has no native bytes)
+  const chip = lab(t, { pushFoldTablesDir: tables, memory: () => allowanceOf({ ...NINE_ICM, payouts: null }, 1), threads: () => 5, solver: { preflopJob: stalled } });
+  const started = await chip.service.preflopSolve({ ...NINE_ICM, payouts: null }, () => {}).catch((error) => error);
+  assert.notEqual(started.code, 'LAB_TOO_LARGE');
+});
+
 // (implementation review r3–r4) The admission runs on the service's thread, which looks for a game on a timer while a solve lives
 // (DESIGN §11.5 ①). It stays synchronous, as B2a's (nothing else comes in between its steps), and looks for a game itself before each
 // step: the estimator, each count it tries, and the reading of the tables. A live solve on five threads, the watch always due
