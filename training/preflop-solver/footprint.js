@@ -45,9 +45,14 @@ export const ICM_HEADER = Object.freeze({ base: 512, perKey: 128 });
 // workers); the rest is native memory outside V8's count, and two runs of one request differed by up to 735 MiB of it. A chip solve's
 // workers take less (they reuse what the model's build let go of). Of the seven- to nine-seat ICM runs measured (B10 at 9d3c8d29 and
 // the traces of its review, 189b77e1), the largest max RSS / estimate was 1.82 without this term (3516 MiB against 1931); the share
-// that brings every one within 1.7 / 1.15 (DESIGN §12.5) is 0.542, rounded up to 0.6 (that run is then at 1.449). Below seven seats
-// the measured ICM runs were at most 1.30 without it, and it is not counted. Measured on macOS only; elsewhere it may be less.
-export const ICM_WORKER_NATIVE = Object.freeze({ seats: 7, share: 0.6 });
+// that brought every one within 1.7 / 1.15 (DESIGN §12.5) was 0.542, rounded up to the first decimal: 0.6. The whole B10 then had,
+// of its 60 seven- to nine-seat ICM attempts, one past 1.7 / 1.15 at 0.6: nine seats of 100BB, ante 100%, sng-50-30-20, gain target
+// 0.009, five threads, 3627 MiB against 2426 (1.4949; that configuration's five-thread runs took 2755 to 3627 MiB). It needs 0.6331
+// and the others 0.4462 at most. The share is the smallest multiple of 0.05 above it, 0.65 (that run is then at 1.4699). The rule was
+// set after seeing what each share refuses (the coordinator's ruling): rounded up to the first decimal, 0.7, it would also refuse nine
+// seats of 50 and 60BB with an ante on an 8 GiB host, which 0.65 keeps. Below seven seats the measured ICM runs were at most 1.30
+// without it, and it is not counted. Measured on macOS only; elsewhere it may be less.
+export const ICM_WORKER_NATIVE = Object.freeze({ seats: 7, share: 0.65 });
 
 /** The bytes of a part's typed arrays from its footprint counts (kernel.js createPart footprint). */
 export function partBytes(fp, C, r) {

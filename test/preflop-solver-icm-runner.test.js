@@ -515,7 +515,7 @@ test('B10 (DESIGN §13.6): a chip lab estimate keeps its bytes; an ICM one is ne
   }
   // then what the ICM ones add: their workers' native bytes, to the result phase (the run phase is part of it); a chip one has none
   const { ICM_WORKER_NATIVE } = footprint;
-  assert.deepEqual(ICM_WORKER_NATIVE, { seats: 7, share: 0.6 });
+  assert.deepEqual(ICM_WORKER_NATIVE, { seats: 7, share: 0.65 });
   for (const { stacksBb, chip, icm, name } of cases) {
     assert.equal('native' in chip, false, `${name('chip')}: no native bytes`);
     const workers = icm.holders.slice(1).reduce((s, x) => s + x, 0);
