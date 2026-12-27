@@ -522,6 +522,10 @@ test('O15: independent seats: a folded seat\'s value at a two-seat all-in is the
     return undefined;
   };
   const fold0 = node0.edge0 * C;
+  // (implementation review r3) seat 2's fold edge on the way to "0f 1a 2f 3c" too: with seat 0's it pins both outcome masses
+  const node2 = tree.nodes.find((node) => node.seat === 2 && node.history === '0f 1a');
+  assert.ok(node2 !== undefined && node2.actions[0] === 'f');
+  const fold2 = node2.edge0 * C;
   const ownFoldMass = (strategy) => model.m.reduce((s, m, c) => s + m * strategy[fold0 + c], 0);
   for (const [name, pin] of [
     ['seat 0 folds', (node, c, i) => (node.seat === 0 ? Number(i === 0) : node.seat === 1 && node.history === '0f' ? Number(i === 1) : undefined)],
@@ -535,8 +539,14 @@ test('O15: independent seats: a folded seat\'s value at a two-seat all-in is the
       assert.equal(ownFoldMass(strategy), 0, `${name}: seat 0's own fold mass`);
       assert.ok(Math.max(...want.slice(fold0, fold0 + C).map(Math.abs)) > 1e-6, `${name}: a counterfactual value to compare`);
     }
-    assert.ok(maxDiff(got.edgeValues.subarray(fold0, fold0 + C), want.slice(fold0, fold0 + C)) <= 1e-12 * 1000, `${name}: seat 0's fold edge`);
-    assert.ok(maxDiff(got.edgeValues, want) <= TOL, `${name}: every edge ${maxDiff(got.edgeValues, want)}`);
+    // (implementation review r3) DESIGN §13.10 O15's 1e-12, in chips, on the two folded seats' fold edges and every edge (measured
+    // at most 4.3e-14, 2.2e-14 and 8.2e-14): the masses' differences move these values by the hundreds of chips their outcomes' values
+    // differ by, so a mass off by 1e-12 is a value off by about 1e-10
+    for (const [who, at] of [['seat 0', fold0], ['seat 2', fold2]]) {
+      const diff = maxDiff(got.edgeValues.subarray(at, at + C), want.slice(at, at + C));
+      assert.ok(diff <= 1e-12, `${name}: ${who}'s fold edge ${diff}`);
+    }
+    assert.ok(maxDiff(got.edgeValues, want) <= 1e-12, `${name}: every edge ${maxDiff(got.edgeValues, want)}`);
   }
   // The outcome masses of "0f 1a 2f 3c" (lower seat wins, tie; the higher seat's win is the anchor): in the first profile both
   // folded seats, 0 and 2, reach it, and their fold edges' values are q x (sum over the two outcomes of M_o x (V[o] - V[anchor])
