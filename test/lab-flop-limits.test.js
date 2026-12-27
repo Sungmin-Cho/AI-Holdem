@@ -4,9 +4,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { chartForKey } from '../training/ranges/charts-v3.js';
-import { admitFlop, FLOP_CHILD_BYTES, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopActions, flopBytes, flopQueryBytes, flopShape, perIterationMs } from '../training/solver/flop-limits.js';
+import { admitFlop, FLOP_CHILD_BYTES, FLOP_HOT, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopActions, flopBytes, flopQueryBytes, flopShape, perIterationMs } from '../training/solver/flop-limits.js';
 import { buildTemplates } from '../training/solver/kernel-spot.js';
-import { estimateKernelBytes, queryArenaVectors, queryTableBytes } from '../training/solver/kernel-split.js';
+import { estimateKernelBytes, kernelBudget, queryArenaVectors, queryTableBytes } from '../training/solver/kernel-split.js';
 import { expandTemplates, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { laneChoice } from '../training/solver/kernel.js';
 import { VIEW_LIMITS } from '../training/solver/kernel-view.js';
@@ -185,7 +185,15 @@ test('what a flop solve holds: its solver, what its queries hold on the main thr
     const shard = queryArenaVectors(spot, choice, true) * reach + queryTableBytes(spot);
     assert.equal(flopQueryBytes(spot, 1), main + answer + upper + shard + 2 * reach, 'one worker has both parts');
     for (const threads of [2, 3, 5]) assert.equal(flopQueryBytes(spot, threads), main + answer + upper + threads * (answer + shard + 2 * reach), `${threads} workers`);
-    for (const threads of [1, 2, 5]) assert.equal(flopBytes(spot, threads), estimateKernelBytes(spot, { threads }).total + FLOP_CHILD_BYTES + flopQueryBytes(spot, threads));
+    for (const threads of [1, 2, 5]) {
+      const plain = estimateKernelBytes(spot, { threads }).total + FLOP_CHILD_BYTES + flopQueryBytes(spot, threads);
+      assert.equal(flopBytes(spot, threads, false), plain);
+      // A chip spot's solve may have its hot loops in WebAssembly (#502): the larger of the two for each holder. A tournament spot's never.
+      const budget = kernelBudget(spot, { threads, hot: FLOP_HOT });
+      assert.equal(budget.hot === null, general);
+      assert.equal(flopBytes(spot, threads), general ? plain : budget.total + FLOP_CHILD_BYTES + flopQueryBytes(spot, threads, budget.hot.workers));
+      if (!general) assert.ok(flopBytes(spot, threads) > plain && flopBytes(spot, threads) < 1.02 * plain, `${threads}: ${flopBytes(spot, threads)} ${plain}`);
+    }
   }
 });
 
@@ -195,15 +203,16 @@ test('a tournament flop is estimated as the solve it is, and admitted or refused
   const chips = spotOf({ depth: 5 });
   const icm = spotOf({ depth: 5, icm: ICM });
   assert.deepEqual([flopQueryBytes(chips, 1), flopQueryBytes(icm, 1)], [596_280, 556_216]);
-  assert.deepEqual([flopBytes(chips, 1), flopBytes(icm, 1)], [468_486_076, 468_354_060]);
+  assert.deepEqual([flopBytes(chips, 1, false), flopBytes(icm, 1)], [468_486_076, 468_354_060]);
+  assert.equal(flopBytes(chips, 1), 468_595_260, 'and in chips with the hot loops in WebAssembly (#502)');
   for (const threads of [0, 1, 2, 4]) {
     assert.deepEqual(estimateKernelBytes(icm, { threads }), estimateKernelBytes(icm, { threads, general: true }), `${threads} threads`);
     assert.notEqual(estimateKernelBytes(icm, { threads }).total, estimateKernelBytes(icm, { threads, general: false }).total, `${threads} threads`);
     assert.deepEqual(estimateKernelBytes(chips, { threads }), estimateKernelBytes(chips, { threads, general: false }), `${threads} threads`);
   }
   // At the tournament spot's own need it fits on one worker, a byte below it does not; the chip twin does not fit there.
-  assert.deepEqual(admitFlop(icm, { threads: 1, limit: 468_354_060 }), { fits: true, threads: 1, bytes: 468_354_060, limit: 468_354_060 });
-  assert.deepEqual(admitFlop(icm, { threads: 1, limit: 468_354_059 }), { fits: false, threads: 1, bytes: 468_354_060, limit: 468_354_059 });
+  assert.deepEqual(admitFlop(icm, { threads: 1, limit: 468_354_060 }), { fits: true, threads: 1, bytes: 468_354_060, limit: 468_354_060, hot: false });
+  assert.deepEqual(admitFlop(icm, { threads: 1, limit: 468_354_059 }), { fits: false, threads: 1, bytes: 468_354_060, limit: 468_354_059, hot: false });
   assert.equal(admitFlop(chips, { threads: 1, limit: 468_354_060 }).fits, false);
 });
 
@@ -211,13 +220,17 @@ test('a flop solve is admitted on the most workers with which it fits, and refus
   const spot = spotOf({ depth: 10 });
   const needs = [0, 1, 2, 3, 4].map((threads) => (threads ? flopBytes(spot, threads) : 0));
   assert.ok(needs[1] < needs[2] && needs[2] < needs[3] && needs[3] < needs[4], 'more workers take more');
-  assert.deepEqual(admitFlop(spot, { threads: 4, limit: needs[4] }), { fits: true, threads: 4, bytes: needs[4], limit: needs[4] }, 'a limit it meets to the byte');
-  assert.deepEqual(admitFlop(spot, { threads: 4, limit: needs[4] - 1 }), { fits: true, threads: 3, bytes: needs[3], limit: needs[4] - 1 });
-  assert.deepEqual(admitFlop(spot, { threads: 4, limit: needs[1] }), { fits: true, threads: 1, bytes: needs[1], limit: needs[1] });
-  assert.deepEqual(admitFlop(spot, { threads: 4, limit: needs[1] - 1 }), { fits: false, threads: 1, bytes: needs[1], limit: needs[1] - 1 });
+  assert.deepEqual(admitFlop(spot, { threads: 4, limit: needs[4] }), { fits: true, threads: 4, bytes: needs[4], limit: needs[4], hot: true }, 'a limit it meets to the byte');
+  assert.deepEqual(admitFlop(spot, { threads: 4, limit: needs[4] - 1 }), { fits: true, threads: 3, bytes: needs[3], limit: needs[4] - 1, hot: true });
+  assert.deepEqual(admitFlop(spot, { threads: 4, limit: needs[1] }), { fits: true, threads: 1, bytes: needs[1], limit: needs[1], hot: true });
+  // Below that, as the JavaScript kernel solves it: what was admitted before there were heaps still is (#502).
+  const plain = flopBytes(spot, 1, false);
+  assert.ok(plain < needs[1]);
+  for (const limit of [needs[1] - 1, plain]) assert.deepEqual(admitFlop(spot, { threads: 4, limit }), { fits: true, threads: 1, bytes: plain, limit, hot: false });
+  assert.deepEqual(admitFlop(spot, { threads: 4, limit: plain - 1 }), { fits: false, threads: 1, bytes: plain, limit: plain - 1, hot: false });
   assert.deepEqual(admitFlop(spot, { threads: 1, limit: Infinity }).threads, 1);
   // A shard is a card the flop deals: 49. More threads than that would be counted and do nothing.
-  assert.deepEqual(admitFlop(spot, { threads: 128, limit: Infinity }), { fits: true, threads: 49, bytes: flopBytes(spot, 49), limit: Infinity });
+  assert.deepEqual(admitFlop(spot, { threads: 128, limit: Infinity }), { fits: true, threads: 49, bytes: flopBytes(spot, 49), limit: Infinity, hot: true });
 });
 
 test('about how long an iteration lasts: by the cells, and less on more threads', () => {
@@ -228,13 +241,15 @@ test('about how long an iteration lasts: by the cells, and less on more threads'
   assert.equal(perIterationMs(2e9, 1), 2 * one);
 });
 
-test('a tournament spot\'s iteration is twice the rounded chip number (#445 PR-D design 6): not twice the unrounded one', () => {
+test('a tournament spot\'s iteration is twice the rounded chip number of the JavaScript kernel (#445 PR-D design 6), not twice the unrounded one; in chips the hot loops are faster (#502)', () => {
   // 12.5 ns a cell on one thread: 1e9 cells are 12,500 ms, and so twice that in a tournament spot.
-  assert.equal(perIterationMs(1e9, 1), 12_500);
+  assert.equal(perIterationMs(1e9, 1, 'chip', false), 12_500);
   assert.equal(perIterationMs(1e9, 1, 'icm'), 25_000);
-  for (let threads = 1; threads <= 6; threads += 1) assert.equal(perIterationMs(7e8, threads, 'icm'), 2 * perIterationMs(7e8, threads, 'chip'));
+  for (let threads = 1; threads <= 6; threads += 1) assert.equal(perIterationMs(7e8, threads, 'icm'), 2 * perIterationMs(7e8, threads, 'chip', false));
   // A rounding boundary: 1.6e5 cells are 2 ms on one thread exactly (12.5 × 1.6e5 = 2e6 ns), so twice is 4; 1.2e5 are 1.5 ms,
   // rounded up to 2 ms, and twice that is 4 (twice the unrounded 1.5 would be 3); 1.19e5 are 1.4875 ms, 1 ms, twice 2.
-  assert.deepEqual([1.6e5, 1.2e5, 1.19e5].map((cells) => [perIterationMs(cells, 1), perIterationMs(cells, 1, 'icm')]), [[2, 4], [2, 4], [1, 2]]);
-  assert.equal(perIterationMs(1e9, 1, 'chip'), perIterationMs(1e9, 1), 'chips are what they were');
+  assert.deepEqual([1.6e5, 1.2e5, 1.19e5].map((cells) => [perIterationMs(cells, 1, 'chip', false), perIterationMs(cells, 1, 'icm')]), [[2, 4], [2, 4], [1, 2]]);
+  // 3.6 ns a cell in WebAssembly, which is what a chip spot's estimate says.
+  assert.equal(perIterationMs(1e9, 1), 3_600);
+  assert.equal(perIterationMs(1e9, 1, 'chip'), 3_600);
 });

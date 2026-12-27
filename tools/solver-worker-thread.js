@@ -14,7 +14,11 @@ import { ownSpot } from '../training/solver/kernel-spot.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { checkUtility } from '../training/solver/kernel-utility.js';
 
-/** 2: an init may carry `locks`. A worker of version 1 would leave them out and solve another game. */
+/**
+ * 2: an init may carry `locks`. A worker of version 1 would leave them out and solve another game.
+ * (`hot` in an init and `engine` in its answer came later and changed no number: a worker that leaves `hot` out solves the
+ * same, and the coordinator that sent it sees that no engine was said.)
+ */
 export const PROTOCOL = 2;
 
 function coded(code, message) {
@@ -32,6 +36,11 @@ function slotsOf(slots, count) {
   return list;
 }
 
+/** A page of the storage on a buffer of its own: itself, or a copy of one in a heap (kernel-heap.js). */
+export const ownPage = (page) => (page.byteLength === page.buffer.byteLength ? page : page.slice());
+
+// What a worker that was asked for `hot` says of its shard: how it runs. Nothing when it was not asked.
+const engineOf = (part, hot) => (hot === undefined ? {} : { engine: part.engine });
 const lanesOf = (part) => ({ forced: part.lanes.forced, blocks: part.lanes.blocks, fold: part.lanes.fold, showdown: part.lanes.showdown });
 
 /**
@@ -46,11 +55,12 @@ export function createWorkerHandler(role, post) {
   const reply = (seq, type, body = {}, transfer = []) => post({ protocol: PROTOCOL, seq, type, ...body }, transfer);
 
   const exported = (pages) => {
-    // The storage leaves with the message (transfer, not a copy): nothing of it stays here.
+    // The storage leaves with the message (transfer, not a copy): nothing of it stays here. The memory of a heap cannot be
+    // transferred, so what is in one leaves as a copy.
+    const [regrets, sums] = [pages.regrets, pages.sums].map((list) => list.map(ownPage));
     held = null;
     done = true;
-    return { type: 'pages', body: { regrets: pages.regrets, sums: pages.sums },
-      transfer: [...pages.regrets, ...pages.sums].map((array) => array.buffer) };
+    return { type: 'pages', body: { regrets, sums }, transfer: [...regrets, ...sums].map((array) => array.buffer) };
   };
   // A copy leaves and the storage stays.
   const copied = (pages) => {
@@ -59,11 +69,11 @@ export function createWorkerHandler(role, post) {
   };
   const shard = {
     __proto__: null,
-    init({ spot: given, utility, lanes, entries, locks = null }) {
+    init({ spot: given, utility, lanes, entries, locks = null, hot }) {
       const spot = ownSpot(given);
-      const part = createPart({ spot, utility: checkUtility(spot, utility), lanes, role: 'shard', entries, locks });
+      const part = createPart({ spot, utility: checkUtility(spot, utility), lanes, role: 'shard', entries, locks, hot });
       held = { part, count: entries.length, slots: spot.templateSet.templates[spot.templateSet.root].exits };
-      return { type: 'ready', body: { bytes: part.storageBytes, cells: part.storageBytes / 8, lanes: [lanesOf(part)] } };
+      return { type: 'ready', body: { bytes: part.storageBytes, cells: part.storageBytes / 8, lanes: [lanesOf(part)], ...engineOf(part, hot) } };
     },
     eval({ previous, pl, mode, reach, spare, slots = null }) {
       const { part, count } = held;
@@ -82,12 +92,12 @@ export function createWorkerHandler(role, post) {
   };
   const whole = {
     __proto__: null,
-    init({ spot: given, utility, lanes, locks = null }) {
+    init({ spot: given, utility, lanes, locks = null, hot }) {
       const spot = ownSpot(given);
-      held = createLocalSolver({ spot, utility: checkUtility(spot, utility), lanes, locks });
+      held = createLocalSolver({ spot, utility: checkUtility(spot, utility), lanes, locks, hot });
       const { upper, shard: below } = held.parts;
       const bytes = upper.storageBytes + below.storageBytes;
-      return { type: 'ready', body: { bytes, cells: bytes / 8, lanes: [lanesOf(upper), lanesOf(below)] } };
+      return { type: 'ready', body: { bytes, cells: bytes / 8, lanes: [lanesOf(upper), lanesOf(below)], ...engineOf(below, hot) } };
     },
     iterate: () => ({ type: 'done', body: { iteration: held.solver.iterate() } }),
     strategy: ({ addresses }) => vectors('strategies', held.solver.strategies(addresses)),

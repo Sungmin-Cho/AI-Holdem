@@ -4,7 +4,7 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createLabJob, createLabSolve, FLOP_LAZY_NODES } from '../tools/lab-solver-job.js';
-import { flopBytes } from '../training/solver/flop-limits.js';
+import { FLOP_HOT, flopBytes } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createSolution } from '../training/solver/solution.js';
 import { normalizeSpec } from '../training/solver/spot.js';
@@ -300,8 +300,8 @@ test('a flop solve starts on the workers it was admitted with, or not at all; a 
   const kernelSpot = prepareKernelSpot(SPEC);
   const start = async (options, extra = {}) => { const lab = drive(extra); return lab.ask('start', { spec: SPEC, target: 1, goal: 0, deadlineMs: 1e9, active: 1, ...options }); };
   assert.equal((await start({ workers: 2, maxBytes: flopBytes(kernelSpot, 2) })).ok, true);
-  // One byte less would be fewer workers: the service does not ask for that.
-  for (const options of [{ workers: 2, maxBytes: flopBytes(kernelSpot, 2) - 1 }, { workers: 1, maxBytes: flopBytes(kernelSpot, 1) - 1 }]) {
+  // Below what the JavaScript kernel takes there would be fewer workers: the service does not ask for that.
+  for (const options of [{ workers: 2, maxBytes: flopBytes(kernelSpot, 2, false) - 1 }, { workers: 1, maxBytes: flopBytes(kernelSpot, 1, false) - 1 }]) {
     assert.equal((await start(options)).code, 'SOLVER_INTERNAL', JSON.stringify(options));
   }
   const none = fakeWorkers({ throwAt: 1 });
@@ -309,6 +309,38 @@ test('a flop solve starts on the workers it was admitted with, or not at all; a 
   // A thread that cannot make an array as it starts: past the admission, the solve failed (as a turn's does), it is not too large.
   const tight = fakeWorkers({ tamper: ({ worker, message }) => (worker.index === 1 && message.type === 'ready' ? { ...message, type: 'error', code: 'SOLVER_TOO_LARGE', message: 'injected' } : message) });
   assert.equal((await start({ workers: 2, maxBytes: flopBytes(kernelSpot, 2) }, { fakes: tight })).code, 'SOLVER_INTERNAL');
+});
+
+test('the status says how a flop solve runs, the same from its start to its end, and nothing in a tournament spot', async () => {
+  const kernelSpot = prepareKernelSpot(SPEC);
+  const engines = (lab) => [...new Set(lab.said.map((message) => message.status ?? message.result?.status).filter(Boolean).map(({ engine, engineReason }) => JSON.stringify([engine, engineReason])))];
+  for (const [maxBytes, engine, engineReason] of [[flopBytes(kernelSpot, 2), 'wasm'], [flopBytes(kernelSpot, 2) - 1, 'js', 'not-admitted'], [flopBytes(kernelSpot, 2, false), 'js', 'not-admitted']]) {
+    const lab = drive();
+    const ended = lab.ends(0);
+    assert.equal((await lab.ask('start', { spec: SPEC, target: 2, goal: 0, deadlineMs: 1e9, workers: 2, active: 2, maxBytes })).ok, true);
+    assert.equal((await ended).event, 'done');
+    assert.deepEqual(engines(lab), [JSON.stringify([engine, engineReason])]);
+    // And runs so: past the limit no worker is asked for heaps.
+    assert.equal(lab.fakes.created.length, 2);
+    for (const { received: [init], answers: [ready] } of lab.fakes.created) {
+      if (engine === 'wasm') assert.deepEqual([init.hot, ready.engine], [FLOP_HOT, { name: 'wasm', reason: null }]);
+      else assert.ok(!('hot' in init) && !('engine' in ready), `${maxBytes}`);
+    }
+  }
+  // A solve that fails still says it.
+  const lost = fakeWorkers({ tamper: ({ message }) => (message.type === 'outs' ? null : message) });
+  const lab = drive({ fakes: lost });
+  const failed = lab.ends(0);
+  assert.equal((await lab.ask('start', { spec: SPEC, target: 2, goal: 0, deadlineMs: 1e9, workers: 2, active: 2 })).ok, true);
+  await turns(5);
+  lost.created[0].exit(1);
+  assert.equal((await failed).event, 'failed');
+  assert.deepEqual(engines(lab), [JSON.stringify(['wasm', undefined])]);
+  const icm = drive();
+  const over = icm.ends(0);
+  assert.equal((await icm.ask('start', { spec: normalizeSpec({ ...SPEC, utility: { kind: 'icm', stacks: [2.5, 7.5, 9], payouts: [6500, 3500], seats: [0, 1] } }), target: 1, goal: 0, deadlineMs: 1e9, workers: 2, active: 2 })).ok, true);
+  await over;
+  assert.deepEqual(engines(icm), [JSON.stringify([undefined, undefined])]);
 });
 
 test('a flop start with locks is refused before a worker is made, and the next start is taken: locks are a turn or river solve\'s', async () => {

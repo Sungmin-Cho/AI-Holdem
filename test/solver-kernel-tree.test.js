@@ -184,7 +184,7 @@ test('the templates of one street are shared: a template stands for every block 
 test('the kernel files import nothing from node: or tools/ (pure, like the rest of training/)', () => {
   const dir = path.join(ROOT, 'training/solver');
   const files = fs.readdirSync(dir).filter((name) => /^kernel.*\.js$/.test(name));
-  assert.deepEqual(files.sort(), ['kernel-base.js', 'kernel-split.js', 'kernel-spot.js', 'kernel-tree.js', 'kernel-utility.js', 'kernel-view.js', 'kernel.js']);
+  assert.deepEqual(files.sort(), ['kernel-base.js', 'kernel-heap.js', 'kernel-hot.js', 'kernel-split.js', 'kernel-spot.js', 'kernel-tree.js', 'kernel-utility.js', 'kernel-view.js', 'kernel.js']);
   for (const name of files) {
     const scan = scanModule(fs.readFileSync(path.join(dir, name), 'utf8'));
     assert.deepEqual(scan.unresolved, [], `${name}: every load is a literal`);
