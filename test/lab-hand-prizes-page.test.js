@@ -149,6 +149,11 @@ test('the comparison on screen says both, and a hand played for the whole pool o
   // (Half a hundredth is not a whole one, and a spot that is not solved yet is not said to be.)
   const small = await compared(t, 'turn', playing('turn', { prizes: { basis: 'icm', contested: 10000 }, answers: { '/api/lab/grade': (body, query, s) => ({ ok: true, grade: gradeOf(body.action, { gap: 0.005 }), solve: s.told() }) } }));
   assert.ok(small.view().includes(`고른 행동과의 차이: 0.005${ICM_UNIT_KO}`), small.view());
+  // (That of a hand solved in chips is said as it always was.)
+  for (const prizes of [null, { basis: 'flat', contested: 0 }]) {
+    const chips = await compared(t, 'turn', playing('turn', { prizes, answers: { '/api/lab/grade': (body, query, s) => ({ ok: true, grade: gradeOf(body.action, { gap: 0.005 }), solve: s.told() }) } }));
+    assert.ok(chips.view().includes('고른 행동과의 차이: 0.01BB'), chips.view());
+  }
   for (const [basis, contested] of [['icm', 6000], ['linear', 2000], ['flat', 0], ['unsolvable', 6000], ['rounded', 6000]]) {
     const waits = await open(t, { svc: playing('flop', { prizes: { basis, contested } }), search: `?game=${GAME}&hand=3` });
     await waits.settled();
@@ -367,6 +372,23 @@ test('nor one that is heard once the minute is over by the clock, before its tim
       for (const frame of page.views.slice(drawn)) assert.doesNotMatch(frame, NOTHING_OF_IT, `${street} ${away}: never drawn again`);
       saysNothing(page, `${street} ${away}`);
       assert.deepEqual([page.controller.state.locked, page.svc.sent('/api/lab/gate').length - asked], [true, 1], `${street} ${away}: asked again, once`);
+      // Where the gate still says "open", that one more answer uncovers it, however long after the minute it comes: it is over once.
+      at = 0;
+      const late = await compared(t, street, playing(street), { now: () => at });
+      at = 59_990;
+      const first = late.svc.hold('/api/lab/gate');
+      if (away) { late.hide(); late.back(); } else late.checkGate();
+      await first.reached;
+      at = 60_010;
+      const before = late.svc.sent('/api/lab/gate').length;
+      const again = late.svc.hold('/api/lab/gate');
+      first.go();
+      await again.reached;
+      assert.deepEqual([late.controller.state.veiled, accuracies(late)], [true, []], `${street} ${away}: covered as it is asked again`);
+      at = 75_000;
+      again.go();
+      await late.settled();
+      assert.deepEqual([late.controller.state.veiled, accuracies(late), late.svc.sent('/api/lab/gate').length - before], [false, [SAID], 1], `${street} ${away}: uncovered by the one more`);
       // Within the minute it does uncover the page.
       at = 0;
       const soon = await compared(t, street, playing(street), { now: () => at });
@@ -398,6 +420,23 @@ test('how it ended is of the solve as it stands: one that went on and got no fur
     await page.poll();
     await page.settled();
     assert.deepEqual(accuracies(page), [SAID.replace('목표 도달', '시간 한도')]);
+  }
+});
+
+test('a solve in chips that went on and got no further keeps its result on screen, as it did', async (t) => {
+  for (const street of ['turn', 'flop']) {
+    const page = await compared(t, street, playing(street, { prizes: null }));
+    const difference = /고른 행동과의 차이: 2\.75BB/;
+    assert.match(page.view(), difference);
+    page.svc.close = { ...CLOSE, stopped: 'stopped' };
+    page.svc.stand(40);
+    page.svc.solve = { ...page.svc.solve, target: 400, elapsedMs: 40_500 };
+    const drawn = page.views.length;
+    if (street === 'flop') await page.poll(); else await page.controller.recheck();
+    await page.settled();
+    assert.equal(page.controller.state.solve.target, 400, `${street}: it was heard`);
+    assert.ok(page.views.length > drawn, street);
+    for (const frame of page.views.slice(drawn)) assert.match(frame, difference, street);
   }
 });
 

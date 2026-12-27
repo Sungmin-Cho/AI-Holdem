@@ -128,7 +128,7 @@ export const fineAmount = (value, unit) => {
   return third !== 0 ? `${third}${unit}` : `0.001${unit} 미만`;
 };
 /** One that was rounded to thousandths before it came here (the service's gaps): under a hundredth it is said as it is, for rounding it again could double it. */
-const roundedAmount = (value, unit) => (value > 0 && value < 0.01 ? `${value}${unit}` : fineAmount(value, unit));
+const roundedAmount = (value, unit) => (value < 0.01 ? `${value}${unit}` : fineAmount(value, unit));
 export const pct = (share, digits = 0) => (Number.isFinite(share) ? `${(share * 100).toFixed(digits)}%` : '—');
 const signed = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${(Math.round(value * 100) / 100).toFixed(2)}` : '—');
 
