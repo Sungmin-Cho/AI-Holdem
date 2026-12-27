@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startDrillServer } from '../tools/drill-server.js';
 import { mountLab } from '../server/drill-public/lab.js';
-import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, labError } from '../server/drill-public/lab-format.js';
+import { LAB_NOT_RECORDED_KO, LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, botLabel, botNodeLine, botSummaryLines, labError } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
 import { createMiniDocument } from './helpers/mini-dom.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -1733,4 +1733,161 @@ test('#371 a page opened out of view starts covered, and reads nothing for the s
   assert.ok(page.sent.includes('GET /api/lab/gate'), 'by the gate');
   assert.equal(page.sent.filter((line) => line === 'POST /api/lab/node').length, 1, 'its root read once');
   assert.equal(order.find((event) => event === 'gate answered' || event === 'node sent'), 'gate answered', 'the gate answered before the root was read');
+});
+
+test('#487 a solve against a bot: picked on the form, named by every request to solve, said by phase, its findings shown once it has ended', async (t) => {
+  const page = await open(t);
+  // The bot is offered on the turn and the river (not the flop), its seat once one is picked.
+  assert.ok(page.$('f-bot-field'), 'the form has a field for the bot');
+  assert.ok(page.shown('f-bot-field'));
+  assert.equal(page.shown('f-bot-side-wrap'), false);
+  // The bots offered are the service's, each by its catalog name, after the choice of none (the small DOM's select takes
+  // any value, so the options are read here).
+  const policies = page.controller.state.presets.exploit.policies;
+  assert.ok(policies.includes('calling-station-v3') && policies.length > 1);
+  assert.deepEqual(page.$('f-bot').children.map((one) => [one.value, one.textContent]),
+    [['', '없음(균형 풀이)'], ...policies.map((id) => [id, botLabel(id)])]);
+  page.$('f-street').value = 'flop';
+  page.$('f-street').dispatch('change');
+  assert.equal(page.shown('f-bot-field'), false);
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  assert.ok(page.shown('f-bot-field'));
+  page.$('f-bot').value = 'calling-station-v3';
+  page.$('f-bot').dispatch('change');
+  assert.ok(page.shown('f-bot-side-wrap'));
+  // The bot acts first: the root is its decision.
+  page.$('f-bot-side').value = '0';
+  // What is asked: the spot without the bot, every solve with it. The first answer is made one of a solve that stood still
+  // at its deadline in its equilibrium phase (the page cannot tell), so that "more" is asked for.
+  const bodies = [];
+  const answers = [];
+  page.faults.push({ keep: true, match: (pathname, init) => { if (pathname === '/api/lab/spot') bodies.push(['spot', JSON.parse(init.body)]); return false; } });
+  page.faults.push({ keep: true, match: (pathname, init) => { if (pathname !== '/api/lab/solve' || init.method !== 'POST') return false; bodies.push(['solve', JSON.parse(init.body)]); return true; },
+    answer: (body) => {
+      answers.push(body);
+      if (answers.length > 1) return body;
+      return { ...body, solve: { ...body.solve, state: 'done', running: false, stopped: 'deadline', iteration: 5, revision: 5, exploit: { ...body.solve.exploit, phase: 'solve' } } };
+    } });
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.shown('solve-more'), 'a solve that stood still offers more');
+  assert.match(page.text('solve-line'), /콜을 많이 하는 유형\(콜링 스테이션\) 상대 · 균형 풀이 중/);
+  assert.match(page.view(), /최적 대응까지 끝나야 내용을 보입니다/);
+  assert.equal(page.sent.some((line) => line.startsWith('POST /api/lab/node')), false, 'nothing is read before it has ended');
+  page.click('solve-more');
+  await until(() => page.has('.lab-matrix'), 'the solution is on screen', 120_000);
+  const spots = bodies.filter(([kind]) => kind === 'spot').map(([, body]) => body);
+  const solves = bodies.filter(([kind]) => kind === 'solve').map(([, body]) => body);
+  assert.equal(spots.length, 1);
+  assert.equal(Object.hasOwn(spots[0], 'exploit'), false, 'the spot is made without the bot');
+  assert.equal(solves.length, 2);
+  for (const body of solves) assert.deepEqual(body.exploit, { policyId: 'calling-station-v3', side: 0 });
+  assert.equal(answers[1].solve.solveId, answers[0].solve.solveId, 'the same solve went on');
+  assert.match(page.text('solve-line'), /최적 대응까지 끝/);
+  assert.match(page.view(), /상대 봇: 콜을 많이 하는 유형\(콜링 스테이션\) · 봇 자리: BB/);
+  assert.match(page.view(), /봇의 결정입니다: 봇 정책을 이 트리로 옮긴 고정 전략입니다\./);
+  assert.match(page.view(), /봇 공략 결과/);
+  assert.match(page.view(), /최적 대응 값: 쌍당 -?[0-9.]+BB ± /);
+  assert.match(page.view(), /공략 이득: /);
+  assert.match(page.text('lab-honesty'), /봇 공략 값은/);
+  assert.equal(page.shown('solve-more'), false, 'a solve against a bot that has ended has nothing to go on with');
+  // The trainer: questions of the hero's side (the bot sits on side 0), graded by the old route, the answer said apart from
+  // the practice mean.
+  const deals = [];
+  page.faults.push({ keep: true, match: (pathname, init) => { if (pathname === '/api/lab/deal') deals.push(JSON.parse(init.body)); return false; } });
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  page.click('tab-trainer');
+  await until(() => choices().length > 1, 'a question');
+  assert.equal(deals.at(-1).side, 1);
+  choices()[0].click();
+  await until(() => page.view().includes('고른 행동'), 'its feedback');
+  assert.deepEqual([page.sent.includes('POST /api/lab/answer'), page.sent.includes('POST /api/lab/grade')], [false, true]);
+  assert.match(page.view(), /이 창의 연습: 문제 0개 · 견줄 수 있었던 답 0개 · 고정한 상대로 답한 1개는 이 평균과 따로입니다/);
+});
+
+// The river form against the calling station, sitting first (side 0).
+function pickBot(page, side = '0') {
+  page.$('f-street').value = 'river';
+  page.$('f-street').dispatch('change');
+  page.$('f-bot').value = 'calling-station-v3';
+  page.$('f-bot').dispatch('change');
+  page.$('f-bot-side').value = side;
+}
+
+test('#487 a solve against a bot opened in the trainer: what it found comes with its first question, before any node is read', async (t) => {
+  const page = await open(t);
+  const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
+  // The deal's summary with values that each read differently (as the service's do), kept as the page is told them (a copy:
+  // what the page does with its own is not what it was told).
+  const dealt = [];
+  page.faults.push({ keep: true, match: (p) => p === '/api/lab/deal', answer: (body) => {
+    const told = body.ok && body.exploit ? { ...body, exploit: { ...body.exploit, value: 1.234, valueSe: 0.056, gain: 0.432, gainSe: 0.012 } } : body;
+    dealt.push(structuredClone(told));
+    return told;
+  } });
+  page.click('tab-trainer');
+  await until(() => page.$('tab-trainer').getAttribute('aria-pressed') === 'true', 'the trainer tab is open');
+  pickBot(page);
+  page.$('spot-form').dispatch('submit');
+  await until(() => choices().length > 1, 'a question', 120_000);
+  assert.equal(page.sent.includes('POST /api/lab/node'), false, 'no node was read');
+  assert.ok(page.sent.includes('POST /api/lab/deal'));
+  assert.match(page.view(), /봇 공략 결과/);
+  assert.match(page.view(), /최적 대응 값: 쌍당 -?[0-9.]+BB ± /);
+  assert.match(page.view(), /봇의 레이즈를 트리 크기로 옮긴 것: [0-9,]+건/);
+  // What is shown is what the deal answered, each line of it.
+  const summary = dealt.findLast((body) => body.ok && body.exploit)?.exploit;
+  assert.ok(summary, 'the deal answered what the solve found');
+  assert.match(page.view(), /최적 대응 값: 쌍당 1\.23BB ± 0\.06/);
+  assert.match(page.view(), /공략 이득: 0\.43BB ± 0\.01/);
+  for (const line of botSummaryLines(summary)) assert.ok(page.view().includes(line), line);
+});
+
+test('#487 a bot\'s decision says how its raises were moved; a second spot against a bot shows nothing of what the first one found', async (t) => {
+  const page = await open(t);
+  const SIZES = { mapped: 2, unmapped: 1, p50: 0.05, p90: 0.1, max: 0.125 };
+  // The node as the service answers it, with the moving of its raises said (as a bot's decision with moved raises is).
+  page.faults.push({ keep: true, match: (p) => p === '/api/lab/node', answer: (body) => (body.node?.locked ? { ...body, node: { ...body.node, sizes: SIZES } } : body) });
+  pickBot(page);
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.has('.lab-matrix'), 'the solution is on screen', 120_000);
+  const caption = '봇의 결정입니다: 봇 정책을 이 트리로 옮긴 고정 전략입니다. 이 결정에서 옮긴 레이즈: 2건, 옮기지 못한 것 1건 · 오차(팟 대비) 중앙 5.0% · 90% 10.0% · 최대 12.5%';
+  assert.equal(botNodeLine({ locked: true, sizes: SIZES }), caption);
+  assert.ok(page.view().includes(caption), 'the root, the bot\'s decision, says how its raises were moved');
+  assert.match(page.view(), /봇 공략 결과/);
+  // Another spot against another bot on the other seat, whose solve stands still in its conversion: nothing the first one
+  // found is on the screen. It is asked against that bot on that seat, and the service solves it so.
+  const posted = [];
+  const answered = [];
+  page.faults.push({ keep: true, match: (p, init) => { if (p !== '/api/lab/solve' || init.method !== 'POST') return false; posted.push(JSON.parse(init.body)); return true; },
+    answer: (body) => { answered.push(body); return body.ok ? { ...body, solve: { ...body.solve, state: 'done', running: false, stopped: 'deadline', exploit: { ...body.solve.exploit, phase: 'convert' } } } : body; } });
+  page.$('f-bot').value = 'tag-v3';
+  page.$('f-bot').dispatch('change');
+  page.$('f-bot-side').value = '1';
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.shown('solve-more') && page.controller.state.spot?.exploit?.side === 1, 'the second solve stands still');
+  await bounded(page.settled(), 'the queue is through');
+  assert.deepEqual(posted.map((body) => body.exploit), [{ policyId: 'tag-v3', side: 1 }]);
+  assert.deepEqual(answered.map((body) => [body.ok, body.solve?.exploit?.policyId, body.solve?.exploit?.side]), [[true, 'tag-v3', 1]]);
+  assert.match(page.view(), /최적 대응까지 끝나야 내용을 보입니다/);
+  assert.equal(page.view().includes('봇 공략 결과'), false, 'what the first solve found is gone');
+  assert.equal(page.view().includes('최적 대응 값'), false);
+});
+
+test('#487 a service that offers no bots: the field for one is not on the form on any street, and a solve names none', async (t) => {
+  const page = await open(t, { faults: [{ match: (p) => p === '/api/lab/presets', answer: (body) => { const { exploit: _none, ...older } = body; return older; } }] });
+  assert.equal(Object.hasOwn(page.controller.state.presets, 'exploit'), false);
+  for (const street of ['turn', 'river']) {
+    page.$('f-street').value = street;
+    page.$('f-street').dispatch('change');
+    assert.equal(page.shown('f-bot-field'), false, street);
+  }
+  assert.deepEqual(page.$('f-bot').children.map((one) => one.value), ['']);
+  const solves = [];
+  page.faults.push({ keep: true, match: (pathname, init) => { if (pathname === '/api/lab/solve' && init.method === 'POST') solves.push(JSON.parse(init.body)); return false; } });
+  page.$('spot-form').dispatch('submit');
+  await until(() => page.controller.state.solve?.state === 'done', 'the solve is done');
+  await bounded(page.settled(), 'the queue is through');
+  assert.ok(solves.length > 0);
+  for (const body of solves) assert.equal(Object.hasOwn(body, 'exploit'), false);
 });

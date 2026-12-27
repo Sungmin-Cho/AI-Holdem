@@ -16,7 +16,7 @@ const TOKEN = 'lab-analyses-token';
 const idOf = (n) => `${String(n).padStart(8, '0')}-3333-4333-8333-333333333333`;
 const [A, B, C, D] = ['6max-100bb-bb-vs-btn-open-v3', '6max-100bb-btn-rfi-v3', '6max-100bb-co-rfi-v3', '6max-100bb-hj-rfi-v3'];
 // What the page is offered to choose from, by name (as it was before #545).
-const PRESET_KEYS = ['boardCards', 'custom', 'edit', 'fieldIcm', 'flopDepths', 'flopTrees', 'labViews', 'limits', 'limitsVersion', 'lines', 'ok', 'pairs', 'positions', 'potTypes', 'preflop', 'pushFold', 'replay', 'seated',
+const PRESET_KEYS = ['boardCards', 'custom', 'edit', 'exploit', 'fieldIcm', 'flopDepths', 'flopTrees', 'labViews', 'limits', 'limitsVersion', 'lines', 'ok', 'pairs', 'positions', 'potTypes', 'preflop', 'pushFold', 'replay', 'seated',
   'stackBb', 'status', 'streetDepths', 'streetTrees', 'streets', 'trainerLog', 'trees'];
 const training = (store, name) => path.join(store, '.training', name);
 const fileOf = (store, n) => path.join(store, '.training', 'solver', 'analysis', 'v1', `${idOf(n)}.json`);
