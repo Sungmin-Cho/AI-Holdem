@@ -113,16 +113,21 @@ test('a table no solve for the prizes can be made of is solved in chips, and tha
   }
 });
 test('the table it is solved at is the one of that street: every seat dealt in with what it had left, in the order they act before the flop', async (t) => {
-  const PUT = { UTG: 0, CO: 0, BTN: 125 + 90, SB: 25, BB: 125 + 90 }; // before the turn
+  const PUT = { UTG: 0, BTN: 125 + 90, SB: 25, BB: 125 + 90 }; // before the turn
+  // The fifth seat has two big blinds, is all in for them in the first hand, and is out of the second.
+  const LOST = { hero: 'UTG', holes: { user: ['Ah', 'Ad'], p4: ['8c', '3s'] }, board: ['Kc', '9s', '4d', '7h', '2h'], script: { preflop: { UTG: [['raise', 300]], BB: [['call']] } } };
   for (const hero of ['BTN', 'BB']) {
-    for (const stacks of [{ user: 5000, p1: 4100, p2: 6200, p3: 7300 }, { user: 5000, p1: 4100, p2: 6200, p3: 7300, p4: 0 }]) {
-      const game = await playScriptedHands(newStore(), { aiCount: Object.keys(stacks).length - 1, stacks, hands: [{ ...HAND, hero }] });
-      const seat = Object.fromEntries(Object.entries(game.positions[0]).map(([id, label]) => [label, id]));
-      const order = ['UTG', 'CO', 'BTN', 'SB', 'BB'].filter((label) => stacks[seat[label]] > 0);
+    for (const [dealt, before] of [[{ user: 5000, p1: 4100, p2: 6200, p3: 7300 }, []], [{ user: 5000, p1: 4100, p2: 6200, p3: 7300, p4: 100 }, [LOST]]]) {
+      const game = await playScriptedHands(newStore(), { aiCount: Object.keys(dealt).length - 1, stacks: dealt, hands: [...before, { ...HAND, hero }] });
+      const replay = game.replays[before.length];
+      const seat = Object.fromEntries(Object.entries(game.positions[before.length]).map(([id, label]) => [label, id]));
+      const order = ['UTG', 'BTN', 'SB', 'BB'];
+      assert.deepEqual(Object.keys(seat).sort(), [...order].sort(), 'four are dealt in');
+      const stacks = before.length ? replay.startStacks : dealt;
       const it = await lab(t, { game });
-      const decisionId = game.replays[0].actions.find((action) => action.playerId === 'user' && action.street === 'turn').decisionId;
-      const { spec, hero: own } = await it.service.handSpot({ gameId: 'g1', handNo: 1, decisionId, tree: 'light', prizes: true }, () => {});
-      assert.deepEqual(spec.utility.stacks, order.map((label) => (stacks[seat[label]] - PUT[label]) / 50), `${hero} ${order}`);
+      const decisionId = replay.actions.find((action) => action.playerId === 'user' && action.street === 'turn').decisionId;
+      const { spec, hero: own } = await it.service.handSpot({ gameId: 'g1', handNo: before.length + 1, decisionId, tree: 'light', prizes: true }, () => {});
+      assert.deepEqual(spec.utility.stacks, order.map((label) => (stacks[seat[label]] - PUT[label]) / 50), `${hero} ${before.length}`);
       // (The big blind acts first after the flop, the button last.)
       assert.deepEqual([spec.utility.seats, own.side], [[order.indexOf('BB'), order.indexOf('BTN')], hero === 'BB' ? 0 : 1]);
       assert.equal(new Set(spec.utility.stacks).size, 4);
