@@ -335,7 +335,7 @@ const MADE_LABELS = { 'plays-board': '보드 플레이', 'straight-flush': '스�
 const DRAW_LABELS = { 'flush-draw': '플러시 드로', 'open-ended': '오픈엔드 스트레이트 드로', 'double-gutshot': '더블 거트샷', gutshot: '거트샷' };
 /** How a played hand's solve for the prizes ended and how close it is, as an answer that brought its result said. */
 export const accuracyLine = ({ stopped, exploitabilityShare, converged }) => `${ENDED[stopped] ?? '완료'} · ${exploitabilityShare == null ? '균형까지의 거리는 재지 못함'
-  : `균형까지 두 사람 몫의 평균 ${pct(exploitabilityShare, 2)}`}${converged ? '' : ' · 덜 풀림'}`;
+  : `균형까지 두 사람 몫의 평균 ${measureOf(exploitabilityShare, SHARE_BOUND, (share) => pct(share, 2))}`}${converged ? '' : ' · 덜 풀림'}`;
 
 /** A hand category's name: `group` 'made' (one per hand) or 'draws' (a hand may have several). */
 export const categoryLabel = (group, id) => (group === 'made' ? MADE_LABELS : DRAW_LABELS)[id] ?? id;

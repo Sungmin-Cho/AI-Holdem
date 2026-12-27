@@ -49,8 +49,8 @@ function playing(street = 'turn', { prizes = { basis: 'icm', contested: 6000 }, 
   svc.told = () => ({ ...svc.solve, ...svc.close });
   return svc;
 }
-async function compared(t, street, svc = playing(street)) {
-  const page = await open(t, { svc, search: `?game=${GAME}&hand=3` });
+async function compared(t, street, svc = playing(street), options = {}) {
+  const page = await open(t, { svc, search: `?game=${GAME}&hand=3`, ...options });
   await page.settled();
   await page.controller.pick(`d-3-${street}-7`, street === 'flop' ? 'minimal' : 'light', street === 'flop' ? 'flop' : null);
   await page.settled();
@@ -169,6 +169,7 @@ test('the line of such a solve says how far it got and where the rest is; the re
   for (const [street, close, said] of [['turn', CLOSE, SAID], ['flop', CLOSE, SAID],
     ['turn', { ...CLOSE, stopped: 'target', exploitabilityShare: 0.00471 }, '반복 완료 · 균형까지 두 사람 몫의 평균 0.47%'],
     ['turn', { ...CLOSE, stopped: 'deadline', exploitabilityShare: 0.0221, converged: false }, '시간 한도 · 균형까지 두 사람 몫의 평균 2.21% · 덜 풀림'],
+    ['turn', { ...CLOSE, stopped: 'target', exploitabilityShare: 0.0050016, converged: false }, '반복 완료 · 균형까지 두 사람 몫의 평균 0.50% 초과 · 덜 풀림'],
     ['turn', { ...UNTOLD, stopped: 'stopped' }, '중지함 · 균형까지의 거리는 재지 못함 · 덜 풀림']]) {
     const svc = playing(street, { close });
     const page = await open(t, { svc, search: `?game=${GAME}&hand=3` });
@@ -343,6 +344,36 @@ test('nor does one that was said before the minute was over and found the page c
           assert.deepEqual([page.controller.state.locked, page.svc.sent('/api/lab/gate').length - asked], [true, 1], `${street}: asked again, once`);
         } else assert.deepEqual([page.controller.state.veiled, accuracies(page)], [false, [SAID]], `${street} ${round}: there again`);
       }
+    }
+  }
+});
+
+test('nor one that is heard once the minute is over by the clock, before its timer has come round', async (t) => {
+  for (const street of ['turn', 'flop']) {
+    for (const away of [true, false]) {
+      let at = 0;
+      const page = await compared(t, street, playing(street), { now: () => at });
+      at = 59_990;
+      const early = page.svc.hold('/api/lab/gate');
+      if (away) { page.hide(); page.back(); } else page.checkGate();
+      await early.reached;
+      page.svc.locked = 'GRID_LOCKED';
+      // (The list of the hand's flop decisions, read next, would not tell: somebody holds the lock.)
+      page.svc.refusals['/api/lab/hand'] = { ok: false, code: 'LOCKED' };
+      at = 60_010;
+      const [drawn, asked] = [page.views.length, page.svc.sent('/api/lab/gate').length];
+      early.go();
+      await page.settled();
+      for (const frame of page.views.slice(drawn)) assert.doesNotMatch(frame, NOTHING_OF_IT, `${street} ${away}: never drawn again`);
+      saysNothing(page, `${street} ${away}`);
+      assert.deepEqual([page.controller.state.locked, page.svc.sent('/api/lab/gate').length - asked], [true, 1], `${street} ${away}: asked again, once`);
+      // Within the minute it does uncover the page.
+      at = 0;
+      const soon = await compared(t, street, playing(street), { now: () => at });
+      at = 59_990;
+      if (away) { soon.hide(); soon.back(); } else soon.checkGate();
+      await soon.settled();
+      assert.deepEqual([soon.controller.state.veiled, accuracies(soon), soon.svc.sent('/api/lab/gate').length], [false, [SAID], 1], `${street} ${away}`);
     }
   }
 });

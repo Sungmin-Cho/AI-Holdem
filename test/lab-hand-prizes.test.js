@@ -457,12 +457,15 @@ test('the other things that can be asked of such a spot: how long it takes is sa
     assert.deepEqual(Object.keys(dear).sort(), Object.keys(plain).sort(), street);
     await assert.rejects(it.service.editSpot({ spotId: made.spotId, ranges }, () => {}), { code: 'LAB_SPEC_INVALID', message: 'only a preset spot is edited' }, street);
   }
-  const { solveId } = await it.solved((await it.spot()).spotId);
-  for (const extra of [{}, { apart: true }]) {
-    const { question } = await it.service.deal({ solveId, ...extra }, () => {});
-    assert.deepEqual([Array.isArray(question.hand), Object.hasOwn(question, 'questionId')], [true, false], JSON.stringify(extra));
+  for (const street of ['river', 'flop']) {
+    const own = await lab(t);
+    const { solveId, revision } = await own.solved((await own.spot(street)).spotId, { iterations: 3 });
+    for (const extra of [{}, { apart: true }]) {
+      const { question } = await own.service.deal({ solveId, revision, ...extra }, () => {});
+      assert.deepEqual([Array.isArray(question.hand), Object.hasOwn(question, 'questionId')], [true, false], `${street} ${JSON.stringify(extra)}`);
+    }
+    for (const name of ['lab-trainer.json', 'lab-trainer-flop-icm.json']) assert.equal(fs.existsSync(path.join(own.store, '.training', name)), false, `${street} ${name}`);
   }
-  assert.equal(fs.existsSync(path.join(it.store, '.training', 'lab-trainer.json')), false);
 });
 
 test('the analysis of a tournament and this tab say the same of a decision they solve alike: the loss in chips, and of the whole pool', async (t) => {

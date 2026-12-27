@@ -1826,6 +1826,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!minuteUp) { minuteUp = true; gatePeriod += 1; }
     cover();
   }
+  // The clock may say that it is over before its timer comes round.
+  const timeUp = () => { if (hasContent() && now() - lastOpen > VIEW_LIMIT_MS) minuteOver(); };
   // Whether there is anything on the page the gate has to have let through.
   const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || preHas() || anHas() || state.icm || state.flopHand);
   /**
@@ -1835,7 +1837,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * content is covered until one does.
    */
   function checkGate() {
-    if (hasContent() && now() - lastOpen > VIEW_LIMIT_MS) minuteOver();
+    timeUp();
     if (gateWaiting) return gateWaiting;
     const run = enqueue(async () => {
       gateWaiting = null;
@@ -1851,6 +1853,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!gate.ok && serviceLost(gate.code)) failure(gate.code, 'readError');
       const open = gate.ok && gate.locked === false && gate.retry !== true;
       state.gateUnknown = !open;
+      timeUp();
       // (Nor does any answer while the page is out of view: nobody would see what it shows.)
       // (A measurement restriction heard on the large-field lane is being applied in the queue behind this check: the cover stays.)
       if (open && period !== gatePeriod && state.veiled && !away && !restricting) void checkGate();

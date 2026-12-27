@@ -154,7 +154,7 @@ export function kept(node) {
   return log;
 }
 
-export async function open(t, { svc = service(), search = '' } = {}) {
+export async function open(t, { svc = service(), search = '', now = null } = {}) {
   const doc = buildPage();
   const timers = [];
   const deadlines = [];
@@ -169,7 +169,7 @@ export async function open(t, { svc = service(), search = '' } = {}) {
   const controller = mountLab({ doc, location: { href: `http://127.0.0.1:1/lab.html${search}#token=${TOKEN}`, reload() {} }, history: { replaceState() {} }, fetcher: svc.fetcher,
     controllerOptions: { setTimer: (fn, ms) => { const timer = { fn, ms, live: true }; timers.push(timer); return timer; }, clearTimer: (timer) => { timer.live = false; },
       setDeadline: (fn) => { const entry = { fn, live: true }; deadlines.push(entry); return entry; }, clearDeadline: (entry) => { entry.live = false; },
-      onPaintError: (error) => paintErrors.push(error), onWithdraw: (kind) => withdrawals.push(kind) },
+      onPaintError: (error) => paintErrors.push(error), onWithdraw: (kind) => withdrawals.push(kind), ...(now ? { now } : {}) },
     every: (fn) => { repeats.push(fn); return repeats.length; }, stopEvery() {},
     heartbeat: (options) => startReplayHeartbeat({ ...options, setInterval: () => 'beat', clearInterval() {} }) });
   t.after(() => doc.defaultView.fire('pagehide', { persisted: false }));
