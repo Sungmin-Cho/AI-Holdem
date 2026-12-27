@@ -127,6 +127,8 @@ export const fineAmount = (value, unit) => {
   const third = Math.round(value * 1000) / 1000;
   return third !== 0 ? `${third}${unit}` : `0.001${unit} 미만`;
 };
+/** One that was rounded to thousandths before it came here (the service's gaps): under a hundredth it is said as it is, for rounding it again could double it. */
+const roundedAmount = (value, unit) => (value > 0 && value < 0.01 ? `${value}${unit}` : fineAmount(value, unit));
 export const pct = (share, digits = 0) => (Number.isFinite(share) ? `${(share * 100).toFixed(digits)}%` : '—');
 const signed = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${(Math.round(value * 100) / 100).toFixed(2)}` : '—');
 
@@ -349,14 +351,14 @@ export const LAB_PRIZE_SPOT_KO = '토너먼트($EV) 스팟입니다. 행동 값�
 export const LAB_RANGE_CAVEAT_KO = '레인지는 100BB 현금 기준표에서 추정한 것입니다. 앤티나 다른 스택 깊이, 토너먼트 상황에 맞춘 레인지가 아닙니다.';
 export const LAB_EXPLOIT_SHARES_KO = '토너먼트 스팟의 균형까지의 거리는 두 사람 몫의 평균입니다.';
 export const LAB_MINE_CHIP_ONLY_KO = '칩 EV로 풀었습니다(ICM 아님). 토너먼트 핸드지만 상금 가치는 반영하지 않았습니다.';
-/** What a played tournament hand's spot was solved for (`context.prizes` of it, { basis, contested }); null for a basis this page does not know. */
+/** What a played tournament hand's spot is solved for, before its solve and after (`context.prizes` of it, { basis, contested }); null for a basis this page does not know. */
 export function prizesLine({ basis, contested }) {
   const part = `다투는 상금은 전체의 ${partOf(contested / WHOLE_POOL)}`;
-  if (basis === 'icm') return `이 게임의 상금(ICM)으로 풀었습니다.${contested === WHOLE_POOL ? '' : ` ${part}이고, 나머지는 이미 정해졌습니다.`}`;
-  if (basis === 'linear') return `칩 EV로 풀었습니다. 이 자리에서 $EV의 변화는 칩에 비례하므로(${part}) 상금으로 풀어도 같은 전략입니다.`;
-  if (basis === 'flat') return '칩 EV로 풀었습니다. 남은 상금이 모두 같아 $EV 손실이 없습니다.';
-  if (basis === 'rounded') return '칩 EV로 풀었습니다(ICM 아님). 이 핸드에는 칩을 조금 남긴 벳·레이즈가 있는데, 반올림하면 남은 스택 전부라 모델에서는 올인으로 봅니다. 실제로 한 행동과 다르므로 상금 기준의 차이는 내지 않습니다. 아래는 칩 값뿐입니다.';
-  if (basis === 'unsolvable') return '칩 EV로 풀었습니다(ICM 아님). 상금 순위가 여럿이지만 이 핸드의 스택으로는 상금 풀이를 만들 수 없어, 아래는 칩 값뿐입니다.';
+  if (basis === 'icm') return `이 게임의 상금(ICM)으로 푸는 스팟입니다.${contested === WHOLE_POOL ? '' : ` ${part}이고, 나머지는 이미 정해졌습니다.`}`;
+  if (basis === 'linear') return `칩 EV로 푸는 스팟입니다. 이 자리에서 $EV의 변화는 칩에 비례하므로(${part}) 상금으로 풀어도 같은 전략입니다.`;
+  if (basis === 'flat') return '칩 EV로 푸는 스팟입니다. 남은 상금이 모두 같아 $EV 손실이 없습니다.';
+  if (basis === 'rounded') return '칩 EV로 푸는 스팟입니다(ICM 아님). 이 핸드에는 칩을 조금 남긴 벳·레이즈가 있는데, 반올림하면 남은 스택 전부라 모델에서는 올인으로 봅니다. 실제로 한 행동과 다르므로 상금 기준의 차이는 내지 않습니다. 아래는 칩 값뿐입니다.';
+  if (basis === 'unsolvable') return '칩 EV로 푸는 스팟입니다(ICM 아님). 상금 순위가 여럿이지만 이 핸드의 스택으로는 상금 풀이를 만들 수 없어, 아래는 칩 값뿐입니다.';
   return null;
 }
 /** Said in its place while whether the played hand is a tournament's is not known (its flop list was refused). */
@@ -495,11 +497,12 @@ const BANDS = { close: '거의 같음', clear: '차이 있음', wide: '큰 차�
  * A graded action as lines of text. `title` says what was compared, `lines`
  * give the numbers, `notes` the caveats that apply to this very answer.
  */
-export function gradeView(grade, { own = '고른 행동', icm = false, potValue = null, unit = icm ? ICM_UNIT_KO : 'BB' } = {}) {
+export function gradeView(grade, { own = '고른 행동', icm = false, potValue = null, unit = icm ? ICM_UNIT_KO : 'BB', fine = false } = {}) {
   const node = grade.node;
   // A tournament spot's values are in prize-equivalent big blinds, and its gap a share of what the pot at this decision is worth
   // to the player who acts (`potValue`, read with the lab's views; said when it is known).
-  // (`unit`: of a played hand's, those of what is still played for, spotUnit.)
+  // (`unit`: of a played hand's, those of what is still played for, spotUnit. `fine`: of one solved for the prizes, a gap under a
+  // hundredth is said in the thousandths it came in.)
   const shareOf = (share) => (!icm ? `팟의 ${pct(share, 1)}` : Number.isFinite(potValue)
     ? `그 사람 몫의 팟 값 ${fineAmount(potValue, unit)} 대비 ${pct(share, 1)}` : `그 사람 몫의 팟 값 대비 ${pct(share, 1)}`);
   const chosen = actionLabel(node.actions[grade.action], node);
@@ -513,12 +516,11 @@ export function gradeView(grade, { own = '고른 행동', icm = false, potValue 
   // (Of a tournament spot, a gap of nothing in prize-equivalent big blinds can be much of what a short stack's pot is worth:
   // its share and that worth are said all the same, dd3.)
   else if (grade.gap === 0) lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: 0.001${unit} 미만${icm ? `(${shareOf(grade.gapShare)})` : ''}.`);
-  else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${fineAmount(grade.gap, unit)}(${shareOf(grade.gapShare)}).`);
-  // (What the same gap is of the whole prize pool, where the service says it, rounded to thousandths: under a hundredth it is said
-  // as it is, for rounding it again could double it. A loss that rounds to nothing is not one of nothing.)
+  else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${(fine ? roundedAmount : fineAmount)(grade.gap, unit)}(${shareOf(grade.gapShare)}).`);
+  // (What the same gap is of the whole prize pool, where the service says it. A loss that rounds to nothing is not one of nothing.)
   if (grade.prize && grade.alternatives >= 2 && grade.bestAction !== grade.action) {
     const { gap } = grade.prize;
-    lines.push(`전체 상금을 100%로 보면 그 차이는 ${gap === 0 ? `0.001${ICM_UNIT_KO} 미만` : gap < 0.01 ? `${gap}${ICM_UNIT_KO}` : fineAmount(gap, ICM_UNIT_KO)}입니다.`);
+    lines.push(`전체 상금을 100%로 보면 그 차이는 ${gap === 0 ? `0.001${ICM_UNIT_KO} 미만` : roundedAmount(gap, ICM_UNIT_KO)}입니다.`);
   }
   if (grade.frequency != null) lines.push(`모델이 이 패로 고른 행동을 쓰는 빈도: ${pct(grade.frequency)}.`);
   // What the gap is a gap of depends on how the hand's values were computed: one explanation, never both.

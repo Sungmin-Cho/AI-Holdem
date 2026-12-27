@@ -110,12 +110,12 @@ test('what the hand on screen was solved for is said by its own spot, whatever i
 });
 
 test('the words of each: what is played for, and that a chip solve is one', () => {
-  assert.match(prizesLine({ basis: 'icm', contested: 6000 }), /상금\(ICM\)으로 풀었습니다\. 다투는 상금은 전체의 60%이고, 나머지는 이미 정해졌습니다/);
-  assert.equal(prizesLine({ basis: 'icm', contested: 10000 }), '이 게임의 상금(ICM)으로 풀었습니다.');
-  assert.match(prizesLine({ basis: 'linear', contested: 2000 }), /^칩 EV로 풀었습니다\. .*전체의 20%/);
-  assert.match(prizesLine({ basis: 'flat', contested: 0 }), /^칩 EV로 풀었습니다\. 남은 상금이 모두 같아 \$EV 손실이 없습니다/);
-  assert.match(prizesLine({ basis: 'unsolvable', contested: 6000 }), /^칩 EV로 풀었습니다\(ICM 아님\).*칩 값뿐입니다/);
-  assert.match(prizesLine({ basis: 'rounded', contested: 6000 }), /^칩 EV로 풀었습니다\(ICM 아님\).*조금 남긴 벳·레이즈.*올인으로 봅니다.*칩 값뿐입니다/);
+  assert.match(prizesLine({ basis: 'icm', contested: 6000 }), /상금\(ICM\)으로 푸는 스팟입니다\. 다투는 상금은 전체의 60%이고, 나머지는 이미 정해졌습니다/);
+  assert.equal(prizesLine({ basis: 'icm', contested: 10000 }), '이 게임의 상금(ICM)으로 푸는 스팟입니다.');
+  assert.match(prizesLine({ basis: 'linear', contested: 2000 }), /^칩 EV로 푸는 스팟입니다\. .*전체의 20%/);
+  assert.match(prizesLine({ basis: 'flat', contested: 0 }), /^칩 EV로 푸는 스팟입니다\. 남은 상금이 모두 같아 \$EV 손실이 없습니다/);
+  assert.match(prizesLine({ basis: 'unsolvable', contested: 6000 }), /^칩 EV로 푸는 스팟입니다\(ICM 아님\).*칩 값뿐입니다/);
+  assert.match(prizesLine({ basis: 'rounded', contested: 6000 }), /^칩 EV로 푸는 스팟입니다\(ICM 아님\).*조금 남긴 벳·레이즈.*올인으로 봅니다.*칩 값뿐입니다/);
   assert.equal(prizesLine({ basis: 'something', contested: 6000 }), null);
   assert.deepEqual([[{}, {}], [{ utility: UTILITY }, {}], [{ utility: UTILITY }, { prizes: { basis: 'icm', contested: 6000 } }], [{ utility: UTILITY }, { prizes: { basis: 'icm', contested: 10000 } }], [{}, { prizes: { basis: 'linear', contested: 2000 } }]].map((spot) => spotUnit(...spot)),
     ['BB', ICM_UNIT_KO, PRIZE_UNIT_KO, ICM_UNIT_KO, 'BB']);
@@ -128,6 +128,10 @@ test('the difference is said of what is played for and of the whole pool, each i
   assert.deepEqual(lines(prized(0, 0.55)), ['이 패에서 값이 가장 높은 행동: 벳 2.75. 고른 행동과의 차이: 2.75BB(팟의 18.0%).', `전체 상금을 100%로 보면 그 차이는 0.55${ICM_UNIT_KO}입니다.`]);
   // (It was rounded to thousandths once: under a hundredth it is said in them, not rounded again.)
   for (const [gap, text] of [[0.001, '0.001'], [0.005, '0.005'], [0.009, '0.009'], [0.01, '0.01'], [0.014, '0.01'], [0.688, '0.69']]) assert.equal(lines(prized(0, gap))[1], `전체 상금을 100%로 보면 그 차이는 ${text}${ICM_UNIT_KO}입니다.`);
+  // So is the difference itself of a hand solved for the prizes: where the whole pool is played for, it is the only one there is.
+  for (const [gap, text] of [[0.001, '0.001'], [0.005, '0.005'], [0.01, '0.01'], [2.754, '2.75']]) assert.match(lines(gradeOf(0, { gap }), { icm: true, unit: ICM_UNIT_KO, fine: true })[0], new RegExp(`차이: ${text}${ICM_UNIT_KO}\\(`), text);
+  assert.match(lines(gradeOf(0, { gap: 0 }), { icm: true, unit: ICM_UNIT_KO, fine: true })[0], new RegExp(`차이: 0\\.001${ICM_UNIT_KO} 미만\\(`));
+  assert.match(lines(gradeOf(0, { gap: 0.005 }), { icm: true, unit: ICM_UNIT_KO })[0], new RegExp(`차이: 0\\.01${ICM_UNIT_KO}\\(`), 'any other spot says it as it did');
   // A loss that rounds to nothing is not one of nothing; an action that is the best has none.
   assert.equal(lines(prized(0, 0, { gap: 0.001 }))[1], `전체 상금을 100%로 보면 그 차이는 0.001${ICM_UNIT_KO} 미만입니다.`);
   for (const grade of [prized(1, 0), prized(0, 0, { alternatives: 1 }), gradeOf(0)]) assert.equal(gradeView(grade).lines.some((line) => line.includes('전체 상금')), false);
@@ -142,6 +146,22 @@ test('the comparison on screen says both, and a hand played for the whole pool o
   const whole = await compared(t, 'turn', playing('turn', { prizes: { basis: 'icm', contested: 10000 } }));
   assert.ok(whole.view().includes(`고른 행동과의 차이: 2.75${ICM_UNIT_KO}`), whole.view());
   assert.equal(whole.view().includes('전체 상금을'), false);
+  // (Half a hundredth is not a whole one, and a spot that is not solved yet is not said to be.)
+  const small = await compared(t, 'turn', playing('turn', { prizes: { basis: 'icm', contested: 10000 }, answers: { '/api/lab/grade': (body, query, s) => ({ ok: true, grade: gradeOf(body.action, { gap: 0.005 }), solve: s.told() }) } }));
+  assert.ok(small.view().includes(`고른 행동과의 차이: 0.005${ICM_UNIT_KO}`), small.view());
+  for (const [basis, contested] of [['icm', 6000], ['linear', 2000], ['flat', 0], ['unsolvable', 6000], ['rounded', 6000]]) {
+    const waits = await open(t, { svc: playing('flop', { prizes: { basis, contested } }), search: `?game=${GAME}&hand=3` });
+    await waits.settled();
+    await waits.controller.pick('d-3-flop-7', 'minimal', 'flop');
+    await waits.settled();
+    assert.deepEqual([heads(waits), waits.svc.sent('/api/lab/solve', 'POST').length], [[prizesLine({ basis, contested })], 0]);
+    assert.doesNotMatch(waits.view(), /풀었습니다/, basis);
+    waits.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_TOO_LARGE', reason: 'memory', needed: 20 * 1024 ** 3, limit: 16 * 1024 ** 3, threads: 1 };
+    waits.$('flop-solve').click();
+    await waits.settled();
+    assert.equal(waits.svc.sent('/api/lab/solve', 'POST').length, 1);
+    assert.doesNotMatch(waits.view(), /풀었습니다/, `${basis}: refused`);
+  }
 });
 
 // ---- how close it is ---------------------------------------------------------------------------------------------
@@ -294,6 +314,39 @@ test('an "open" that was said before the minute was over uncovers nothing: the g
   }
 });
 
+test('nor does one that was said before the minute was over and found the page covered already: it was asked for as the page came back', async (t) => {
+  for (const street of ['turn', 'flop']) {
+    for (const run of [true, false]) {
+      const page = await compared(t, street);
+      // (Every minute ends for itself: the second is as the first.)
+      for (const round of run ? [1] : [1, 2]) {
+        const early = page.svc.hold('/api/lab/gate');
+        page.hide();
+        page.back();
+        await early.reached;
+        if (run) page.svc.locked = 'GRID_LOCKED';
+        page.endMinute();
+        const again = run ? null : page.svc.hold('/api/lab/gate');
+        const [drawn, asked] = [page.views.length, page.svc.sent('/api/lab/gate').length];
+        early.go();
+        if (again) {
+          await again.reached;
+          saysNothing(page, `${street} ${round}: the first answer`);
+          assert.equal(page.controller.state.veiled, true);
+          // (A minute that is over is over once: the looks that come due meanwhile are no reason to doubt the answer on its way.)
+          page.checkGate();
+          again.go();
+        }
+        await page.settled();
+        if (run) {
+          for (const frame of page.views.slice(drawn)) { assert.doesNotMatch(frame, NOTHING_OF_IT, `${street}: never drawn again`); assert.doesNotMatch(frame, /다투는 상금/, `${street}: nor what it was solved for`); }
+          assert.deepEqual([page.controller.state.locked, page.svc.sent('/api/lab/gate').length - asked], [true, 1], `${street}: asked again, once`);
+        } else assert.deepEqual([page.controller.state.veiled, accuracies(page)], [false, [SAID]], `${street} ${round}: there again`);
+      }
+    }
+  }
+});
+
 test('how it ended is of the solve as it stands: one that went on and got no further is read again', async (t) => {
   for (const street of ['turn', 'flop']) {
     const page = await compared(t, street);
@@ -307,6 +360,13 @@ test('how it ended is of the solve as it stands: one that went on and got no fur
     assert.deepEqual([page.controller.state.solve.revision, page.controller.state.solve.target], [40, 400]);
     assert.deepEqual(accuracies(page), [SAID.replace('목표 도달', '중지함')], street);
     assert.ok(page.controller.state.mine && page.controller.state.node, `${street}: with its result`);
+    if (street !== 'flop') continue;
+    // A flop's status says how it ended: that is enough, were it stopped within the same tick, on its way to the same target.
+    page.svc.close = { ...CLOSE, stopped: 'deadline' };
+    page.svc.solve = { ...page.svc.solve, stopped: 'deadline' };
+    await page.poll();
+    await page.settled();
+    assert.deepEqual(accuracies(page), [SAID.replace('목표 도달', '시간 한도')]);
   }
 });
 

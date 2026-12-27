@@ -1066,6 +1066,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       return reply;
     }, still);
   }
+  // What was read of a solve, as it leaves. (How a solve for the prizes ended is part of its result, and it may have gone on, got no
+  // further and ended otherwise while the answer waited for the gate: it is said as it stands. Another's is as it was read.)
+  const leaving = (entry, payload) => (solvedForPrizes(entry.entry) ? Object.assign(payload, { solve: progress(entry, true) }) : payload);
   // (`how.sound(result, entry)` throws when the answer cannot be said: that is refused inside the gate too, before any view goes on record.)
   async function content(solveId, type, body, shape, send, how = {}) {
     open();
@@ -1089,14 +1092,14 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         return refuse(send, refusal, entry && refusal.reason === 'equity-cost' ? unchanged(entry, asked) : undefined);
       }
       const payload = { ...shape(result, entry), ...botFacts(entry, result), solve: progress(entry, true) };
-      await release(entry.entry.spotKeys, handing(send, () => send(payload)), unchanged(entry, how.revision ?? result.status.revision));
+      await release(entry.entry.spotKeys, handing(send, () => send(leaving(entry, payload))), unchanged(entry, how.revision ?? result.status.revision));
       return payload;
     }
     const entry = liveSolve(solveId);
     const result = await answered(entry, type, body, how.long);
     try { how.sound?.(result, entry); } catch (error) { return refuse(send, error); }
     const payload = { ...shape(result, entry), ...botFacts(entry, result), solve: progress(entry, true) };
-    await release(entry.entry.spotKeys, handing(send, () => send(payload)), unchanged(entry, how.revision ?? result.status.revision));
+    await release(entry.entry.spotKeys, handing(send, () => send(leaving(entry, payload))), unchanged(entry, how.revision ?? result.status.revision));
     return payload;
   }
 

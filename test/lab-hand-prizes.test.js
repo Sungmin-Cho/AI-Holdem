@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createLabService } from '../tools/lab-service.js';
 import { startDrillServer } from '../tools/drill-server.js';
-import { labChart } from '../tools/drill-cli.js';
+import { labChart, labGate } from '../tools/drill-cli.js';
 import { createReplayLibrary } from '../tools/replay-library.js';
 import { handInput, planDecision } from '../training/solver/analysis-plan.js';
 import { specDigest } from '../training/solver/spot.js';
@@ -112,6 +112,24 @@ test('a table no solve for the prizes can be made of is solved in chips, and tha
     assert.deepEqual(without(await (await lab(t, { game, shares: TERMS.linear })).spot(street)).context.prizes, { basis: 'linear', contested: 2000 });
   }
 });
+test('the table it is solved at is the one of that street: every seat dealt in with what it had left, in the order they act before the flop', async (t) => {
+  const PUT = { UTG: 0, CO: 0, BTN: 125 + 90, SB: 25, BB: 125 + 90 }; // before the turn
+  for (const hero of ['BTN', 'BB']) {
+    for (const stacks of [{ user: 5000, p1: 4100, p2: 6200, p3: 7300 }, { user: 5000, p1: 4100, p2: 6200, p3: 7300, p4: 0 }]) {
+      const game = await playScriptedHands(newStore(), { aiCount: Object.keys(stacks).length - 1, stacks, hands: [{ ...HAND, hero }] });
+      const seat = Object.fromEntries(Object.entries(game.positions[0]).map(([id, label]) => [label, id]));
+      const order = ['UTG', 'CO', 'BTN', 'SB', 'BB'].filter((label) => stacks[seat[label]] > 0);
+      const it = await lab(t, { game });
+      const decisionId = game.replays[0].actions.find((action) => action.playerId === 'user' && action.street === 'turn').decisionId;
+      const { spec, hero: own } = await it.service.handSpot({ gameId: 'g1', handNo: 1, decisionId, tree: 'light', prizes: true }, () => {});
+      assert.deepEqual(spec.utility.stacks, order.map((label) => (stacks[seat[label]] - PUT[label]) / 50), `${hero} ${order}`);
+      // (The big blind acts first after the flop, the button last.)
+      assert.deepEqual([spec.utility.seats, own.side], [[order.indexOf('BB'), order.indexOf('BTN')], hero === 'BB' ? 0 : 1]);
+      assert.equal(new Set(spec.utility.stacks).size, 4);
+    }
+  }
+});
+
 test('a bet or a raise that leaves a chip behind is no all-in: what the hand is worth in prizes is not said of the one it would be solved as', async (t) => {
   const BEHIND = 9_750_000; // what both have on the turn, at blinds of 50,000 and 100,000
   const deep = (turn) => playScriptedHands(newStore(), { aiCount: 3, startStack: 10_000_000, blinds0: [50_000, 100_000], hands: [{ ...HAND,
@@ -336,6 +354,40 @@ test('a flop solve for the prizes says how close it is, for all that is said of 
   assert.deepEqual([over.state, over.stopped, typeof over.exploitabilityShare, Object.hasOwn(over, 'icm')], ['done', 'target', 'number', false]);
   for (const answer of [await it.service.stop(over.solveId, () => {}), (await it.service.node({ solveId: over.solveId, path: [], revision: over.revision }, () => {})).solve]) {
     assert.deepEqual([answer.stopped, answer.exploitabilityShare, Object.hasOwn(answer, 'icm')], ['target', over.exploitabilityShare, false]);
+  }
+});
+
+test('an answer that waits for the gate says how the solve stands as it leaves: it may have gone on, got no further and ended otherwise', async (t) => {
+  let end = { ...OVER };
+  const worker = told({ status: OVER });
+  const post = worker.postMessage;
+  // (Told to go on, it is stopped before its next iteration is over.)
+  worker.postMessage = (message) => {
+    if (message.type !== 'more') { post(message); return; }
+    end = { ...OVER, target: message.target, stopped: 'stopped' };
+    setImmediate(() => { worker.emit('message', { id: message.id, ok: true, result: { status: { ...end, running: true, stopped: null } } }); setImmediate(() => worker.emit('message', { event: 'done', status: end })); });
+  };
+  let shut = null;
+  const it = await lab(t, { createWorker: () => worker, gate: async (dir, options) => { if (shut) { shut.reached(); await shut.open; } return labGate(dir, options); } });
+  const made = await it.spot();
+  const { solveId } = await it.solved(made.spotId, { iterations: 60 });
+  const { path: at, side, hand } = made.hero;
+  let target = 60;
+  for (const [what, read] of [['a node', () => it.service.node({ solveId, path: at, side, hand }, () => {})], ['its views', () => it.service.node({ solveId, path: at, side, hand, revision: 40, extra: true }, () => {})],
+    ['a grade', () => it.service.grade({ solveId, path: at, side, hand, action: 0 }, () => {})]]) {
+    let open;
+    let reached;
+    const there = new Promise((resolve) => { reached = resolve; });
+    shut = { reached, open: new Promise((resolve) => { open = resolve; }) };
+    const waiting = read();
+    await there;
+    shut = null;
+    target += 100;
+    const went = await it.solved(made.spotId, { iterations: target });
+    assert.deepEqual([went.solveId, went.revision, went.target], [solveId, 40, target], what);
+    open();
+    const { solve } = await waiting;
+    assert.deepEqual([solve.stopped, solve.target, solve.exploitabilityShare], ['stopped', target, OVER.exploitabilityShare], what);
   }
 });
 

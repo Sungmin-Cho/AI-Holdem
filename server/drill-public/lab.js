@@ -160,6 +160,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view, and as the minute of the last "open" ends
   let lastOpen = now();   // when the gate last let something through, conclusively
+  let minuteUp = false;   // whether the minute of that is known to be over
   let deadline = null;    // the timer that covers the content a minute after that
   let needsLook = null;   // a solve an abandoned read found to have moved on: looked at before it is read again
   let dealsWaiting = 0;   // "next question" clicks that have not had their turn: the empty question is theirs to fill
@@ -960,8 +961,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const forPrizes = () => Boolean(state.spot?.hero) && tournament();
   const asProgress = (solve) => (forPrizes() && Object.hasOwn(solve, 'exploitabilityShare')
     ? { ...solve, stopped: null, exploitabilityBb: null, exploitabilityShare: null, measuredAt: null, converged: false } : solve);
-  // Whether the solve stands as the page knows it.
-  const sameStand = (solve) => JSON.stringify(asProgress(solve)) === JSON.stringify(state.solve);
+  // Whether the solve stands as the page knows it: what its status says of how it ended (a flop's does) is what was read with its result.
+  const sameStand = (solve) => JSON.stringify(asProgress(solve)) === JSON.stringify(state.solve)
+    && (solve.stopped == null || !state.accuracy || (solve.stopped === state.accuracy.stopped && solve.exploitabilityShare === state.accuracy.exploitabilityShare));
   /** What was said of it with the result on screen, of the solve as it stands; null when nothing was. */
   const accuracy = () => (state.accuracy && state.accuracy.solveId === state.solve?.solveId && state.accuracy.revision === state.solve?.revision ? state.accuracy : null);
   // What the service says of where the solve on screen stands takes the place of what was known of it.
@@ -1812,15 +1814,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // by a timer of its own, so that the minute does not depend on when the next check happens to come round.
   function opened() {
     lastOpen = now();
+    minuteUp = false;
     if (deadline !== null) clearDeadline(deadline);
     if (disposed) return;
     // The timer that is armed is the minute: when it fires, it covers (no clock is asked again).
     deadline = setDeadline(() => { deadline = null; if (hasContent()) minuteOver(); }, VIEW_LIMIT_MS);
   }
-  // An answer that is on its way as the minute ends was given before it did: it does not uncover the page (checkGate). One to a
-  // question asked under the cover does, however long it takes.
+  // An answer that is on its way as the minute ends was given before it did: it does not uncover the page (checkGate), covered
+  // already or not. One to a question asked after that does, however long it takes: a minute is over once.
   function minuteOver() {
-    if (!state.veiled) gatePeriod += 1;
+    if (!minuteUp) { minuteUp = true; gatePeriod += 1; }
     cover();
   }
   // Whether there is anything on the page the gate has to have let through.
@@ -3802,7 +3805,7 @@ export function mountLab({ doc = document, location = window.location, history =
     return card;
   }
   function renderGrade(box, grade, own, { potValue = null } = {}) {
-    const view = gradeView(grade, { own, icm: tournament(), potValue, unit: unitOnScreen() });
+    const view = gradeView(grade, { own, icm: tournament(), potValue, unit: unitOnScreen(), fine: controller.forPrizes() });
     const card = el('div', null, 'lab-grade ui-card');
     card.append(el('h3', view.title, 'ui-h3'));
     if (view.bandText) card.append(el('span', view.bandText, `ui-pill lab-band lab-band--${view.band}`));
