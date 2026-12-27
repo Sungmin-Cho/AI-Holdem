@@ -25,6 +25,7 @@ const PAGE = 65_536;
 const FLOP = spec({ street: 'flop', board: ['Ks', '9d', '4c'], pot: 5.5, stack: 5,
   ranges: [{ AA: 1, KQs: 1, T9s: 0.5, '76s': 1 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
 const TURN = { ...FLOP, street: 'turn', board: [...FLOP.board, '7h'] };
+const RIVER = { ...FLOP, street: 'river', board: [...TURN.board, '2h'] };
 const ICM = { ...FLOP, utility: { kind: 'icm', stacks: [5, 7.5, 9], payouts: [6500, 3500], seats: [0, 1] } };
 const codeOf = async (fn) => { try { await fn(); return null; } catch (error) { return error.code ?? error.message; } };
 const engineIs = (solver, name, reason = null) => assert.deepEqual(solver.engine, { name, reason });
@@ -181,6 +182,7 @@ test('a worker without memory for its heap solves on ordinary arrays beside one 
     assert.equal(await codeOf(() => tight.exportFinal()), 'SOLVER_TOO_LARGE');
     assert.ok(fakes.created.every(({ received }) => received.every(({ type }) => type !== 'export')), 'no worker was asked');
     assert.equal(tight.state, 'ready');
+    assert.equal(await tight.iterate(), 2);
     await tight.close();
     // (The check is known by now and makes no memory again.)
     made = 1;
@@ -319,14 +321,17 @@ test('a solve that is not a flop in chips is not touched: no check, no engine, t
   forgetHotCheck();
   let compiled = 0;
   await withWasm((real) => ({ validate: (bytes) => { compiled += 1; return real.validate(bytes); } }), async () => {
-    for (const [description, options] of [[TURN, {}], [ICM, {}], [FLOP, { lanes: 0 }]]) {
+    for (const [description, options] of [[TURN, {}], [RIVER, {}], [ICM, {}], [FLOP, { lanes: 0 }]]) {
       const kernelSpot = prepareKernelSpot(description);
       const { total, exportBytes } = estimateKernelBytes(kernelSpot, { lanes: options.lanes ?? null });
       assert.equal(exportBytes, undefined);
       const solver = await createWorkerSolver({ kernelSpot, hot: HOT, maxBytes: total, ...options });
       assert.deepEqual([solver.engine, solver.bytes], [null, total]);
-      await solver.iterate();
-      assert.equal(await codeOf(() => solver.exportFinal()), null);
+      await solver.close();
+      // (An export at that limit is given.)
+      const [asked, plain] = [await solve(kernelSpot, { hot: HOT, maxBytes: total, ...options }), await solve(kernelSpot, options)];
+      assert.equal(asked.solver.engine, null);
+      sameAs(plain, asked, description.street);
     }
   });
   assert.equal(compiled, 0);
@@ -439,6 +444,14 @@ test('what queries leave in a shard is counted once for each of its heaps: in an
   const [one, several] = [HOT, { limit }].map((hot) => kernelBudget(kernelSpot, { threads: 1, hot }));
   assert.deepEqual([one.hot.workers[0].hot.kept, several.hot.workers[0].hot.kept], [each, length * each]);
   assert.equal(several.hot.kept - one.hot.kept, (length - 1) * each);
+  // All of it: the upper part's, once, and each heap's of every shard, whichever thread has it.
+  const upper = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), false) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
+  for (const threads of [0, 1, 2, 5]) {
+    const { hot: { kept, coordinator, workers } } = kernelBudget(kernelSpot, { threads, hot: { limit } });
+    const heaps = (threads === 0 ? [coordinator] : workers).map((share) => share.hot.heaps.length);
+    assert.equal(heaps.length, Math.max(threads, 1));
+    assert.equal(kept, upper + heaps.reduce((sum, count) => sum + count, 0) * each, `${threads} threads`);
+  }
   // (Never less than a shard on ordinary arrays keeps.)
   const plain = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
   assert.equal(flopQueryBytes(kernelSpot, 1, several.hot.workers) - flopQueryBytes(kernelSpot, 1), length * each - plain);

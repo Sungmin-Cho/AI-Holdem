@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createPart } from '../training/solver/kernel.js';
+import { NODE } from '../training/solver/kernel-base.js';
 import { HOT_LIMIT, heapPlan, hotEligible, hotOf, laneChoice, levelVectors } from '../training/solver/kernel-heap.js';
 import { FRAME, MOST_ACTIONS, forgetHotModule, hotBytes, hotModule, hotOn } from '../training/solver/kernel-hot.js';
 import { lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
@@ -247,6 +248,8 @@ test('a flop solve in WebAssembly is the JavaScript kernel and cfr.js bit for bi
   const cases = {
     'two sizes of hands': FLOP,
     'odd ranges, three sizes': ODD,
+    // The first hand of each range is the other's: its twin is hand 0.
+    'the same first hand': { ...FLOP, ranges: [{ AA: 1, '76s': 1 }, { AA: 0.5, '76s': 1 }] },
     'one hand': { ...FLOP, ranges: [{ AA: 1 }, { '76s': 1 }], board: ['As', 'Ah', '4c'] },
     'seven actions': SEVEN,
     'no decision below the flop': { ...FLOP, stack: 2, tree: { bet: [1], raise: [], maxRaises: 0 } },
@@ -460,13 +463,19 @@ test('a heap that is too small for its layout is an error of the solve, not a re
 test('only the shard of a flop in chips is asked for: any other solve tries nothing and says nothing', () => {
   const flop = prepareKernelSpot(FLOP);
   const turn = prepareKernelSpot({ ...FLOP, street: 'turn', board: [...FLOP.board, '7h'] });
+  const river = prepareKernelSpot({ ...FLOP, street: 'river', board: [...FLOP.board, '7h', '2h'] });
   assert.equal(hotEligible({ spot: flop, general: false }), true);
   for (const change of [{ general: true }, { lanes: 0 }, { lanes: 4 }, { locks: [] }, { binding: {} }]) assert.equal(hotEligible({ spot: flop, general: false, ...change }), false, JSON.stringify(change));
-  assert.equal(hotEligible({ spot: turn, general: false }), false);
-  const tried = withWasm({ validate: () => { throw new Error('tried'); } }, () => [createLocalSolver({ spot: turn, hot: HOT }), createLocalSolver({ spot: flop, lanes: 0, hot: HOT }), createLocalSolver({ spot: flop })]);
+  for (const spot of [turn, river]) assert.equal(hotEligible({ spot, general: false }), false, spot.street);
+  // There are functions for two actions up to MOST_ACTIONS: one decision with another number of them is enough.
+  const deciding = (...childCount) => ({ street: 'flop', templateSet: { templates: [{ size: childCount.length, kind: childCount.map(() => NODE.DECISION), childCount }] } });
+  for (let count = 1; count <= MOST_ACTIONS + 1; count += 1) assert.equal(hotEligible({ spot: deciding(2, count, 3), general: false }), count >= 2 && count <= MOST_ACTIONS, `${count} actions`);
+  const tried = withWasm({ validate: () => { throw new Error('tried'); } }, () => [createLocalSolver({ spot: turn, hot: HOT }), createLocalSolver({ spot: river, hot: HOT }), createLocalSolver({ spot: flop, lanes: 0, hot: HOT }), createLocalSolver({ spot: flop })]);
   for (const local of tried) assert.deepEqual([local.parts.shard.engine, local.parts.shard.heaps], [null, []]);
   for (const local of tried) assert.equal(local.parts.upper.engine, null);
   assert.equal(createLocalSolver({ spot: flop, hot: HOT }).parts.upper.engine, null, 'the upper part is on ordinary arrays');
+  assert.equal(heapPlan(flop, [], HOT_LIMIT), null);
+  assert.deepEqual((({ engine, heaps }) => [engine, heaps])(createPart({ spot: flop, utility: chipUtility(flop), role: 'shard', entries: [], hot: HOT })), [null, []], 'a shard of nothing');
   for (const wrong of [true, null, undefined, 0, {}, { limit: 0 }, { limit: -PAGE }, { limit: PAGE + 1 }, { limit: HOT_LIMIT + PAGE }, { limit: '65536' }, { limit: Infinity }]) {
     assert.throws(() => hotOf(wrong), (error) => error.code === 'SOLVER_SPEC_INVALID', JSON.stringify(wrong));
   }
