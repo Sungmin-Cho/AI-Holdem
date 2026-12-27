@@ -947,9 +947,9 @@ test('a lab that is closed says so, whatever was asked of a solve of three and w
   await service.dispose();
   session(store, openRun());
   const node = { solveId, path: [], revision };
-  for (const [label, asked] of Object.entries({ node, extra: { ...node, extra: true }, equity: { ...node, equity: true } })) assert.deepEqual(await refusal(service.node(asked, () => {})), ['LAB_NOT_FOUND', null], label);
-  assert.deepEqual(await refusal(service.grade({ ...node, side: 0, hand: ['Ah', 'Ad'], action: 0 }, () => {})), ['LAB_NOT_FOUND', null]);
-  assert.deepEqual(await refusal(service.deal({ solveId, revision }, () => {})), ['LAB_NOT_FOUND', null]);
+  const asks = { node, extra: { ...node, extra: true }, equity: { ...node, equity: true }, grade: { ...node, side: 0, hand: ['Ah', 'Ad'], action: 0 }, deal: { solveId, revision } };
+  // (Some say it as they are called, some later.)
+  for (const [label, asked] of Object.entries(asks)) assert.deepEqual(await refusal((async () => service[label === 'grade' || label === 'deal' ? label : 'node'](asked, () => {}))()), ['LAB_NOT_FOUND', null], label);
 });
 
 test('solved in the real child, with its own threads, for prize money too: the answers are those of its job in this process', async (t) => {
