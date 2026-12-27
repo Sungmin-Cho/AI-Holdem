@@ -423,20 +423,20 @@ test('how it ended is of the solve as it stands: one that went on and got no fur
   }
 });
 
-test('a solve in chips that went on and got no further keeps its result on screen, as it did', async (t) => {
+test('the result of a solve in chips that went on and got no further is not read again, as it was not', async (t) => {
   for (const street of ['turn', 'flop']) {
     const page = await compared(t, street, playing(street, { prizes: null }));
-    const difference = /고른 행동과의 차이: 2\.75BB/;
-    assert.match(page.view(), difference);
+    const reads = () => ['/api/lab/node', '/api/lab/grade'].map((route) => page.svc.sent(route).length + page.svc.sent(route, 'POST').length);
+    const before = reads();
+    assert.ok(before.every((count) => count > 0), street);
     page.svc.close = { ...CLOSE, stopped: 'stopped' };
     page.svc.stand(40);
     page.svc.solve = { ...page.svc.solve, target: 400, elapsedMs: 40_500 };
-    const drawn = page.views.length;
     if (street === 'flop') await page.poll(); else await page.controller.recheck();
     await page.settled();
     assert.equal(page.controller.state.solve.target, 400, `${street}: it was heard`);
-    assert.ok(page.views.length > drawn, street);
-    for (const frame of page.views.slice(drawn)) assert.match(frame, difference, street);
+    assert.deepEqual(reads(), before, street);
+    assert.match(page.view(), /고른 행동과의 차이: 2\.75BB/, street);
   }
 });
 
