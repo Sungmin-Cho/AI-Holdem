@@ -395,7 +395,8 @@ test('B2b: a heads-up solve in prize money: told to the child with its utility a
 
 test('B2b: the deadline of a solve, by its seats and its utility: two seats\' or more seats\', and twice that in prize money', () => {
   // (a three-seat start needs the user's built table, which the suite does not have: the deadline is checked here, and its use by a
-  // start in the heads-up tests that follow and the table-gated three-seat test)
+  // start in the heads-up tests that follow and, for three seats in chips and in prize money, in the test run with PF_ALLIN3_FILE set —
+  // "the committed three-seat table with a byte more or a byte less …")
   const icm = labUtilityOf([5000, 3000, 2000]);
   const limits = LAB_LIMITS.preflop;
   assert.deepEqual([2, 3, 6, 9].map((seats) => preflopDeadlineMs(limits, seats, undefined)), [60_000, 480_000, 480_000, 480_000]);
@@ -1529,7 +1530,7 @@ test('a table that is not of its size by the time it is read is read no further 
   assert.equal(it.made.length, 0);
 });
 
-test('the committed three-seat table with a byte more or a byte less is not it: the read looks one byte past the table, and wants all of it', { skip: process.env.PF_ALLIN3_FILE ? false : 'set PF_ALLIN3_FILE to the built three-way table to run this check' }, async (t) => {
+test('the committed three-seat table with a byte more or a byte less is not it: the read looks one byte past the table, and wants all of it; a start on the table itself carries the deadline of three seats or more, twice that in prize money', { skip: process.env.PF_ALLIN3_FILE ? false : 'set PF_ALLIN3_FILE to the built three-way table to run this check' }, async (t) => {
   const THREE = { seats: 3, stacksBb: [15, 15, 15], anteBbPercent: 0, payouts: null };
   const tables = fresh('tables');
   const file = path.join(tables, 'allin3-v1.bin');
