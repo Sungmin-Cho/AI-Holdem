@@ -214,9 +214,11 @@ test('a solve with locks that failed says where it stood and nothing it measured
   assert.equal(plain.service.status(plain.solveId).exploitabilityBb, 1.697);
 });
 
-test('an analysis asked for while a solve with locks holds the place hears of it as it stands when told: one that failed, nothing it measured (c1)', async (t) => {
+test('an analysis asked for while a solve with locks holds the place hears of it as it stands when told; one that failed meanwhile holds no place (c1)', async (t) => {
   // The hold of the gate the analysis waits at (counted from when it is asked for) waits until the test lets it go, as when
-  // another process holds the drill lock: the first is its turn's own, the second any that comes after it.
+  // another process holds the drill lock: the first is its turn's own, the second any that comes after it. (Where the
+  // occupant was looked at before the hold that says it, the solve was told as it stood before it failed, with what it
+  // measured: c1.)
   for (const waitAt of [1, 2]) {
     let armed = false;
     let holds = 0;
@@ -247,14 +249,18 @@ test('an analysis asked for while a solve with locks holds the place hears of it
     }
     await asked;
     assert.equal(told.length, 1, `waiting at hold ${waitAt}`);
+    if (waitAt === 1) {
+      // Its own turn held up while the solve failed: a solve that failed holds no place, and is told to no one as holding it.
+      // The analysis goes on as with the place free: to the game, which this store does not have.
+      assert.equal(failed, true);
+      assert.equal(told[0].refused, 'NOT_FOUND');
+      continue;
+    }
+    // Refused in its own turn's hold, as the solve stood then: no hold comes after it that the solve could fail behind.
+    assert.equal(failed, false);
     assert.equal(told[0].refused, 'LAB_OCCUPIED');
     assert.deepEqual(told[0].solve, told[0].now, `the solve as it stood when the refusal left (waiting at hold ${waitAt})`);
-    // Its own turn held up: it is the failed solve that is told, with nothing it measured.
-    if (waitAt === 1) {
-      assert.equal(failed, true);
-      assert.equal(told[0].solve.state, 'failed');
-      assert.deepEqual(['exploitabilityBb', 'exploitabilityShare', 'measuredAt', 'converged'].filter((key) => Object.hasOwn(told[0].solve, key)), []);
-    }
+    assert.notEqual(told[0].solve.state, 'failed');
   }
 });
 
