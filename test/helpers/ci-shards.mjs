@@ -94,11 +94,10 @@ export const NAMED = {
   // reason; the lighter solver-kernel-* files spread by name. solver-kernel itself moved to loop at #470.
   // server-security-gates left for loop-b at #514.
   recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js',
-    // the three-player solver and its lab service (#521): 2.9 min together on Windows Node 20 and 2.4 on Linux in the run 52050538465 of
-    // the service's PR, no file over 0.6; unnamed, all twelve would go to Linux rest. They were in loop-b, which ran 37.4 min in that run,
-    // lab-analysis-service (3.0) in it too. Over six main runs (52022992292, 52007081111, 51994046688, 51953038624, 51932553645,
-    // 51912494071; Node 20 | 22, the newer files at their minutes of that run) loop-b is at 30.4/36.5 | 29.3/36.2 with them and
-    // 27.6/33.5 | 26.8/33.5 without, and recovery, whose max is the lowest on Node 20, at 30.7/31.5 | 27.6/30.9 with them. Both are Linux mixed.
+    // the three-player solver and its lab service (#521): 3.0 / 3.3 min together on Windows Node 20 / 22 and 1.4 / 2.4 on Linux in its PR's
+    // run 52066351456, no file over a minute. Nine of them were in loop-b, 37.3 / 34.9 at most in the #550 table and still 34.9 on Node 20 in
+    // that run without them; recovery has the lowest Windows max of the table, 29.2 / 28.7, and is at 32.2 / 32.0 with all twelve. On Linux
+    // it is in services, which goes from 26.2 / 26.2 to 27.6 / 28.6.
     'lab-solver-threeway.test.js', 'lab-threeway-job.test.js', 'lab-threeway-service.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-presets.test.js', 'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
     'solver-threeway-terminals.test.js'],
