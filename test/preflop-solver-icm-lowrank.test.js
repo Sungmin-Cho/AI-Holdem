@@ -385,6 +385,26 @@ test('O13: a seat of the same utility at every outcome gets that constant times 
   solver.step(4);
   assert.ok(Math.abs(sum(solver.result().ev)) <= TOL, `EV sum ${sum(solver.result().ev)}`);
   assert.ok(Math.abs(sum(evaluateProfile(icm.spec, icm.tables, model, strategy, { exact: false, rank }).ev)) <= TOL);
+  // (implementation review r1) end by end, so that errors of opposite sign at two ends cannot cancel: a pure profile that every
+  // class plays down to one end reaches that end alone, and the seats' values there add up to zero on the decomposed path
+  const icmTree = buildTree(icm.spec, icm.tables);
+  const pathTo = (t) => {
+    const tokens = t.history === '' ? [] : t.history.split(' ');
+    return (node, c, i) => {
+      const h = node.history === '' ? [] : node.history.split(' ');
+      if (h.length >= tokens.length || h.some((x, j) => x !== tokens[j])) return undefined;
+      return Number(node.actions[i] === tokens[h.length].slice(String(node.seat).length));
+    };
+  };
+  // (the three-seat ends are the decomposed ones: all-in and flop)
+  const decomposed = icmTree.terminals.filter((t) => t.inSeats.length === 3);
+  assert.ok(decomposed.some((t) => t.kind === 'allin') && decomposed.some((t) => t.kind === 'flop'), 'three-seat all-in and flop ends');
+  for (const t of decomposed) {
+    const pure = profileOf(icmTree, C, pathTo(t));
+    const ev = evaluateProfile(icm.spec, icm.tables, model, pure, { exact: false, rank }).ev;
+    assert.ok(Math.abs(sum(ev)) <= TOL, `the end "${t.history}": EV sum ${sum(ev)}`);
+    assert.ok(ev.some((x) => Math.abs(x) > 1e-6), `the end "${t.history}" is reached`);
+  }
 });
 
 // --- O14: the published range

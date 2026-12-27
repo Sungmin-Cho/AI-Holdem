@@ -257,6 +257,8 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
   const width = kind === 'independent' ? C + 1 : C;
   // the coordinator's own arrays besides the root part: the class weights of every seat and the plan's holder of each unit
   const coordinator = 8 * spec.seats * C + 4 * tree.units.length;
+  // (ICM) a best-response answer of a part also carries its clipping figures of the pass (split.js: three doubles)
+  const clipAnswerBytes = icm ? 3 * 8 : 0;
   const perHolder = holders.map((holder, h) => {
     const parts = [...(holder.root === null ? [] : [holder.root]), ...holder.parts];
     const typed = sharedBytes(holder.shared.footprint(), C) + parts.reduce((s, p) => s + partBytes(p.footprint(), C, r), 0) + (h === 0 ? coordinator : 0);
@@ -272,7 +274,7 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
     bytes += objects;
     // a request's inputs and its answers (a best response answers two buffers) as they pass, here and at the other end
     const inputs = holder.units.reduce((s, u) => s + tree.units[u].entryLasts.filter((e) => e >= 0).length * width * 8, 0);
-    const answers = holder.parts.reduce((s, p) => s + 2 * answerBytes(p.footprint(), C), 0);
+    const answers = holder.parts.reduce((s, p) => s + 2 * answerBytes(p.footprint(), C) + clipAnswerBytes, 0);
     bytes += inputs + answers;
     // a worker's copies of what is not on shared memory (DESIGN §4.9): the EQR grid and the model's small arrays (the
     // pair W and e of a joint model; the marginal and the pair e of an independent one); with ICM the pair win and tie rows
@@ -287,7 +289,7 @@ export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, ex
   // with workers, the coordinator also holds every request's inputs and every answer as it arrives
   const coordinatorMessages = holders.length > 1
     ? tree.units.reduce((s, unit) => s + 8 * unit.entryLasts.filter((e) => e >= 0).length * width, 0)
-      + holders.slice(1).reduce((s, holder) => s + holder.parts.reduce((t, p) => t + 2 * answerBytes(p.footprint(), C), 0), 0)
+      + holders.slice(1).reduce((s, holder) => s + holder.parts.reduce((t, p) => t + 2 * answerBytes(p.footprint(), C) + clipAnswerBytes, 0), 0)
     : 0;
   const run = sharedOnce + perHolder.reduce((s, x) => s + x.bytes + x.base, 0) + coordinatorMessages;
   // the result: the units' pages and the root's strategy sums arrive, then the result arrays (and the caller's copy),

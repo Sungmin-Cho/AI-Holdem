@@ -137,6 +137,14 @@ test('an ICM result is read back whole, its utility and clipping figures with it
   const chip = freshDir();
   assert.equal(writeCachedResult(A.hash, A.bytes, { dir: chip }), true);
   assert.equal(readCachedResult(A.hash, { dir: chip, expect: { ...EXPECT, utility } }), null, 'a chip result for an ICM reader');
+  // (implementation review r1) the right hash, model and utility, clipping figures that do not hold together (a clipped mass and a
+  // correction with no flop mass): a miss that removes the file
+  const odd = decodeResult(bytes);
+  Object.assign(odd.icmClip, { flopMass: 0, clippedMass: 0.125, clippedShare: null, correction: 0.05 });
+  const oddDir = freshDir();
+  assert.equal(writeCachedResult(hash, encodeResult(odd), { dir: oddDir }), true);
+  assert.equal(readCachedResult(hash, { dir: oddDir, expect }), null, 'clipping figures that do not hold together');
+  assert.equal(fs.existsSync(cacheFileOf(hash, { dir: oddDir })), false, 'clipping figures that do not hold together: the file goes');
   assert.notEqual(readCachedResult(hash, { dir, expect }), null, 'the control: still a hit');
 });
 

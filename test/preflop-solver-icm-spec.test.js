@@ -4,10 +4,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { canonicalJson, specHash } from '../training/preflop-solver/identity.js';
 import { labSpecOf, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { createPreflopSolver } from '../training/preflop-solver/solver.js';
+import { encodeResult } from '../training/preflop-solver/result.js';
+import { jointModel } from '../training/preflop-solver/model.js';
+import { pairSource } from '../training/pushfold/pf-source.js';
+import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import {
   ENCODING_VERSION, KERNEL_VERSION, LOWRANK_ICM_VERSION, LOWRANK_VERSION, RESULT_SCHEMA, TREE_VERSION,
 } from '../training/preflop-solver/versions.js';
@@ -83,6 +89,26 @@ test('O3a: winner-take-all is chip EV: the request, the spec and its hash are th
     assert.equal(made.hash, chipSpec.hash);
     assert.deepEqual(made.spec.utility, { kind: 'chip' });
   }
+});
+
+// (implementation review r1) the encoded result, too: each winner-take-all form solves to the bytes of no prizes at all (a
+// heads-up table on the committed pair table, the service's model choice: ICM only for a request with prizes)
+test('O3a: each winner-take-all form solves to the encoded bytes of no prizes at all; prizes below first place do not', () => {
+  const pinOf = (name) => fs.readFileSync(new URL(`../training/data/${name}`, import.meta.url), 'utf8').split(/\s+/)[0];
+  const pins = { pair: pinOf('allin2-v1.sha256'), triple: pinOf('allin3-v1.sha256') };
+  const pair = pairSource(openAllin2(fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url)), pins.pair));
+  const bytesOf = (payouts) => {
+    const request = preflopLabRequest({ seats: 2, stacksBb: [40, 30], anteBbPercent: 0, payouts });
+    const { spec, tables } = labSpecOf(request, { pins });
+    const solver = createPreflopSolver({ ...spec, maxIterations: 25 }, tables, jointModel(2, { pair }, { pair: pins.pair }, { icm: request.prizes !== undefined }));
+    solver.step(25);
+    return encodeResult(solver.result());
+  };
+  const chip = bytesOf(null);
+  for (const payouts of ['winner-take-all', [10000], { presetId: 'winner-take-all', shares: [10000] }]) {
+    assert.deepEqual(bytesOf(payouts), chip, JSON.stringify(payouts));
+  }
+  assert.notDeepEqual(bytesOf([6000, 4000]), chip, 'the control: prizes below first place');
 });
 
 test('prizes below first place are an ICM request: its spec carries the normalized shares, its hash is its own', () => {

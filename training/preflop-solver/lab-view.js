@@ -5,6 +5,7 @@
 // the approximate equilibrium of the simplified game the labels name.
 import { HAND_CLASSES } from '../../shared/poker-eval.js';
 import { PREFLOP_ORDERS_V3 } from '../../shared/preflop-key.js';
+import { CLIP_CELLS_MAX } from './icm-prep.js';
 import { BLOCKS } from './result.js';
 import { BB } from './spec.js';
 
@@ -27,20 +28,22 @@ function sameUtility(a, b) {
 }
 
 /**
- * Whether the clipping figures of an ICM result are whole (solver.js icmClipOf): whole counts, one list per key whose
- * cells add up to the count, finite masses, and the share of the clipped mass (null exactly when no flop mass).
+ * Whether the clipping figures of an ICM result are whole (solver.js icmClipOf, icm-prep.js clipLists): whole counts, one list
+ * per key of at most CLIP_CELLS_MAX cells whose cells add up to the count, a list's weight positive exactly when it has cells,
+ * finite masses and correction of no sign below 0, and the share of the clipped mass (null exactly when no flop mass, and then
+ * no clipped mass and no correction: both are sums over reached three-seat flop cells).
  */
 function clipFiguresOk(clip) {
   if (!exactly(clip, CLIP_KEYS) || !Number.isSafeInteger(clip.cells) || clip.cells < 0 || !Array.isArray(clip.keys)) return false;
   let cells = 0;
   for (const list of clip.keys) {
     if (!exactly(list, ['cells', 'key', 'weight']) || typeof list.key !== 'string' || !Number.isSafeInteger(list.cells) || list.cells < 0) return false;
-    if (!finite([list.weight])) return false;
+    if (list.cells > CLIP_CELLS_MAX || !finite([list.weight]) || list.weight < 0 || (list.cells === 0) !== (list.weight === 0)) return false;
     cells += list.cells;
   }
   if (cells !== clip.cells || !finite([clip.flopMass, clip.clippedMass, clip.correction])) return false;
-  if (clip.flopMass < 0 || clip.clippedMass < 0) return false;
-  if (clip.flopMass === 0) return clip.clippedShare === null;
+  if (clip.flopMass < 0 || clip.clippedMass < 0 || clip.correction < 0) return false;
+  if (clip.flopMass === 0) return clip.clippedShare === null && clip.clippedMass === 0 && clip.correction === 0;
   return clip.clippedShare === clip.clippedMass / clip.flopMass && clip.clippedShare <= 1 + 1e-9;
 }
 

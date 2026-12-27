@@ -374,13 +374,19 @@ test('O4: linear prizes value a fully mixed fixed strategy at a multiple of chip
     const strategy = profileOf(tree, C);
     // every action has a positive probability: every end is reached; the two-seat all-ins tie with positive mass
     assert.ok(strategy.every((x) => x > 0));
+    // (implementation review r1) the source's own ties, so that a reached tie is there to be split: the pair's tie weight, and for
+    // three seats the joint model's two-seat tie weights too
+    const tied = modelOf(true);
+    assert.ok(tied.pairW.reduce((s, w, i) => s + w * tied.pairTie[i], 0) > 1e-6, `${label}: the pair source ties`);
+    if (stacks.length === 3) assert.ok([tied.WT01, tied.WT02, tied.WT12].every((t) => t.reduce((s, x) => s + x, 0) > 1e-6), `${label}: the joint source's pairs tie`);
     const a = evaluateProfile(chip.spec, chip.tables, modelOf(false), strategy, { exact: true });
     const b = evaluateProfile(icm.spec, icm.tables, modelOf(true), strategy, { exact: true });
     const scaled = (xs) => Float64Array.from(xs, (x) => x * factor);
     assert.ok(maxDiff(b.ev, scaled(a.ev)) <= TOL, `${label}: EV ${maxDiff(b.ev, scaled(a.ev))}`);
     assert.ok(maxDiff(b.gains, scaled(a.gains)) <= TOL, `${label}: gains`);
-    assert.ok(maxDiff(b.classValue, scaled(a.classValue)) <= TOL * 100, `${label}: node values ${maxDiff(b.classValue, scaled(a.classValue))}`);
-    assert.ok(maxDiff(b.edgeValues, scaled(a.edgeValues)) <= TOL * 100, `${label}: edge values`);
+    // (implementation review r1) the node and edge values at the oracle's own tolerance, not 100 times it
+    assert.ok(maxDiff(b.classValue, scaled(a.classValue)) <= TOL, `${label}: node values ${maxDiff(b.classValue, scaled(a.classValue))}`);
+    assert.ok(maxDiff(b.edgeValues, scaled(a.edgeValues)) <= TOL, `${label}: edge values ${maxDiff(b.edgeValues, scaled(a.edgeValues))}`);
   }
   // with clipped three-seat shares the ICM values are not chip x 0.4 (chip EV does not clip)
   const eqr = syntheticEqr(C3, 5, { clip: true });
@@ -447,17 +453,40 @@ test('O15: independent seats: a folded seat\'s value at a two-seat all-in is the
   const end = tree.terminals.find((t) => t.history === '0f 1a 2f 3c');
   assert.ok(node0 !== undefined && end !== undefined && end.kind === 'allin' && end.inSeats.join() === '1,3');
   const ref = createReference(tree, C, independentTuples(model.m, 4), { nets: p2Nets(p2SpecOf(shape, { maxIn: 3 }), independentOutcomes(snapshot, 4)) });
+  // (implementation review r1) the third profile pins every seat on the way to "0f 1a 2f 3c" and seat 0 never folds, for any
+  // class: its own fold mass is 0, and its fold edge still has the enumeration's (nonzero) counterfactual value
+  const isolated = (node, c, i) => {
+    if (node.seat === 0 && node.history === '') return Number(i === 1);
+    if (node.history === '0f') return Number(i === 1);
+    if (node.history === '0f 1a') return Number(i === 0);
+    if (node.history === '0f 1a 2f') return Number(i === 1);
+    return undefined;
+  };
+  const fold0 = node0.edge0 * C;
+  const ownFoldMass = (strategy) => model.m.reduce((s, m, c) => s + m * strategy[fold0 + c], 0);
   for (const [name, pin] of [
     ['seat 0 folds', (node, c, i) => (node.seat === 0 ? Number(i === 0) : node.seat === 1 && node.history === '0f' ? Number(i === 1) : undefined)],
     ['seat 0 class 0 never folds', (node, c, i) => (node.seat === 0 ? Number(i === (c === 0 ? 1 : 0)) : undefined)],
+    ['seat 0 never folds, the way to "0f 1a 2f 3c" pinned', isolated],
   ]) {
     const strategy = profileOf(tree, C, pin);
     const got = evaluateProfile(spec, tables, model, strategy, { exact: true });
     const want = ref.actionValues(strategy);
-    const fold0 = node0.edge0 * C;
+    if (pin === isolated) {
+      assert.equal(ownFoldMass(strategy), 0, `${name}: seat 0's own fold mass`);
+      assert.ok(Math.max(...want.slice(fold0, fold0 + C).map(Math.abs)) > 1e-6, `${name}: a counterfactual value to compare`);
+    }
     assert.ok(maxDiff(got.edgeValues.subarray(fold0, fold0 + C), want.slice(fold0, fold0 + C)) <= 1e-12 * 1000, `${name}: seat 0's fold edge`);
     assert.ok(maxDiff(got.edgeValues, want) <= TOL, `${name}: every edge ${maxDiff(got.edgeValues, want)}`);
   }
+  // The outcome masses of "0f 1a 2f 3c" (lower seat wins, tie; the higher seat's win is the anchor): in the first profile both
+  // folded seats, 0 and 2, reach it, and their fold edges' values are q x (sum over the two outcomes of M_o x (V[o] - V[anchor])
+  // + M x V[anchor]); with the two seats' differences independent, those two values equal to the enumeration's pin both masses.
+  const V = valueTable(tree, spec.utility.prizes)[tree.terminals.indexOf(end)];
+  const n = spec.seats;
+  const d = (o, s) => V.V[o * n + s] - V.V[2 * n + s];
+  assert.equal(V.O, 3);
+  assert.ok(Math.abs(d(0, 0) * d(1, 2) - d(1, 0) * d(0, 2)) > 1e-6, 'the folded seats\' differences are independent');
 });
 
 // --- O16: the folded seat of the three-seat joint model

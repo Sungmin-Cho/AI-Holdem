@@ -273,9 +273,12 @@ test('O19: the clipping sentence: the reached share of the clipped mass — posi
 test('O19: the decomposition\'s sentence in prize money says the order families\' errors (the ICM B9), not the chip shares\' errors', () => {
   const summary = { ...summaryFrom('four'), abstraction: ['icm-outcome-v1', 'three-way-rank-16'] };
   const line = preflopSummaryView(summary).abstraction[1];
-  assert.match(line, /^3인 끝값은 클래스 분해 근사\(16항\)입니다\. ICM에서는 3인 순위 확률을 순서 가족 다섯\(A1~A4·T1\)과 S로 분해하며/);
-  assert.match(line, /무게 RMS는 가족마다 0\.07%p~0\.68%p, 클래스별 RMS 최악 0\.76%p\(22\), 딜할 수 있는 칸 하나에서 최대 15\.8%p/);
-  assert.match(line, /정확한 순위 확률로 평가한 EV와의 차는 최대 0\.00015 상금 등가 BB/);
+  // (implementation review r1) the families give a three-way all-in's rank probabilities; S the three-way showdown share a three-seat
+  // flop end's realized share reads; the EV comparison is with the same tables, not decomposed
+  assert.match(line, /^3인 끝값은 클래스 분해 근사\(16항\)입니다\. ICM에서는 3인 올인의 순위 확률을 순서 가족 다섯\(A1~A4·T1\)으로, 3인 플랍 끝의 실현 몫이 쓰는 3인 쇼다운 몫을 S로 분해하며/);
+  assert.match(line, /가족과 S 각각의 무게 RMS는 0\.07%p~0\.68%p, 클래스별 RMS 최악 0\.76%p\(22\), 딜할 수 있는 칸 하나에서 최대 15\.8%p/);
+  assert.match(line, /같은 전략을 분해하지 않고 같은 표로 평가한 EV와의 차는 최대 0\.00015 상금 등가 BB/);
+  assert.doesNotMatch(line, /순위 확률을 순서 가족 다섯\(A1~A4·T1\)과 S로|정확한 순위 확률로 평가한/);
   assert.doesNotMatch(line, /주 팟 몫|사이드 팟 몫|분해한 몫의 최소/);
   assert.match(abstractionLine('three-way-rank-16'), /주 팟 몫은 무게 RMS 0\.67%p/, 'chip EV: the shares\' errors as before');
 });

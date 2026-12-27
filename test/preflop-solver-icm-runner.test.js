@@ -127,6 +127,36 @@ test('O10 runner: real worker threads 1 to 3 and active 1 give the ICM bytes of 
   }
 });
 
+// (implementation review r1) the 16-term fixture of test/preflop-solver-icm-lowrank.test.js (four seats, 20 classes, clipping), now
+// through real worker threads: a fault of a worker's own copy of the sixteenth term's factor shows here, not in one thread
+const SIXTEEN_PIN = '849ae18f95446fc58d355a6605e29e3051193c36e01a74d553bf2009b01dd16e';
+test('O10 runner: real worker threads 1 to 3 and active 1 give the bytes of the 16-term clipping fixture solved in this thread (pinned)', async () => {
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const C = 20;
+  const snapshot = snapshotOf(C, 13, { tilt: 30 });
+  const model = (shared) => independentModel(snapshot, null, { shared, icm: true });
+  const { spec, tables } = icmSpec({
+    stacks: [1500, 1700, 1500, 1500], prizes: PRIZES, eqr: syntheticEqr(C, 4, { clip: true }), maxIterations: 6,
+  });
+  const local = createPreflopSolver(spec, tables, model(false));
+  local.step(spec.maxIterations);
+  const result = local.result();
+  assert.ok(result.icmClip.cells > 0, 'clipping lists');
+  assert.ok(result.abstraction.includes('three-way-rank-16'), '16 terms');
+  const expected = encodeResult(result);
+  assert.equal(sha(expected), SIXTEEN_PIN, 'the bytes pinned by the lowrank test');
+  for (const [threads, active] of [[1, Infinity], [2, Infinity], [3, Infinity], [3, 1]]) {
+    const solver = await createPreflopWorkerSolver({ spec, tables, model: model(true), threads, active });
+    try {
+      await solver.step(spec.maxIterations);
+      assert.deepEqual(encodeResult(await solver.result()), expected, `${threads} threads, active ${active}`);
+      assert.deepEqual(solver.sharedInputs(), new Array(solver.threads).fill(true), 'every worker reads the arrays without a copy');
+    } finally {
+      await solver.close();
+    }
+  }
+});
+
 // the init message of B2a's runner (tools/lab-solver-preflop.js at 310fa48), with the protocol's own fields
 const B2A_INIT = ['Ssym', 'exact', 'factors', 'model', 'protocol', 'seq', 'spec', 'tables', 'treeHash', 'type', 'units'];
 
@@ -202,6 +232,46 @@ test('O18: the typed arrays each holder allocates are the estimate, byte for byt
     // the model as kept: its typed arrays, and the ordering rows it keeps beside them
     const built = model(false);
     assert.equal(modelBytes(descriptorOf(built)).kept, typedBytes(Object.values(built)) + rowsBytes(orderRowsOf(built)), `${name}: the model's arrays`);
+  }
+});
+
+// (implementation review r1) every typed array a worker's best-response answer carries, the clipping figures of an ICM part
+// included, against the estimate's messages: B2a's test counted the two answer buffers only
+test('O18 runner: each worker\'s inputs and its whole best-response answer of an ICM solve (clipping figures included) are the estimate\'s messages, byte for byte', async () => {
+  const views = (unit) => Object.values(unit).filter((value) => ArrayBuffer.isView(value));
+  for (const [name, make] of Object.entries(CASES)) {
+    const { spec, tables, model } = make();
+    const seen = [];
+    let clipViews = 0;
+    const createWorker = fakeWorkerFactory({
+      onRequest: (m, index) => {
+        if (m.type !== 'request' || m.request.kind !== 'bestResponse') return;
+        (seen[index] ??= { inputs: 0, answers: 0 }).inputs = m.request.units.reduce((s, x) => s + x.inputs.byteLength, 0);
+      },
+      answer: (m, index) => {
+        if (m.type === 'answer' && m.reply.kind === 'bestResponse') {
+          seen[index].answers = m.reply.units.reduce((s, x) => s + views(x).reduce((t, v) => t + v.byteLength, 0), 0);
+          clipViews += m.reply.units.filter((x) => ArrayBuffer.isView(x.clip)).length;
+        }
+        return m;
+      },
+    });
+    const solver = await createPreflopWorkerSolver({
+      spec, tables, model: model(true), threads: 2, createWorker,
+    });
+    try {
+      await solver.step(spec.maxIterations);
+      assert.ok(clipViews > 0, `${name}: the answers carry clipping figures`);
+      assert.deepEqual(seen, solver.estimate.messages.slice(1), name);
+      // and the coordinator holds every request's inputs and every worker's answer as it arrives: what its run phase counts
+      // besides the shared arrays and the holders is those messages
+      const { estimate } = solver;
+      const sum = (xs) => xs.reduce((s, x) => s + x, 0);
+      assert.equal(estimate.phases.run - estimate.shared - sum(estimate.holders),
+        sum(estimate.messages.map((m) => m.inputs)) + sum(seen.map((m) => m.answers)), `${name}: the coordinator's messages`);
+    } finally {
+      await solver.close();
+    }
   }
 });
 

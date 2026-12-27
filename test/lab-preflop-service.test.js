@@ -51,13 +51,15 @@ function allowanceOf(body, threads) {
   return Math.ceil(1.7 * estimatePreflopBytes(spec, tables, labDescriptor(body.seats, { pair: tableBytes(2), triple: tableBytes(3) }, { icm: request.prizes !== undefined }), { threads }).total);
 }
 /** The bytes of a finished heads-up result of `body` (solved here, in this thread; in prize money for a body with prizes). */
-function resultBytes(body) {
+function resultBytes(body, change = null) {
   const request = preflopLabRequest(body);
   const { spec, tables } = labSpecOf(request, { pins: PINS });
   const model = jointModel(2, { pair: pairSource(openAllin2(fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url)), PINS.pair)) }, { pair: PINS.pair }, { icm: request.prizes !== undefined });
   const solver = createPreflopSolver(spec, tables, model);
   while (!solver.step(25).done);
-  return encodeResult(solver.result());
+  const result = solver.result();
+  if (change !== null) change(result);
+  return encodeResult(result);
 }
 
 const stores = createOwnedTempDir('lab-preflop');
@@ -358,12 +360,30 @@ test('B2b: a heads-up solve in prize money: told to the child with its utility a
   assert.deepEqual([hit.preflop.state, other.made.length], ['done', 0]);
   assert.deepEqual((await other.service.preflopStatus(hit.preflop.solveId, () => {})).summary, done.summary);
   assert.equal((await other.service.preflopNode({ id: hit.preflop.solveId, node: 0 }, () => {})).node.index, 0);
-  // chip EV of the same stacks, and other prizes, are not it: each is a solve of its own
-  for (const body of [HU, { ...HU, payouts: [7000, 3000] }]) {
-    const third = lab(t, { preflopCacheDir: it.cache, solver: { preflopJob: stalled } });
+  // chip EV of the same stacks, and other prizes, are not it: each is a solve of its own, (implementation review r1) solved to its
+  // end and committed beside it in the same cache folder
+  const summaries = new Map([[hash, done.summary]]);
+  const OTHER = { ...HU, payouts: [7000, 3000] };
+  for (const body of [HU, OTHER]) {
+    const third = lab(t, { preflopCacheDir: it.cache });
     const answer = await third.service.preflopSolve(body, () => {});
-    assert.deepEqual([answer.preflop.state, answer.preflop.specHash, third.made.length], ['starting', hashOf(body), 1], JSON.stringify(body.payouts));
+    assert.deepEqual([answer.preflop.specHash, third.made.length], [hashOf(body), 1], JSON.stringify(body.payouts));
     assert.notEqual(answer.preflop.specHash, hash);
+    await third.over(answer.preflop.solveId);
+    const finished = await third.service.preflopStatus(answer.preflop.solveId, () => {});
+    assert.equal(finished.preflop.state, 'done', JSON.stringify(body.payouts));
+    assert.deepEqual(finished.summary.utility, body.payouts === null ? { kind: 'chip' } : labUtilityOf(body.payouts), JSON.stringify(body.payouts));
+    assert.equal(Object.hasOwn(finished.summary, 'icmClip'), body.payouts !== null, JSON.stringify(body.payouts));
+    summaries.set(hashOf(body), finished.summary);
+  }
+  assert.equal(cacheFiles(it.cache).length, 3);
+  // read back from the disk alone, each request has its own result: its summary, its utility, its nodes
+  const reader = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
+  for (const body of [HU_ICM, HU, OTHER]) {
+    const back = await reader.service.preflopSolve(body, () => {});
+    assert.deepEqual([back.preflop.state, back.preflop.specHash, reader.made.length], ['done', hashOf(body), 0], JSON.stringify(body.payouts));
+    assert.deepEqual((await reader.service.preflopStatus(back.preflop.solveId, () => {})).summary, summaries.get(hashOf(body)), JSON.stringify(body.payouts));
+    assert.equal((await reader.service.preflopNode({ id: back.preflop.solveId, node: 0 }, () => {})).node.index, 0, JSON.stringify(body.payouts));
   }
 });
 
@@ -414,13 +434,16 @@ test('B2b: a solve in prize money has twice a chip solve\'s deadline: the watchd
   }
 });
 
-test('B2b: a result in prize money is committed only for the request it answers: a chip result for an ICM request and an ICM result for a chip request are not', async (t) => {
+test('B2b: a result in prize money is committed only for the request it answers: a chip result for an ICM request, an ICM result for a chip request and one whose clipping figures do not hold together are not', async (t) => {
   // (the spec hash covers the utility; checkResult's own refusals of a utility or clipping figures that are not the spec's are the
   // pure layer's tests, test/preflop-solver-icm-view.test.js)
   const chipBytes = resultBytes(HU);
   const icmBytes = resultBytes(HU_ICM);
+  // (implementation review r1) the right spec hash, model and utility, clipping figures that do not hold together: the commit's
+  // own check of the figures, not the hash, refuses it
+  const oddBytes = resultBytes(HU_ICM, (result) => { Object.assign(result.icmClip, { flopMass: 0, clippedMass: 0.125, clippedShare: null, correction: 0.05 }); });
   for (const [label, body, bytes, state] of [['a chip result asked in prize money', HU_ICM, chipBytes, 'failed'], ['an ICM result asked as chip EV', HU, icmBytes, 'failed'],
-    ['the right one', HU_ICM, icmBytes, 'done']]) {
+    ['an ICM result of the right hash whose clipping figures do not hold together', HU_ICM, oddBytes, 'failed'], ['the right one', HU_ICM, icmBytes, 'done']]) {
     const answering = (post) => ({ handle(message) {
       if (message.type === 'preflopStart') { post({ id: message.id, ok: true, result: { status: { phase: 'preparing', iteration: 0, maxIterations: 3000, elapsedMs: 0 } }, notices: 0 }); post({ event: 'done', status: { phase: 'encoding', iteration: 150, maxIterations: 3000, elapsedMs: 5 }, notices: 0 }); }
       if (message.type === 'result') post({ id: message.id, ok: true, result: { bytes }, notices: 0 });
@@ -738,10 +761,11 @@ test('a game of this store: one thread from the start when it is there; noticed 
 });
 
 // ---------------------------------------------------------------- commit, stop, and what is shown
-test('a result held while the solve is stopped, replaced, ended or lost goes nowhere; a stop is answered as the solve is', async (t) => {
-  for (const how of ['stop', 'replace', 'dispose', 'lose', 'error']) {
+test('a result held while the solve is stopped, replaced, ended or lost goes nowhere, chip or in prize money; a stop is answered as the solve is', async (t) => {
+  // (implementation review r1: a result in prize money too)
+  for (const [how, body] of ['stop', 'replace', 'dispose', 'lose', 'error'].flatMap((x) => [[x, HU], [x, HU_ICM]])) {
     const it = lab(t);
-    const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+    const { solveId } = (await it.service.preflopSolve(body, () => {})).preflop;
     const release = it.made[0].hold((message) => message.result?.bytes !== undefined);
     await until(async () => (await it.state(solveId)) === 'finishing');
     // (the result's bytes are made and held, on their way)
@@ -766,7 +790,7 @@ test('a result held while the solve is stopped, replaced, ended or lost goes now
     if (how === 'dispose') continue;
     // nothing of it was kept anywhere: the same request is solved again, by a child of its own
     const made = it.made.length;
-    const again = (await it.service.preflopSolve({ ...HU, ...(place ? { replace: place } : {}) }, () => {})).preflop;
+    const again = (await it.service.preflopSolve({ ...body, ...(place ? { replace: place } : {}) }, () => {})).preflop;
     assert.notEqual(again.solveId, solveId, how);
     assert.equal(again.state, 'starting', `${how}: not a hit`);
     assert.equal(it.made.length, made + 1, how);

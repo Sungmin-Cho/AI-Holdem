@@ -127,6 +127,8 @@ test('the tab is there only when the service offers it; its honesty line and hel
   assert.match(helpPre, /모든 자리의 상금이 같은 구조는 풀 것이 없어 받지 않습니다/);
   assert.match(helpPre, /칩 EV의 EV는 시작 스택에서의 변화\(BB\)라서 블라인드를 낸 자리의 폴드는 음수이고, ICM의 EV는 기대 상금 가치의 변화를 칩으로 환산한 값\(상금 등가 BB\)이라 폴드도 \+일 수 있습니다/);
   assert.match(helpPre, /플랍까지 가는 선택을 대개 실제보다 좋게 봅니다/);
+  // (implementation review r1) not for prizes linear in chips, as the result's own sentence says
+  assert.match(helpPre, /대개 실제보다 좋게 봅니다\(2등부터 마지막 자리까지 상금이 같은 구조는 기대 상금이 칩에 비례해 이 편향이 없습니다\)/);
   assert.match(helpPre, /시한\(2인 1분, 3인 이상 8분; ICM은 2분·16분\)/);
   assert.doesNotMatch(helpPre, /모든 좌석의 스택이 같은|좌석마다 다른 스택/);
   for (const id of POSTFLOP_HELP) assert.equal(page.$(id).hidden, true, id);
@@ -252,8 +254,17 @@ test('B2b: a result in prize money: its values in prize-equivalent big blinds, t
     const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('done') } : { ok: true, preflop: META('done'), summary }),
       '/api/lab/preflop-node': nodeAnswer } });
     page.$('tab-preflop').click();
+    // (implementation review r1) the form asks for the result's prizes, so that changing it to chip EV after the solve is a change
+    page.$('pre-seats').value = String(seats); page.$('pre-seats').dispatch('change');
+    if (seats === 2) {
+      page.$('pre-payouts').value = 'custom'; page.$('pre-payouts').dispatch('change');
+      page.$('pre-custom').value = '6000, 4000';
+    } else {
+      page.$('pre-payouts').value = 'sng-50-30-20'; page.$('pre-payouts').dispatch('change');
+    }
     page.$('pre-form').dispatch('submit');
     await until(() => page.cells().length === 169, `${name}: the grid`);
+    assert.deepEqual(page.posts('/api/lab/preflop-solve')[0].body.payouts, seats === 2 ? [6000, 4000] : 'sng-50-30-20', `${name}: asked in prize money`);
     const view = page.view();
     assert.match(view, /이 모델에서 이득 ≤ 0\.01 상금 등가 BB/, name);
     assert.doesNotMatch(view, /이 모델에서 이득 ≤ 0\.01BB/, name);
@@ -269,8 +280,9 @@ test('B2b: a result in prize money: its values in prize-equivalent big blinds, t
     // a picked class: its value in prize money
     page.cells()[0].click();
     assert.match(page.view(), /이 자리에서 AA의 EV \+3\.25 상금 등가 BB\(기대 상금 가치의 변화, 이 자리에 왔을 때\)/, name);
-    // the form changed after the solve (chip EV now): what is shown is still the result's
+    // the form changed after the solve (chip EV now, from the prizes it asked for): what is shown is still the result's
     page.$('pre-payouts').value = 'chips'; page.$('pre-payouts').dispatch('change');
+    assert.equal(page.$('pre-payouts').value, 'chips', `${name}: the form says chip EV`);
     // (down the raise, whose node the script has: the page paints the result anew while the form says chip EV)
     [...page.$('lab-view').querySelectorAll('button')].filter((b) => b.textContent === '이 행동 뒤')[1].click();
     await until(() => page.cells()[0]?.dataset.labCell === 'pre:2:AA', `${name}: the node after the raise`);
