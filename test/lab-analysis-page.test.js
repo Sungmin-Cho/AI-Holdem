@@ -4,10 +4,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANALYSIS_ANTE_RANGES_KO, ANALYSIS_BOUNDS_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO, ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO,
-  ANALYSIS_UNIT_KO, LAB_HONESTY_KO, analysisDecisionView, analysisOutcome, analysisReasonRows, analysisSummaryView } from '../server/drill-public/lab-format.js';
+  ANALYSIS_UNIT_KO, LAB_HONESTY_KO, analysisDecisionView, analysisGameLabel, analysisOutcome, analysisReasonRows, analysisSummaryView } from '../server/drill-public/lab-format.js';
 import { GAMES, SNG_50_30_20, allOf, analysisService, analysisTab, beforePrizes, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
 import { HTML, TOKEN, open } from './helpers/lab-page-harness.mjs';
-import { ICM, LINEAR, PAID, notSolved, plannedRow, pushedRow, solvedRow, unsolvedRow } from './helpers/lab-analysis-rows.mjs';
+import { ICM, LINEAR, notSolved, plannedRow, pushedRow, solvedRow, unsolvedRow } from './helpers/lab-analysis-rows.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 import { startDrillServer } from '../tools/drill-server.js';
@@ -275,6 +275,11 @@ test('a link of the play record chooses its tournament on the tab: nothing is re
     await page.start();
     assert.deepEqual(page.svc.sent('/api/lab/analysis-start').map(({ body }) => body), [{ gameId }]);
   }
+  // The one tournament there is: its entry says what the list says of it once that is read.
+  const svc = analysisService();
+  svc.an.games = [gameRow(B)];
+  const one = await analysisTab(t, { svc, search: `?analysis=${B}`, tab: false });
+  assert.deepEqual([...one.$('an-games').children].map((node) => node.textContent), [analysisGameLabel(gameRow(B))]);
   const old = await analysisTab(t, { svc: analysisService({ capabilities: { solverLab: 1 } }), search: `?analysis=${B}`, tab: false });
   assert.deepEqual([old.controller.state.mode, old.$('tab-analysis').hidden, old.svc.requests.length], ['spot', true, 2]);
   const odd = await analysisTab(t, { search: '?analysis=../etc', tab: false });
