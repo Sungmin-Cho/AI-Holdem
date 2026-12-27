@@ -457,6 +457,38 @@ test('B2b: a result in prize money is committed only for the request it answers:
   }
 });
 
+// (implementation review r2) the round-trip tests above solve heads-up, whose clipping figures are all 0; figures that are not 0
+// (a three-seat start needs the user's built table, so a committed result is stood in for, its figures whole) reach the summary as
+// they are: over HTTP, from the disk alone, and not past a measurement run
+test('B2b: clipping figures that are not 0 reach the summary as they are: over HTTP, read back from the disk alone, and locked by a measurement run', async (t) => {
+  const clip = {
+    cells: 4, keys: [{ key: 'k1', cells: 3, weight: 0.25 }, { key: 'k2', cells: 1, weight: 0.125 }], flopMass: 0.25, clippedMass: 0.0005, clippedShare: 0.0005 / 0.25, correction: 0.0015,
+  };
+  const figures = { cells: 4, flopMass: 0.25, clippedMass: 0.0005, clippedShare: 0.0005 / 0.25, correction: 0.0015 };
+  const bytes = resultBytes(HU_ICM, (result) => { result.icmClip = structuredClone(clip); });
+  const answering = (post) => ({ handle(message) {
+    if (message.type === 'preflopStart') { post({ id: message.id, ok: true, result: { status: { phase: 'preparing', iteration: 0, maxIterations: 3000, elapsedMs: 0 } }, notices: 0 }); post({ event: 'done', status: { phase: 'encoding', iteration: 150, maxIterations: 3000, elapsedMs: 5 }, notices: 0 }); }
+    if (message.type === 'result') post({ id: message.id, ok: true, result: { bytes }, notices: 0 });
+  } });
+  const it = await served(t, { solver: { preflopJob: answering } });
+  const { solveId } = (await it.json('POST', 'preflop-solve', HU_ICM)).preflop;
+  await it.over(solveId);
+  const done = await it.json('GET', `preflop-solve?id=${solveId}`);
+  assert.equal(done.preflop.state, 'done');
+  assert.deepEqual(done.summary.icmClip, figures, 'over HTTP');
+  assert.equal(cacheFiles(it.cache).length, 1);
+  it.gate.closed = true;
+  assert.deepEqual(await it.json('GET', `preflop-solve?id=${solveId}`), { status: 409, ok: false, code: 'GRID_LOCKED' }, 'locked');
+  it.gate.closed = false;
+  // another service holding nothing: the same figures from the disk
+  const reader = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
+  const hit = await reader.service.preflopSolve(HU_ICM, () => {});
+  assert.deepEqual([hit.preflop.state, reader.made.length], ['done', 0]);
+  assert.deepEqual((await reader.service.preflopStatus(hit.preflop.solveId, () => {})).summary.icmClip, figures, 'from the disk');
+  reader.gate.closed = true;
+  assert.equal(await codeOf(reader.service.preflopStatus(hit.preflop.solveId, () => {})), 'GRID_LOCKED', 'locked on the disk reader');
+});
+
 test('the routes: shapes, ids of one kind on the routes of another, the place a start asks for', async (t) => {
   const it = await served(t);
   const id = `preflop-${'a'.repeat(24)}`;
@@ -1167,6 +1199,35 @@ test('the checks of a start come in their order: the tables there, then the memo
   }
   const none = await errorOf(lab(t, { memory: () => one - 1 }).service.preflopSolve(HU, () => {}));
   assert.deepEqual([none.code, none.needed, none.limit], ['LAB_TOO_LARGE', one, one - 1]);
+});
+
+// (implementation review r2) The admission runs on the service's own thread, which also looks for a game on its timer. A
+// nine-seat solve in prize money made its end-state values (the ICM of every outcome of every end) anew for every holder of
+// every thread count it tried: seconds where a chip admission takes a fraction of one. It makes them once.
+test('B2b: a nine-seat admission in prize money tries its thread counts on end-state values made once, near what a chip one takes', async (t) => {
+  const tables = fresh('tables');
+  const file = path.join(tables, 'allin3-v1.bin');
+  fs.writeFileSync(file, '');
+  fs.truncateSync(file, tableBytes(3));
+  const NINE = { seats: 9, stacksBb: Array(9).fill(100), anteBbPercent: 100, payouts: null };
+  const NINE_ICM = { ...NINE, payouts: 'mtt-ft-9' };
+  const needed = new Map([[NINE, allowanceOf(NINE, 1)], [NINE_ICM, allowanceOf(NINE_ICM, 1)]]);
+  // five counts tried, none fits: refused with what one thread needs
+  const refusal = async (body) => {
+    const it = lab(t, { pushFoldTablesDir: tables, memory: () => 1000, threads: () => 5 });
+    const started = performance.now();
+    const refused = await errorOf(it.service.preflopSolve(body, () => {}));
+    const ms = performance.now() - started;
+    assert.deepEqual([refused.code, refused.needed, it.made.length], ['LAB_TOO_LARGE', needed.get(body), 0]);
+    return ms;
+  };
+  // the least of two each, in turn (a busy machine slows both)
+  const chip = [];
+  const icm = [];
+  for (let k = 0; k < 2; k += 1) { chip.push(await refusal(NINE)); icm.push(await refusal(NINE_ICM)); }
+  const [c, i] = [Math.min(...chip), Math.min(...icm)];
+  t.diagnostic(`admission of nine seats on five counts: chip ${chip.map(Math.round)} ms, prize money ${icm.map(Math.round)} ms`);
+  assert.ok(i < 2.5 * c, `the admission in prize money took ${Math.round(i)} ms, in chips ${Math.round(c)} ms`);
 });
 
 // ---------------------------------------------------------------- what is told of a solve, and what is held (mutations that lived)

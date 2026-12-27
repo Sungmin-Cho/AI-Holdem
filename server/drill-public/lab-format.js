@@ -1282,8 +1282,9 @@ export function abstractionLine(label, summary = null) {
   // (#498 PR-B2b: in prize money the seats' order of a three-way all-in is decomposed into five order families, and the three-way
   // showdown share S that a three-seat flop end's realized share reads is decomposed too; their errors as the ICM B9 measured them on
   // the product model and the committed tables, against the same tables evaluated without decomposition — not the chip errors of
-  // the shares and their minimum)
-  if (rank && icm) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.${rank[1] === '16' ? ' ICM에서는 3인 올인의 순위 확률을 순서 가족 다섯(A1~A4·T1)으로, 3인 플랍 끝의 실현 몫이 쓰는 3인 쇼다운 몫을 S로 분해하며, 그 오차(실측, 6인 15BB 앤티 100%·상금 50/30/20): 가족과 S 각각의 무게 RMS는 0.07%p~0.68%p, 클래스별 RMS 최악 0.76%p(22), 딜할 수 있는 칸 하나에서 최대 15.8%p이고, 같은 전략을 분해하지 않고 같은 표로 평가한 EV와의 차는 최대 0.00015 상금 등가 BB였습니다.' : ''}`;
+  // the shares and their minimum; (implementation review r2) the largest error of one cell over the cells that can be dealt and over
+  // every cell, since the independent-seat model weights cells whose hands share a card too)
+  if (rank && icm) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.${rank[1] === '16' ? ' ICM에서는 3인 올인의 순위 확률을 순서 가족 다섯(A1~A4·T1)으로, 3인 플랍 끝의 실현 몫이 쓰는 3인 쇼다운 몫을 S로 분해하며, 그 오차(실측, 6인 15BB 앤티 100%·상금 50/30/20): 가족과 S 각각의 무게 RMS는 0.07%p~0.68%p, 클래스별 RMS 최악 0.76%p(22), 딜할 수 있는 칸 하나에서 최대 15.8%p(독립 좌석 모델이 무게를 주는, 함께 딜할 수 없는 칸까지 넣으면 36.3%p)이고, 같은 전략을 분해하지 않고 같은 표로 평가한 EV와의 차는 최대 0.00015 상금 등가 BB였습니다.' : ''}`;
   if (rank) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.${rank[1] === '16' ? ' 그 오차(PR-A 실측): 3인 주 팟 몫은 무게 RMS 0.67%p, 클래스별 RMS 최악 0.76%p(22), 딜할 수 있는 칸 하나에서 최대 15.44%p, 사이드 팟 몫은 무게 RMS 0.40%p, 클래스별 RMS 최악 0.42%p(22), 칸 하나에서 최대 2.61%p입니다. 분해한 몫의 최소는 주 팟 0.0088, 사이드 팟 0.029로 0보다 작지 않습니다.' : ''}`;
   // (DESIGN §7: the folded hand's cards are taken out through the weights alone, not through the pair's equity)
   if (label === 'three-seat-flop-pair-equity') return '3인 테이블에서 한 좌석이 접은 플랍 끝의 에퀴티는 남은 두 좌석의 2인 표 값입니다(접은 패의 카드 제거는 무게에만 반영합니다).';

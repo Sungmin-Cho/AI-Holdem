@@ -103,7 +103,8 @@ test('O19 check: an ICM result passes only for the ICM utility of its spec; a ch
     'a share without a flop mass': [changed((r) => { r.icmClip.flopMass = 0; }), want],
     'no share with a flop mass': [changed((r) => { r.icmClip.clippedShare = null; }), want],
     'a share that is not the masses\'': [changed((r) => { r.icmClip.clippedShare /= 2; }), want],
-    'a clipped mass above the flop mass': [changed((r) => { r.icmClip.clippedMass = 2 * r.icmClip.flopMass; }), want],
+    // (implementation review r2: the share said with the masses, so that only the share's bound refuses it)
+    'a clipped mass above the flop mass': [changed((r) => { r.icmClip.clippedMass = 2 * r.icmClip.flopMass; r.icmClip.clippedShare = r.icmClip.clippedMass / r.icmClip.flopMass; }), want],
     'a correction that is not a number': [changed((r) => { r.icmClip.correction = null; }), want],
     'one more field': [changed((r) => { r.icmClip.extra = 0; }), want],
     // (implementation review r1) the figures' own relations: a list holds at most CLIP_CELLS_MAX cells and has weight exactly
@@ -117,6 +118,14 @@ test('O19 check: an ICM result passes only for the ICM utility of its spec; a ch
       Object.assign(r.icmClip, { flopMass: 0, clippedMass: 0.125, clippedShare: null, correction: 0.05 });
     }), want],
     'a correction with no flop mass': [changed((r) => { Object.assign(r.icmClip, { flopMass: 0, clippedMass: 0, clippedShare: null, correction: 0.05 }); }), want],
+    // (implementation review r2) a flop mass is a reach probability; the lists' cells are the cells that clip; a correction is
+    // below 4 per unit of clipped mass (each with its share said with its masses)
+    'a flop mass above one': [changed((r) => { r.icmClip.flopMass = 1 + 1e-8; r.icmClip.clippedShare = r.icmClip.clippedMass / r.icmClip.flopMass; }), want],
+    'a clipped mass with no cell in the lists': [changed((r) => {
+      r.icmClip.keys = r.icmClip.keys.map((k) => ({ ...k, cells: 0, weight: 0 }));
+      r.icmClip.cells = 0;
+    }), want],
+    'a correction above 4 per unit of clipped mass': [changed((r) => { r.icmClip.correction = 4.01 * r.icmClip.clippedMass; }), want],
     'a chip result asked as ICM': [threeChip.result, { ...expect(threeChip), utility: three.spec.utility }],
     'a chip result with a utility': [(() => { const copy = copyResult(threeChip.result); copy.utility = { kind: 'chip' }; return copy; })(), expect(threeChip)],
     'a chip result with clipping figures': [(() => { const copy = copyResult(threeChip.result); copy.icmClip = three.result.icmClip; return copy; })(), expect(threeChip)],
@@ -124,8 +133,20 @@ test('O19 check: an ICM result passes only for the ICM utility of its spec; a ch
   for (const [name, [result, asked]] of Object.entries(refused)) assert.equal(checkResult(result, asked), false, name);
   // their controls: a list of exactly CLIP_CELLS_MAX cells; no flop mass with nothing clipped and no correction
   assert.equal(checkResult(changed((r) => { r.icmClip.keys = [{ key: 'k', cells: CLIP_CELLS_MAX, weight: 0.5 }]; r.icmClip.cells = CLIP_CELLS_MAX; }), want), true, 'a list of CLIP_CELLS_MAX cells');
-  assert.equal(checkResult(changed((r) => { r.icmClip.keys = [{ key: 'k', cells: 0, weight: 0 }]; r.icmClip.cells = 0; }), want), true, 'a list of no cell and no weight');
+  // (with nothing clipped: no cell in the lists, r2)
+  assert.equal(checkResult(changed((r) => {
+    r.icmClip.keys = [{ key: 'k', cells: 0, weight: 0 }];
+    Object.assign(r.icmClip, { cells: 0, clippedMass: 0, clippedShare: 0, correction: 0 });
+  }), want), true, 'a list of no cell and no weight');
   assert.equal(checkResult(changed((r) => { Object.assign(r.icmClip, { flopMass: 0, clippedMass: 0, clippedShare: null, correction: 0 }); }), want), true, 'no flop mass, nothing clipped');
+  // (r2) a flop mass of one; no cell in the lists with nothing clipped and no correction; a correction of 4 per unit
+  assert.equal(checkResult(changed((r) => { r.icmClip.flopMass = 1; r.icmClip.clippedShare = r.icmClip.clippedMass; }), want), true, 'a flop mass of one');
+  assert.equal(checkResult(changed((r) => {
+    r.icmClip.keys = r.icmClip.keys.map((k) => ({ ...k, cells: 0, weight: 0 }));
+    Object.assign(r.icmClip, { cells: 0, clippedMass: 0, clippedShare: 0, correction: 0 });
+  }), want), true, 'no cell in the lists, nothing clipped');
+  assert.equal(checkResult(changed((r) => { r.icmClip.correction = 4 * r.icmClip.clippedMass; }), want), true, 'a correction of 4 per unit of clipped mass');
+  assert.ok(three.result.icmClip.cells > 0 && three.result.icmClip.clippedMass > 0 && three.result.icmClip.flopMass < 1, 'the fixture clips, below a flop mass of one');
   // a result that reaches no three-seat flop end: no share, and a flop mass of 0
   const { spec, tables } = icmSpec({ stacks: [1500, 2500], prizes: [6000, 4000], maxIterations: 5 });
   const two = solved({ spec, tables }, jointModel(2, { pair: syntheticBundle(C3, 17).pair }, null, { icm: true }));

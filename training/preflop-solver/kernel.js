@@ -86,10 +86,12 @@ function supportOf(x, xo, C, out) {
 
 /**
  * What every part shares, read-only: the tree, the model's arrays, the share matrices of the two-seat end states and
- * the EQR rows. `factors` are the decomposition of lowrank.js (independent model, not exact), or null.
+ * the EQR rows. `factors` are the decomposition of lowrank.js (independent model, not exact), or null. (ICM) `values`: the
+ * end-state value table of this tree (icm-ends.js valueTable), made once for the memory estimate's holders; a solve's holder makes
+ * its own.
  */
 export function prepareShared({
-  tree, tables, model, exact, factors, Ssym: givenSsym = null, clip: givenClip = null, orderRows: givenRows = undefined,
+  tree, tables, model, exact, factors, Ssym: givenSsym = null, clip: givenClip = null, orderRows: givenRows = undefined, values: givenValues = null,
 }) {
   const C = model.classes;
   const n = tree.seats;
@@ -189,7 +191,7 @@ export function prepareShared({
     }
   }
   const icm = tree.utility?.kind === 'icm' ? prepareIcm({
-    tree, tables, model, exact, factors, mode, mu, C, givenClip, givenRows,
+    tree, tables, model, exact, factors, mode, mu, C, givenClip, givenRows, givenValues,
   }) : null;
   // the depth of every edge (the number of decisions before its node): the key of the per-(seat, depth) caches
   const depth = new Int32Array(tree.edges);
@@ -231,9 +233,11 @@ export function prepareShared({
  * ordering rows of the independent model's exact mode (given likewise; the model's own otherwise).
  */
 function prepareIcm({
-  tree, tables, model, exact, factors, mode, mu, C, givenClip, givenRows,
+  tree, tables, model, exact, factors, mode, mu, C, givenClip, givenRows, givenValues,
 }) {
-  const values = valueTable(tree, tree.utility.prizes);
+  // (the memory estimate gives the table it made once for every holder; it counts it as each holder's, as a solve's holder makes
+  // its own)
+  const values = givenValues === null ? valueTable(tree, tree.utility.prizes) : givenValues;
   if (model.pairWin === undefined || model.pairWin === null) throw internal('an ICM solve reads a model made for ICM');
   const win = model.pairWin;
   const tie = model.pairTie;

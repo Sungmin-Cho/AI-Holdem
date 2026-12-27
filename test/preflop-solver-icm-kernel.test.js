@@ -18,10 +18,11 @@ import { createIndependentSolver } from '../training/pushfold/pf-indep.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
 import { buildGame } from '../training/pushfold/pf-game.js';
 import { payoffOf } from '../training/pushfold/pf-utility.js';
+import { icmUtility as p2IcmUtility, SCALE } from '../training/pushfold/icm-value.js';
 import { WEAK_ORDERINGS } from '../training/pushfold/allin-format.js';
-import { PAIR_RANKS } from './helpers/pushfold-fixtures.mjs';
+import { PAIR_RANKS, expectedNet } from './helpers/pushfold-fixtures.mjs';
 import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
-import { compareWithP2, solveBoth } from './helpers/preflop-p2.mjs';
+import { compareWithP2, nodeMap, solveBoth } from './helpers/preflop-p2.mjs';
 import { createReference, potsOf } from './helpers/preflop-reference.mjs';
 import {
   icmSpec, independentReference, independentTuples, jointReference, jointTuples, maxDiff, profileOf, syntheticEqr,
@@ -261,6 +262,64 @@ for (const f of O1_FIXTURES) {
     }
   });
 }
+
+// --- O1's weak tier (J7) in prize money (implementation review r2): the chip tier's two exactly indifferent fixtures
+// (preflop-solver-p2.test.js) under the prizes [6000, 4000]. Heads-up, those prizes pay the chips linearly (a seat's equity is
+// 4000 + 2000 times its share of the chips), so the big blind's call is still worth exactly its fold: its frequency is not
+// asserted; both reach the gain target, the seats' EVs agree within it and the small blind's all-in agrees to 1e-9.
+
+/** One deal: the small blind holds class 0, the big blind class 1, and `row` is the outcome of their all-in. */
+const indifferentSource = (row) => ({
+  players: 2, classes: 2, rankVectors: PAIR_RANKS, cardModel: 'toy', stdErrBound: 0,
+  weight: (a, b) => (a === 0 && b === 1 ? 1 : 0),
+  outcomes: (a, b) => {
+    if (!(a === 0 && b === 1)) throw new RangeError('not dealt');
+    return row;
+  },
+});
+
+function weakIcmCase(stack, row) {
+  const prizes = [6000, 4000];
+  const shape = { stacks: [stack, stack], ante: 0, prizes };
+  // the premise, in P2's ICM utility: the big blind's call (lose, tie, win: the rows' order) is worth its fold
+  const util = (after) => p2IcmUtility([stack, stack], after.map((chips) => chips * SCALE), prizes)[1];
+  const call = row[0] * util([2 * stack, 0]) + row[1] * util([stack, stack]) + row[2] * util([0, 2 * stack]);
+  const fold = util([stack + 100, stack - 100]);
+  assert.ok(Math.abs(call - fold) <= 1e-9, `the call is worth ${call}, the fold ${fold}`);
+  const { spec, tables } = pushfold(shape, { maxIterations: 3000, gainTarget: null });
+  const source = indifferentSource(row);
+  const solver = createPreflopSolver(spec, tables, jointModel(2, { pair: source }, null, { icm: true }), { exact: true });
+  solver.step(3000);
+  const result = solver.result();
+  const p2Spec = { ...p2SpecOf(shape, { maxIterations: 3000 }), gainTarget: spec.gainTarget };
+  const p2 = createSolver(p2Spec, source);
+  p2.step(3000);
+  const p2Result = p2.result();
+  // 1. both reach the gain target
+  assert.equal(result.converged, true);
+  assert.equal(p2Result.converged, true);
+  // 2. the EVs agree within the gain target: P2's from its own average strategy, enumerated and paid by its ICM payoffOf
+  const game = buildGame(p2Spec);
+  const acts = Object.fromEntries(p2Result.nodes.map((node) => [node.key, node.act]));
+  const pay = (bits, ranks) => payoffOf(game, p2Spec.utility, bits, ranks);
+  for (let seat = 0; seat < 2; seat += 1) {
+    const { total, weights } = expectedNet(game, source, acts, seat, {}, pay);
+    const ev2 = total / weights / p2Spec.bb;
+    assert.ok(Math.abs(result.ev[seat] - ev2) <= spec.gainTarget, `seat ${seat} EV ${result.ev[seat]} vs P2 ${ev2}`);
+  }
+  // 3. the small blind's all-in (not indifferent) agrees to 1e-9
+  const sb = nodeMap(solver.tree).find((x) => x.seat === 0);
+  const p2Sb = p2Result.nodes.find((node) => node.seat === 0);
+  assert.ok(Math.abs(result.strategy[sb.inEdge * 2 + 0] - p2Sb.act[0]) <= TOL, `the small blind's all-in ${result.strategy[sb.inEdge * 2 + 0]} vs P2 ${p2Sb.act[0]}`);
+}
+
+test('O1 weak tier in prize money, the big blind call frequency is not asserted: 20 BB, the call is worth exactly the fold', () => {
+  weakIcmCase(2000, [0.525, 0, 0.475]);
+});
+
+test('O1 weak tier in prize money, the big blind call frequency is not asserted: 25 BB, two rows of the same equity', () => {
+  for (const row of [[0.405, 0.23, 0.365], [0.52, 0, 0.48]]) weakIcmCase(2500, row);
+});
 
 // --- full trees against the reference enumeration (flop ends, side pots, clipping, units)
 
@@ -520,7 +579,9 @@ test('O16 (1): joint three seats: the folded seat\'s value at a two-seat flop en
     const strategy = profileOf(tree, C, pin);
     const got = evaluateProfile(spec, tables, model, strategy, { exact: true });
     const want = ref.actionValues(strategy);
-    assert.ok(maxDiff(got.edgeValues.subarray(fold * C, fold * C + C), want.slice(fold * C, fold * C + C)) <= 1e-12 * 1000, `${kind}: the fold edge`);
+    // (implementation review r2: the design's 1e-12 on the values themselves, in chips; measured below 1e-13)
+    const dk = maxDiff(got.edgeValues.subarray(fold * C, fold * C + C), want.slice(fold * C, fold * C + C));
+    assert.ok(dk <= 1e-12, `${kind}: the fold edge differs by ${dk}`);
     assert.ok(maxDiff(got.edgeValues, want) <= TOL, `${kind}: every edge`);
   }
 });

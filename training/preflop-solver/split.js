@@ -25,9 +25,10 @@ const REACH_SLACK = 1e-12;
 // a sigma row adds up to one but for the rounding of its own division
 const SIGMA_SLACK = 1e-9;
 const GAIN_FLOOR = -1e-9;
-// (ICM) the most a part's clipping figure can be: its reach masses add up to at most one, and a cell's correction
-// sum |P_k - sh_k| is at most sum |P_k| + sum |sh_k| <= 1 + 7/3 (sh_k >= -1/3 with R < 2), below 4 per unit of mass
-const CLIP_BOUND = 4 + 1e-9;
+// (ICM) the most a part's clipping figures can be: its reach masses (the flop mass, the clipped mass) add up to at most one,
+// and a cell's correction sum |P_k - sh_k| is at most sum |P_k| + sum |sh_k| <= 1 + 7/3 (sh_k >= -1/3 with R < 2), below 4
+// per unit of mass (implementation review r2: the masses were let up to 4 too)
+const CLIP_BOUNDS = Object.freeze([1 + 1e-9, 1 + 1e-9, 4 + 1e-9]);
 
 /**
  * The range of the values a part computes (DESIGN §4.9; the argument, with the kernel lines it reads, is in the PR
@@ -318,7 +319,7 @@ export function createCore(shared, plan, {
     };
   })();
   const checkClip = (u, x) => {
-    if (!isF64(x.clip, 3) || !x.clip.every((v) => v >= 0 && v <= CLIP_BOUND)) throw badReply(`unit ${u}: clipping figures outside what a part can compute`);
+    if (!isF64(x.clip, 3) || !x.clip.every((v, i) => v >= 0 && v <= CLIP_BOUNDS[i])) throw badReply(`unit ${u}: clipping figures outside what a part can compute`);
   };
 
   const checkExcess = () => {

@@ -277,6 +277,8 @@ test('O19: the decomposition\'s sentence in prize money says the order families\
   // flop end's realized share reads; the EV comparison is with the same tables, not decomposed
   assert.match(line, /^3인 끝값은 클래스 분해 근사\(16항\)입니다\. ICM에서는 3인 올인의 순위 확률을 순서 가족 다섯\(A1~A4·T1\)으로, 3인 플랍 끝의 실현 몫이 쓰는 3인 쇼다운 몫을 S로 분해하며/);
   assert.match(line, /가족과 S 각각의 무게 RMS는 0\.07%p~0\.68%p, 클래스별 RMS 최악 0\.76%p\(22\), 딜할 수 있는 칸 하나에서 최대 15\.8%p/);
+  // (implementation review r2) and over every cell the independent-seat model weights, those that cannot be dealt together included
+  assert.match(line, /딜할 수 있는 칸 하나에서 최대 15\.8%p\(독립 좌석 모델이 무게를 주는, 함께 딜할 수 없는 칸까지 넣으면 36\.3%p\)이고/);
   assert.match(line, /같은 전략을 분해하지 않고 같은 표로 평가한 EV와의 차는 최대 0\.00015 상금 등가 BB/);
   assert.doesNotMatch(line, /순위 확률을 순서 가족 다섯\(A1~A4·T1\)과 S로|정확한 순위 확률로 평가한/);
   assert.doesNotMatch(line, /주 팟 몫|사이드 팟 몫|분해한 몫의 최소/);

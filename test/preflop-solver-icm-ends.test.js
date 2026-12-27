@@ -198,3 +198,36 @@ test('the value table of a tree has an entry per end state with the outcomes of 
   });
   for (const kind of ['fold1', 'allin2', 'allin3', 'flop2', 'flop3']) assert.ok(kinds.has(kind), `the tree has a ${kind} end`);
 });
+
+// (implementation review r2) A tree's end stacks repeat across outcomes and ends (a third of a nine-seat tree's): the table
+// values each once. What it holds is the same, bit for bit, as valuing every outcome of every end on its own.
+test('the value table values each end stack once: the same utilities, bit for bit, as every end valued on its own', () => {
+  const cases = [
+    [[3000, 2000, 1500], 100, [5000, 3000, 2000]],
+    [[1500, 4000, 2500, 6000, 1500, 3000], 50, [5000, 3000, 2000]],
+    [new Array(6).fill(1500), 100, [5000, 3000, 2000]],
+  ];
+  for (const [stacks, ante, prizes] of cases) {
+    const { spec, tables } = resolveSpec({ schema: 1, seats: stacks.length, stacks, ante });
+    const tree = buildTree(spec, tables);
+    const table = valueTable(tree, prizes);
+    const seen = new Map();
+    let outcomes = 0;
+    tree.terminals.forEach((t, i) => {
+      const end = { stacks: tree.stacks, live: t.live, ante: tree.ante, bbSeat: tree.seats - 1, inSeats: t.inSeats, kind: t.kind };
+      const own = endUtilities(end, prizes);
+      // (the same end valued with the reuse, as the table does: the reuse does not change it either)
+      const reused = endUtilities(end, prizes, seen);
+      for (const [name, got] of [['the table', table[i]], ['the reuse', reused]]) {
+        assert.equal(got.O, own.O, `${name}: ${t.history}`);
+        for (const key of ['V', 'B']) {
+          assert.equal(got[key].length, own[key].length);
+          for (let k = 0; k < own[key].length; k += 1) assert.ok(Object.is(got[key][k], own[key][k]), `${name}: ${t.history} ${key}[${k}]`);
+        }
+      }
+      outcomes += own.O;
+    });
+    // (not vacuous: the reuse kept the end stacks it valued, and some repeat)
+    assert.ok(seen.size > 0 && seen.size < outcomes, `${stacks}: ${seen.size} end stacks for ${outcomes} outcomes`);
+  }
+});

@@ -35,7 +35,7 @@ export function outcomeRanks(kind, k) {
  * `prizes` whole units by place. Returns { O, V: Float64Array(O * n) (V[o * n + seat]), B: Float64Array(n) (the mean
  * over the outcomes: the baseline of DESIGN §13.3) }.
  */
-export function endUtilities(end, prizes) {
+export function endUtilities(end, prizes, memo = null) {
   const { stacks, live, ante, bbSeat, inSeats, kind } = end;
   const n = stacks.length;
   if (live.length !== n) throw internal('an end has one contribution per seat');
@@ -59,7 +59,13 @@ export function endUtilities(end, prizes) {
       for (const seat of winners) won[seat] += pot.size * (SCALE / winners.length);
     }
     const after = stacks.map((chips, seat) => chips * SCALE + (won[seat] - SCALE * settled.debits[seat]));
-    const u = icmUtility(stacks, after, prizes);
+    // (`memo`: the utilities already found for these end stacks, of the same start stacks and prizes — P2's own values, read again)
+    const key = memo === null ? null : after.join(',');
+    let u = key === null ? undefined : memo.get(key);
+    if (u === undefined) {
+      u = icmUtility(stacks, after, prizes);
+      if (key !== null) memo.set(key, u);
+    }
     for (let seat = 0; seat < n; seat += 1) V[o * n + seat] = u[seat];
   });
   const B = new Float64Array(n);
@@ -71,9 +77,13 @@ export function endUtilities(end, prizes) {
   return { O, V, B };
 }
 
-/** The utilities of every end state of a tree (its terminals' order). */
+/**
+ * The utilities of every end state of a tree (its terminals' order). End stacks that more than one outcome reaches (of one end
+ * or of several) are valued once (#498 PR-B2b, implementation review r2: a third of a nine-seat tree's outcomes repeat).
+ */
 export function valueTable(tree, prizes) {
+  const memo = new Map();
   return tree.terminals.map((t) => endUtilities({
     stacks: tree.stacks, live: t.live, ante: tree.ante, bbSeat: tree.seats - 1, inSeats: t.inSeats, kind: t.kind,
-  }, prizes));
+  }, prizes, memo));
 }

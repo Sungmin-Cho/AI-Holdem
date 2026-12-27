@@ -209,7 +209,8 @@ test('O7: at full rank the decomposed solve with the correction lists is the exa
 
 test('O7: clipping figures a holder answers outside what a part can compute break the solver before the pass counts: NaN, below 0, above the bound', () => {
   const { spec, tables } = clipSpec;
-  // each pass's figures are reach masses of at most one and a correction below 4 per unit of mass (split.js CLIP_BOUND)
+  // each pass's figures are reach masses of at most one and a correction below 4 per unit of mass (split.js CLIP_BOUNDS; the
+  // masses' bound is one since implementation review r2)
   const run = (slot, value) => {
     const solve = splitSolve(spec, tables, tiltedModel, {
       threads: 2,
@@ -226,17 +227,17 @@ test('O7: clipping figures a holder answers outside what a part can compute brea
   assert.equal(honest.error, null);
   assert.equal(honest.state.t, 25, 'the honest pass counts');
   assert.ok(honest.state.clip[1] > 0, 'the fixture clips');
-  for (const slot of [0, 1, 2]) {
-    for (const value of [Number.NaN, -1e-6, 4.01, Number.POSITIVE_INFINITY]) {
+  for (const [slot, bound] of [[0, 1], [1, 1], [2, 4]]) {
+    for (const value of [Number.NaN, -1e-6, bound + 1e-8, Number.POSITIVE_INFINITY]) {
       const { error, state } = run(slot, value);
       assert.equal(error?.code, 'PREFLOP_WORKER_FAILED', `figure ${slot} = ${value}`);
       assert.equal(state.t, 24, `figure ${slot} = ${value}: the pass is not counted`);
       assert.equal(state.clip, null, `figure ${slot} = ${value}: no figures kept`);
     }
     // the bound itself is a figure a part can answer
-    const atBound = run(slot, 4);
-    assert.equal(atBound.error, null, `figure ${slot} = 4`);
-    assert.equal(atBound.state.t, 25, `figure ${slot} = 4 counts`);
+    const atBound = run(slot, bound);
+    assert.equal(atBound.error, null, `figure ${slot} = ${bound}`);
+    assert.equal(atBound.state.t, 25, `figure ${slot} = ${bound} counts`);
   }
 });
 
@@ -332,14 +333,16 @@ test('O2 (2): two exchangeable seats keep each other\'s values with 16 terms and
     const one = evaluateProfile(spec, tables, model, profile(p, q), options);
     const two = evaluateProfile(spec, tables, model, profile(q, p), options);
     for (const e of edgesAfter) {
-      assert.ok(maxDiff(one.edgeValues.subarray(e * C, e * C + C), two.edgeValues.subarray(e * C, e * C + C)) <= 1e-12 * 1e4, `${label}: edge ${e}`);
+      // (implementation review r2) the design's 1e-12 on the values themselves, in chips (measured: below 1e-14)
+      const de = maxDiff(one.edgeValues.subarray(e * C, e * C + C), two.edgeValues.subarray(e * C, e * C + C));
+      assert.ok(de <= 1e-12, `${label}: edge ${e} differs by ${de}`);
     }
     // with both always in, seat 0's value of class c (its shove) is seat 1's (its call)
     const both = evaluateProfile(spec, tables, model, profile(always, always), options);
     const shoveEdge = shove.edge0 + shove.actions.indexOf('a');
     const callEdge = call.edge0 + call.actions.indexOf('c');
     const d = maxDiff(both.edgeValues.subarray(shoveEdge * C, shoveEdge * C + C), both.edgeValues.subarray(callEdge * C, callEdge * C + C));
-    assert.ok(d <= 1e-12 * 1e4, `${label}: seat 0 and seat 1 differ by ${d}`);
+    assert.ok(d <= 1e-12, `${label}: seat 0 and seat 1 differ by ${d}`);
   }
 });
 
@@ -375,7 +378,9 @@ test('O13: a seat of the same utility at every outcome gets that constant times 
   const folds = tree.nodes.flatMap((nd) => nd.actions.map((x, i) => (x === 'f' ? nd.edge0 + i : -1))).filter((e) => e >= 0);
   assert.ok(folds.length > 10);
   for (const e of folds) {
-    assert.ok(maxDiff(a.edgeValues.subarray(e * C, e * C + C), b.edgeValues.subarray(e * C, e * C + C)) <= 1e-9, `fold edge ${e}`);
+    // (implementation review r2: the design's 1e-12, in chips; measured below 1e-14)
+    const df = maxDiff(a.edgeValues.subarray(e * C, e * C + C), b.edgeValues.subarray(e * C, e * C + C));
+    assert.ok(df <= 1e-12, `fold edge ${e} differs by ${df}`);
   }
   // the four-term values of the seats in the pot are not chip EV: the approximation is used
   assert.ok(maxDiff(a.edgeValues, b.edgeValues) > 1e-6);

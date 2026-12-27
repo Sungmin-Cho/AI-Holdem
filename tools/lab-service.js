@@ -36,7 +36,7 @@ import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
 import { APART_KIND, apartRow, appendTrainerRow, countApart, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
-import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
+import { preflopEstimator } from '../training/preflop-solver/footprint.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
 import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
@@ -1320,8 +1320,11 @@ export function createLabService({ storeDir, readHand = null, proof = () => {}, 
     const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) }, { icm: parsed.utility !== undefined });
     const limit = memory();
     let needed = null;
+    // (one estimator for every count: an ICM solve's end-state values are made once — this runs on the service's own thread,
+    // which also looks for a game on its timer: #498 PR-B2b implementation review r2)
+    const estimate = preflopEstimator(parsed.spec, parsed.tables, descriptor);
     for (let count = Math.max(1, threadsNow()); count >= 1; count -= 1) {
-      const allowance = Math.ceil(PREFLOP_ALLOWANCE * estimatePreflopBytes(parsed.spec, parsed.tables, descriptor, { threads: count }).total);
+      const allowance = Math.ceil(PREFLOP_ALLOWANCE * estimate({ threads: count }).total);
       if (allowance <= limit) return { threads: count, allowance };
       needed = allowance;
     }

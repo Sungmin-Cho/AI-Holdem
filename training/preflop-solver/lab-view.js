@@ -31,7 +31,10 @@ function sameUtility(a, b) {
  * Whether the clipping figures of an ICM result are whole (solver.js icmClipOf, icm-prep.js clipLists): whole counts, one list
  * per key of at most CLIP_CELLS_MAX cells whose cells add up to the count, a list's weight positive exactly when it has cells,
  * finite masses and correction of no sign below 0, and the share of the clipped mass (null exactly when no flop mass, and then
- * no clipped mass and no correction: both are sums over reached three-seat flop cells).
+ * no clipped mass and no correction: both are sums over reached three-seat flop cells). (implementation review r2) The flop mass
+ * is a reach probability, at most one; the clipped cells are the lists' own (the exact mode clips the same cells, from the same
+ * shares), so no cell in the lists means nothing clipped (and so, by the next bound, no correction); and a clipped cell's
+ * correction is below 4 per unit of its mass (split.js CLIP_BOUNDS).
  */
 function clipFiguresOk(clip) {
   if (!exactly(clip, CLIP_KEYS) || !Number.isSafeInteger(clip.cells) || clip.cells < 0 || !Array.isArray(clip.keys)) return false;
@@ -43,7 +46,10 @@ function clipFiguresOk(clip) {
   }
   if (cells !== clip.cells || !finite([clip.flopMass, clip.clippedMass, clip.correction])) return false;
   if (clip.flopMass < 0 || clip.clippedMass < 0 || clip.correction < 0) return false;
-  if (clip.flopMass === 0) return clip.clippedShare === null && clip.clippedMass === 0 && clip.correction === 0;
+  if (clip.flopMass > 1 + 1e-9 || clip.correction > 4 * clip.clippedMass) return false;
+  if (clip.cells === 0 && clip.clippedMass !== 0) return false;
+  // (no correction either then: the bound above)
+  if (clip.flopMass === 0) return clip.clippedShare === null && clip.clippedMass === 0;
   return clip.clippedShare === clip.clippedMass / clip.flopMass && clip.clippedShare <= 1 + 1e-9;
 }
 

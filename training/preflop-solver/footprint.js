@@ -16,6 +16,7 @@
 import { BB } from './spec.js';
 import { buildTree } from './tree.js';
 import { createPart, prepareShared } from './kernel.js';
+import { valueTable } from './icm-ends.js';
 import { familiesOf, icmFamiliesOf } from './solver.js';
 import { planSplit } from './split.js';
 import { invalid } from './errors.js';
@@ -117,7 +118,9 @@ function oneClassModel(kind, icm = false) {
  * The footprints of every holder of a split: the coordinator (the root part, and every unit when it holds them) and
  * each worker. A one-class solve runs one iteration and one best-response pass, each holder with its own shared arrays.
  */
-function holderFootprints(spec, tables, kind, { threads, lowrank, icm }) {
+function holderFootprints(spec, tables, kind, {
+  threads, lowrank, icm, values,
+}) {
   const tree = buildTree(spec, tables);
   const model = oneClassModel(kind, icm);
   const eqr = tables.eqr === null ? null : { ...tables.eqr, classes: 1, R: new Float64Array(tables.eqr.R.length / tables.eqr.classes).fill(1) };
@@ -135,10 +138,15 @@ function holderFootprints(spec, tables, kind, { threads, lowrank, icm }) {
   } : null;
   // (ICM) what the caller of prepareShared gives every holder, as prepareSolve does: the clipping lists and the exact
   // mode's ordering rows (the lists are counted at their bound, once: estimatePreflopBytes)
+  // (implementation review r2) and the end-state value table, made once by the estimator (preflopEstimator) for every holder
+  // and every thread count: a holder's table is its own in a solve and counted so here (kernel.js prepareIcm), but making it
+  // anew for each holder (the ICM of every outcome of every end) held the service seconds on a nine-seat table. Its values
+  // are needed, not only its shapes: what a part allocates depends on which of them are 0.
   const given = icm ? {
     clip: families.S ? clipLists(tree, { ...tables, eqr }, model) : null,
     orderRows: kind === 'independent' && !lowrank && families.orders
       ? { probs: new Float32Array(TRIPLE_ORDERINGS).fill(1 / TRIPLE_ORDERINGS), scale: Float64Array.of(1) } : null,
+    values,
   } : {};
   const plan = planSplit(tree, { threads });
   const lists = threads === 0 ? [tree.units.map((_, u) => u)] : [[], ...plan.assignment];
@@ -220,17 +228,38 @@ export function modelBytes({
  * model has a three-seat table), tableBytes: { pair, triple } (the files the caller reads), icm (made for ICM: the spec's
  * utility is ICM) }. `threads` as planSplit.
  */
-export function estimatePreflopBytes(spec, tables, descriptor, { threads = 0, exact = false, rank = null } = {}) {
+export function estimatePreflopBytes(spec, tables, descriptor, options = {}) {
+  return preflopEstimator(spec, tables, descriptor)(options);
+}
+
+/**
+ * estimatePreflopBytes for one solve at several thread counts (an admission that tries them from the most down): what the
+ * counts share — the descriptor's checks, the tree's families and (ICM) the end-state value table — is made once. Returns
+ * ({ threads, exact, rank }) => the estimate, the same as estimatePreflopBytes's.
+ */
+export function preflopEstimator(spec, tables, descriptor) {
   const { kind, classes: C } = descriptor;
   if (!['joint2', 'joint3', 'independent'].includes(kind) || !Number.isInteger(C) || C < 1) throw invalid('a model descriptor');
   const icm = spec.utility?.kind === 'icm';
   if (icm !== (descriptor.icm === true)) throw invalid('a model descriptor made for another utility than the spec\'s');
-  const r = rank === null ? Math.min(LOWRANK_TERMS, C) : rank;
   const shapeTree = buildTree(spec, tables);
   const families = icm ? icmFamiliesOf(shapeTree) : familiesOf(shapeTree);
+  const values = icm ? valueTable(shapeTree, shapeTree.utility.prizes) : null;
+  return ({ threads = 0, exact = false, rank = null } = {}) => estimateOf(spec, tables, descriptor, {
+    threads, exact, rank, icm, families, values,
+  });
+}
+
+function estimateOf(spec, tables, descriptor, {
+  threads, exact, rank, icm, families, values,
+}) {
+  const { kind, classes: C } = descriptor;
+  const r = rank === null ? Math.min(LOWRANK_TERMS, C) : rank;
   const three = families.S || families.Q || (icm && families.orders);
   const lowrank = kind === 'independent' && !exact && three;
-  const { tree, holders } = holderFootprints(spec, tables, kind, { threads, lowrank, icm });
+  const { tree, holders } = holderFootprints(spec, tables, kind, {
+    threads, lowrank, icm, values,
+  });
   const model = modelBytes(descriptor);
   // the chip families' factors (S, Q), and the ICM ordering families' in place of Q's (DESIGN §13.6)
   const icmFactorBytes = lowrank && icm && families.orders ? ICM_FAMILY_MATRICES * 8 * C * C * r + ICM_FAMILY_VALUES * 8 * C * r : 0;
