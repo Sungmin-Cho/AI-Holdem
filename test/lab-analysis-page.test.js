@@ -1,0 +1,298 @@
+// What the tab of a tournament's analysis says (#545 PR-B): the form, a game's record, every record as one sum, and what a link names.
+// The page is the real one on a small DOM; the rows and the sums are those of the record module itself. When the tab asks what, and
+// what comes off when, is test/lab-analysis-controller.test.js.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { ANALYSIS_BOUNDS_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO, ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO,
+  LAB_HONESTY_KO, analysisGameLabel } from '../server/drill-public/lab-format.js';
+import { notSolved } from '../training/solver/analysis-record.js';
+import { GAMES, allOf, analysisService, analysisTab, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
+import { HTML, TOKEN, open } from './helpers/lab-page-harness.mjs';
+import { plannedRow, pushedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
+import { startDrillServer } from '../tools/drill-server.js';
+
+const [A, B, C] = GAMES;
+const excluded = (reason, extra = {}) => plannedRow({ status: 'excluded', reason, ...extra });
+/** The page with this record of the first game on screen. */
+async function reading(t, rows, { record = recordOf(A, rows), ...options } = {}) {
+  const svc = options.svc ?? analysisService(options);
+  svc.an.records[A] = record;
+  const page = await analysisTab(t, { svc });
+  await page.read();
+  return page;
+}
+const buttons = (page) => [...page.$('lab-view').querySelectorAll('button')];
+const labels = (page) => buttons(page).map((b) => b.textContent);
+const rowsOf = (page) => buttons(page).filter((b) => b.dataset.labCell?.startsWith('an:row:'));
+const press = (page, key) => { const b = buttons(page).find((node) => node.dataset.labCell === `an:${key}`); assert.ok(b, `no ${key}`); b.click(); };
+const cells = (page) => [...page.$('lab-view').querySelectorAll('tr')].map((tr) => tr.children.map((cell) => cell.textContent));
+
+test('the tab has a form of its own, and what the page says of postflop solves is not said on it', async (t) => {
+  const page = await analysisTab(t, { tab: false });
+  assert.deepEqual([page.$('an-panel').hidden, page.$('help-an').hidden, page.$('lab-honesty').textContent], [true, true, LAB_HONESTY_KO]);
+  page.$('tab-analysis').click();
+  await page.settled();
+  assert.equal(page.$('tab-analysis').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(['spot-form', 'solve-panel', 'hand-panel', 'pf-form', 'pre-form', 'an-panel'].map((id) => page.$(id).hidden), [true, true, true, true, true, false]);
+  assert.deepEqual([page.$('an-source').textContent, page.$('an-resume').textContent, page.$('an-exposure').textContent, page.$('lab-honesty').textContent], [ANALYSIS_SOURCE_KO, ANALYSIS_RESUME_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO]);
+  // The help: its own item, and none of those that are about a postflop solve alone.
+  const items = [...HTML.matchAll(/<li id="(help-[a-z-]+)"/g)].map(([, id]) => id);
+  assert.ok(items.includes('help-an') && items.length > 1);
+  assert.equal(page.$('help-an').hidden, false);
+  const postflop = items.filter((id) => id.startsWith('help-post-'));
+  assert.deepEqual([postflop.length, postflop.filter((id) => page.$(id).hidden === false)], [8, []]);
+  await page.controller.setMode('spot');
+  await page.settled();
+  assert.deepEqual([page.$('an-panel').hidden, page.$('help-an').hidden, page.$('lab-honesty').textContent, page.$('spot-form').hidden], [true, true, LAB_HONESTY_KO, false]);
+  assert.deepEqual(postflop.filter((id) => page.$(id).hidden), []);
+  assert.match(page.$('an-games').children[0].textContent, /2026.*6인 · 40핸드/);
+});
+
+test('a game’s record: how many of all decisions have a value, both losses, why the others have none, the limits, and where it comes from', async (t) => {
+  const rows = [solvedRow({ hand: 1, at: 1, loss: 1.25, best: 'bet' }), pushedRow({ hand: 2, at: 1, loss: 0.5, best: 'allin' }), solvedRow({ hand: 3, at: 1, loss: 6, best: 'bet', outside: true }), solvedRow({ hand: 4, at: 1, compared: 1 }),
+    excluded('stack-range', { hand: 5, at: 1 }), excluded('stack-range', { hand: 6, at: 1 }), excluded('multiway', { hand: 7, at: 1 }), notSolved(plannedRow({ hand: 8, at: 1 }), 'deadline')];
+  const page = await reading(t, rows, { record: recordOf(A, rows, { unreadableHands: 3 }) });
+  const view = page.view();
+  for (const text of [ANALYSIS_SOURCE_KO, '전체 8개 결정 가운데 지원 4개', '견줄 행동이 없던 결정은 1개입니다', '칩 EV 손실 1.75BB · $EV 손실 1.75BB', '레인지 밖 가상 비교 1개는 합계에 넣지 않았습니다', '시한 안에 풀지 못함', '읽지 못한 핸드 3개',
+    ANALYSIS_NO_VALUE_KO, '풀이기가 다루는 스택 깊이나 팟 크기 밖: 2개', '플랍을 세 명 이상이 봄: 1개', ANALYSIS_SMALL_KO, ANALYSIS_ROUNDED_KO, ...ANALYSIS_BOUNDS_KO]) assert.ok(view.includes(text), text);
+  assert.doesNotMatch(view, /올인 에퀴티 표/, 'nothing is said of a table no decision wants');
+  // The six axes, one at a time; the largest decision of a cell opens it.
+  assert.deepEqual(cells(page).slice(1), [['프리플랍', '1', '칩 EV 손실 0.5BB · $EV 손실 0.5BB', '핸드 2 · 0.5BB'], ['턴', '1', '칩 EV 손실 1.25BB · $EV 손실 1.25BB', '핸드 1 · 1.25BB']]);
+  const axes = buttons(page).filter((b) => b.dataset.labCell?.startsWith('an:axis:'));
+  assert.equal(axes.length, 6);
+  for (const axis of axes.map((b) => b.dataset.labCell.slice('an:axis:'.length))) {
+    press(page, `axis:${axis}`);
+    assert.deepEqual(buttons(page).filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.dataset.labCell), [`an:axis:${axis}`]);
+    assert.ok(cells(page).length > 1, axis);
+  }
+  assert.equal(page.svc.values(), 1, 'looking at it another way asks for nothing');
+});
+
+test('the decisions: the largest loss first, those outside the sum after them and marked, and those without a value when asked for', async (t) => {
+  const rows = [solvedRow({ hand: 1, at: 1, loss: 0.2, best: 'bet' }), solvedRow({ hand: 2, at: 1, loss: 9, best: 'bet', outside: true }), pushedRow({ hand: 3, at: 1, loss: 1.1, best: 'allin' }), excluded('ante', { hand: 4, at: 1 }), solvedRow({ hand: 5, at: 1, compared: 1 }),
+    plannedRow({ hand: 6, at: 1 })];
+  const page = await reading(t, rows);
+  assert.deepEqual(rowsOf(page).map((b) => b.dataset.labCell), ['an:row:3:1', 'an:row:1:1', 'an:row:2:1', 'an:row:5:1']);
+  assert.match(rowsOf(page)[2].textContent, /레인지 밖/);
+  assert.doesNotMatch(rowsOf(page)[3].textContent, /0BB/, 'nothing to compare it to is not a loss of nothing');
+  press(page, 'valueless');
+  assert.deepEqual(rowsOf(page).map((b) => b.dataset.labCell).slice(4), ['an:row:4:1', 'an:row:6:1']);
+  assert.match(rowsOf(page)[4].textContent, /앤티/);
+  press(page, 'valueless');
+  assert.equal(rowsOf(page).length, 4);
+});
+
+test('one decision under its row: what was held and played, both losses, how it was solved, and the two ways to look closer', async (t) => {
+  const rows = [solvedRow({ hand: 12, at: 2, loss: 1.25, best: 'bet', board: ['Qs', '7h', '2d', '3c'] }), pushedRow({ hand: 13, at: 1, loss: 0.5, best: 'allin' })];
+  rows[1] = { ...rows[1], measured: { ...rows[1].measured, stacks: { played: [1003, 2000], bb: 150, solved: [669, 1333], rounded: true, tied: false } } };
+  const page = await reading(t, rows);
+  assert.deepEqual(rowsOf(page).map((b) => b.getAttribute('aria-expanded')), ['false', 'false']);
+  press(page, 'row:12:2');
+  assert.deepEqual(rowsOf(page).map((b) => b.getAttribute('aria-expanded')), ['true', 'false']);
+  assert.match(page.view(), /칩 EV 손실 1\.25BB/);
+  assert.match(page.view(), /0\.290%/, 'the exploitability of its solve');
+  const link = [...page.$('lab-view').querySelectorAll('a')].find((a) => a.textContent === '이 핸드 복기');
+  assert.equal(link.href, `/replay.html?game=${A}&hand=12#token=${TOKEN}`);
+  assert.ok(labels(page).includes('내 핸드에서 보기'));
+  // A push/fold decision: its stacks as they were rounded; and "my hands" solves none of it.
+  press(page, 'row:13:1');
+  assert.match(page.view(), /1,003칩 → 푼 스택 6\.69BB/);
+  assert.match(page.view(), /반올림/);
+  assert.equal(labels(page).includes('내 핸드에서 보기'), false);
+  press(page, 'row:13:1');
+  assert.deepEqual(rowsOf(page).map((b) => b.getAttribute('aria-expanded')), ['false', 'false']);
+  // To the hand in "my hands", this page's own tab: the values stay behind.
+  press(page, 'row:12:2');
+  press(page, 'hand');
+  await page.settled();
+  assert.equal(page.controller.state.mode, 'mine');
+  assert.deepEqual(page.svc.sent('/api/lab/hand').map(({ search }) => new URLSearchParams(search).get('hand')), ['12']);
+  assert.deepEqual([page.an().record, page.$('an-panel').hidden], [null, true]);
+});
+
+test('a long tournament is drawn a hundred rows at a time, and the largest decision of a cell is opened wherever it is', async (t) => {
+  const rows = Array.from({ length: 230 }, (_, k) => solvedRow({ hand: k + 1, at: 1, loss: (230 - k) / 100, best: 'bet', street: k === 205 ? 'river' : 'turn' }));
+  const page = await reading(t, [...rows, ...Array.from({ length: 5 }, (_, k) => excluded('ante', { hand: 300 + k, at: 1 }))]);
+  assert.deepEqual([rowsOf(page).length, labels(page).includes('더 보기(130개 남음)')], [100, true]);
+  press(page, 'more');
+  assert.equal(rowsOf(page).length, 200);
+  press(page, 'largest:리버');
+  assert.deepEqual([page.an().picked, rowsOf(page).length, page.doc.activeElement.dataset.labCell], ['206:1', 206, 'an:row:206:1']);
+  press(page, 'more');
+  assert.equal(rowsOf(page).length, 230);
+  press(page, 'valueless');
+  assert.equal(rowsOf(page).length, 235);
+  assert.equal(page.svc.values(), 1);
+  // Another reading of it starts from the first hundred.
+  await page.read();
+  assert.deepEqual([rowsOf(page).length, page.an().picked], [100, null]);
+});
+
+test('decisions that want the three-seat table say how it is made, by the service’s own commands', async (t) => {
+  const page = await reading(t, [excluded('table-missing')]);
+  assert.match(page.view(), /3인 올인 표가 없음: 1개/);
+  assert.match(page.view(), /allin3-v1\.bin/);
+  assert.equal([...page.$('lab-view').querySelectorAll('pre')].map((pre) => pre.textContent).join('|'), 'node a\nnode b');
+});
+
+test('decisions that only wait or could not be solved have no value either, and that is said where no reason is listed', async (t) => {
+  for (const [name, rows] of Object.entries({ waiting: [plannedRow()], unsolved: [notSolved(plannedRow(), 'deadline')] })) {
+    const page = await reading(t, rows);
+    assert.ok(page.view().includes(ANALYSIS_NO_VALUE_KO), name);
+    const svc = analysisService();
+    svc.an.all = allOf(rows, [{ gameId: A }]);
+    const merged = await analysisTab(t, { svc });
+    merged.$('an-all').click();
+    await merged.settled();
+    assert.ok(merged.view().includes(ANALYSIS_NO_VALUE_KO), `${name}, merged`);
+    assert.doesNotMatch(merged.view(), /undefined|: 0개/);
+  }
+  const valued = await reading(t, [solvedRow({ loss: 1, best: 'bet' })]);
+  assert.equal(valued.view().includes(ANALYSIS_NO_VALUE_KO), false, 'every decision has a value');
+});
+
+test('the largest decision of a cell says of its loss what its row says, one that rounds to nothing too', async (t) => {
+  const page = await reading(t, [solvedRow({ hand: 4, at: 2, loss: 0, chosen: 'check', best: 'bet' })]);
+  press(page, 'row:4:2');
+  const said = labels(page).filter((label) => label.startsWith('핸드 4'));
+  assert.equal(said.length, 2);
+  for (const label of said) assert.match(label, /0\.001BB 미만/);
+  assert.match(page.view(), /칩 EV 손실 0\.001BB 미만 · \$EV 손실 0\.001BB 미만\./);
+});
+
+test('no record and one of other rules are told apart, and neither has a number', async (t) => {
+  const none = await reading(t, [], { record: { analysis: null, summary: null } });
+  assert.ok(none.view().includes(ANALYSIS_NONE_KO));
+  const old = await reading(t, [], { record: { analysis: { gameId: A, outdated: true }, summary: null } });
+  assert.ok(old.view().includes(ANALYSIS_OUTDATED_KO));
+  for (const page of [none, old]) assert.doesNotMatch(page.view(), /BB|0개/);
+});
+
+test('a page that has not read anything says how, and that values are read when asked for', async (t) => {
+  const page = await analysisTab(t);
+  assert.match(page.view(), /누를 때만 읽습니다/);
+  const none = await analysisTab(t, { svc: Object.assign(analysisService(), {}), tab: false });
+  none.svc.an.games = [];
+  none.$('tab-analysis').click();
+  await none.settled();
+  assert.match(none.$('an-list').textContent, /끝난 토너먼트의 기록이 없습니다/);
+  assert.deepEqual([none.$('an-games').disabled, none.$('an-start').disabled, none.$('an-read').disabled, none.$('an-all').disabled], [true, true, true, false]);
+});
+
+test('every record as one sum: which games are in it and which are not, no single decision, and each game’s own record a button away', async (t) => {
+  const rows = [solvedRow({ hand: 1, at: 1, loss: 1.25, best: 'bet' }), pushedRow({ hand: 2, at: 1, loss: 0.5, best: 'allin' }), excluded('ante', { hand: 3, at: 1 })];
+  const svc = analysisService();
+  svc.an.records[B] = recordOf(B, [rows[1]]);
+  svc.an.all = allOf(rows, [{ gameId: A }, { gameId: B }, { gameId: C, state: 'outdated', savedAt: null }], { unread: 2, unreadableHands: 1 });
+  const page = await analysisTab(t, { svc });
+  page.$('an-all').click();
+  await page.settled();
+  for (const text of ['전체 3개 결정 가운데 지원 2개', '칩 EV 손실 1.75BB', ANALYSIS_SMALL_KO, ANALYSIS_ROUNDED_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_SOURCE_KO, ...ANALYSIS_BOUNDS_KO]) assert.ok(page.view().includes(text), text);
+  assert.match(page.view(), /2개/);
+  assert.equal(rowsOf(page).length, 0);
+  assert.equal(cells(page)[0].includes('가장 큰 결정'), false);
+  press(page, `game:${B}`);
+  await page.settled();
+  assert.deepEqual(svc.asked(), ['analyses', `analysis?game=${B}`]);
+  assert.deepEqual([page.an().gameId, page.$('an-games').value, page.an().all, page.an().record.gameId], [B, B, null, B]);
+  assert.match(page.view(), /칩 EV 손실 0\.5BB/);
+
+  svc.an.all = { games: [{ gameId: C, state: 'corrupt', savedAt: null }], summary: null, unread: 0 };
+  page.$('an-all').click();
+  await page.settled();
+  assert.match(page.view(), /합칠 수 있는 기록이 없습니다/);
+  assert.doesNotMatch(page.view(), /BB/);
+});
+
+test('a link of the play record chooses its tournament on the tab: nothing is read, nothing is started, and a game the list does not hold has an entry', async (t) => {
+  const far = 'abcdef01-1111-4111-8111-111111111111';
+  for (const gameId of [B, far]) {
+    const page = await analysisTab(t, { search: `?analysis=${gameId}`, tab: false });
+    assert.deepEqual([page.controller.state.mode, page.an().gameId, page.$('an-games').value], ['analysis', gameId, gameId]);
+    assert.deepEqual(page.svc.asked(), []);
+    assert.equal(page.$('an-games').children.length, gameId === far ? 4 : 3);
+    if (gameId === far) assert.match(page.$('an-games').children[0].textContent, /^게임 abcdef01$/);
+    await page.start();
+    assert.deepEqual(page.svc.sent('/api/lab/analysis-start').map(({ body }) => body), [{ gameId }]);
+  }
+  // The one tournament there is: its entry says what the list says of it once that is read.
+  const svc = analysisService();
+  svc.an.games = [gameRow(B)];
+  const one = await analysisTab(t, { svc, search: `?analysis=${B}`, tab: false });
+  assert.deepEqual([...one.$('an-games').children].map((node) => node.textContent), [analysisGameLabel(gameRow(B))]);
+  const old = await analysisTab(t, { svc: analysisService({ capabilities: { solverLab: 1 } }), search: `?analysis=${B}`, tab: false });
+  assert.deepEqual([old.controller.state.mode, old.$('tab-analysis').hidden, old.svc.requests.length], ['spot', true, 2]);
+  const odd = await analysisTab(t, { search: '?analysis=../etc', tab: false });
+  assert.equal(odd.controller.state.mode, 'spot');
+});
+
+test('a paint that fails leaves nothing of the analysis on screen where it had to come off', async (t) => {
+  const rows = [solvedRow({ hand: 1, at: 1, loss: 1.25, best: 'bet' })];
+  for (const [name, off] of [['minute', (page) => page.hide()], ['lock', async (page) => { page.svc.locked = 'GRID_LOCKED'; page.checkGate(); await page.settled(); }], ['tab', (page) => page.controller.setMode('spot')],
+    ['game', (page) => page.pick('an-games', B)], ['refused', async (page) => { page.svc.refusals['/api/lab/analysis-run'] = { ok: false, code: 'UNAUTHORIZED' }; await page.poll(); }]]) {
+    const svc = analysisService();
+    svc.an.records[A] = recordOf(A, rows);
+    const page = await running(t, { svc });
+    await page.read();
+    assert.match(page.view(), /1\.25BB/);
+    const mend = page.breakPaint('solve-line');
+    await off(page);
+    await page.settled();
+    assert.doesNotMatch(page.view(), /1\.25BB/, name);
+    if (name !== 'game') assert.doesNotMatch(page.runLine(), /3\/10/, name);
+    if (name === 'refused') assert.deepEqual([page.$('an-games').children.length, page.$('an-stop').hidden, page.$('an-list').textContent], [0, true, '']);
+    mend({ paint: name !== 'refused' });
+  }
+});
+
+test('the run’s line names the tournament only with how it stands', async (t) => {
+  const svc = analysisService();
+  svc.an.games = GAMES.map((gameId, k) => gameRow(gameId, { completedHandCount: 10 + k }));
+  const page = await running(t, { svc });
+  assert.match(page.runLine(), /10핸드 — 분석 중/);
+  page.hide();
+  assert.doesNotMatch(page.runLine(), /핸드 —/);
+  page.svc.locked = 'GRID_LOCKED';
+  page.back();
+  await page.settled();
+  assert.doesNotMatch(page.runLine(), /핸드 —|\d\/\d/);
+  assert.equal(page.$('an-stop').disabled, false);
+});
+
+test('the page against the real service: a finished tournament listed, analysed, and its record on screen', async (t) => {
+  const store = createOwnedTempDir('lab-analysis-page');
+  const hand = (script) => ({ hero: 'BTN/SB', holes: { user: ['As', 'Ad'], p1: ['Qh', '3h'] }, board: ['Ks', '9d', '4c', '7h', '2s'], script: { preflop: script } });
+  const { gameId } = await playScriptedHands(store, { aiCount: 1, startStack: 1000, blinds0: [50, 100], stacks: { user: 1500, p1: 1000 },
+    hands: [hand({ 'BTN/SB': [['fold']] }), hand({ 'BTN/SB': [['raise', 200]] }), hand({ 'BTN/SB': [['raise', 1500]], BB: [['call']] })] });
+  const server = await startDrillServer({ storeDir: store, token: TOKEN });
+  t.after(() => server.close());
+  const asked = [];
+  const page = await open(t, { svc: { fetcher: (path, init) => { asked.push(path); return fetch(`http://127.0.0.1:${server.port}${path}`, init); } } });
+  assert.equal(page.$('tab-analysis').hidden, false);
+  page.$('tab-analysis').click();
+  await page.settled();
+  assert.deepEqual([page.controller.state.an.gameId, page.$('an-games').children.length], [gameId, 1]);
+  assert.match(page.$('an-games').children[0].textContent, /2인 · 3핸드$/);
+  assert.equal(asked.some((path) => path.startsWith('/api/lab/analys')), false);
+  page.$('an-start').click();
+  await page.settled();
+  const until = Date.now() + 60_000;
+  while (page.controller.state.an.run) { assert.ok(Date.now() < until, 'the analysis ends'); await new Promise((resolve) => { setTimeout(resolve, 25); }); await page.poll(); }
+  assert.match(page.$('an-line').textContent, /분석이 끝났습니다\. 결정 3\/3개까지/);
+  page.$('an-read').click();
+  await page.settled();
+  assert.match(page.view(), /전체 3개 결정 가운데 지원 2개/);
+  assert.deepEqual(rowsOf(page).map((b) => b.dataset.labCell), ['an:row:1:0', 'an:row:3:0']);
+  press(page, 'valueless');
+  assert.match(rowsOf(page)[2].textContent, /핸드 2 .*내 행동이 푸는 게임에 없음/);
+  press(page, 'row:1:0');
+  assert.match(page.view(), /고른 행동 폴드 → 값이 가장 높은 행동 올인/);
+  assert.match(page.view(), /1,500칩 → 푼 스택 15\.00BB/);
+  assert.equal(page.view().includes('Q'), false, 'nothing of the other seat’s cards');
+  page.$('an-all').click();
+  await page.settled();
+  assert.match(page.view(), /저장된 분석을 합친 것/);
+  assert.match(page.view(), /전체 3개 결정 가운데 지원 2개/);
+});
