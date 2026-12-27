@@ -10,6 +10,7 @@ import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { labChart, labGate } from '../tools/drill-cli.js';
 import { EXPLOIT_POLICY_IDS } from '../training/solver/exploit.js';
+import { HAND_CLASSES } from '../shared/poker-eval.js';
 import { admitThreeway, THREEWAY_CLASSES, THREEWAY_DEADLINES, threewayEstimate } from '../training/solver/threeway-limits.js';
 import { threewayPresetKeys, threewayPresetOptions, threewayPresetSpot } from '../training/solver/threeway-presets.js';
 import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
@@ -180,11 +181,12 @@ test('the three ranges are edited together: the spot says whose were, and the bi
     assert.deepEqual(await refusal(service.editSpot({ spotId, ranges }, () => {})), ['LAB_SPEC_INVALID', null]);
   }
   assert.deepEqual(await refused(base.spotId, [{ AA: 1 }, { AA: 1 }, { AA: 1 }]), [400, 'LAB_RANGE_EMPTY']);
-  // More hands than were solved in time with such a tree: the spot stands (its ranges can be made narrower), its solve is refused.
-  const all = Object.fromEntries(Object.keys(own.ranges[0]).map((cls) => [cls, 1]));
+  // More hands than were solved in time with such a tree (every hand that is left on a turn, for each of the three): the spot
+  // stands (its ranges can be made narrower), its solve is refused.
+  const all = Object.fromEntries(HAND_CLASSES.map((cls) => [cls, 1]));
   const wide = await json('POST', 'spot', { ...TURN, tree: 'medium', depth: 40 });
   const { estimate, spotId } = await edit([0, 1, 2].map(() => all), wide.spotId);
-  assert.deepEqual([estimate.fits, estimate.reason, estimate.hands > estimate.mostHands], [false, 'threeway-time', true]);
+  assert.deepEqual([estimate.fits, estimate.reason, estimate.hands, estimate.hands > estimate.mostHands], [false, 'threeway-time', 3 * (48 * 47) / 2, true]);
   const { hands, mostHands, solveMs, limitMs, solveBound } = estimate;
   assert.deepEqual(await json('POST', 'solve', { spotId }), { status: 413, ok: false, code: 'LAB_TOO_LARGE', reason: 'threeway-time', hands, mostHands, solveMs, limitMs, solveBound });
 });
