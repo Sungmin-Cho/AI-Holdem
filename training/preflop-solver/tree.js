@@ -22,8 +22,9 @@
 // forced to fold or wins without a decision there. Under an ICM spec (#498 PR-B2b, DESIGN §13.4.1) an end state also
 // writes the value of every seat that folded before it to that seat's last edge (its fold, or its last decision before a
 // forced fold) or to its root scalar V0: a unit's outside slots then also hold the root-part edges of the seats that
-// folded before the unit. The slots are not hashed: the tree hash is the same for chip EV and ICM, and `icm` tells them
-// apart in the tree object (`utility`).
+// folded before the unit. The slots are not hashed: on the same caps the tree hash is the same for chip EV and ICM, and
+// `icm` tells them apart in the tree object (`utility`). The caps are hashed, and six seats in prize money take other caps
+// (icm-v1, caps.js) than chip EV, so their trees and hashes differ.
 import { BB, SB, TREE_VERSION, checkTables } from './spec.js';
 import { capAt } from './caps.js';
 import { canonicalJson, sha256Hex } from './identity.js';

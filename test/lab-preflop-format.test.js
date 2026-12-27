@@ -31,6 +31,8 @@ test('what is not taken yet, in its own words, for each reason; a result that is
   assert.notEqual(preflopError('LAB_NOT_FOUND'), PREFLOP_GONE_KO);
   assert.match(preflopError('LAB_TOO_LARGE', { code: 'LAB_TOO_LARGE', reason: 'memory', needed: 3.2e9, limit: 1.5e9 }), /메모리 .+가 필요한데 허용량은 .+입니다/);
   assert.doesNotMatch(preflopError('LAB_TOO_LARGE'), /허용량은/);
+  // (the closed check of #498 PR-B2b) the limit is the machine's physical memory: closing other programs does not raise it
+  assert.match(preflopError('LAB_TOO_LARGE', { code: 'LAB_TOO_LARGE', reason: 'memory', needed: 3.2e9, limit: 1.5e9 }), /물리 메모리로 정해져\(40%, 최대 16 GiB\) 다른 프로그램을 닫아도 늘지 않으니, 인원이나 스택을 줄여 주세요\.$/);
   assert.match(preflopError('LAB_TIMEOUT'), /값은 보이지 않습니다/);
   assert.match(preflopError('LAB_SPEC_INVALID'), /15~100BB/);
   // the table refusals are the push/fold tab's words; anything else is the lab's

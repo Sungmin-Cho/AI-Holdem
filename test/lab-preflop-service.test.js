@@ -1290,10 +1290,14 @@ test('B2b: a nine-seat solve in prize money that one thread fitted before is ref
   const it = lab(t, { pushFoldTablesDir: tables, memory: () => before, threads: () => 5 });
   const refused = await errorOf(it.service.preflopSolve(NINE_ICM, () => {}));
   assert.deepEqual([refused.code, refused.reason, refused.needed, refused.limit, it.made.length], ['LAB_TOO_LARGE', 'memory', needed, before, 0]);
-  // a chip solve of the same table is admitted on the limit as before (its estimate has no native bytes)
-  const chip = lab(t, { pushFoldTablesDir: tables, memory: () => allowanceOf({ ...NINE_ICM, payouts: null }, 1), threads: () => 5, solver: { preflopJob: stalled } });
-  const started = await chip.service.preflopSolve({ ...NINE_ICM, payouts: null }, () => {}).catch((error) => error);
-  assert.notEqual(started.code, 'LAB_TOO_LARGE');
+  // a chip solve of the same table is admitted on one thread's allowance of before (its estimate has no native bytes): it passes the
+  // memory and is refused only when the table, a sparse file of the right size, is read (the closed check of PR-B2b: the control
+  // names the step it reaches, and the allowance is pinned to its bytes of 189b77e1)
+  const CHIP_ONE_THREAD = 2812776178;
+  assert.equal(allowanceOf({ ...NINE_ICM, payouts: null }, 1), CHIP_ONE_THREAD);
+  const chip = lab(t, { pushFoldTablesDir: tables, memory: () => CHIP_ONE_THREAD, threads: () => 5 });
+  const read = await errorOf(chip.service.preflopSolve({ ...NINE_ICM, payouts: null }, () => {}));
+  assert.deepEqual([read.code, read.table, chip.made.length], ['PFLAB_TABLE_MISMATCH', 'triple', 0]);
 });
 
 // (implementation review r3–r4) The admission runs on the service's thread, which looks for a game on a timer while a solve lives
@@ -1527,6 +1531,27 @@ test('B2b: a start that cleared the place while a result of its spec was committ
   assert.deepEqual([preflop.state, preflop.limitMs, it.made.length], ['done', LAB_LIMITS.preflop.deadlineMs.headsUp, 1]);
   assert.equal(await codeOf(it.service.preflopStatus(old, () => {})), 'LAB_NOT_FOUND');
   assert.equal((await it.service.preflopStatus(preflop.solveId, () => {})).summary.seats, 2);
+});
+
+// (the closed check of PR-B2b) The same for a start that names a flop solve: its turn asks the gate again once the flop's child is
+// gone (the fourth pass), and looks for a committed result after that pass. A result committed while that pass is held is found: the
+// answer is it, as a start that took the place, and no preflop child is made. If the run opens at that pass, nothing is made either.
+test('B2b: a start that names a flop finds a result committed while the gate after the flop is gone is held, and makes no child; a run open there, nothing', async (t) => {
+  for (const open of [false, true]) {
+    const it = await withFlop(t);
+    it.gate.passed = 0;
+    if (open) it.gate.closeAfter = 4;
+    it.gate.before = async (pass) => { if (pass === 4) assert.equal(writeCachedResult(hashOf(HU), resultBytes(HU), { dir: it.cache }), true); };
+    const answer = await it.json('POST', 'preflop-solve', { ...HU, replace: it.flopId });
+    it.gate.before = null;
+    assert.deepEqual([it.made.length, it.made[0].terminateCalls > 0], [1, true], `the flop's child alone, ended (run open: ${open})`);
+    if (open) {
+      assert.deepEqual(answer, LOCKED_ANSWER);
+      continue;
+    }
+    assert.deepEqual([answer.status, answer.preflop.state, answer.preflop.limitMs, it.gate.passed], [200, 'done', LAB_LIMITS.preflop.deadlineMs.headsUp, 5]);
+    assert.equal((await it.service.preflopStatus(answer.preflop.solveId, () => {})).summary.seats, 2);
+  }
 });
 
 // ---------------------------------------------------------------- what is told of a solve, and what is held (mutations that lived)

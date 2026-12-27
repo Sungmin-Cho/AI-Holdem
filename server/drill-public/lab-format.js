@@ -1203,7 +1203,7 @@ export function preflopError(code, answer = null) {
   }
   if (code === 'LAB_NOT_FOUND' && own.reason === 'gone') return PREFLOP_GONE_KO;
   if (code === 'LAB_TOO_LARGE' && Number.isFinite(own.needed) && Number.isFinite(own.limit)) {
-    return `이 풀이에는 메모리 ${bytesLabel(own.needed)}가 필요한데 허용량은 ${limitLabel(own.limit)}입니다. 인원을 줄이거나 다른 프로그램을 닫은 뒤 다시 시도해 주세요.`;
+    return `이 풀이에는 메모리 ${bytesLabel(own.needed)}가 필요한데 허용량은 ${limitLabel(own.limit)}입니다. 허용량은 이 컴퓨터의 물리 메모리로 정해져(40%, 최대 16 GiB) 다른 프로그램을 닫아도 늘지 않으니, 인원이나 스택을 줄여 주세요.`;
   }
   return PREFLOP_ERRORS[code] ?? pfError(code);
 }

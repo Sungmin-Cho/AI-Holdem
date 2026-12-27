@@ -193,6 +193,12 @@ test('B2b caps: the trees: chip six seats keep v1\'s (pinned counts); six seats 
   assert.deepEqual(count(labOf([15, 100, 100, 100, 100, 100])), [4807, 5770, 2259]);
   const six = labOf(Array(6).fill(100), 'sng-50-30-20');
   assert.deepEqual(count(six), [3543, 4400, 286]);
+  // (the closed check of PR-B2b) every end from the four-bet on (level 3, and 4 for an all-in over it) keeps at most two seats in
+  // the pot; chip EV's tree has such ends with three
+  const fromFourBet = ({ spec, tables }) => buildTree(spec, tables).terminals.filter((t) => t.level >= 3).map((t) => t.inSeats.length);
+  const sixEnds = fromFourBet(six);
+  assert.ok(sixEnds.length > 0 && sixEnds.every((seats) => seats <= 2), `icm-v1: ${Math.max(...sixEnds)} seats from the four-bet`);
+  assert.ok(fromFourBet(labOf(Array(6).fill(100))).some((seats) => seats >= 3), 'v1 keeps three from the four-bet');
   // the same tree as the chip spec with these caps given: the caps are all the table changes
   const given = resolveSpec({ ...labOf(Array(6).fill(100)).spec, tree: { sizes: 'v1', shape: 'full', caps: ICM_SIX_CAPS } });
   assert.deepEqual(count(given), [3543, 4400, 286]);
