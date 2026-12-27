@@ -12,13 +12,13 @@
 // question, and one whose workers are gone has nothing to answer from.
 import { randomInt } from 'node:crypto';
 import { prepareSpot } from '../training/solver/spot.js';
-import { createSolver } from '../training/solver/cfr.js';
+import { createSolver, pairMass } from '../training/solver/cfr.js';
 import { admitFlop } from '../training/solver/flop-limits.js';
 import { estimateKernelBytes } from '../training/solver/kernel-split.js';
 import { bindTree, layLocks, layStorage, lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createKernelView } from '../training/solver/kernel-view.js';
 import { icmModel } from '../training/solver/icm-table.js';
-import { LOCK_LIMITS, checkBlocking, checkStrategy, lockDigest, packLocks } from '../training/solver/locks.js';
+import { FILL_SUM, LOCK_LIMITS, checkBlocking, checkStrategy, fillByStrength, lockDigest, packLocks } from '../training/solver/locks.js';
 import { CONVERGED_SHARE, createSolution, nodeAt } from '../training/solver/solution.js';
 import { computeEquity, equityView } from '../training/solver/views.js';
 import { handIndex } from '../training/solver/ranges.js';
@@ -154,6 +154,20 @@ function readLocks(given, { tree, hands }) {
   return out;
 }
 
+/**
+ * A fill's request (issue 487 PR-C): { path, frequencies, revision } and nothing else, `revision` the one the service saw,
+ * `frequencies` a probability for every action of the node that sum to 1 within FILL_SUM (fillByStrength checks them
+ * against the node). LAB_SPEC_INVALID otherwise.
+ */
+function readFill(body) {
+  if (Object.keys(body).sort().join() !== 'frequencies,path,revision') throw coded('LAB_SPEC_INVALID', 'fill: a path, frequencies and a revision');
+  const { path, frequencies, revision } = body;
+  if (!Number.isSafeInteger(revision) || revision < 1) throw coded('LAB_SPEC_INVALID', 'fill: the revision the frequencies were set at');
+  if (!Array.isArray(frequencies) || !frequencies.every((x) => typeof x === 'number' && x >= 0 && x <= 1)
+    || !(Math.abs(frequencies.reduce((sum, x) => sum + x, 0) - 1) <= FILL_SUM)) throw coded('LAB_SPEC_INVALID', 'fill: frequencies that sum to 1');
+  return { path, frequencies, revision };
+}
+
 /** What the tree holds of the locks at these paths: how many, and the digest their sender computes too. */
 function lockedOf(tree, paths) {
   const held = paths.map((path) => {
@@ -163,6 +177,42 @@ function lockedOf(tree, paths) {
     return { path, strategy: actions.map((_, a) => Array.from(lock.subarray(a * n, (a + 1) * n))) };
   });
   return { nodes: held.length, hash: lockDigest(held) };
+}
+
+/**
+ * Who the locks of a tree leave to choose (its decision nodes, locked or not): how many decisions of each player are
+ * locked, the players who still choose somewhere (`asked`), and `hero` when only one does and is locked nowhere: the solve
+ * is then one exact best response (bestResponseSolve), else a solve around the locks. The lab service asks the same before
+ * it lets go of a solve (admitLocks).
+ */
+function choosers(nodes) {
+  const players = [0, 1].map((p) => nodes.filter((node) => node.player === p && node.lock).length);
+  const asked = [0, 1].filter((p) => nodes.some((node) => node.player === p && !node.lock));
+  return { players, asked, hero: asked.length === 1 && players[asked[0]] === 0 ? asked[0] : null };
+}
+
+/**
+ * Whether a solve of a turn or river spot in chips with these locks ([{ path, strategy }], as a start carries them) fits in
+ * `limit` bytes on one thread, asked as createLabSolve asks it (the same reading of the locks, the same choice between an
+ * exact best response and a solve around them): { fits, bytes, limit }. The lab service asks it before it lets go of the
+ * solve in place (issue 487 PR-C); what it refuses then is refused before anything changes. LAB_SPEC_INVALID as a start
+ * would be, for locks it would not take or ranges that block each other too much.
+ */
+export function admitLocks(spec, given, { limit }) {
+  const { tree, hands } = prepareSpot(spec);
+  const strategies = readLocks(given, { tree, hands });
+  try { checkBlocking(hands, pairMass(hands)); } catch (error) { throw coded('LAB_SPEC_INVALID', error.message); }
+  const kernelSpot = prepareKernelSpot(spec, { maxBytes: Infinity });
+  const nodes = bindTree(kernelSpot, tree);
+  const locks = packLocks(nodes, strategies);
+  layLocks(kernelSpot, nodes, locks);
+  if (choosers(nodes).hero !== null) {
+    const { storage, locks: held } = estimateKernelBytes(kernelSpot, { threads: 0, locks });
+    const bytes = storage + held + CHILD_BYTES;
+    return { fits: bytes <= limit, bytes, limit };
+  }
+  const { fits, bytes } = admitLab(kernelSpot, { threads: 1, limit, locks });
+  return { fits, bytes, limit };
 }
 
 /**
@@ -237,10 +287,9 @@ export async function createLabSolve(spec, { workers = 1, active = workers, maxB
     locks = packLocks(nodes, strategies);
     layLocks(kernelSpot, nodes, locks);
     const paths = given.map(({ path }) => path);
-    const players = [0, 1].map((p) => nodes.filter((node) => node.player === p && node.lock).length);
-    asked = [0, 1].filter((p) => nodes.some((node) => node.player === p && !node.lock));
-    const [hero] = asked;
-    if (asked.length === 1 && players[hero] === 0) {
+    const { players, hero, asked: choosing } = choosers(nodes);
+    asked = choosing;
+    if (hero !== null) {
       const { storage, locks: lockBytes } = estimateKernelBytes(kernelSpot, { threads: 0, locks });
       const { solver, ...solve } = bestResponseSolve({ tree, board, hands, hero, bytes: storage + lockBytes, maxBytes, makeSolver });
       return { tree, bytes, size, hands, ...solve, solution: createSolution({ spec, tree, solver, hands, exact: hero, asked }), locked: lockedOf(tree, paths) };
@@ -748,15 +797,32 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
       if (!question) throw coded('LAB_NO_QUESTION', 'no decision came up for that side');
       return { question, ...lockFacts(), status: snapshot() };
     },
+    // Frequencies set by hand at a decision of a turn or river solve without a bot, as a strategy per hand (issue 487 PR-C):
+    // made from the solve as it stands at the revision the service saw (its reaches, the node's equity in the views' own
+    // code and limit), told to the service alone, which sends it back in the locks of the next start. Nothing is kept.
+    fill(body) {
+      const { path, frequencies, revision } = readFill(body);
+      ready(revision);
+      if (job.live || job.bot) throw coded('LAB_SPEC_INVALID', 'a fill is of a turn or river solve without a bot');
+      const input = job.solution.fillInput(path);
+      if (!(input.total > 0)) throw Object.assign(coded('LAB_SPEC_INVALID', 'lock-unreached'), { reason: 'lock-unreached' });
+      return (async () => {
+        const { combos } = await computeEquity({ hands: job.hands, ...input.equity }, { now, pause: yieldTurn, check: standing });
+        standing();
+        const strategy = fillByStrength({ actions: input.actions, frequencies, strength: combos, weight: input.weight });
+        return { strategy, ...lockFacts(), status: snapshot() };
+      })();
+    },
   };
 
   function take(message) {
     const { id, type, ...body } = message ?? {};
     const answer = (result) => post({ id, ok: true, result, notices });
     // An equity that would take too long says how long, and its limit; a hand a flop solve does not value says that it is
-    // one (the only refusals that say more than their code).
+    // one, a fill at a decision no hand reaches that it is that (the only refusals that say more than their code).
     const refuse = (error) => post({ id, ok: false, code: typeof error.code === 'string' ? error.code : 'LAB_FAILED',
-      ...(error?.reason === 'equity-cost' ? { reason: error.reason, needed: error.needed, limit: error.limit } : error?.reason === 'flop-hand' ? { reason: error.reason } : {}), notices });
+      ...(error?.reason === 'equity-cost' ? { reason: error.reason, needed: error.needed, limit: error.limit }
+        : error?.reason === 'flop-hand' || error?.reason === 'lock-unreached' ? { reason: error.reason } : {}), notices });
     try {
       if (type === 'start') { start(body, answer, refuse); return; }
       if (!Object.hasOwn(handlers, type)) throw coded('LAB_SPEC_INVALID', 'unknown request');

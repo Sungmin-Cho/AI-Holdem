@@ -543,5 +543,23 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     return a !== c && a !== d && b !== c && b !== d;
   }
 
-  return { locate, node, nodeMore, grade, sampleQuestion, questionSteps };
+  /**
+   * What frequencies set by hand at a decision are made into a strategy from (issue 487 PR-C; tools/lab-solver-job.js
+   * `fill`): its actions and player, each hand's weight in the node's overall frequency (its reach times the opponent reach
+   * it meets: decisionNumbers' `weight`, and their sum) and the input of the node's equity, as nodeMore gives it, with every
+   * hand the node's board leaves asked about (one that does not reach the node is valued too: a solve that goes on from the
+   * lock may bring it there). SOLVER_PATH_INVALID at a node that is no decision.
+   */
+  function fillInput(path) {
+    const at = locate(path);
+    if (at.node.type !== 'decision') throw coded('SOLVER_PATH_INVALID', 'not a decision');
+    const { p, weight, total } = decisionNumbers(at);
+    const board = [...rootBoard, ...at.dealt];
+    const asked = [];
+    for (let i = 0; i < size[p]; i += 1) if (!board.includes(hands[p].c1[i]) && !board.includes(hands[p].c2[i])) asked.push(i);
+    return { actions: at.node.actions.map(({ kind, to }) => ({ kind, to })), p, weight, total,
+      equity: { p, reach: [Float64Array.from(at.reach[0]), Float64Array.from(at.reach[1])], board, asked } };
+  }
+
+  return { locate, node, nodeMore, grade, sampleQuestion, questionSteps, fillInput };
 }

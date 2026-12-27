@@ -97,3 +97,72 @@ export function packLocks(nodes, strategies) {
 export function lockDigest(locks) {
   return createHash('sha256').update(JSON.stringify(locks.map(({ path, strategy }) => [path, strategy]))).digest('hex');
 }
+
+// The order in which a fill gives the hands to the actions (fillByStrength): bets and raises, then the call or the check,
+// then the fold.
+const FILL_ORDER = Object.freeze({ allin: 0, bet: 0, raise: 0, call: 1, check: 1, fold: 2 });
+/** How far from 1 the frequencies a fill is asked for may sum (what a page sends, a percentage divided by 100). */
+export const FILL_SUM = 1e-9;
+
+/**
+ * Frequencies set by hand at one decision, as a strategy per hand (issue 487 PR-C): the hands, strongest first (`strength`,
+ * a hand's equity at the node; one that has none, NaN, is the weakest; ties in the order of the range), are laid end to end,
+ * each as long as its `weight` (its reach times the opponent reach it meets, the weight of the node's overall frequency),
+ * and the actions take them in bands as wide as their frequencies: bets and raises first (the larger size first), then the
+ * call or the check, then the fold. A hand across a band's edge is mixed by how much of it lies on each side; a hand of no
+ * weight takes the action of the band its place lies in (the last band that has a width when its place is the end). So the
+ * overall frequency of each action, weighed as the node weighs it, is the one asked for. Returns one row per action, a
+ * probability for every hand, as a start's locks take them (tools/lab-solver-job.js readLocks). SOLVER_SPEC_INVALID for
+ * frequencies that are not probabilities of these actions, a strength or weight per hand that is missing, or no weight.
+ */
+export function fillByStrength({ actions, frequencies, strength, weight }) {
+  const bad = (what) => coded('SOLVER_SPEC_INVALID', `a fill: ${what}`);
+  const m = actions.length;
+  const n = weight.length;
+  if (!Array.isArray(frequencies) || frequencies.length !== m) throw bad('a frequency for every action');
+  let sum = 0;
+  for (const x of frequencies) {
+    if (typeof x !== 'number' || !(x >= 0 && x <= 1)) throw bad('frequencies are probabilities');
+    sum += x;
+  }
+  if (!(Math.abs(sum - 1) <= FILL_SUM)) throw bad('frequencies sum to 1');
+  if (!actions.every(({ kind }) => Object.hasOwn(FILL_ORDER, kind))) throw bad('actions of the tree');
+  if (strength.length !== n) throw bad('a strength for every hand');
+  let total = 0;
+  for (let i = 0; i < n; i += 1) {
+    if (!(weight[i] >= 0 && weight[i] < Infinity)) throw bad('weights are numbers');
+    total += weight[i];
+  }
+  if (!(total > 0)) throw bad('no hand reaches the decision');
+  const bands = actions.map((_, a) => a).sort((x, y) => FILL_ORDER[actions[x].kind] - FILL_ORDER[actions[y].kind]
+    || (FILL_ORDER[actions[x].kind] === 0 ? actions[y].to - actions[x].to : 0) || x - y);
+  // Where each band starts and ends; the last one ends where the hands do.
+  const edges = [];
+  let reached = 0;
+  bands.forEach((a, k) => {
+    const start = (reached / sum) * total;
+    reached += frequencies[a];
+    edges.push({ a, start, end: k === bands.length - 1 ? total : (reached / sum) * total });
+  });
+  const wide = edges.filter(({ start, end }) => end > start);
+  const at = (c) => (wide.find(({ start, end }) => start <= c && c < end) ?? wide[wide.length - 1]).a;
+  const key = (i) => (Number.isNaN(strength[i]) ? -Infinity : strength[i]);
+  const order = Array.from({ length: n }, (_, i) => i).sort((x, y) => key(y) - key(x) || x - y);
+  const out = new Float64Array(m * n);
+  let c = 0;
+  for (const i of order) {
+    const w = weight[i];
+    let given = 0;
+    if (w > 0) {
+      for (const { a, start, end } of wide) {
+        const share = (Math.min(end, c + w) - Math.max(start, c)) / w;
+        if (share > 0) { out[a * n + i] = share; given += share; }
+      }
+    }
+    // (A weight so small beside where it lies that it rounds away is a hand of no weight.)
+    if (!(given > 0)) out[at(c) * n + i] = 1;
+    else normalizeRow(out, m, n, i);
+    c += w;
+  }
+  return Array.from({ length: m }, (_, a) => Array.from(out.subarray(a * n, (a + 1) * n)));
+}
