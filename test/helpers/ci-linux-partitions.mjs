@@ -147,7 +147,8 @@ export async function main(argv = process.argv.slice(2), {
       if (settled) return;
       settled = true;
       const minutes = (now() - started) / 60_000;
-      // The Windows line (#317), five minutes under this job's 40 minute cap: a partition says it is too long before it is cancelled.
+      // The Windows line (#317), five minutes under this job's 40 minute cap. It is written when the run ends, so a job cancelled
+      // at the cap has none: the warning is for the runs before that one.
       if (env.GITHUB_ACTIONS === 'true' && minutes > SHARD_WARN_MINUTES) {
         stdout.write(`::warning title=Linux partition test time::${name} ran its tests for ${minutes.toFixed(1)} min (over ${SHARD_WARN_MINUTES}); re-measure and rebalance as the .github/workflows/test.yml header describes\n`);
       }
@@ -157,4 +158,5 @@ export async function main(argv = process.argv.slice(2), {
 }
 
 const direct = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (direct && !process.env.NODE_TEST_CONTEXT) process.exit(await main());
+// Not process.exit(): a pipe is asynchronous on POSIX, and an exit would drop a warning the log has not taken yet.
+if (direct && !process.env.NODE_TEST_CONTEXT) process.exitCode = await main();

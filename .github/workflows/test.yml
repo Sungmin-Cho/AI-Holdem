@@ -192,7 +192,7 @@ jobs:
   # Journeys per job, summed per run (51 successful runs, median/max): presentation 7.7/10.3, sessions
   # 6.5/8.2, study 6.8/8.9. With the install step at its 11 min cap the worst job is 21.7 min, under
   # 22.5 (75% of the 30 min cap); with a normal install the jobs take 9-11 min.
-  # Cost: three jobs for one, so a run has 35 jobs where the #514 note above counts 33, against the 20
+  # Cost: three jobs for one, so a run had 35 jobs after #509 where the #514 note above counts 33 (#550: 37), against the 20
   # concurrent jobs of the Free plan; each spends its own set-up (checkout, Node, npm, browser install:
   # about 1 min when the mirror is healthy).
   ui-presentation:

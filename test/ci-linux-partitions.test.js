@@ -127,7 +127,8 @@ test('a partition is its NAMED groups in order, then its hashed test files, and 
   const others = files.filter((name) => !/^[^/]+\.test\.js$/.test(name));
   for (const partition of LINUX_PARTITION_NAMES) {
     const unnamedHere = [...unnamed.filter((name) => hashPartition(name) === partition), ...(partition === 'rest' ? others : [])].sort();
-    assert.deepEqual(linuxPartition(files, partition), [...namedFilesOf(partition), ...unnamedHere], partition);
+    // The order is the helper's, whatever order the inventory came in.
+    for (const inventory of [files, [...files].reverse()]) assert.deepEqual(linuxPartition(inventory, partition), [...namedFilesOf(partition), ...unnamedHere], partition);
   }
   // The files Linux hashes are exactly the ones Windows hashes.
   assert.deepEqual(unnamedFiles(files.filter((name) => !name.includes('/'))), unnamed);
@@ -143,6 +144,7 @@ test('unnamed test files spread over every partition by a stable hash, so a new 
   // 400 files nobody pinned, as future ones will be: each partition gets its weight's share of them, within 8 points.
   const added = Array.from({ length: 400 }, (_, index) => `future-area-${index}.test.js`);
   const grown = [...files, ...added].sort();
+  assert.deepEqual([...LINUX_PARTITION_NAMES.flatMap((name) => linuxPartition(grown, name)), ...PRE_RUN].sort(), grown, 'every new file runs exactly once');
   const total = Object.values(LINUX_SPREAD).reduce((sum, weight) => sum + weight, 0);
   for (const partition of LINUX_PARTITION_NAMES) {
     const before = linuxPartition(files, partition);
@@ -201,6 +203,9 @@ test('every NAMED shard has one partition and each partition gets a shard', () =
     loop: 'mixed-b', 'loop-b': 'mixed', 'loop-c': 'services', recovery: 'services', 'study-c': 'loops',
   });
   assert.deepEqual(Object.entries(LINUX_SPREAD), [['services', 2], ['loops', 5], ['mixed', 4], ['mixed-b', 6], ['rest', 5]]);
+  // The test.yml header states the same weights.
+  const header = fs.readFileSync(path.join(ROOT, '.github/workflows/test.yml'), 'utf8');
+  assert.ok(header.includes(`${Object.keys(LINUX_SPREAD).join(':')} = ${Object.values(LINUX_SPREAD).join(':')};`), 'the header has other weights');
   assert.deepEqual(Object.keys(LINUX_NAMED_PARTITION).sort(), Object.keys(NAMED).sort());
   for (const [shard, partition] of Object.entries(LINUX_NAMED_PARTITION)) {
     assert.ok(LINUX_PARTITION_NAMES.includes(partition), `${shard} -> ${partition}`);
@@ -343,7 +348,7 @@ async function runWithClock({ name = 'services', elapsed, env = { GITHUB_ACTIONS
   return { code, output: writes.join('') };
 }
 
-test('a partition over 35 minutes writes one warning on Actions, before the 40 minute cap, and keeps the outcome of its run', async () => {
+test('a partition over 35 minutes writes one warning on Actions when it ends, and keeps the outcome of its run', async () => {
   assert.equal(SHARD_WARN_MINUTES, 35);
   for (const name of LINUX_PARTITION_NAMES) {
     for (const exit of [0, 7]) {
@@ -425,6 +430,37 @@ test('the CLI exits with the status of the partition it ran', (t) => {
     if (ok) assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);
     else assert.equal(run.status, 1, `${label}: ${run.stdout}${run.stderr}`);
   }
+});
+
+// The real command with its own environment, clock and stdout. The copy's warning line is 0 minutes, so any run is over it, and a
+// preload holds the warning back as a full log pipe does: the command must not end before its output is out.
+test('the CLI writes the warning on Actions and does not end before the log has taken it', (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-linux-warn-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const helpers = path.join(root, 'test', 'helpers');
+  fs.mkdirSync(helpers, { recursive: true });
+  writeEsmStubRoot(root);
+  fs.copyFileSync(HELPER, path.join(helpers, 'ci-linux-partitions.mjs'));
+  const shards = fs.readFileSync(path.join(path.dirname(HELPER), 'ci-shards.mjs'), 'utf8');
+  const lowered = shards.replace('SHARD_WARN_MINUTES = 35;', 'SHARD_WARN_MINUTES = 0;');
+  assert.notEqual(lowered, shards);
+  fs.writeFileSync(path.join(helpers, 'ci-shards.mjs'), lowered);
+  for (const name of namedFilesOf('rest')) fs.writeFileSync(path.join(root, 'test', name), '');
+  const preload = path.join(root, 'slow-warning.mjs');
+  fs.writeFileSync(preload, `const write = process.stdout.write.bind(process.stdout);
+process.stdout.write = (text, ...rest) => (String(text).startsWith('::warning') ? (setTimeout(() => write(text, ...rest), 300), false) : write(text, ...rest));
+`);
+  const run = (actions) => {
+    const env = { ...noDetectEnv(), GITHUB_ACTIONS: actions };
+    env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(preload).href}`.trim();
+    return spawnSync(process.execPath, [path.join(helpers, 'ci-linux-partitions.mjs'), 'run', 'rest'], { cwd: root, encoding: 'utf8', env });
+  };
+  const warned = run('true');
+  assert.equal(warned.status, 0, warned.stdout + warned.stderr);
+  assert.equal(warned.stdout.match(/^::warning title=Linux partition test time::rest ran its tests for /gm)?.length, 1, warned.stdout);
+  const quiet = run('false');
+  assert.equal(quiet.status, 0, quiet.stdout + quiet.stderr);
+  assert.doesNotMatch(quiet.stdout, /::warning/);
 });
 
 test('the CLI rejects bad input and a foreign cwd without running any test', () => {
