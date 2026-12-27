@@ -55,7 +55,7 @@ test('a game’s record: how many of all decisions have a value, both losses, wh
   const page = await reading(t, rows, { record: recordOf(A, rows, { unreadableHands: 3 }) });
   const view = page.view();
   for (const text of [ANALYSIS_SOURCE_KO, '전체 8개 결정 가운데 지원 4개', '견줄 행동이 없던 결정은 1개입니다', '칩 EV 손실 1.75BB · $EV 손실 1.75BB', '레인지 밖 가상 비교 1개는 합계에 넣지 않았습니다', '시한 안에 풀지 못함', '읽지 못한 핸드 3개',
-    ANALYSIS_NO_VALUE_KO, '풀이기가 다루는 스택 깊이나 팟 크기 밖: 2개', '플랍을 세 명 이상이 봄: 1개', ANALYSIS_SMALL_KO, ANALYSIS_ROUNDED_KO, ...ANALYSIS_BOUNDS_KO]) assert.ok(view.includes(text), text);
+    ANALYSIS_NO_VALUE_KO, '프리플랍에서 5~25BB 밖인 좌석이 있음(더 깊은 판의 프리플랍 풀이는 아직 분석에 잇지 않음), 또는 플랍부터의 스택·팟이 푸는 범위 밖: 2개', '플랍을 세 명 이상이 봄: 1개', ANALYSIS_SMALL_KO, ANALYSIS_ROUNDED_KO, ...ANALYSIS_BOUNDS_KO]) assert.ok(view.includes(text), text);
   assert.doesNotMatch(view, /올인 에퀴티 표/, 'nothing is said of a table no decision wants');
   // The seven axes, one at a time; the largest decision of a cell opens it.
   assert.deepEqual(cells(page).slice(1), [['프리플랍', '1', '칩 EV 손실 0.5BB · $EV 손실 0.5BB', '핸드 2 · 0.5BB'], ['턴', '1', '칩 EV 손실 1.25BB · $EV 손실 1.25BB', '핸드 1 · 1.25BB']]);
@@ -252,6 +252,15 @@ test('a service of before the prizes, whose answers name no rules: the page says
   page.$('an-all').click();
   await page.settled();
   checked(page.view());
+  // (A page left at the axis of the prizes when the service was put back: these sums have none, and are shown by the first there is.)
+  const kept = await reading(t, rows);
+  press(kept, 'axis:pressure');
+  assert.equal(cells(kept)[0][0], '상금까지');
+  kept.svc.an.records[A] = beforePrizes(recordOf(A, rows));
+  kept.$('an-read').click();
+  await kept.settled();
+  checked(kept.view());
+  assert.deepEqual([cells(kept)[0][0], cells(kept).length > 1], ['거리', true]);
 });
 
 test('what the service says is read for what it is by the words alone: a page that was loaded before the prizes gets the words of both', () => {
