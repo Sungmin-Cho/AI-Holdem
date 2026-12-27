@@ -974,8 +974,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   }
   // What a flop solve is asked (a node, a grade, a question; `send` takes what is said, `say`). `shape(result, entry)` is
   // what is said of the answer, made inside the gate. `long`: a long read (longRead). `revision`: the one asked for, which
-  // the answer is told only while the solve stands at (an answer is computed at it: tools/lab-solver-job.js ready).
-  async function flopContent(solveId, type, { hand = null, ...body }, send, shape, { long = false, revision = null } = {}) {
+  // the answer is told only while the solve stands at (an answer is computed at it: tools/lab-solver-job.js ready). `sound`
+  // throws when the answer is one that cannot be said (content).
+  async function flopContent(solveId, type, { hand = null, ...body }, send, shape, { long = false, revision = null, sound = null } = {}) {
     const judge = () => { standing(solveId); };
     let entry;
     let result;
@@ -989,6 +990,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       // A long read that waited for its turn may find a measurement run open by then: it asks the gate again before anything
       // is sent to the solver (what keeps it out is said in there), and the solve as it stands then (#445 PR-D design 2a).
       result = await (long ? longRead(entry, asking, () => passes(send, judge)) : asking());
+      sound?.(result, entry);
     } catch (error) {
       if (said.has(error)) throw error;
       // (How long the equities would take is of the revision asked for, as a value is: content's refusal of it, too.)
@@ -1064,6 +1066,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       return reply;
     }, still);
   }
+  // (`how.sound(result, entry)` throws when the answer cannot be said: that is refused inside the gate too, before any view goes on record.)
   async function content(solveId, type, body, shape, send, how = {}) {
     open();
     if (namesFlop(solveId)) return flopContent(solveId, type, body, send, shape, how);
@@ -1091,6 +1094,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     }
     const entry = liveSolve(solveId);
     const result = await answered(entry, type, body, how.long);
+    try { how.sound?.(result, entry); } catch (error) { return refuse(send, error); }
     const payload = { ...shape(result, entry), ...botFacts(entry, result), solve: progress(entry, true) };
     await release(entry.entry.spotKeys, handing(send, () => send(payload)), unchanged(entry, how.revision ?? result.status.revision));
     return payload;
@@ -1847,7 +1851,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
           await yieldTurn();
           open();
         }
-        // (Whether the hand is of a tournament: its decisions are solved in chips all the same, and the page says so — design 8.4.)
+        // (Whether the hand is of a tournament: what a decision of it is solved for, its spot says.)
         list = { gameId, handNo, bigBlind: Number.isInteger(dto.replay?.blinds?.[1]) ? dto.replay.blinds[1] : null, decisions, tournament: dto.game?.mode === 'tournament' };
       } catch (error) { return refuse(send, error); }
       return say([], send, () => list);
@@ -1953,7 +1957,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       if (!forFlop) return turn();
       // It took a flop's place, or asked for it: that is said as everything of a flop is, from the solve as it is by then.
       const made = await turn();
-      return (await say([], send, () => ({ solve: progress(standing(made.solveId)) }))).solve;
+      return (await say([], send, () => ({ solve: progress(standing(made.solveId), true) }))).solve;
     },
 
     /**
@@ -1999,8 +2003,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
 
     /** One action of one hand against the solution, with the node it was taken at. Nothing is recorded. */
     grade({ solveId, path, side, hand, action, revision = null }, send) {
-      return content(solveId, 'grade', { path, side, hand, action, revision }, (result, entry) => ({ grade: publicGrade(result.grade, entry.entry) }), send,
-        { revision: namesFlop(solveId) ? revision : null });
+      // (A loss of the whole pool is worked out of the solver's unrounded one: an answer without that is none.)
+      const said = (result, entry) => ({ grade: publicGrade(result.grade, entry.entry) });
+      return content(solveId, 'grade', { path, side, hand, action, revision }, said, send, { revision: namesFlop(solveId) ? revision : null, sound: said });
     },
 
     /**

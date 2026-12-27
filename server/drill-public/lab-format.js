@@ -355,6 +355,7 @@ export function prizesLine({ basis, contested }) {
   if (basis === 'icm') return `이 게임의 상금(ICM)으로 풀었습니다.${contested === WHOLE_POOL ? '' : ` ${part}이고, 나머지는 이미 정해졌습니다.`}`;
   if (basis === 'linear') return `칩 EV로 풀었습니다. 이 자리에서 $EV의 변화는 칩에 비례하므로(${part}) 상금으로 풀어도 같은 전략입니다.`;
   if (basis === 'flat') return '칩 EV로 풀었습니다. 남은 상금이 모두 같아 $EV 손실이 없습니다.';
+  if (basis === 'rounded') return '칩 EV로 풀었습니다(ICM 아님). 이 핸드에는 칩을 조금 남긴 벳·레이즈가 있는데, 반올림하면 남은 스택 전부라 모델에서는 올인으로 봅니다. 실제로 한 행동과 다르므로 상금 기준의 차이는 내지 않습니다. 아래는 칩 값뿐입니다.';
   if (basis === 'unsolvable') return '칩 EV로 풀었습니다(ICM 아님). 상금 순위가 여럿이지만 이 핸드의 스택으로는 상금 풀이를 만들 수 없어, 아래는 칩 값뿐입니다.';
   return null;
 }
@@ -513,9 +514,11 @@ export function gradeView(grade, { own = '고른 행동', icm = false, potValue 
   // its share and that worth are said all the same, dd3.)
   else if (grade.gap === 0) lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: 0.001${unit} 미만${icm ? `(${shareOf(grade.gapShare)})` : ''}.`);
   else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${fineAmount(grade.gap, unit)}(${shareOf(grade.gapShare)}).`);
-  // (What the same gap is of the whole prize pool, where the service says it: a loss that rounds to nothing is not one of nothing.)
+  // (What the same gap is of the whole prize pool, where the service says it, rounded to thousandths: under a hundredth it is said
+  // as it is, for rounding it again could double it. A loss that rounds to nothing is not one of nothing.)
   if (grade.prize && grade.alternatives >= 2 && grade.bestAction !== grade.action) {
-    lines.push(`전체 상금을 100%로 보면 그 차이는 ${grade.prize.gap === 0 ? `0.001${ICM_UNIT_KO} 미만` : fineAmount(grade.prize.gap, ICM_UNIT_KO)}입니다.`);
+    const { gap } = grade.prize;
+    lines.push(`전체 상금을 100%로 보면 그 차이는 ${gap === 0 ? `0.001${ICM_UNIT_KO} 미만` : gap < 0.01 ? `${gap}${ICM_UNIT_KO}` : fineAmount(gap, ICM_UNIT_KO)}입니다.`);
   }
   if (grade.frequency != null) lines.push(`모델이 이 패로 고른 행동을 쓰는 빈도: ${pct(grade.frequency)}.`);
   // What the gap is a gap of depends on how the hand's values were computed: one explanation, never both.

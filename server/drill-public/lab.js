@@ -158,7 +158,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     more: null, filter: null, feedbackMore: null, mineRefused: null, flopHand: null, spotRefused: null, equityRefused: null };
   let queue = Promise.resolve();
   let gateWaiting = null; // the gate check that has not had its turn yet
-  let gatePeriod = 0;     // moves each time the page comes back into view
+  let gatePeriod = 0;     // moves each time the page comes back into view, and as the minute of the last "open" ends
   let lastOpen = now();   // when the gate last let something through, conclusively
   let deadline = null;    // the timer that covers the content a minute after that
   let needsLook = null;   // a solve an abandoned read found to have moved on: looked at before it is read again
@@ -951,7 +951,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     }
     // Standing still as it stood, with all there is to show of it on screen.
     // (A paint that failed since left less there than that.)
-    if (flop && !unpainted && current && answer.solve.state === 'done' && JSON.stringify(asProgress(answer.solve)) === JSON.stringify(state.solve) && state.node
+    if (flop && !unpainted && current && answer.solve.state === 'done' && sameStand(answer.solve) && state.node
       && !noticed && (state.flop.estimate || state.flop.error)) return NOTHING_NEW;
     return stands(answer.solve, { current, thenShow });
   }
@@ -960,6 +960,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const forPrizes = () => Boolean(state.spot?.hero) && tournament();
   const asProgress = (solve) => (forPrizes() && Object.hasOwn(solve, 'exploitabilityShare')
     ? { ...solve, stopped: null, exploitabilityBb: null, exploitabilityShare: null, measuredAt: null, converged: false } : solve);
+  // Whether the solve stands as the page knows it.
+  const sameStand = (solve) => JSON.stringify(asProgress(solve)) === JSON.stringify(state.solve);
   /** What was said of it with the result on screen, of the solve as it stands; null when nothing was. */
   const accuracy = () => (state.accuracy && state.accuracy.solveId === state.solve?.solveId && state.accuracy.revision === state.solve?.revision ? state.accuracy : null);
   // What the service says of where the solve on screen stands takes the place of what was known of it.
@@ -967,8 +969,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const flop = isFlop();
     if (flop && solve.state === 'failed') { flopFailed(); return false; }
     if (!current) { state.solve.runs = goesOn(solve); return false; }
-    // Content read from another revision than the one the solve is at now is not its content any more.
-    if (solve.revision !== state.solve.revision || solve.state !== 'done') clearContent();
+    // Content read from another revision than the one the solve is at now is not its content any more. (Nor is what was read of a
+    // solve for the prizes that went on since and got no further: how it ended is part of its result.)
+    if (solve.revision !== state.solve.revision || solve.state !== 'done' || (forPrizes() && !sameStand(solve))) clearContent();
     Object.assign(state, { solve: asProgress(solve), stalled: false, progressError: null });
     // (What was read of a flop solve as it stood before goes now, not with the answer to the next request.)
     if (flop) emit();
@@ -1812,7 +1815,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (deadline !== null) clearDeadline(deadline);
     if (disposed) return;
     // The timer that is armed is the minute: when it fires, it covers (no clock is asked again).
-    deadline = setDeadline(() => { deadline = null; if (hasContent()) cover(); }, VIEW_LIMIT_MS);
+    deadline = setDeadline(() => { deadline = null; if (hasContent()) minuteOver(); }, VIEW_LIMIT_MS);
+  }
+  // An answer that is on its way as the minute ends was given before it did: it does not uncover the page (checkGate). One to a
+  // question asked under the cover does, however long it takes.
+  function minuteOver() {
+    if (!state.veiled) gatePeriod += 1;
+    cover();
   }
   // Whether there is anything on the page the gate has to have let through.
   const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || preHas() || anHas() || state.icm || state.flopHand);
@@ -1823,12 +1832,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * content is covered until one does.
    */
   function checkGate() {
-    if (hasContent() && now() - lastOpen > VIEW_LIMIT_MS) cover();
+    if (hasContent() && now() - lastOpen > VIEW_LIMIT_MS) minuteOver();
     if (gateWaiting) return gateWaiting;
     const run = enqueue(async () => {
       gateWaiting = null;
       if (!hasContent() && !state.veiled && !state.locked) return;
-      // The view this check is for: an answer to a check sent before the page last came back does not uncover it.
+      // The view this check is for: an answer to a check sent before the page last came back, or before the minute was over, does
+      // not uncover it. (The gate is asked again then, unless it is about to be.)
       const period = gatePeriod;
       const gate = usable(await ask(GATE), GATE);
       if (gate.code === 'DISPOSED') return;
@@ -1840,6 +1850,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       state.gateUnknown = !open;
       // (Nor does any answer while the page is out of view: nobody would see what it shows.)
       // (A measurement restriction heard on the large-field lane is being applied in the queue behind this check: the cover stays.)
+      if (open && period !== gatePeriod && state.veiled && !away && !restricting) void checkGate();
       if (!open || period !== gatePeriod || away || restricting) return;
       opened();
       // The run that locked the page is over: the notice goes (what was on screen then stays gone).

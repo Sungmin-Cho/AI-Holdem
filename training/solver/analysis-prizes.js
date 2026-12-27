@@ -73,6 +73,13 @@ export function tableAt(prefix, before, heroSide) {
   return { stacks, seats: heroSide === 0 ? [hero, villain] : [villain, hero], chipsBb: round4(stacks.reduce((sum, stack) => sum + stack, round4(start.pot / bb))) };
 }
 
+/**
+ * Whether a step of a replayed hand ({ kind, to } of from-replay.js) is another one in the solve. What a bet or a raise is was
+ * read from the chips, how large it is from the rounded ones: one that left a chip behind and is the whole stack once rounded
+ * would be solved as the all-in it was not. `stack` is the spot's.
+ */
+export const roundedAllIn = (step, stack) => (step.kind === 'bet' || step.kind === 'raise') && step.to >= stack;
+
 // The prizes as both solver inputs take them: a game for the whole pool has no field that says so.
 const payoutsOf = ({ contested, rest }) => ({ payouts: [...rest], ...(contested === PAYOUT_SCALE ? {} : { contested }) });
 
@@ -90,14 +97,16 @@ export function prizeSpec(spec, table, prizes) {
 /**
  * What the lab's hand tab solves for a decision of a tournament hand (from-replay.js replaySpot's `made`), given what the game
  * pays (`shares`): { spec, prizes }. `prizes` is said with the spot, { basis, contested }: `linear` and `flat` are solved in
- * chips, `icm` for the prizes (`spec.utility`), and `unsolvable` is an `icm` whose table makes no such spot, solved in chips. It
- * is null, and the spec the one it was, where one place is paid.
+ * chips, `icm` for the prizes (`spec.utility`), and `unsolvable` is an `icm` whose table makes no such spot, solved in chips. So
+ * is `rounded`, a hand with a bet or a raise that would be solved as the all-in it was not: no loss of prize money is said of
+ * it (the analysis gives such a decision no value). It is null, and the spec the one it was, where one place is paid.
  */
 export function handPrizes(replay, decisionId, made, shares) {
   const prefix = replayPrefix(replay, decisionId);
   const prizes = prizesOf(shares, Object.keys(prefix.startStacks).length);
   const { basis, contested } = prizes;
   if (basis === 'winner-take-all') return { spec: made.spec, prizes: null };
+  if (basis !== 'flat' && [...made.hero.line, made.hero.chosen].some((step) => roundedAllIn(step, made.spec.stack))) return { spec: made.spec, prizes: { basis: 'rounded', contested } };
   if (basis !== 'icm') return { spec: made.spec, prizes: { basis, contested } };
   const before = replayChips(prefix);
   const spec = before && prizeSpec(made.spec, tableAt(prefix, before, made.hero.side), prizes);

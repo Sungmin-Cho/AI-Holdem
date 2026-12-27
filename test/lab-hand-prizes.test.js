@@ -112,6 +112,35 @@ test('a table no solve for the prizes can be made of is solved in chips, and tha
     assert.deepEqual(without(await (await lab(t, { game, shares: TERMS.linear })).spot(street)).context.prizes, { basis: 'linear', contested: 2000 });
   }
 });
+test('a bet or a raise that leaves a chip behind is no all-in: what the hand is worth in prizes is not said of the one it would be solved as', async (t) => {
+  const BEHIND = 9_750_000; // what both have on the turn, at blinds of 50,000 and 100,000
+  const deep = (turn) => playScriptedHands(newStore(), { aiCount: 3, startStack: 10_000_000, blinds0: [50_000, 100_000], hands: [{ ...HAND,
+    script: { preflop: { BTN: [['raise', 250_000]], BB: [['call']] }, flop: { BB: [['check']], BTN: [['check']] }, turn } }] });
+  const own = (amount) => ({ BB: [['check'], ['fold']], BTN: [['raise', amount]] });
+  const facing = (amount) => ({ BB: [['raise', amount]], BTN: [['fold']] });
+  const raised = (amount) => ({ BB: [['raise', 1_000_000], ['fold']], BTN: [['raise', amount]] });
+  for (const [what, turn] of [['bet', own], ['bet before it', facing], ['raise', raised]]) {
+    for (const [left, basis] of [[1, 'rounded'], [10, 'icm'], [0, 'icm']]) {
+      const game = await deep(turn(BEHIND - left));
+      const chips = without(await (await lab(t, { game })).spot('turn', {}));
+      assert.equal(chips.eligible, true, `${what} ${left}: ${JSON.stringify(chips)}`);
+      const said = without(await (await lab(t, { game })).spot('turn'));
+      assert.deepEqual(said.context.prizes, { basis, contested: 6000 }, `${what}, ${left} left`);
+      // In chips, as it is without the prizes: only what is said of it is other.
+      if (basis === 'rounded') assert.deepEqual(said, { ...chips, context: { ...chips.context, prizes: said.context.prizes } }, what);
+    }
+  }
+  const game = await deep(own(BEHIND - 1));
+  for (const [shares, prizes] of [[TERMS.linear, { basis: 'rounded', contested: 2000 }], [TERMS.flat, { basis: 'flat', contested: 0 }], [TERMS['winner-take-all'], undefined]]) {
+    assert.deepEqual((await (await lab(t, { game, shares })).spot('turn')).context.prizes, prizes, `${shares}`);
+  }
+  // Nor is a loss of prize money said of the comparison.
+  const it = await lab(t, { game, shares: TERMS.linear, createWorker: () => told({ status: OVER }) });
+  const { solveId } = await it.solved((await it.spot('turn')).spotId);
+  const { grade } = await it.service.grade({ solveId, path: [], side: 0, hand: ['As', 'Kd'], action: 0 }, () => {});
+  assert.deepEqual([grade.comparable, Object.hasOwn(grade, 'prize')], [true, false]);
+});
+
 test('the prizes are read for a tournament hand that can be solved and was asked for with them, and for nothing else', async (t) => {
   for (const [options, street, extra, count] of [[{}, 'river', { prizes: true }, 1], [{}, 'flop', { prizes: true }, 1], [{}, 'river', {}, 0], [{}, 'flop', {}, 0],
     [{ mode: 'cash' }, 'river', { prizes: true }, 0], [{ mode: 'cash' }, 'flop', { prizes: true }, 0], [{}, 'preflop', { prizes: true }, 0]]) {
@@ -214,6 +243,43 @@ test('a loss is rounded once, of the unrounded one, and one that is no number is
   assert.equal(await codeOf(broken.service.grade({ solveId, path: [], side: 0, hand: ['As', 'Kd'], action: 0 }, () => {})), 'LAB_FAILED');
 });
 
+test('a loss that cannot be said is refused through the gate, and puts nothing on record', async (t) => {
+  const files = (store) => Object.fromEntries(fs.readdirSync(path.join(store, '.training')).filter((name) => name.startsWith('grid-')).map((name) => [name, fs.readFileSync(path.join(store, '.training', name), 'utf8')]));
+  for (const street of ['turn', 'flop']) {
+    for (const shares of [TERMS.icm, TERMS.linear]) {
+      // The solver of an older version, which says no unrounded loss.
+      const solver = flopWorkers();
+      const older = () => {
+        const worker = solver.createWorker();
+        const emit = worker.emit.bind(worker);
+        worker.emit = (type, message) => { if (message?.result?.grade?.exact) delete message.result.grade.exact.gap; return emit(type, message); };
+        return worker;
+      };
+      let clock = Date.parse('2026-12-01T00:00:00Z');
+      const it = await lab(t, { shares, createWorker: older, now: () => clock });
+      const made = await it.spot(street);
+      const { solveId, revision } = await it.solved(made.spotId, { iterations: 3 });
+      const { path: at, side, hand } = made.hero;
+      const node = (await it.service.node({ solveId, path: at, side, hand, revision }, () => {})).node;
+      const graded = (action) => it.service.grade({ solveId, path: at, side, hand, action, revision }, () => {});
+      // (Every view is due to be recorded again.)
+      clock += 3 * 3_600_000;
+      const before = files(it.store);
+      assert.ok(Object.keys(before).length > 0, 'the spot is on record');
+      let refused = 0;
+      for (let action = 0; action < node.actions.length; action += 1) if (await codeOf(graded(action)) === 'LAB_FAILED') refused += 1;
+      assert.equal(refused, node.actions.length, `${street}: every grade`);
+      assert.deepEqual(files(it.store), before, `${street}: nothing is recorded of an answer nobody got`);
+      session(it.store, openRun());
+      assert.equal(await codeOf(graded(0)), 'GRID_LOCKED', `${street}: during a measurement run`);
+      session(it.store, null);
+      // (What can be said is, and goes on record.)
+      await it.service.node({ solveId, path: at, side, hand, revision }, () => {});
+      assert.notDeepEqual(files(it.store), before);
+    }
+  }
+});
+
 // ---- what a status says ------------------------------------------------------------------------------------------
 // The names a chip solve's status has, unmeasured.
 const UNTOLD = { stopped: null, exploitabilityBb: null, exploitabilityShare: null, measuredAt: null, converged: false };
@@ -271,6 +337,20 @@ test('a flop solve for the prizes says how close it is, for all that is said of 
   for (const answer of [await it.service.stop(over.solveId, () => {}), (await it.service.node({ solveId: over.solveId, path: [], revision: over.revision }, () => {})).solve]) {
     assert.deepEqual([answer.stopped, answer.exploitabilityShare, Object.hasOwn(answer, 'icm')], ['target', over.exploitabilityShare, false]);
   }
+});
+
+test('a start that asks for the place of a flop\'s solve is answered through the gate: it says how close the solve is, as everything that passes it', async (t) => {
+  const it = await lab(t);
+  const flop = await it.solved((await it.spot('flop')).spotId, { iterations: 3 });
+  const river = await it.spot();
+  const asked = { spotId: river.spotId, iterations: 6, replace: flop.solveId };
+  const over = await it.solved(river.spotId, asked);
+  assert.deepEqual(pick(over, Object.keys(UNTOLD)), UNTOLD, 'a look at it passes none');
+  // (The first answer was lost: the same is asked once more, of the solve that is over by now.)
+  const again = await it.service.solve(asked, () => {});
+  assert.deepEqual([again.solveId, again.stopped, typeof again.exploitabilityShare, Object.hasOwn(again, 'icm')], [over.solveId, 'target', 'number', false]);
+  session(it.store, openRun());
+  assert.equal(await codeOf(it.service.solve(asked, () => {})), 'GRID_LOCKED');
 });
 
 test('a tournament spot made from the form says of its solve what it always did', async (t) => {

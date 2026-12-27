@@ -15,7 +15,7 @@ import { kernelShape } from './flop-limits.js';
 import { prepareKernelSpot } from './kernel-tree.js';
 import { SPOT_LIMITS, specDigest } from './spot.js';
 import { BOARD_CARDS } from './tree.js';
-import { preflopOrder, prizeRequest, prizeSpec, prizesOf, tableAt } from './analysis-prizes.js';
+import { preflopOrder, prizeRequest, prizesOf, prizeSpec, roundedAllIn, tableAt } from './analysis-prizes.js';
 import { ANALYSIS_RULES } from './analysis-record.js';
 
 /** The tree each street is solved with (#545, the coordinator's ruling). */
@@ -240,9 +240,7 @@ export function planDecision(hand, at, { chartOf, tables, terms }) {
     if (!Object.hasOwn(REFUSALS, made.reason)) throw new TypeError(`unknown refusal ${made.reason}`);
     return no(REFUSALS[made.reason], here);
   }
-  // What a bet or a raise is was read from the chips, how large it is from the rounded ones: one that left a chip behind and is the
-  // whole stack once rounded would be solved as the all-in it was not.
-  const swallowed = (step) => (step.kind === 'bet' || step.kind === 'raise') && step.to >= made.spec.stack;
+  const swallowed = (step) => roundedAllIn(step, made.spec.stack);
   if (made.hero.line.some(swallowed)) return no('line-not-in-tree', here);
   if (swallowed(made.hero.chosen)) return no('action-not-in-tree', here);
   const { side, path, action, hand: hole } = made.hero;
