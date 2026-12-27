@@ -101,7 +101,7 @@ LLM 모드 게임을 재개하면 그 시점의 최신 모델로 다시 해석�
 
 relay는 stdio 없이 뜨므로 저장 문제를 게임 폴더의 `relay-diagnostics.json`(`{schemaVersion: 1, entries}`, 최근 32건, relay가 다시 떠도 이어 씀)에 남긴다. 항목은 `event`·`at`(시각)과 닫힌 값만 가진다. `persist-failed`는 `PERSIST_FAILED`(500)로 답한 게시의 단계(`stage`: `receipt-check`·`ui-commit`·`receipt-acknowledge`·`receipt-reconcile`)·`code`·`syscall`이고, rename이 실패한 경우 rename 시도 횟수(`attempts`, 첫 시도 포함 최대 21)를, 영수증 판독 실패(`ACTION_RECEIPT_CORRUPT`)면 원인의 `causeCode`·`causeSyscall`을 더한다. `rename-retried`는 다른 프로세스가 파일을 열고 있어(Windows) rename을 다시 시도한 끝에 성공한 relay 쓰기의 파일 이름(`target`)·`code`·횟수다. 목록 밖의 값은 `OTHER`, 없는 값은 `null`이고 경로·메시지 원문은 없다. 이 파일은 어떤 응답에도 실리지 않는다. 읽을 수 없거나 형식이 다른 파일은 다음 기록 때 새로 쓴다.
 
-relay 파일 쓰기는 이런 rename 충돌(`EPERM`·`EBUSY`·`EACCES`)을 25ms 간격으로 최대 20번 다시 시도한다. 그래도 거절되면 그 쓰기는 전과 같이 실패한다. 게시 커밋이면 `PERSIST_FAILED`(500)로 답하고, 루프는 relay를 다시 확인(필요하면 다시 띄움)한 뒤 같은 게시를 기록에 묶어 재전송한다. 액션 접수·전달과 relay 기동의 `lock.json` 쓰기는 전과 같은 자기 오류로 끝난다.
+relay 파일 쓰기는 이런 rename 충돌(`EPERM`·`EBUSY`·`EACCES`)을 25ms 간격으로 최대 20번 다시 시도한다. 그래도 거절되면 그 쓰기는 전과 같이 실패한다. 게시 커밋이면 `PERSIST_FAILED`(500)로 답하고, 루프는 relay를 다시 확인(필요하면 다시 띄움)한 뒤 같은 게시를 기록에 묶어 재전송한다. 액션 접수·전달과 relay 기동의 `lock.json` 쓰기는 전과 같은 자기 오류로 끝난다. relay 기동의 `lock.json` 쓰기가 이미 듣기 시작한 뒤에 실패하면 서버를 닫고(닫힘을 기다린다) 시작을 그 오류로 거부한다 — 포트를 쥔 채 남지 않고, 직접 실행은 코드 1로 끝난다(#552).
 
 ## 시작하기
 
