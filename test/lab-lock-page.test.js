@@ -48,15 +48,18 @@ const lockButton = (page) => [...page.$('lab-view').querySelectorAll('button')].
 const input = (page, a) => page.$('lab-view').querySelector(`[data-lab="lock-pct-${a}"]`);
 const write = (page, values) => values.forEach((value, a) => { const node = input(page, a); node.value = value; node.dispatch('input'); });
 const starts = (page) => page.svc.sent('/api/lab/solve', 'POST').map((request) => request.body);
+// That a node is not on the screen, said as a yes or no: a failing `assert.equal(node, null)` prints the node with the whole small
+// DOM it hangs in, which on this page takes minutes and all the run's memory instead of failing (mutation testing ran into it).
+const gone = (node, what) => assert.equal(node === null, true, `${what} is on the screen`);
 
 test('an older study service, which says nothing of locks, is offered none, and asked for none; tendencies only beside locks', async (t) => {
   // (Main's presets; and a service that would say `tendency` and not `locks`, which none does: no lock, so no tendency either.)
   for (const presets of [PRESETS, { ...PRESETS, tendency: true }]) {
     const page = await open(t, { svc: lockService({ presets }) });
     await riverSolved(page);
-    assert.equal(lockButton(page), null);
-    assert.equal(page.$('lab-view').querySelector('[data-lab="lock"]'), null);
-    assert.equal(page.$('lab-view').querySelector('[data-lab="tendency"]'), null);
+    gone(lockButton(page), 'the lock button');
+    gone(page.$('lab-view').querySelector('[data-lab="lock"]'), 'the lock panel');
+    gone(page.$('lab-view').querySelector('[data-lab="tendency"]'), 'the tendency panel');
     assert.ok(starts(page).every((body) => !('locks' in body) && !('basis' in body)));
     assert.equal(page.svc.sent('/api/lab/tendency-seats').length + page.svc.sent('/api/lab/tendency').length, 0);
   }
@@ -64,7 +67,7 @@ test('an older study service, which says nothing of locks, is offered none, and 
   const page = await open(t, { svc: lockService() });
   await riverSolved(page);
   assert.notEqual(lockButton(page), null);
-  assert.equal(page.$('lab-view').querySelector('[data-lab="tendency"]'), null);
+  gone(page.$('lab-view').querySelector('[data-lab="tendency"]'), 'the tendency panel');
   // With both: the panel.
   const both = await open(t, { svc: lockService({ presets: { ...LOCKS, tendency: true } }) });
   await riverSolved(both);
@@ -97,7 +100,7 @@ test('a node is locked at the frequencies written, the spot solved again with it
   assert.match(view, /직접 정한 고정입니다: 강도 순으로 채워 블러프가 없습니다\. 빈도는 반복 40회 풀이의 도달 기준입니다\./);
   assert.doesNotMatch(view, /봇의 결정/);
   assert.ok(page.$('lab-honesty').textContent.includes(LAB_LOCK_HONESTY_KO));
-  assert.equal(lockButton(page), null, 'a locked node is let go of, not locked again');
+  gone(lockButton(page), 'the lock button of a locked node (let go of, not locked again)');
   // More of it: the same solve, by its id, with its locks kept (to its target and a hundred more: 300 + 100 over 2 × 80).
   page.$('solve-more').click();
   await page.settled();
@@ -138,15 +141,15 @@ test('a lock asked again after a refusal that may pass is asked with its locks a
 test('a flop solve, a tournament spot and a solve against a bot are offered no lock, by a service that takes locks', async (t) => {
   const flop = await open(t, { svc: lockService() });
   await stoppedFlop(flop);
-  assert.equal(lockButton(flop), null);
-  assert.equal(flop.$('lab-view').querySelector('[data-lab="lock"]'), null);
+  gone(lockButton(flop), 'the lock button of a flop solve');
+  gone(flop.$('lab-view').querySelector('[data-lab="lock"]'), 'the lock panel of a flop solve');
   // A tournament spot: its spec says the utility it is solved with.
   const icm = await open(t, { svc: lockService({ answers: { '/api/lab/spot': (body, query, svc, base) => {
     const made = base(body, query);
     return { ...made, spec: { ...made.spec, utility: { kind: 'icm', stacks: [30, 25, 20], payouts: [5000, 3000, 2000], seats: [0, 1] } } };
   } } }) });
   await riverSolved(icm);
-  assert.equal(lockButton(icm), null);
+  gone(lockButton(icm), 'the lock button of a tournament spot');
   // A solve against a bot, ended.
   const bot = await open(t, { svc: lockService({ presets: { ...LOCKS, exploit: { policies: ['calling-station-v3'] } } }) });
   bot.pick('f-street', 'river');
@@ -158,7 +161,7 @@ test('a flop solve, a tournament spot and a solve against a bot are offered no l
   bot.svc.at(40, 'done', { exploit: { policyId: 'calling-station-v3', side: 0, phase: 'done' } });
   await bot.poll();
   assert.match(bot.view(), /팟 40001BB/);
-  assert.equal(lockButton(bot), null);
+  gone(lockButton(bot), 'the lock button of a solve against a bot');
   // (The same service offers one on a river solve in chips of no bot.)
   const plain = await open(t, { svc: lockService() });
   await riverSolved(plain);
@@ -176,7 +179,7 @@ test('a lock being written is of the revision it was opened on; a node held is n
   await page.settled();
   page.svc.at(400, 'done');
   await page.poll();
-  assert.equal(input(page, 0), null);
+  gone(input(page, 0), 'the lock opened on an earlier revision');
   assert.notEqual(lockButton(page), null);
   lockButton(page).click();
   await page.settled();
@@ -189,7 +192,7 @@ test('a lock being written is of the revision it was opened on; a node held is n
   // The root is held: asked to open its lock, nothing opens.
   page.controller.openLock();
   assert.equal(page.controller.lockDraft(), null);
-  assert.equal(input(page, 0), null);
+  gone(input(page, 0), 'a lock opened on a node held');
   // A second node locked: the first is kept, by its path, with no frequencies.
   await page.controller.descend(0);
   await page.settled();
@@ -312,7 +315,7 @@ test('an opponent\'s observed tendency: a game in play is said so, a refusal say
   await page.settled();
   assert.deepEqual(page.svc.sent('/api/lab/tendency').map((request) => request.body), [{ seats: [{ gameId: GAME, playerId: 'p2' }] }]);
   assert.ok(page.view().includes(labError(refusal.code, refusal)), page.view());
-  assert.equal(page.$('lab-view').querySelector('[data-lab="tendency-table"]'), null);
+  gone(page.$('lab-view').querySelector('[data-lab="tendency-table"]'), 'the tendency table after a refusal');
   // Counted, too few times to fill a lock with: why, and the inputs as they were.
   inTendency(page, 'tendency-read').click();
   await page.settled();

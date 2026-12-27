@@ -136,17 +136,21 @@ test('the strength is the equity against the opponent reach at the node: of a be
 });
 
 test('the strength at a river decision of a turn solve is the equity on the board with the river dealt', async () => {
-  // Turn Ks 9d 4c 2h: OOP holds QQ (hands 0-5) and 76s (6-9, 6h7h a flush draw), IP KJ; both check the turn (locked). On the
-  // turn 6h7h has the better equity against KJ; on the river Qd the queens make a set and the 76s nothing. Betting a sliver
-  // there, it is a queen that bets (the first that does not hold the Qd), not 6h7h.
+  // Turn Ks 9d 4c 2h: OOP holds AA and 65s, IP KJs and K9s; both check the turn (locked). Over the rivers to come the aces are
+  // the stronger (they beat KJs but for a king or a jack, where 65s wins with a three only); on the river 3d 65s makes a
+  // straight that beats both, and the aces lose to K9s. Betting a sliver there, it is one 65s that bets, not an ace.
   const spec = normalizeSpec(spotOf({ street: 'turn', board: ['Ks', '9d', '4c', '2h'], pot: 10, stack: 10,
-    ranges: [{ QQ: 1, '76s': 1 }, { KJo: 1, KJs: 1 }], tree: { bet: [1], raise: [], maxRaises: 0 } }));
+    ranges: [{ AA: 1, '65s': 1 }, { KJs: 1, K9s: 1 }], tree: { bet: [1], raise: [], maxRaises: 0 } }));
   const { hands } = prepareSpot(spec);
   const [oop, ip] = [hands[0].c1.length, hands[1].c1.length];
+  const ranks = (i) => [hands[0].c1[i] >> 2, hands[0].c2[i] >> 2].sort((a, b) => a - b).join();
+  const sixFive = [cardInt('5s') >> 2, cardInt('6s') >> 2].join();
   const { lab, revision } = await standing(spec, [{ path: [], strategy: always(oop, 0) }, { path: [0], strategy: always(ip, 0) }]);
-  const filled = await lab.ask('fill', { path: [0, 0, 'Qd'], frequencies: [0.99, 0.01], revision });
+  const filled = await lab.ask('fill', { path: [0, 0, '3d'], frequencies: [0.99, 0.01], revision });
   assert.equal(filled.ok, true, filled.code);
-  assert.deepEqual(support(filled.result.strategy[1]), [0], 'QsQh alone bets');
+  const bets = support(filled.result.strategy[1]);
+  assert.equal(bets.length, 1, 'one hand bets');
+  assert.equal(ranks(bets[0]), sixFive, 'the hand that bets is a 65s');
 });
 
 test('admitLocks says a solve with locks fits exactly where its start does: the child\'s own share and the locks\' counted', async () => {
