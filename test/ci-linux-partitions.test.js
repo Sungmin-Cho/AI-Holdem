@@ -134,6 +134,13 @@ test('a partition is its NAMED groups in order, then its hashed test files, and 
   assert.deepEqual(unnamedFiles(files.filter((name) => !name.includes('/'))), unnamed);
 });
 
+test('the hash assignments stay fixed', () => {
+  // future-area-55696 is on the mixed-b side of the last boundary by its first 16 bits and on the rest side by its first 32.
+  assert.deepEqual(['archive.test.js', 'cards.test.js', 'lab-kernel.test.js', 'policy-v2.test.js', 'future-area-55696.test.js'].map((name) => [name, spreadPartition(name)]), [
+    ['archive.test.js', 'rest'], ['cards.test.js', 'mixed-b'], ['lab-kernel.test.js', 'mixed-b'], ['policy-v2.test.js', 'mixed-b'], ['future-area-55696.test.js', 'rest'],
+  ]);
+});
+
 // #550: every unnamed file used to run in rest, so each new one grew that partition until it was cancelled at the cap.
 test('unnamed test files spread over every partition by a stable hash, so a new file neither piles onto one nor moves another', () => {
   const files = realInventory();
@@ -143,7 +150,10 @@ test('unnamed test files spread over every partition by a stable hash, so a new 
   for (const partition of LINUX_PARTITION_NAMES) assert.ok(unnamed.some((name) => linuxPartition(files, partition).includes(name)), `${partition} has an unnamed file`);
   // 400 files nobody pinned, as future ones will be: each partition gets its weight's share of them, within 8 points.
   const added = Array.from({ length: 400 }, (_, index) => `future-area-${index}.test.js`);
+  // Any basename is hashed, whatever it is spelled with.
+  added.push('a_b.test.js', 'Upper.Case.test.js', 'with space.test.js');
   const grown = [...files, ...added].sort();
+  for (const name of added) assert.ok(linuxPartition(grown, hashPartition(name)).includes(name), name);
   assert.deepEqual([...LINUX_PARTITION_NAMES.flatMap((name) => linuxPartition(grown, name)), ...PRE_RUN].sort(), grown, 'every new file runs exactly once');
   const total = Object.values(LINUX_SPREAD).reduce((sum, weight) => sum + weight, 0);
   for (const partition of LINUX_PARTITION_NAMES) {
@@ -377,7 +387,9 @@ test('a partition over 35 minutes writes one warning on Actions when it ends, an
   }
   for (const elapsed of [34, 35]) assert.deepEqual(await runWithClock({ elapsed, outcome: { code: 3 } }), { code: 3, output: '' });
   // Over the line by a millisecond is over: the minutes are compared as measured, not rounded.
-  for (const elapsed of [35 + 1 / 60_000, 35.01]) assert.match((await runWithClock({ elapsed })).output, /^::warning /, String(elapsed));
+  for (const [elapsed, shown] of [[35 + 1 / 60_000, '35.0'], [35.01, '35.0'], [35.26, '35.3']]) {
+    assert.ok((await runWithClock({ elapsed })).output.startsWith(`::warning title=Linux partition test time::services ran its tests for ${shown} min (over 35);`), String(elapsed));
+  }
   for (const env of [{}, { GITHUB_ACTIONS: 'false' }]) assert.equal((await runWithClock({ elapsed: 36, env })).output, '');
   const signal = await runWithClock({ elapsed: 36, outcome: { signal: 'SIGTERM' } });
   assert.equal(signal.code, 1);
@@ -451,8 +463,8 @@ test('the CLI exits with the status of the partition it ran', (t) => {
   }
 });
 
-// The real command with its own environment, clock and stdout. In the command's process only, a preload moves Date.now on by 36
-// minutes between its two readings and holds the warning's write back, as a full log pipe does: the command must not end before
+// The real command with its own environment, clock and stdout. In the command's process only, a preload moves Date.now on by 35
+// minutes and a millisecond between its two readings and holds the warning's write back, as a full log pipe does: the command must not end before
 // its output is out, whether its tests passed or failed.
 test('the CLI warns on Actions by its own clock and does not end before the log has taken the warning', (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-linux-warn-')));
@@ -465,7 +477,7 @@ test('the CLI warns on Actions by its own clock and does not end before the log 
   const preload = path.join(root, 'preload.mjs');
   fs.writeFileSync(preload, `if (process.argv[1]?.endsWith('ci-linux-partitions.mjs') && process.argv[2] === 'run') {
   let readings = 0;
-  Date.now = () => 36 * 60_000 * readings++;
+  Date.now = () => (35 * 60_000 + 1) * readings++;
   const write = process.stdout.write.bind(process.stdout);
   process.stdout.write = (text, ...rest) => (String(text).startsWith('::warning') ? (setTimeout(() => write(text, ...rest), 300), false) : write(text, ...rest));
 }
@@ -479,7 +491,7 @@ test('the CLI warns on Actions by its own clock and does not end before the log 
     for (const stub of stubs) fs.writeFileSync(stub, body);
     const warned = run('true');
     assert.equal(warned.status, status, warned.stdout + warned.stderr);
-    assert.equal(warned.stdout.match(/^::warning title=Linux partition test time::rest ran its tests for 36\.0 min \(over 35\);/gm)?.length, 1, warned.stdout);
+    assert.equal(warned.stdout.match(/^::warning title=Linux partition test time::rest ran its tests for 35\.0 min \(over 35\);/gm)?.length, 1, warned.stdout);
     const quiet = run('false');
     assert.equal(quiet.status, status, quiet.stdout + quiet.stderr);
     assert.doesNotMatch(quiet.stdout, /::warning/);
@@ -551,7 +563,7 @@ test('Linux aggregate preserves both required check names and passes only throug
 
 // The required checks `Node 20.x (ubuntu-latest)` and `Node 22.x (ubuntu-latest)` are green only when every partition of both Node
 // versions is: a partition the aggregate did not wait for (mixed-b is the newest, #550) could fail behind a green check.
-test('the Linux required checks fail when any one partition failed, was cancelled or never ran', async () => {
+test('the Linux required checks fail when any one partition did not succeed or never ran', async () => {
   const workflowText = fs.readFileSync(path.join(ROOT, '.github/workflows/test.yml'), 'utf8');
   const expected = ['20.x', '22.x'].flatMap((version) => ['services', 'loops', 'mixed', 'mixed-b', 'rest'].map((name) => `Node ${version} (ubuntu-latest, ${name})`));
   assert.deepEqual(expectedLegNames(workflowText, 'test'), expected);
@@ -568,10 +580,11 @@ test('the Linux required checks fail when any one partition failed, was cancelle
   const passed = await judge(green);
   assert.equal(passed.code, 0, passed.text);
   for (const [index, name] of expected.entries()) {
-    for (const conclusion of ['failure', 'cancelled']) {
-      const run = await judge(green.map((job, at) => (at === index ? { ...job, conclusion } : job)));
-      assert.equal(run.code, 1, `${name} ${conclusion}`);
-      assert.ok(run.text.includes(`FAIL ${name} |`), `${name} ${conclusion}: ${run.text}`);
+    for (const over of [...['failure', 'cancelled', 'skipped', 'timed_out', 'neutral'].map((conclusion) => ({ conclusion })),
+      { status: 'in_progress', conclusion: null }, { status: 'queued', conclusion: null }]) {
+      const run = await judge(green.map((job, at) => (at === index ? { ...job, ...over } : job)));
+      assert.equal(run.code, 1, `${name} ${JSON.stringify(over)}`);
+      assert.ok(run.text.includes(`FAIL ${name} |`), `${name} ${JSON.stringify(over)}: ${run.text}`);
     }
     const absent = await judge(green.filter((_, at) => at !== index));
     assert.equal(absent.code, 1, `${name} absent`);
