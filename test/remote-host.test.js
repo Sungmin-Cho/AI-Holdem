@@ -76,7 +76,7 @@ test("remote names normalize to the Host and Origin spellings a browser sends", 
   for (const [route, kind] of [["/api/app", "host"], ["/api/room", "host"], ["/api/commands", "host"], ["/api/commands/r-1", "host"],
     ["/api/app/interrupt-decision", "host"], [`/api/game/${GAME}/events`, "host"], [`/api/game/${GAME}/reveal`, "host"],
     ["/api/host/login", "login"], ["/api/host/logout", "logout"], ["/api/stop", "forbidden"], ["/api/prefill", "forbidden"],
-    ["/api/study", "study"], ["/api/join", "not-found"], ["/api/p/state", "not-found"], [`/api/game/${GAME}/other`, "not-found"],
+    ["/api/study", "study"], ["/api/study/restart", "study"], ["/api/join", "not-found"], ["/api/p/state", "not-found"], [`/api/game/${GAME}/other`, "not-found"],
     ["/api/app/x", "not-found"], ["/api/commands/a/b", "not-found"], ["/api/nothing", "not-found"],
     // (#498: the lab's preflop routes are the study service's, never the remote listener's)
     ["/api/lab/preflop-solve", "not-found"], ["/api/lab/preflop-node", "not-found"], ["/api/lab/preflop-stop", "not-found"],
@@ -214,6 +214,10 @@ test("routes are classified before authentication: forbidden, study and particip
     const study = await request(port, { method: "POST", path: "/api/study", headers: auth });
     assert.equal(study.status, 409);
     assert.equal(study.json.code, "STUDY_LOCAL_ONLY");
+    // (#446) the restart of the study service is the loopback host's alone, and is refused before a session is looked at.
+    const restart = await request(port, { method: "POST", path: "/api/study/restart", headers: auth, body: { expectedInstanceId: "00000000-0000-4000-8000-000000000000" } });
+    assert.equal(restart.status, 409);
+    assert.equal(restart.json.code, "STUDY_LOCAL_ONLY");
     for (const target of ["/api/join", "/api/p/state", `/api/p/game/${GAME}/snapshot`, "/api/unknown", `/api/game/${GAME}/other`])
       assert.equal((await request(port, { path: target, headers: auth })).status, 404, target);
     // (#498) the lab's preflop routes, asked of the remote listener as the lab page asks them of the study service

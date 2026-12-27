@@ -31,6 +31,11 @@
       ><div class="help-menu"><button type="button" id="help-menu" class="ui-btn ui-btn--quiet" aria-expanded="false" aria-controls="help-menu-list"><span class="help-menu__label">도움말·설정</span></button
         ><div id="help-menu-list" class="help-menu__list" hidden><button type="button" id="open-help" class="ui-btn ui-btn--quiet">도움말</button><button type="button" id="open-display-settings" class="ui-btn ui-btn--quiet">표시 설정</button><button type="button" id="logout" class="ui-btn ui-btn--quiet" hidden>로그아웃</button></div></div>
     </header>
+    <section id="study-version" class="study-version" role="status" aria-label="학습 서비스 버전" hidden>
+      <p id="study-version-text" class="study-version__text"></p>
+      <button type="button" id="study-restart" class="ui-btn ui-btn--quiet" hidden>다시 시작</button>
+      <button type="button" id="study-restart-cancel" class="ui-btn ui-btn--quiet" hidden>취소</button>
+    </section>
     <main id="setup" class="lobby-setup">
       <form id="setup-form" class="lobby-grid" novalidate>
         <div class="lobby-main">

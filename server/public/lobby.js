@@ -88,6 +88,8 @@ async function api(url, options = {}) {
       status: response.status,
       // Only an INVALID_SETUP answer names the setup item the server refused.
       ...(data.code === "INVALID_SETUP" && typeof data.field === "string" ? { field: data.field } : {}),
+      // #446: whether the measured run a refused restart found is known to be open (true) or only not ruled out (null).
+      ...(data.code === "OPEN_RUN" ? { measuredRunOpen: data.measuredRunOpen === true ? true : null } : {}),
     });
   return data;
 }
@@ -1134,6 +1136,69 @@ if (remoteHost) {
     location.replace(loginPath());
   };
 }
+// #446: the study service's version notice, in a place of its own beside the study button (`paintNotices()` repaints its list
+// whole, so a notice kept there would be lost). Facts only: that the running service's code differs from the disk's, what a
+// restart does, and - once a restart is refused because a measured run is open - that it is, before the user decides again.
+// The instance the notice was raised for is the one every click names; it is never replaced by a newer one.
+const STUDY_TEXT = {
+  stale: "실행 중인 학습 서비스의 코드가 지금 디스크의 코드와 다릅니다. 다시 시작하면 디스크의 코드로 뜹니다. 다시 시작한 뒤에도 진행 중인 게임의 테이블 링크는 재시작 전 학습실 주소를 가리킬 수 있습니다. 로비의 학습 단추는 현재 주소를 확인합니다.",
+  open: "측정 실행이 열려 있습니다. 다시 시작하면 열린 학습 창의 연결이 끊기고 풀이 중인 계산이 멈춥니다. 기록은 디스크에 남습니다.",
+  unknown: "측정 실행이 열려 있는지 확인하지 못했습니다. 다시 시작하면 열린 학습 창의 연결이 끊기고 풀이 중인 계산이 멈출 수 있습니다.",
+  release: "학습 서비스가 드릴 잠금을 놓지 못했습니다. 학습 서비스를 다시 시작하면 풀립니다.",
+  gone: "그 사이 학습 서비스가 바뀌었습니다. 학습 단추로 다시 확인해 주세요.",
+  done: "학습 서비스를 다시 시작했습니다.",
+};
+let studyVersion = null; // { instanceId, step: "stale" | "open" | "unknown" | "release" | "gone" | "done", busy }
+function paintStudyVersion() {
+  const box = $("study-version");
+  if (!studyVersion) { box.hidden = true; return; }
+  const { step, busy } = studyVersion;
+  box.hidden = false;
+  $("study-version-text").textContent = STUDY_TEXT[step];
+  const restart = $("study-restart"), cancel = $("study-restart-cancel");
+  restart.hidden = step === "gone" || step === "done";
+  restart.textContent = step === "stale" ? "다시 시작" : "그래도 다시 시작";
+  restart.disabled = busy === true;
+  cancel.hidden = step === "stale" || step === "gone" || step === "done";
+  cancel.disabled = busy === true;
+}
+function noteStudyVersion(version) {
+  studyVersion = version?.state === "stale" && typeof version.instanceId === "string"
+    ? { instanceId: version.instanceId, step: "stale", busy: false }
+    : null;
+  paintStudyVersion();
+}
+async function restartStudy(confirmOpenRun) {
+  if (!studyVersion || studyVersion.busy) return;
+  const target = studyVersion;
+  target.busy = true;
+  paintStudyVersion();
+  try {
+    // Inspect, stop and ensure each have a budget of their own (minutes on Windows); this waits for all of them.
+    const result = await api("/api/study/restart", {
+      method: "POST",
+      body: JSON.stringify({ expectedInstanceId: target.instanceId, ...(confirmOpenRun ? { confirmOpenRun: true } : {}) }),
+      timeoutMs: 300000,
+    });
+    studyVersion = result.version?.state === "stale" && typeof result.version.instanceId === "string"
+      ? { instanceId: result.version.instanceId, step: "stale", busy: false }
+      : { instanceId: target.instanceId, step: "done", busy: false };
+    paintStudyVersion();
+  } catch (e) {
+    target.busy = false;
+    if (e.message === "OPEN_RUN") target.step = e.measuredRunOpen === true ? "open" : "unknown";
+    else if (e.message === "STUDY_RESTART_RELEASE_FAILED") target.step = "release";
+    else if (e.message === "STALE_SERVICE" || e.message === "UNVERSIONED_SERVICE") target.step = "gone";
+    else showError(e);
+    paintStudyVersion();
+  }
+}
+$("study-restart").onclick = () => restartStudy(studyVersion?.step !== "stale");
+$("study-restart-cancel").onclick = () => {
+  if (!studyVersion || studyVersion.busy) return;
+  studyVersion.step = "stale";
+  paintStudyVersion();
+};
 $("study").onclick = async () => {
   const tab = window.open("about:blank", "_blank");
   try {
@@ -1142,6 +1207,8 @@ $("study").onclick = async () => {
     // attach 경로조차 ACL 증명이 동기 PowerShell 자식이라 27–35s가 걸린 실측이
     // 있다. 10s 기본값은 그 일을 항상 중도 포기해 빈 탭만 닫았다.
     const result = await api("/api/study", { method: "POST", timeoutMs: 150000 });
+    // An answer without a `version` (an app that does not say) leaves the notice, if any, as it was cleared: nothing is claimed.
+    noteStudyVersion(result.version);
     if (tab) {
       tab.opener = null;
       tab.location = result.url;
