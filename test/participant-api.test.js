@@ -151,7 +151,7 @@ test('public listener 404s host APIs and serves join', async () => {
   registerOwnedServer(app.server, 'app-loopback');
   try {
     const publicOrigin = `http://127.0.0.1:${app.publicPort}`;
-    for (const pathName of ['/api/app', '/api/commands', '/api/stop', '/api/room', '/api/prefill', '/api/study', '/.app/descriptor.json']) {
+    for (const pathName of ['/api/app', '/api/commands', '/api/stop', '/api/room', '/api/prefill', '/api/study', '/api/lab/analysis', '/api/lab/analysis-run', '/api/lab/analysis-start', '/api/lab/analysis-stop', '/.app/descriptor.json']) {
       for (const method of ['GET', 'POST', 'PUT']) {
         const res = await fetch(`${publicOrigin}${pathName}`, {
           method,
