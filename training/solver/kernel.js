@@ -195,9 +195,15 @@ export function createPart({ spot: given, utility, lanes = null, role, entries =
   if (!hot || role !== 'shard' || entries.length === 0 || !hotEligible({ spot, general: utility.general, lanes, locks, binding })) return createOnePart({ ...options, entries });
   const { heaps, reason } = openHeaps(spot, entries, hot.limit);
   if (!heaps) return createOnePart({ ...options, entries, engine: { name: 'js', reason } });
-  const parts = heaps.map((heap) => createOnePart({ ...options, entries: entries.slice(heap.plan.from, heap.plan.from + heap.plan.count), heap, engine: { name: 'wasm', reason: null } }));
+  // They answer one after another, of the same templates: what queries leave is made once for all of them.
+  const queries = queryMemory();
+  const parts = heaps.map((heap) => createOnePart({ ...options, entries: entries.slice(heap.plan.from, heap.plan.from + heap.plan.count), heap, engine: { name: 'wasm', reason: null }, queries }));
   return parts.length === 1 ? parts[0] : joined(parts, heaps.map(({ plan }) => plan.from), entries.length);
 }
+
+// What the queries of a part leave behind (kernel-split.js keptBytes counts it): vectors for each depth, its depth tables,
+// and the first level of the query arena. A part on ordinary arrays has the vectors of its traversals there too.
+const queryMemory = () => ({ pool: [], depths: null, base: -1 });
 
 // The parts of one shard's heaps as the one part they are: part h has the entries from starts[h] on.
 function joined(parts, starts, count) {
@@ -233,8 +239,8 @@ function joined(parts, starts, count) {
 }
 
 // createPart's part of `spot`, its own copy. With `heap` (kernel-heap.js openHeaps) a shard whose storage, tables, levels
-// and arenas are in it.
-function createOnePart({ spot, utility, lanes, role, entries, binding, locks, heap = null, engine = null }) {
+// and arenas are in it; `queries` is then the one queryMemory of all the heaps of the shard.
+function createOnePart({ spot, utility, lanes, role, entries, binding, locks, heap = null, engine = null, queries = queryMemory() }) {
   if (binding !== null) {
     const sealed = SEALED.get(binding);
     if (sealed?.description !== spot.description) throw coded('SOLVER_INTERNAL', 'shared storage that was not bound to this spot');
@@ -349,7 +355,7 @@ function createOnePart({ spot, utility, lanes, role, entries, binding, locks, he
   }
 
   // ------------------------------------------------------------ scratch
-  const pool = [];
+  const { pool } = queries;
   function scratch(depth, slot) {
     const level = pool[depth] ?? (pool[depth] = []);
     return level[slot] ?? (level[slot] = new Float64Array(maxN));
@@ -1201,10 +1207,9 @@ function createOnePart({ spot, utility, lanes, role, entries, binding, locks, he
   // past the exit): a query walks from there, so each level of scratch vectors is asked for no more than a traversal asks.
   const exitTemplates = templates[rootTemplate].exitTemplate;
   // Per template: each node's depth below the template's root, and the node of each exit.
-  let depthsOf = null;
   function depths() {
-    if (depthsOf) return depthsOf;
-    depthsOf = templates.map((T) => {
+    if (queries.depths) return queries.depths;
+    queries.depths = templates.map((T) => {
       const below = new Int32Array(T.size);
       const exitNode = new Int32Array(T.exits);
       // A node comes after its parent in a template.
@@ -1215,13 +1220,12 @@ function createOnePart({ spot, utility, lanes, role, entries, binding, locks, he
       }
       return { below, exitNode };
     });
-    return depthsOf;
+    return queries.depths;
   }
   // The first level of the query arena: one past the deepest a traversal of this part goes (the levels of an exit's
   // child template start one past the exit; a shard meets its entries no deeper than the whole tree does).
-  let arenaBase = -1;
   function queryBase() {
-    if (arenaBase >= 0) return arenaBase;
+    if (queries.base >= 0) return queries.base;
     const all = depths();
     const deepest = new Int32Array(templates.length).fill(-1);
     const from = (t) => {
@@ -1236,8 +1240,8 @@ function createOnePart({ spot, utility, lanes, role, entries, binding, locks, he
       deepest[t] = most;
       return most;
     };
-    arenaBase = from(rootTemplate) + 1;
-    return arenaBase;
+    queries.base = from(rootTemplate) + 1;
+    return queries.base;
   }
   function instanceOf(address) {
     const bad = () => coded('SOLVER_SPEC_INVALID', 'address');

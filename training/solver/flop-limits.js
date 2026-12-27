@@ -85,8 +85,9 @@ export const FLOP_CHILD_BYTES = 256 * 1024 ** 2;
  * What the queries of a flop solve hold at most, on `threads` workers: an answer reads the strategies of a path's
  * decisions and one node's, the values of that node's actions, and the reach they were asked with (kernel-view.js
  * VIEW_LIMITS); the main thread keeps them, and a second set while they arrive. A part that answers has the vectors it
- * answers with, and what it keeps from its first query on: its arena and its tables; of a shard in several heaps, each of
- * them (`shares`: the holders of a shard in kernel-split.js kernelBudget's `hot`, or null), and never less than one on ordinary arrays.
+ * answers with, and what it keeps from its first query on: its arena and its tables. The heaps of a shard share
+ * them (`shares`: the holders of a shard in kernel-split.js kernelBudget's `hot`, or null); one in heaps is never counted
+ * for less than one on ordinary arrays.
  */
 export function flopQueryBytes(kernelSpot, threads, shares = null) {
   const { templateSet, layout } = kernelSpot;

@@ -392,6 +392,46 @@ test('a part on heaps holds what the estimate counts, to the byte, and refuses a
   }
 });
 
+test('what queries leave in a shard in several heaps is what they leave in one: another heap adds nothing', () => {
+  const kernelSpot = prepareKernelSpot(ODD);
+  const { templates, root } = kernelSpot.templateSet;
+  const { entries: [entries], slots } = planSplit(kernelSpot, { threads: 0 });
+  const [limit] = [...limitsFor(kernelSpot, entries).values()].slice(-1);
+  const { heaps } = heapPlan(kernelSpot, entries, limit);
+  assert.equal(heaps.length, 4);
+  const part = createPart({ spot: kernelSpot, utility: chipUtility(kernelSpot), role: 'shard', entries, hot: { limit } });
+  part.begin(0);
+  for (const pl of [0, 1]) part.evaluate(pl, 0, new Float64Array(slots * part.size[1 - pl]).fill(1), new Float64Array(entries.length * part.size[pl]));
+  // Every decision of a heap: of each entry's block, and below each of its exits for the first card.
+  const askAll = ({ from, count }) => {
+    for (let entry = from; entry < from + count; entry += 1) {
+      const t = templates[root].exitTemplate[entries[entry].slot];
+      const ask = (T, exit, next) => {
+        for (let node = 0; node < T.size; node += 1) {
+          if (T.kind[node] !== NODE.DECISION) continue;
+          part.averageAt({ entry, exit, next, node });
+          part.valuesFrom({ entry, exit, next, node }, T.player[node], new Float64Array(part.size[1 - T.player[node]]));
+        }
+      };
+      ask(templates[t], -1, -1);
+      for (let exit = 0; exit < templates[t].exits; exit += 1) ask(templates[templates[t].exitTemplate[exit]], exit, 0);
+    }
+  };
+  // The bytes of the arrays made meanwhile. Asked again, a heap makes its answers and nothing else.
+  const made = (run) => {
+    const real = [Int32Array, Float64Array];
+    let bytes = 0;
+    [globalThis.Int32Array, globalThis.Float64Array] = real.map((Type) => new Proxy(Type, { construct(...args) { const array = Reflect.construct(...args); bytes += array.byteLength; return array; } }));
+    try { run(); } finally { [globalThis.Int32Array, globalThis.Float64Array] = real; }
+    return bytes;
+  };
+  const left = heaps.map((heap) => { const first = made(() => askAll(heap)); return first - made(() => askAll(heap)); });
+  assert.ok(left[0] > 0, 'the first question makes them');
+  assert.deepEqual(left.slice(1), [0, 0, 0]);
+  const { kept } = estimateKernelBytes(kernelSpot, { threads: 0, hot: { limit } }).coordinator.hot;
+  assert.ok(left[0] <= kept, `${left[0]} of ${kept}`);
+});
+
 test('a heap one page smaller than the largest entry needs leaves the shard on ordinary arrays, and says so', () => {
   const kernelSpot = prepareKernelSpot(FLOP);
   const { entries: [entries] } = planSplit(kernelSpot, { threads: 0 });

@@ -527,7 +527,7 @@ export function queryTableBytes(spot) {
   return 4 * templates.reduce((sum, T) => sum + T.size + T.exits + 1, 0);
 }
 
-// What a part keeps from its first query on: its arena, and its tables.
+// What a part keeps from its first query on: its arena, and its tables. The heaps of a shard share them.
 const keptBytes = (spot, choice, shard) => queryArenaVectors(spot, choice, shard) * 8 * Math.max(...spot.layout.counts) + queryTableBytes(spot);
 
 /**
@@ -592,7 +592,7 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
     // The child vectors of its entries (both players) and the slot reach it reads.
     const messages = list.length * 8 * (n[0] + n[1]) + plan.slots * 8 * maxN;
     return { storage, tables, scratch: (upper ? scratch.upper : 0) + (shard ? below : 0), messages, templates: templates * (parts + 2),
-      ...(planned ? { hot: { heaps: heaps.map(({ bytes }) => bytes), storage: entryBytes(list), kept: heaps.length * keptBytes(spot, heaped, true) } } : {}) };
+      ...(planned ? { hot: { heaps: heaps.map(({ bytes }) => bytes), storage: entryBytes(list), kept: keptBytes(spot, heaped, true) } } : {}) };
   };
   const total = (share) => share.storage + share.tables + share.scratch + share.messages + share.templates + share.base;
   let coordinator;

@@ -40,7 +40,7 @@ let known = null;
 export function forgetHotCheck() { known = null; }
 
 /**
- * What this process holds at most while hotCheck runs, counted as a solve on no worker is (kernelBudget): the solve in a
+ * What the check itself holds at most while hotCheck runs, counted as a solve on no worker is (kernelBudget): the solve in a
  * heap and, when its answer is not the written one, the JavaScript kernel's beside it. 0 once it is known: nothing is run.
  */
 export function hotCheckBytes() {

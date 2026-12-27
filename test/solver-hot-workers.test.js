@@ -124,7 +124,7 @@ test('the check has let go of its heap when it returns, whichever answer it is c
     const registry = new FinalizationRegistry((k) => gone.push(k));
     WebAssembly.Memory = function Memory(options) { const memory = new Real(options); registry.register(memory, made); made += 1; return memory; };
     const said = hotCheck(...JSON.parse(process.argv[1]));
-    for (let k = 0; k < 5; k += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    for (let k = 0; k < 400 && gone.length < made; k += 1) await new Promise((resolve) => setTimeout(resolve, 5));
     console.log(JSON.stringify([said, made, gone]));`;
   for (const [args, reason] of [[[], null], [['another answer'], 'pin-stale']]) {
     const run = spawnSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script, JSON.stringify(args)], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 60_000 });
@@ -479,35 +479,35 @@ test('what a flop solve of the lab needs does not count the copy of an export, a
   }
 });
 
-test('what queries leave in a shard is counted once for each of its heaps: in an export\'s need and in what the lab admits', () => {
+test('what queries leave in a shard is counted once, in however many heaps it is: in an export\'s need and in what the lab admits', () => {
   const kernelSpot = prepareKernelSpot(FLOP);
   const { entries: [entries] } = planSplit(kernelSpot, { threads: 1 });
   const whole = heapPlan(kernelSpot, entries, HOT_LIMIT).heaps[0].bytes;
   const limit = Math.ceil(whole / 2.5 / PAGE) * PAGE;
   const { length } = heapPlan(kernelSpot, entries, limit).heaps;
   assert.ok(length >= 3, `${length} heaps`);
-  // Each heap is a part of its own: its query arena and its tables.
+  // The query arena and the tables, which its heaps share.
   const each = queryArenaVectors(kernelSpot, hotChoice(kernelSpot.templateSet.templates), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
   const [one, several] = [HOT, { limit }].map((hot) => kernelBudget(kernelSpot, { threads: 1, hot }));
-  assert.deepEqual([one.hot.workers[0].hot.kept, several.hot.workers[0].hot.kept], [each, length * each]);
-  assert.equal(several.hot.kept - one.hot.kept, (length - 1) * each);
-  // All of it: the upper part's, once, and each heap's of every shard, whichever thread has it.
+  assert.deepEqual([one.hot.workers[0].hot.kept, several.hot.workers[0].hot.kept], [each, each]);
+  assert.equal(several.hot.kept, one.hot.kept);
+  // All of it: the upper part's, and every shard's, whichever thread has it.
   const upper = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), false) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
   for (const threads of [0, 1, 2, 5]) {
     const { hot: { kept, coordinator, workers } } = kernelBudget(kernelSpot, { threads, hot: { limit } });
-    const heaps = (threads === 0 ? [coordinator] : workers).map((share) => share.hot.heaps.length);
-    assert.equal(heaps.length, Math.max(threads, 1));
-    assert.equal(kept, upper + heaps.reduce((sum, count) => sum + count, 0) * each, `${threads} threads`);
+    const shards = threads === 0 ? [coordinator] : workers;
+    assert.equal(shards.length, Math.max(threads, 1));
+    assert.equal(kept, upper + shards.length * each, `${threads} threads`);
   }
   // (Never less than a shard on ordinary arrays keeps.)
   const plain = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
-  assert.equal(flopQueryBytes(kernelSpot, 1, several.hot.workers) - flopQueryBytes(kernelSpot, 1), length * each - plain);
+  assert.equal(flopQueryBytes(kernelSpot, 1, several.hot.workers) - flopQueryBytes(kernelSpot, 1), Math.max(each, plain) - plain);
   assert.equal(flopQueryBytes(kernelSpot, 1, one.hot.workers) - flopQueryBytes(kernelSpot, 1), Math.max(each, plain) - plain);
-  assert.equal(flopBytes(kernelSpot, 0, { limit }) - flopBytes(kernelSpot, 0), length * each - Math.max(each, plain) + kernelBudget(kernelSpot, { threads: 0, hot: { limit } }).total - kernelBudget(kernelSpot, { threads: 0, hot: HOT }).total, 'and with no worker');
+  assert.equal(flopBytes(kernelSpot, 0, { limit }) - flopBytes(kernelSpot, 0), kernelBudget(kernelSpot, { threads: 0, hot: { limit } }).total - kernelBudget(kernelSpot, { threads: 0, hot: HOT }).total, 'and with no worker');
   assert.equal(flopBytes(kernelSpot, 1, { limit }), several.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, 1, several.hot.workers));
 });
 
-test('of workers with unequal numbers of heaps, what each keeps is counted', () => {
+test('of workers with unequal numbers of heaps, what each keeps is counted once', () => {
   const kernelSpot = prepareKernelSpot(FLOP);
   const each = queryArenaVectors(kernelSpot, hotChoice(kernelSpot.templateSet.templates), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
   const plain = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
@@ -515,7 +515,7 @@ test('of workers with unequal numbers of heaps, what each keeps is counted', () 
     const limit = pages * PAGE;
     const { total, hot } = kernelBudget(kernelSpot, { threads, hot: { limit } });
     assert.deepEqual(hot.workers.map((worker) => worker.hot.heaps.length), heaps);
-    const kept = heaps.reduce((sum, count) => sum + count * each - plain, 0);
+    const kept = heaps.length * (Math.max(each, plain) - plain);
     assert.equal(flopQueryBytes(kernelSpot, threads, hot.workers), flopQueryBytes(kernelSpot, threads) + kept);
     const bytes = total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads) + kept;
     assert.deepEqual([bytes, bytes - 1].map((at) => admitFlopAt(kernelSpot, { threads, limit: at, hot: { limit } }).hot), [true, false]);

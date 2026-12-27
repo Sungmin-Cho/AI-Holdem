@@ -131,9 +131,9 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *   active        how many of the shard workers compute at once (all of them when omitted); see setActive
  *   maxBytes      SOLVER_TOO_LARGE, before any worker starts, when estimateKernelBytes says more; and of a solve in heaps
  *                 when its export, which copies them, would hold more (exportNeed: refused before it begins)
- *                 The limit is on what those estimates count: small things of the coordinator (the utility, the plan) are
- *                 in the measured base of the process, and what queries keep is not in it: who asks them admits it too, as
- *                 the lab does (training/solver/flop-limits.js flopQueryBytes)
+ *                 The limit is on what those estimates count. At the start that is not what queries will keep: who asks
+ *                 queries admits it too, as the lab does (training/solver/flop-limits.js flopQueryBytes); the export's
+ *                 need counts it. The lists of the split are in none
  *   utility       a general utility table (kernel-utility.js generalUtility); omitted, the spot's own: chip EV, or a
  *                 tournament spot's ICM table (spotUtility, which refuses one given for such a spot)
  *   signal        an AbortSignal: aborting closes the solver (SOLVER_CLOSED)
