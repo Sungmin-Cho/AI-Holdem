@@ -17,6 +17,8 @@ const between = (source, from, to) => {
   return source.slice(start, end);
 };
 const SLICE = between(lobbySource, '// #446: the study service\'s version notice', '$("study").onclick = ');
+const STUDY_CLICK = between(lobbySource, '$("study").onclick = ', 'for(const dialog');
+const API_SOURCE = between(lobbySource, 'async function api(', 'let interruptBusy');
 
 function page(answers, { without = [] } = {}) {
   const elements = new Map();
@@ -39,7 +41,7 @@ function page(answers, { without = [] } = {}) {
     showError: (error) => errors.push(error),
     window: { open: () => tab },
   });
-  vm.runInContext(`${SLICE}\nglobalThis.__study = { note: noteStudyVersion, state: () => studyVersion, restart: restartStudy };`, context);
+  vm.runInContext(`${SLICE}\n${STUDY_CLICK}\nglobalThis.__study = { note: noteStudyVersion, state: () => studyVersion, restart: restartStudy };`, context);
   return { element, calls, errors, tab, study: context.__study, click: (id) => element(id).onclick() };
 }
 const refusal = (code, extra = {}) => Object.assign(new Error(code), { status: 409, ...extra });
@@ -183,4 +185,37 @@ test('#446: opening the study room while a restart is being answered neither res
   finish();
   await first;
   assert.equal(visible(p).text, '학습 서비스를 다시 시작했습니다.');
+});
+
+test('#446: the Study button opens the tab the answer names whether or not the answer says a version, and shows the notice it was given', async () => {
+  const a = page(async () => ({ url: 'http://127.0.0.1:1/study' }));
+  await a.click('study');
+  assert.equal(a.tab.location, 'http://127.0.0.1:1/study');
+  assert.equal(a.tab.opener, null);
+  assert.deepEqual(a.errors, []);
+  assert.deepEqual(a.calls.map((call) => [call.url, call.timeoutMs]), [['/api/study', 150000]]);
+  assert.equal(visible(a).box, false);
+  const b = page(async () => ({ url: 'http://127.0.0.1:2/study', version: { state: 'stale', instanceId: STALE } }));
+  await b.click('study');
+  assert.equal(b.tab.location, 'http://127.0.0.1:2/study');
+  assert.equal(visible(b).box, true);
+  assert.equal(visible(b).restart, '다시 시작');
+});
+
+test('#446: the shipped api() carries what a refused restart found: an open measured run is known (true) or only not ruled out (null)', async () => {
+  const run = async (data, status = 409) => {
+    const context = vm.createContext({
+      sessionStorage: { getItem: () => 'token', removeItem() {} },
+      fetch: async () => ({ ok: status < 400, status, json: async () => data }),
+      AbortSignal, remoteHost: false, HOST_TOKEN_KEY: 'k', goToLogin() {},
+    });
+    vm.runInContext(`${API_SOURCE}\nglobalThis.__api = api;`, context);
+    return context.__api('/api/study/restart', { method: 'POST' }).then(() => null, (error) => error);
+  };
+  assert.equal((await run({ code: 'OPEN_RUN', measuredRunOpen: true })).measuredRunOpen, true);
+  assert.equal((await run({ code: 'OPEN_RUN', measuredRunOpen: false })).measuredRunOpen, null);
+  assert.equal((await run({ code: 'OPEN_RUN' })).measuredRunOpen, null);
+  const other = await run({ code: 'STALE_SERVICE' });
+  assert.equal(other.message, 'STALE_SERVICE');
+  assert.equal(Object.hasOwn(other, 'measuredRunOpen'), false);
 });

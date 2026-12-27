@@ -993,7 +993,7 @@ export async function startAppServer({
       }
       // Never start one after a stop that did not happen as asked: the service was gone already, or another's.
       if (stopped?.stopped !== true || stopped.alreadyStopped === true) throw stale();
-      const service = await studyService.ensure(storeDir);
+      const service = await studyService.ensure(storeDir, { replacing: body.expectedInstanceId });
       json(res, 200, { url: service.studyUrl, version: studyVersionOf(service) });
       return;
     }

@@ -12,7 +12,7 @@ import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtur
 import { descriptorPath, lockPath, launch, request, readDescriptor } from './helpers/study-service-fixtures.mjs';
 import { startDrillServer } from '../tools/drill-server.js';
 import { startAppService } from '../tools/app-service.js';
-import { parseOwnedLockIdentity } from '../engine/state.js';
+import { parseOwnedLockIdentity, ownedIdentityStatus } from '../engine/state.js';
 import { REPO_ROOT, studyCodeClosure, studyCodeVersion, studyVersionState } from '../tools/study-code-version.js';
 import { inspectStudyService, studyRestartNotice } from '../tools/study-service.js';
 
@@ -51,18 +51,21 @@ async function oldClientAccepts(storeDir, change = {}) {
   const readOwner = () => parseOwnedLockIdentity(fs.readFileSync(path.join(lockPath(storeDir), 'pid'), 'utf8'));
   // The old reader's `sameLock`: the lock directory and its pid file are the same files (device and inode) before and after.
   const lockFiles = () => {
-    const dir = fs.statSync(lockPath(storeDir)), pid = fs.statSync(path.join(lockPath(storeDir), 'pid'));
+    // Exact (bigint) ids: two file ids above 2^53 that round to the same Number are different files.
+    const dir = fs.statSync(lockPath(storeDir), { bigint: true }), pid = fs.statSync(path.join(lockPath(storeDir), 'pid'), { bigint: true });
     return [dir.dev, dir.ino, pid.dev, pid.ino].join(':');
   };
   // The store's own identity as the old reader computed it (`ctx.storeIdentity`): the real path and the directory's device and inode as plain numbers.
   const real = fs.realpathSync(storeDir), stat = fs.statSync(real);
   const storeIdentity = createHash('sha256').update(JSON.stringify([real, Number(stat.dev), Number(stat.ino)])).digest('hex');
   const lockBefore = lockFiles();
+  const aliveOwner = (id) => (change.liveness ?? ((status) => status))(ownedIdentityStatus(id.pid, id.startTime));
   const text = readText();
   const value = (change.descriptor ?? ((v) => v))(JSON.parse(text));
   assert.ok(oldDescriptorFields(value), 'the old reader reads exactly these eight keys and values');
   assert.equal(value.storeIdentity, storeIdentity, 'the descriptor is the one of this store');
   const owner = readOwner();
+  assert.equal(aliveOwner(owner), 'alive', 'the lock owner is proved alive before the exchange');
   assert.equal(value.pid, owner.pid, 'the descriptor names the lock owner');
   assert.equal(value.startTime, owner.startTime);
   const ask = async (token) => {
@@ -80,6 +83,7 @@ async function oldClientAccepts(storeDir, change = {}) {
   assert.equal(readText(), text, 'the descriptor read again is the one read first');
   assert.equal((change.lockAfter ?? ((id) => id))(lockFiles()), lockBefore, 'the same lock directory and pid file before and after the answer');
   const after = (change.owner ?? ((o) => o))(readOwner());
+  assert.equal(aliveOwner(after), 'alive', 'and proved alive after it');
   assert.equal(after.pid, owner.pid, 'the same lock owner before and after the answer');
   assert.equal(after.startTime, owner.startTime);
   return value;
@@ -129,12 +133,15 @@ test('#446: a new service answers an old client as before, and the old client\'s
     { descriptor: (v) => { const { controlToken, ...rest } = v; return rest; } },
     { owner: (o) => ({ ...o, pid: o.pid + 1 }) },
     { owner: (o) => ({ ...o, startTime: `${o.startTime}x` }) },
+    // An owner whose liveness is not proved.
+    { liveness: () => 'dead' },
+    { liveness: () => 'unknown' },
     // The lock directory or its pid file replaced by another with the same owner text (another device or inode).
     { lockAfter: (id) => id.replace(/\d(?=:|$)/, (digit) => String((Number(digit) + 1) % 10)) },
     // A descriptor and a health answer that agree with each other on another store's identity.
     { descriptor: (v) => ({ ...v, storeIdentity: 'f'.repeat(64) }), health: (body) => ({ ...body, storeIdentity: 'f'.repeat(64) }) },
   ];
-  for (const change of bad) await assert.rejects(oldClientAccepts(storeDir, change), JSON.stringify(Object.keys(change)) + String(change.descriptor ?? change.health ?? change.owner ?? change.lockAfter));
+  for (const change of bad) await assert.rejects(oldClientAccepts(storeDir, change), JSON.stringify(Object.keys(change)) + String(change.descriptor ?? change.health ?? change.owner ?? change.lockAfter ?? change.liveness));
   // The same instance is still the one running: nothing in that exchange touched it.
   assert.equal(readDescriptor(storeDir).instanceId, handle.instanceId);
 });

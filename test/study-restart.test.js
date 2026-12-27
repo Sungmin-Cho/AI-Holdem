@@ -33,8 +33,11 @@ const gone = (pid, ms) => until(() => !alive(pid), ms);
 const DIAGNOSTICS = createOwnedTempDir('holdem-study-restart-diagnostics');
 process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS = DIAGNOSTICS;
 const childLog = () => { try { return fs.readFileSync(path.join(DIAGNOSTICS, 'study-children.log'), 'utf8'); } catch { return ''; } };
-async function assertCleanStop(pid, ...said) {
+async function assertCleanStop(child, pid, ...said) {
   await gone(pid, 30_000);
+  // The status the child ended with: a stop that ends in an exception ends it with 1, whatever it logged before.
+  if (child.exitCode === null && child.signalCode === null) await new Promise((resolve) => child.once('exit', resolve));
+  assert.deepEqual([child.exitCode, child.signalCode], [0, null], `the service child ended with status ${child.exitCode} signal ${child.signalCode}`);
   const lines = childLog().split('\n').filter((line) => line.includes(`pid=${pid}`));
   for (const line of said) assert.ok(lines.some((row) => row.startsWith(line)), `no "${line}" of pid ${pid} in:\n${childLog()}`);
   assert.ok(lines.some((row) => row.startsWith('STUDY_CHILD_STOPPED')), `the service of pid ${pid} did not say it stopped`);
@@ -73,7 +76,12 @@ function stopAfter(t, storeDir) {
     } catch { /* gone, or not ours to judge */ }
   });
 }
-const staleService = (t, extra = {}, storeDir) => launch(t, { testOptions: { codeVersion: OTHER_VERSION, ...extra } }, storeDir);
+// The child the test started is kept: how it ended (status, signal) is part of what a stop must get right.
+async function staleService(t, extra = {}, storeDir) {
+  let child = null;
+  const started = await launch(t, { testOptions: { codeVersion: OTHER_VERSION, ...extra }, onChild(c) { child = c; } }, storeDir);
+  return { ...started, child };
+}
 const openRun = (storeDir) => startDrill(storeDir, { mode: 'assessment', idempotencyKey: randomUUID(), ...SPOT });
 const control = (handle, storeDir, body) => {
   const descriptor = readDescriptor(storeDir);
@@ -84,7 +92,7 @@ const lockOwner = (storeDir) => {
 };
 
 test('#446: restart a stale service with no run open: a new instance of the disk\'s version, the old one gone', async (t) => {
-  const { storeDir, handle } = await staleService(t);
+  const { storeDir, handle, child } = await staleService(t);
   stopAfter(t, storeDir);
   const app = await appOn(t, storeDir);
   const opened = await post(app, '/api/study');
@@ -96,15 +104,15 @@ test('#446: restart a stale service with no run open: a new instance of the disk
   assert.notEqual(now.instanceId, handle.instanceId);
   assert.equal(now.serviceCodeVersion, studyCodeVersion());
   assert.equal(restarted.body.url, now.studyUrl);
-  await assertCleanStop(handle.pid, 'STUDY_CHILD_STOPPED restart requested');
+  await assertCleanStop(child, handle.pid, 'STUDY_CHILD_STOPPED restart requested');
   assert.deepEqual(Object.keys(readDescriptor(storeDir)).length, 8);
 });
 
 test('#446: an ordinary stop (no guard) ends the service child cleanly, as before', async (t) => {
-  const { storeDir, handle } = await staleService(t);
+  const { storeDir, handle, child } = await staleService(t);
   const stopped = await stopStudyService(storeDir, { expectedInstanceId: handle.instanceId });
   assert.deepEqual(stopped, { stopped: true, alreadyStopped: false });
-  await assertCleanStop(handle.pid, 'STUDY_CHILD_STOPPED shutdown requested');
+  await assertCleanStop(child, handle.pid, 'STUDY_CHILD_STOPPED shutdown requested');
 });
 
 test('#446: the restart names the instance the notice named: another one, a stopped one and a replacement are refused and nothing is started', async (t) => {
@@ -366,7 +374,7 @@ test('#446: a disposal that outlasts its bound is left behind: the replacement c
   if (skipOnWin32(t, 'POSIX lock semantics and signals; the disposal hold is POSIX-only')) return;
   const dir = createOwnedTempDir('holdem-study-dispose-late');
   const disposeHold = path.join(dir, 'dispose-hold');
-  const { storeDir, handle } = await staleService(t, { disposeHoldFile: disposeHold });
+  const { storeDir, handle, child } = await staleService(t, { disposeHoldFile: disposeHold });
   stopAfter(t, storeDir);
   const app = await appOn(t, storeDir);
   await openRun(storeDir);
@@ -375,7 +383,7 @@ test('#446: a disposal that outlasts its bound is left behind: the replacement c
   assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
   assert.notEqual(readDescriptor(storeDir).instanceId, handle.instanceId);
   // The bound fired and the process ended by itself (status 0, no stack) while the disposal was still held.
-  await assertCleanStop(handle.pid, 'STUDY_CHILD_STOPPED restart confirmed', 'STUDY_CHILD_CLOSE disposal-outlasted');
+  await assertCleanStop(child, handle.pid, 'STUDY_CHILD_STOPPED restart confirmed', 'STUDY_CHILD_CLOSE disposal-outlasted');
   fs.writeFileSync(disposeHold, '');
 });
 
@@ -383,7 +391,7 @@ test('#446: an acknowledged guarded stop is given its own time to finish: a call
   if (skipOnWin32(t, 'POSIX lock semantics and signals; the disposal hold is POSIX-only')) return;
   const dir = createOwnedTempDir('holdem-study-dispose-budget');
   const disposeHold = path.join(dir, 'dispose-hold');
-  const { storeDir, handle } = await staleService(t, { disposeHoldFile: disposeHold });
+  const { storeDir, handle, child } = await staleService(t, { disposeHoldFile: disposeHold });
   stopAfter(t, storeDir);
   // The caller's budget is 2 s; the service's disposal is held for about 3 s, which is within its own bound: the client must
   // wait for the descriptor and the lock to go, not give up at the end of what verification left of the first budget.
@@ -393,7 +401,44 @@ test('#446: an acknowledged guarded stop is given its own time to finish: a call
     () => stopStudyService(storeDir, { expectedInstanceId: handle.instanceId, guard: 'confirmed' }));
   assert.deepEqual(stopped, { stopped: true, alreadyStopped: false });
   assert.equal(fs.existsSync(path.join(storeDir, '.training', 'study.lock.d')), false);
-  await assertCleanStop(handle.pid, 'STUDY_CHILD_STOPPED restart confirmed');
+  await assertCleanStop(child, handle.pid, 'STUDY_CHILD_STOPPED restart confirmed');
+});
+
+test('#446: a guarded stop whose disposal fails is not held up by the bound\'s timer: the child ends at once, with status 0', async (t) => {
+  if (skipOnWin32(t, 'POSIX lock semantics and signals')) return;
+  const { storeDir, handle, child } = await staleService(t, { closeFailure: true });
+  const began = Date.now();
+  const stopped = await stopStudyService(storeDir, { expectedInstanceId: handle.instanceId, guard: 'confirmed' });
+  assert.deepEqual(stopped, { stopped: true, alreadyStopped: false });
+  // A stop returns once the service's pid is gone. The bound is 5 s: a timer left running after the rejection would keep the
+  // process up that long, and the stop would take that long.
+  assert.ok(Date.now() - began < 3000, `the stop took ${Date.now() - began} ms`);
+  await assertCleanStop(child, handle.pid, 'STUDY_CHILD_STOPPED restart confirmed', 'STUDY_CHILD_CLOSE LAB_FAILED');
+});
+
+test('#446: a study open that overlaps the old service\'s disposal does not take the restart\'s replacement down with it', async (t) => {
+  if (skipOnWin32(t, 'POSIX lock semantics and signals; the disposal hold is POSIX-only')) return;
+  const dir = createOwnedTempDir('holdem-study-overlap');
+  const disposeHold = path.join(dir, 'dispose-hold');
+  const { storeDir, handle } = await staleService(t, { disposeHoldFile: disposeHold });
+  stopAfter(t, storeDir);
+  const app = await appOn(t, storeDir);
+  const descriptor = readDescriptor(storeDir);
+  const restart = post(app, '/api/study/restart', { expectedInstanceId: handle.instanceId });
+  // The old service has closed its listener and is held in its disposal: its descriptor and lock are still there.
+  await until(() => refused(descriptor.port), 30_000);
+  // Another open now starts verifying that service (the lobby's study button in a second tab, `open` on the command line).
+  const overlapping = ensureStudyService(storeDir).then((value) => ({ value }), (error) => ({ error }));
+  await wait(400);
+  fs.writeFileSync(disposeHold, '');
+  const restarted = await restart;
+  assert.equal(restarted.status, 200, JSON.stringify(restarted.body));
+  assert.notEqual(restarted.body.version.state, 'stale');
+  const now = await inspectStudyService(storeDir);
+  assert.equal(now.status, 'running');
+  assert.notEqual(now.instanceId, handle.instanceId);
+  assert.equal(restarted.body.url, now.studyUrl);
+  await overlapping;
 });
 
 test('#446: a listener whose close is not confirmed leaves the drill lock held', async (t) => {

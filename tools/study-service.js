@@ -1121,6 +1121,14 @@ async function ensureStudyServiceWithinBudget(storeDir, options = {}) {
   }
   if (options.parentIdentity !== undefined) await readSettled(() => validateParent(ctx, options.parentIdentity), deadline);
   let pending = inFlight.get(ctx.storeIdentity);
+  if (pending && options.replacing !== undefined) {
+    // #446: the restart that just saw its service stop starts the replacement. An ensure that is already under way was
+    // verifying that retired instance (another tab's open, `open` on the command line): it ends with an error, or with the
+    // instance that is gone, and a replacement that joined it would end with it. Let it settle and start the next one.
+    const settled = pending;
+    while (inFlight.get(ctx.storeIdentity) === settled && platformNow() < deadline) await sleep(5);
+    pending = inFlight.get(ctx.storeIdentity);
+  }
   if (!pending) {
     pending = ensureOwned(ctx, options, deadline, coldDeadline);
     inFlight.set(ctx.storeIdentity, pending);
