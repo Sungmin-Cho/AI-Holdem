@@ -2570,10 +2570,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (state.an.run) anOver();
     Object.assign(state.an, { run: { id, gameId, seen: null, stopSent: false }, ended: null, stalled: false });
   }
-  // One that this page did not know of: it closed whatever solve the page held, as one started here does. (A preflop result that was
-  // saved holds no place, and stays. So does an offer to end this very run.)
+  // One that this page did not know of: it holds the place, and closed the postflop or push/fold solve the page held, as one started
+  // here does. A preflop solve that was over by then holds no place, and its result is there to be read; one that was not is not there
+  // any more, which its next look is told. An offer to end this very run is good; one to end anything else is no one's.
   function anCame(id, gameId = null) {
-    if (state.an.run?.id !== id) { heldOver(); if (preHeld !== null) preReplaced(); }
+    if (state.an.run?.id !== id) {
+      const { spot, occupied } = state;
+      heldOver();
+      preHeld = null;
+      state.occupied = occupied?.solveId === id && state.spot === spot ? occupied : null;
+      for (const tab of [state.an, state.pf, state.pre]) if (tab.occupied?.id !== id) tab.occupied = null;
+    }
     anFound(id, gameId);
   }
   // An offer to end the run `id`, which is over, is no one's, on whichever tab.
@@ -2620,7 +2627,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // One look at the run. What it says is shown only where it was asked for: after a cover, a lock or another tab it is asked for again.
   async function anLook(id, gen) {
     if (gen !== anGen || state.an.run?.id !== id) return NOTHING_NEW;
-    const before = JSON.stringify([state.an.run, state.lost]);
+    const seen = () => JSON.stringify([state.an.run, state.lost, state.an.record === null]);
+    const before = seen();
     const answer = usable(await ask(`/api/lab/analysis-run?id=${encodeURIComponent(id)}`));
     if (answer.code === 'DISPOSED') return undefined;
     if (!answer.ok && pfPageWide(answer.code)) { failure(answer.code, 'readError'); return undefined; }
@@ -2628,9 +2636,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (answer.ok) anHear(answer.run);
     else if (answer.code === 'LAB_NOT_FOUND') anHear({ id, gameId: state.an.run.gameId, state: 'unknown' });
     // The connection is gone: the page stops asking by itself ("look again" is the user's). A busy service is asked again.
-    else if (serviceLost(answer.code)) { lose(answer.code); state.an.stalled = true; } else anWatch();
+    // (Nor does one it had planned since it asked.)
+    else if (serviceLost(answer.code)) { lose(answer.code); anUnwatch(); state.an.stalled = true; } else anWatch();
     // (Nothing moved: what is on screen is not painted again, and stays as it was scrolled and focused.)
-    return !unpainted && JSON.stringify([state.an.run, state.lost]) === before && !state.an.stalled ? NOTHING_NEW : undefined;
+    return !unpainted && seen() === before && !state.an.stalled ? NOTHING_NEW : undefined;
   }
   /** What the tab needs to be used: the list, and where the run stands. No value is read. */
   async function anShow() {
@@ -4260,9 +4269,11 @@ export function mountLab({ doc = document, location = window.location, history =
     const listed = an.games ?? [];
     // (A game a link names may be further down the list than what was read of it.)
     const games = an.gameId === null || listed.some(({ gameId }) => gameId === an.gameId) ? listed : [{ gameId: an.gameId }, ...listed];
-    const drawn = JSON.stringify(games.map(({ gameId }) => gameId));
+    // (The one a link names says more of itself once the list has it.)
+    const entries = games.map((game) => [game.gameId, analysisGameLabel(game)]);
+    const drawn = JSON.stringify(entries);
     if (gamesDrawn !== drawn || anBoxes.games.children.length !== games.length) {
-      anBoxes.games.replaceChildren(...games.map((game) => option(game.gameId, analysisGameLabel(game))));
+      anBoxes.games.replaceChildren(...entries.map(([gameId, text]) => option(gameId, text)));
       gamesDrawn = drawn;
     }
     anBoxes.games.value = an.gameId ?? '';
