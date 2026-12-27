@@ -300,6 +300,14 @@ test('the seats picked are pairs of a game and a seat, of games from the replay 
   games()[0].click();
   await page.settled();
   assert.deepEqual(games().map((game) => game.getAttribute('aria-pressed')), ['true', 'false', 'false']);
+  // Only a seat of those the page was given for the game it looks at is picked: one not among them, or any while that
+  // game's seats are still being asked for, picks nothing.
+  page.controller.pickTendencySeat('p9', true);
+  const again = page.controller.tendencyGame(GAME);
+  page.controller.pickTendencySeat('p2', true);
+  await again;
+  await page.settled();
+  assert.deepEqual(page.controller.state.tendency.picked, []);
   tick();
   games()[1].click();
   await page.settled();
