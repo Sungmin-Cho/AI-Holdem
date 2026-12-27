@@ -99,6 +99,7 @@ test('an export whose copy does not fit the limit is refused before anything is 
     assert.equal(holders.reduce((sum, { hot }) => sum + hot.storage, 0), inHeaps);
     assert.equal(need, budget.total + budget.hot.kept + inHeaps);
     assert.ok(budget.hot.exportBytes <= need);
+    assert.equal(budget.hot.exportBytes, budget.hot.total + budget.hot.kept + inHeaps);
     const tight = await createWorkerSolver({ kernelSpot, threads, hot: HOT, maxBytes: need - 1 });
     engineIs(tight, 'wasm');
     await tight.iterate();
@@ -499,7 +500,7 @@ test('what queries leave in a shard is counted once, in however many heaps it is
     assert.equal(shards.length, Math.max(threads, 1));
     assert.equal(kept, upper + shards.length * each, `${threads} threads`);
   }
-  // (Never less than a shard on ordinary arrays keeps.)
+  // (Never less than a shard on ordinary arrays keeps; on this spot the two are the same, and what is added is 0.)
   const plain = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
   assert.equal(flopQueryBytes(kernelSpot, 1, several.hot.workers) - flopQueryBytes(kernelSpot, 1), Math.max(each, plain) - plain);
   assert.equal(flopQueryBytes(kernelSpot, 1, one.hot.workers) - flopQueryBytes(kernelSpot, 1), Math.max(each, plain) - plain);
@@ -515,6 +516,7 @@ test('of workers with unequal numbers of heaps, what each keeps is counted once'
     const limit = pages * PAGE;
     const { total, hot } = kernelBudget(kernelSpot, { threads, hot: { limit } });
     assert.deepEqual(hot.workers.map((worker) => worker.hot.heaps.length), heaps);
+    // (0 on this spot, where the two are the same: more would be a shard counted once for each of its heaps.)
     const kept = heaps.length * (Math.max(each, plain) - plain);
     assert.equal(flopQueryBytes(kernelSpot, threads, hot.workers), flopQueryBytes(kernelSpot, threads) + kept);
     const bytes = total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads) + kept;

@@ -392,7 +392,7 @@ test('a part on heaps holds what the estimate counts, to the byte, and refuses a
   }
 });
 
-test('what queries leave in a shard in several heaps is what they leave in one: another heap adds nothing', () => {
+test('of a shard in several heaps, the first heap asked makes what queries leave there, and the others add nothing', () => {
   const kernelSpot = prepareKernelSpot(ODD);
   const { templates, root } = kernelSpot.templateSet;
   const { entries: [entries], slots } = planSplit(kernelSpot, { threads: 0 });

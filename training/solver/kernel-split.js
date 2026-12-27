@@ -544,6 +544,10 @@ const keptBytes = (spot, choice, shard) => queryArenaVectors(spot, choice, shard
  * whose entries do not fit a heap has none and is counted as ever. The memory of a heap cannot be handed to another
  * thread, so an export copies it: `exportBytes` says what the solve then holds at most (exportNeed), and is not in
  * `total`, because a flop solve of the lab exports nothing. Whoever admits one that will be exported has to ask for it.
+ *
+ * Not counted: the JavaScript objects of a part, which each heap of a shard has for itself. On a small spot they are about
+ * 80 KB for each heap after the first (0.66 MB more with 9 heaps than with one, 3.8 MB with 49); on a large spot they were
+ * not measured. Whether to count them is left for later.
  */
 export function estimateKernelBytes(given, { threads = 0, lanes = null, general = null, locks = null, hot: asked = false } = {}) {
   const spot = ownSpot(given);

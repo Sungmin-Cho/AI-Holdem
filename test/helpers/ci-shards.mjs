@@ -60,7 +60,8 @@ export const NAMED = {
   // Node 20 / 22 and 1.5 / 1.8 on Linux. It came from loop-b at #502. Over the PR's run 52049680240 and six of main (52049443347,
   // 52022992292, 52007081111, 51994046688, 51965747416, 51953038624), Windows median/max minutes, Node 20 | Node 22: loop-b 30.5/35.8 |
   // 33.1/39.1 with it and the hot loops' files, and 27.2/32.5 | 27.7/33.5 without; loop 27.7/33.6 | 28.7/33.2 with it; recovery
-  // 28.5/30.3 | 24.6/32.1 with the hot loops' files. Linux loops is then at most 31.2, mixed 30.5.
+  // 28.5/30.3 | 24.6/32.1 with the hot loops' files. Of the four Linux partitions of then, loops is at most 31.2 and mixed 30.5; since
+  // #550 loop is in mixed-b and recovery in services.
   loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js'],
   // game-loop-finalize (13.7 / 14.6 min on Windows) went to study-c; participant-api joined (#470).
   // lab-solver-differential (#445) was the room #470 kept here and took loop-b to 28.3 / 29.1 min on Node 20 and 35.4 once on
@@ -106,7 +107,7 @@ export const NAMED = {
   // server-security-gates left for loop-b at #514.
   recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js',
     // The flop's hot loops in WebAssembly (#502), on up to five worker threads: 1.5 / 1.8 min together on Windows Node 20 / 22 and
-    // 1.5 / 1.9 on Linux. The Windows shard with the lowest max over the seven runs named at loop; on Linux it is in mixed.
+    // 1.5 / 1.9 on Linux. The Windows shard with the lowest max over the seven runs named at loop; on Linux it is in services.
     'solver-hot-workers.test.js', 'solver-kernel-hot.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land. lab-service was hashed into
   // study-b (2.5 min on Windows). lab-solver-process (#445): the solver child's relay and lifetime with real processes,
