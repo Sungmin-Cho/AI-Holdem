@@ -210,6 +210,9 @@ test('a heads-up solve: started with metadata, over with a summary and nodes thr
   const [start] = it.made[0].posted;
   assert.equal(start.type, 'preflopStart');
   assert.deepEqual(start.request, { seats: 2, stacks: [1500, 1500], ante: 0, gainTarget: 0.009 });
+  // (#498 PR-B2b implementation review r4) B2a's message key for key, in its order: a chip start carries nothing more
+  assert.deepEqual(Object.keys(start), ['id', 'type', 'request', 'specHash', 'tables', 'deadlineMs', 'workers', 'active', 'maxBytes']);
+  assert.deepEqual(Object.keys(start.request), ['seats', 'stacks', 'ante', 'gainTarget']);
   assert.equal(start.specHash, hashOf(HU));
   assert.deepEqual(Object.keys(start.tables), ['pair']);
   assert.equal(start.tables.pair.sha256, PINS.pair);

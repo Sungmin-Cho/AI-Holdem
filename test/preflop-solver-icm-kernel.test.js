@@ -527,14 +527,29 @@ test('O15: independent seats: a folded seat\'s value at a two-seat all-in is the
   assert.ok(node2 !== undefined && node2.actions[0] === 'f');
   const fold2 = node2.edge0 * C;
   const ownFoldMass = (strategy) => model.m.reduce((s, m, c) => s + m * strategy[fold0 + c], 0);
+  // (implementation review r4) every seat pinned on the way to "0f 1a 2f 3c" and both folds taken: seat 0's and seat 2's fold edges are
+  // reached and lead to that end alone, so each is that end's value to its seat — two measurements of its two outcome masses
+  const both = (node, c, i) => {
+    if (node.seat === 0 && node.history === '') return Number(i === 0);
+    if (node.history === '0f') return Number(i === 1);
+    if (node.history === '0f 1a') return Number(i === 0);
+    if (node.history === '0f 1a 2f') return Number(i === 1);
+    return undefined;
+  };
   for (const [name, pin] of [
     ['seat 0 folds', (node, c, i) => (node.seat === 0 ? Number(i === 0) : node.seat === 1 && node.history === '0f' ? Number(i === 1) : undefined)],
     ['seat 0 class 0 never folds', (node, c, i) => (node.seat === 0 ? Number(i === (c === 0 ? 1 : 0)) : undefined)],
     ['seat 0 never folds, the way to "0f 1a 2f 3c" pinned', isolated],
+    ['seats 0 and 2 fold, the way to "0f 1a 2f 3c" pinned', both],
   ]) {
     const strategy = profileOf(tree, C, pin);
     const got = evaluateProfile(spec, tables, model, strategy, { exact: true });
     const want = ref.actionValues(strategy);
+    if (pin === both) {
+      const ownMass = (at) => model.m.reduce((sum, m, c) => sum + m * strategy[at + c], 0);
+      assert.ok(ownMass(fold0) > 0.99 && ownMass(fold2) > 0.99, `${name}: both folds taken`);
+      for (const at of [fold0, fold2]) assert.ok(Math.max(...want.slice(at, at + C).map(Math.abs)) > 1e-6, `${name}: a value to compare`);
+    }
     if (pin === isolated) {
       assert.equal(ownFoldMass(strategy), 0, `${name}: seat 0's own fold mass`);
       assert.ok(Math.max(...want.slice(fold0, fold0 + C).map(Math.abs)) > 1e-6, `${name}: a counterfactual value to compare`);
