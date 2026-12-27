@@ -74,7 +74,7 @@ export const NAMED = {
     // run. Over it, the last run of PR 530 (51861937442) and five of main (51855278731, 51837799504, 51705426740, 51642946115,
     // 51549346557) loop-b has the lowest Windows max with them, 29.1 / 27.7, and Linux mixed 24.2 / 24.1; Linux rest is at 36.4 / 34.4
     // without them and at 38.2 / 35.2 with them.
-    'lab-solver-threeway.test.js', 'lab-threeway-job.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
+    'lab-solver-threeway.test.js', 'lab-threeway-job.test.js', 'lab-threeway-service.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-presets.test.js', 'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
     'solver-threeway-terminals.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from

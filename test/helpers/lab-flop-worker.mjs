@@ -1,20 +1,23 @@
 // The lab's solver as the service sees it (tools/lab-solver-process.js startLabSolver), in this process: the child's own
-// job (tools/lab-solver-job.js) on stand-in kernel workers (fake-solver-worker.mjs). No process and no thread is made.
+// job (tools/lab-solver-job.js) on stand-in kernel workers (fake-solver-worker.mjs; for a spot of three players
+// fake-threeway-worker.mjs, with `faults` in the order they are made in). No process and no thread is made.
 //   posted      everything the service sent, in order (its own copies)
 //   said        everything the service was told, in order
-//   kernels     the kernel workers of each solve it made
+//   fakes       the kernel workers of the solve it made (threes: of a solve of three players)
 //   hold()      what the job says from now on waits; the function it returns lets it out
 //   lose()      the solve loses a kernel worker
 //   unconfirmed terminate() never answers and nothing exits
 import { EventEmitter } from 'node:events';
 import { createLabJob, createLabSolve } from '../../tools/lab-solver-job.js';
 import { fakeWorkers } from './fake-solver-worker.mjs';
+import { fakes as threewayWorkers } from './fake-threeway-worker.mjs';
 
-export function flopWorkers({ now = Date.now, refusePost = () => false, wrap = (made) => made, pause = undefined } = {}) {
+export function flopWorkers({ now = Date.now, refusePost = () => false, wrap = (made) => made, pause = undefined, faults = [] } = {}) {
   const made = [];
   const createWorker = () => {
     const worker = new EventEmitter();
     const fakes = fakeWorkers();
+    const threes = threewayWorkers(faults);
     const queue = [];
     let gate = Promise.resolve();
     let draining = false;
@@ -31,10 +34,10 @@ export function flopWorkers({ now = Date.now, refusePost = () => false, wrap = (
       draining = false;
     };
     const job = createLabJob({ now, ...(pause ? { pause } : {}),
-      makeSolve: async (spec, resources) => { const solve = wrap(await createLabSolve(spec, { ...resources, createWorker: fakes.createWorker })); worker.solve = solve; return solve; },
+      makeSolve: async (spec, resources) => { const solve = wrap(await createLabSolve(spec, { ...resources, createWorker: (spec?.kind === 'threeway' ? threes : fakes).createWorker })); worker.solve = solve; return solve; },
       post: (message) => { queue.push(structuredClone(message)); void drain(); } });
     Object.assign(worker, {
-      posted: [], said: [], fakes, terminated: false, unconfirmed: false, solve: null,
+      posted: [], said: [], fakes, threes, terminated: false, unconfirmed: false, solve: null,
       postMessage(message) {
         if (refusePost(message)) throw new Error('injected: not posted');
         const copy = structuredClone(message);

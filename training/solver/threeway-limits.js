@@ -69,6 +69,11 @@ export function threewayTaken(shape, classes = THREEWAY_CLASSES) {
   return threewayClass(shape, classes)?.measured === true;
 }
 
+/** The most ends a tree of this name may have on a street; 0: no tree of this name is solved there. */
+export function threewayMostEnds({ street, tree }, classes = THREEWAY_CLASSES) {
+  return (classes[street]?.[tree] ?? []).reduce((most, { maxEnds, measured }) => (measured ? Math.max(most, maxEnds) : most), 0);
+}
+
 /** How many hands the three ranges may have together for a tree of this name with so many ends; 0: the lab does not solve it. */
 export function threewayHands({ street, tree, ends }, classes = THREEWAY_CLASSES) {
   // Each size has room for more than the one before it.

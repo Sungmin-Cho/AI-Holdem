@@ -113,6 +113,7 @@ test('the context says who is who, where the ranges are from and that one of the
   const own = editedThreewayContext(context, [true, false, false]);
   assert.deepEqual([own.edited, Object.hasOwn(own.ranges, 'overcall'), own.ranges.source], [[true, false, false], false, context.ranges.source]);
   assert.equal(context.ranges.overcall, 'approximated', 'the preset\'s own context is not changed');
+  assert.deepEqual(editedThreewayContext(own, [false, false, false]), { ...context, edited: [false, false, false] }, 'the big blind has the preset\'s range again');
   const small = made({ opener: 'BTN', caller: 'SB' }).context;
   assert.deepEqual(small.ranges.actions, ['call', 'overcall', 'raise']);
   assert.equal(Object.hasOwn(editedThreewayContext(small, [false, true, false]).ranges, 'overcall'), false);

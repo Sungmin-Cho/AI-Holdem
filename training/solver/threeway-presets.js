@@ -19,6 +19,8 @@ import { THREEWAY_TREES } from './threeway-tree.js';
 import { BOARD_CARDS } from './tree.js';
 
 const LAST = 'BB';
+// What the context says of the big blind's range (above).
+const OVERCALL = 'approximated';
 const depthsOf = (street) => (street === 'flop' ? FLOP_DEPTHS : STREET_DEPTHS);
 const round4 = (value) => Math.round(value * 10000) / 10000;
 
@@ -134,7 +136,7 @@ export function threewayPresetSpot(input, chartOf) {
   const context = { origin: 'preset', players: 3, seated, potType: 'srp', positions, opener, caller, aggressor, lines, tree, depth, ...(ante === null ? {} : { ante }),
     ...(icm === null ? {} : { icm: { stacks: [...starts], payouts: { presetId: payouts.presetId, shares: [...payouts.shares] }, positions: [...seats] } }),
     ranges: { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false, projected: false, projection: [], heroOutside: false,
-      actions: positions.map((position) => (position === opener ? 'raise' : position === caller ? 'call' : 'overcall')), overcall: 'approximated' } };
+      actions: positions.map((position) => (position === opener ? 'raise' : position === caller ? 'call' : 'overcall')), overcall: OVERCALL } };
   return { spec, context, spotKeys };
 }
 
@@ -143,6 +145,7 @@ export function threewayPresetSpot(input, chartOf) {
  * than the preset's. A range somebody set is not the chart's, so the big blind's is not said to be approximated then.
  */
 export function editedThreewayContext(context, edited) {
-  const { overcall, ...ranges } = context.ranges;
-  return { ...context, ranges: edited[context.positions.indexOf(LAST)] ? ranges : { ...ranges, overcall }, edited: [...edited] };
+  // (The context may be of an edited spot, which said nothing of a range that is the preset's again.)
+  const { overcall: _said, ...ranges } = context.ranges;
+  return { ...context, ranges: edited[context.positions.indexOf(LAST)] ? ranges : { ...ranges, overcall: OVERCALL }, edited: [...edited] };
 }

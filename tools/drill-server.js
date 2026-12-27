@@ -9,7 +9,7 @@ import { readStudySummary } from './study-summary.js';
 import { playReportReader } from './play-report-store.js';
 import { KNOWN_REFERENCE_SOURCES } from '../shared/reference.js';
 import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
-import { createLabService, isPreflopId, namesFlop } from './lab-service.js';
+import { createLabService, isPreflopId, namesFlop, namesThreeway } from './lab-service.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_BODY = 64 * 1024;
@@ -122,20 +122,26 @@ function readRawBody(req, res) {
 }
 // What a refusal of the lab says besides its code, by what it is about: these names, and no other a thrown error carries.
 const LAB_REASONS = Object.freeze({
-  LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'], 'policy-calls': [] }),
+  LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'], 'policy-calls': [],
+    // Three players (training/solver/threeway-limits.js admitThreeway): a tree or ranges larger than are solved in time, a flop
+    // while a game is played. `solveBound` says what `solveMs` is, a time or the least one.
+    'threeway-tree': ['ends', 'mostEnds'], 'threeway-time': ['hands', 'mostHands', 'solveMs', 'limitMs', 'solveBound'], 'threeway-game': [] }),
   LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [], exploit: [], 'exploit-spot': [],
     // An equity that would take longer than its limit (#445 PR-D): about how long, and the limit, in ms.
     'equity-cost': ['needed', 'limit'],
     // A tournament spot's inputs (training/solver/presets.js, spot.js).
-    depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [] }),
+    depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [],
+    // Three players: who or which line makes no three, stacks that differ too much, and what is not made of their solve.
+    'threeway-line': [], 'side-pot': [], 'threeway-trainer': [], 'threeway-views': [] }),
   // (#498 PR-B1) what a preflop solve does not take yet, and a finished result that is no longer held or cached
   PREFLOP_UNSUPPORTED: Object.freeze({ stacks: [], payouts: [] }),
   LAB_NOT_FOUND: Object.freeze({ gone: [] }),
 });
+const saidOf = (name, value) => value === null || Number.isFinite(value) || (name === 'solveBound' && (value === 'about' || value === 'at-least'));
 function labReason(code, error) {
   const reasons = Object.hasOwn(LAB_REASONS, code) ? LAB_REASONS[code] : {};
   if (typeof error.reason !== 'string' || !Object.hasOwn(reasons, error.reason)) return {};
-  return { reason: error.reason, ...Object.fromEntries(reasons[error.reason].filter((name) => error[name] === null || Number.isFinite(error[name])).map((name) => [name, error[name]])) };
+  return { reason: error.reason, ...Object.fromEntries(reasons[error.reason].filter((name) => saidOf(name, error[name])).map((name) => [name, error[name]])) };
 }
 function sendError(res, error) {
   const code = CLIENT_ERRORS.has(error.code) ? error.code : 'ERROR';
@@ -211,11 +217,13 @@ const START_FIELDS = {
 const CARD = (value) => typeof value === 'string' && /^[2-9TJQKA][shdc]$/.test(value);
 const cards = (min, max) => (value) => Array.isArray(value) && value.length >= min && value.length <= max && value.every(CARD);
 const labToken = (value) => typeof value === 'string' && /^[0-9a-f]{24}$/.test(value);
-// An id of a postflop spot or solve: a turn or river's as above, or a flop's, which says so.
-const labId = (value) => labToken(value) || (typeof value === 'string' && /^flop-[0-9a-f]{24}$/.test(value));
+// An id of a postflop spot or solve: a turn or river's as above, or a flop's or one of three players', which says so.
+const labId = (value) => labToken(value) || (typeof value === 'string' && /^(?:flop|threeway)-[0-9a-f]{24}$/.test(value));
 // The solve whose place a start asks for: any solve's id, a preflop solve's (#498 PR-B1, which says so) included.
 const anySolveId = (value) => labId(value) || isPreflopId(value);
 const side = (value) => value === 0 || value === 1;
+// (The third of three players: of a node of theirs alone, below.)
+const seat = (value) => side(value) || value === 2;
 // The largest a lab request's path and revision can be. What the lab can have waiting on its solver's channel is counted
 // from these (test/lab-solver-process.test.js, the write queue's bound): changing one changes that count.
 export const LAB_REQUEST_BOUNDS = Object.freeze({ pathSteps: 24, revision: 1_000_000 });
@@ -272,14 +280,15 @@ const LAB_FIELDS = {
   // (`street: 'flop'`: a flop decision's spot, made inside the gate; without it, what it always was.)
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16),
     street: (value) => value === 'flop' }, ['gameId', 'handNo', 'decisionId']],
-  'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
+  // (One range of each player: how many those are, the spot's id says, below.)
+  'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length <= 3 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
   // (`solveId`: a flop solve to go on, by its id and its new target alone.)
   solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: anySolveId, solveId: labId, exploit: labExploit, ...LAB_SETTINGS }, ['spotId']],
   estimate: [{ spotId: labId, ...LAB_SETTINGS }, ['spotId']],
   stop: [{ solveId: labId }, ['solveId']],
   // (`extra`, `equity`: what the lab's views read besides the node, asked for by name; with either, `revision` is required.)
-  node: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision,
+  node: [{ solveId: labId, path: labPath, side: seat, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision,
     extra: (value) => value === true, equity: (value) => value === true }, ['solveId', 'path']],
   // (`apart`: a page of the lab's views asks for a tournament spot's question to carry an id, its answer kept apart; without it
   // such a question is graded and not recorded, as before #445 PR-D.)
@@ -293,6 +302,11 @@ const LAB_FIELDS = {
   // The periods of the trainer record's trends (tools/lab-trainer-log.js TRAINER_PERIODS; a test holds the two equal).
   'trainer-history': [{ period: (value) => ['7d', '30d', 'all'].includes(value) }, ['period']],
 };
+// A spot of three players (#521): the big blind calls besides the one who raised and the one who called, so nobody is a
+// defender. Its tree is one of the lab's, by its name; tree and depth are always said, for whether it is solved depends on them.
+const { defender: _defender, ...THREEWAY_SHARED } = LAB_FIELDS.spot[0];
+const LAB_THREEWAY_SPOT = [{ ...THREEWAY_SHARED, players: (value) => value === 3, caller: string(8), tree: string(16) },
+  ['players', 'seated', 'opener', 'caller', 'street', 'tree', 'depth']];
 // Where a request may name a flop: the spot or solve it is about, the solve whose place it asks for, the street of a spot to make
 // (or of a played decision's), the question an answer is to.
 const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street', 'questionId']);
@@ -431,13 +445,21 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           const fields = read !== null && typeof read === 'object' ? Object.entries(read) : [['', read]];
           // A trainer answer names a question only: which solve it is an answer to, the lab says (one that is closing too).
           send.flop = named || saysFlop(fields) || (route === 'answer' && lab?.answersFlop?.() === true);
+          // How many players a spot is to have is said by one of three alone, and what it is told is said as of a flop: whatever is
+          // said of it, before it is looked at. (Another route's `players` are not those of a spot.)
+          const ofPlayers = (route === 'spot' || route === 'spot-edit') && fields.some(([key]) => key === 'players');
+          if (ofPlayers) send.flop = true;
           await enter();
           const body = objectBody(read);
           nowhereElse(query);
           nowhereElse(fields.filter(([key, value]) => typeof value !== 'string' || !LAB_FLOP_FIELDS.has(key)));
           // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
           // gate); between the two only this request's own body is read.
-          typedBody(body, ...LAB_FIELDS[route]);
+          typedBody(body, ...(route === 'spot' && ofPlayers ? LAB_THREEWAY_SPOT : LAB_FIELDS[route]));
+          if (route === 'spot-edit' && body.ranges.length !== (namesThreeway(body.spotId) ? 3 : 2)) fail('USAGE');
+          if (route === 'node' && body.side === 2 && !namesThreeway(body.solveId)) fail('USAGE');
+          // Three players' values are told of the revision the caller saw, and of no other.
+          if (route === 'node' && namesThreeway(body.solveId) && body.revision === undefined) fail('USAGE');
           // A hand is always some side's hand.
           if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
           // What the views read is of the revision the caller saw, and so is a flop solve's question (#445 PR-D design 2a).

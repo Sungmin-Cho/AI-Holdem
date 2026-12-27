@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { THREEWAY_CLASSES, THREEWAY_DEADLINES, THREEWAY_FASTEST, THREEWAY_ICM_FACTOR, THREEWAY_SPEEDUP, admitThreeway, threewayClass, threewayEstimate, threewayHands, threewayTaken } from '../training/solver/threeway-limits.js';
+import { THREEWAY_CLASSES, THREEWAY_DEADLINES, THREEWAY_FASTEST, THREEWAY_ICM_FACTOR, THREEWAY_SPEEDUP, admitThreeway, threewayClass, threewayEstimate, threewayHands, threewayMostEnds, threewayTaken } from '../training/solver/threeway-limits.js';
 import { estimateThreewayBytes } from '../training/solver/threeway-split.js';
 import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES, threewayShape } from '../training/solver/threeway-tree.js';
@@ -70,6 +70,7 @@ test('every size is a whole step of its table, and what is taken is what the ver
   for (const [street, tree] of [['flop', 'small'], ['turn', 'medium'], ['river', 'large']]) {
     const { maxEnds, maxWork } = range(street, tree).findLast(({ measured }) => measured);
     assert.deepEqual([maxEnds, maxEnds + 1].map((n) => treeTaken({ street, tree, ends: n })), [true, false], `${street} ${tree}`);
+    assert.equal(threewayMostEnds({ street, tree }), maxEnds);
     // And for a tree of that size the most hands that were solved with it.
     const most = maxWork / maxEnds;
     assert.equal(threewayHands({ street, tree, ends: maxEnds }), most);
@@ -82,7 +83,8 @@ test('every size is a whole step of its table, and what is taken is what the ver
   }
   // Without the hands nothing is known to be taken.
   assert.equal(threewayTaken({ street: 'river', tree: 'small', ends: 13 }), false);
-  // Names nobody knows are not taken.
+  // Names nobody knows are not taken, nor is one no tree of which was solved.
+  assert.deepEqual([{ street: 'flop', tree: 'large' }, { street: 'flop', tree: 'tiny' }, { street: 'preflop', tree: 'small' }].map((shape) => threewayMostEnds(shape)), [0, 0, 0]);
   for (const shape of [{ street: 'flop', tree: 'tiny', ends: 5, hands: 3 }, { street: 'preflop', tree: 'small', ends: 5, hands: 3 }, { street: 'flop', tree: undefined, ends: 5, hands: 3 }]) assert.deepEqual([threewayTaken(shape), threewayHands(shape)], [false, 0]);
 });
 
