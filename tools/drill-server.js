@@ -301,7 +301,7 @@ const LAB_FIELDS = {
 // (or of a played decision's), the question an answer is to.
 const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street', 'questionId']);
 // The routes of a tournament's analysis are about flops whatever they name, for flop solves are part of it.
-const LAB_ANALYSIS_ROUTES = new Set(['analysis', 'analysis-run', 'analysis-start', 'analysis-stop']);
+const LAB_ANALYSIS_ROUTES = new Set(['analyses', 'analysis', 'analysis-run', 'analysis-start', 'analysis-stop']);
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
   sessionId: string(128), questionId: string(256),
@@ -369,9 +369,11 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       if (req.method === 'GET' && url.pathname === '/api/health') {
         // The lab is advertised by this handler alone, together with its routes and assets: a value passed in is dropped.
         // (`labViews`: the lab's views of #445 PR-D — what a node says besides, the flop's trainer and played hands, tournament
-        // spots from the form. `solverLab` stays 1: pages of the drill and the replay compare it with 1.)
-        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, ...inherited } = health.capabilities ?? {};
-        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}) } }); return;
+        // spots from the form. `solverLab` stays 1: pages of the drill and the replay compare it with 1.
+        // `labAnalysis`: the analysis of a finished tournament, #545, whose hands the replay library reads.)
+        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, ...inherited } = health.capabilities ?? {};
+        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}),
+          ...(labOffered && replayEnabled ? { labAnalysis: 1 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
         if (!labOffered) fail('NOT_FOUND');
@@ -432,6 +434,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
               sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
             }
             if (route === 'analysis') { await labOf().analysis(one('game'), send); return; }
+            // (Every analysis there is: nothing of it is chosen.)
+            if (route === 'analyses') { if (query.length > 0) fail('USAGE'); await labOf().analyses(send); return; }
             if (route === 'analysis-run') {
               const id = one('id');
               if (!labId(id)) fail('USAGE');

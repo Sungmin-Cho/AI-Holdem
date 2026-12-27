@@ -221,6 +221,8 @@ test('the lab links are hidden in the markup and shown only when the service rep
   assert.doesNotMatch(drillHtml.match(/<a id="lab-entry-link"[^>]*>/)[0], /href=/, 'no address until the service offers the lab');
   assert.match(replayHtml, /<a id="lab-hand-link"[^>]*\bhidden\b[^>]*>/);
   assert.doesNotMatch(replayHtml.match(/<a id="lab-hand-link"[^>]*>/)[0], /href=/);
+  assert.match(replayHtml, /<a id="lab-analysis-link"[^>]*\bhidden\b[^>]*>/);
+  assert.doesNotMatch(replayHtml.match(/<a id="lab-analysis-link"[^>]*>/)[0], /href=/);
   const { labEntryHref } = await import('../server/drill-public/drill.js');
   assert.equal(labEntryHref({ ok: true, capabilities: { study: true, playReport: 1, replayLibrary: 1 } }, 'tok'), null, 'a service from before the lab');
   assert.equal(labEntryHref({ ok: false, capabilities: { solverLab: 1 } }, 'tok'), null);

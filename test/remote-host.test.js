@@ -82,7 +82,7 @@ test("remote names normalize to the Host and Origin spellings a browser sends", 
     ["/api/lab/preflop-solve", "not-found"], ["/api/lab/preflop-node", "not-found"], ["/api/lab/preflop-stop", "not-found"],
     ["/api/study/lab/preflop-solve", "not-found"],
     // (#545: nor is the analysis of a tournament.)
-    ["/api/lab/analysis", "not-found"], ["/api/lab/analysis-run", "not-found"], ["/api/lab/analysis-start", "not-found"], ["/api/lab/analysis-stop", "not-found"],
+    ["/api/lab/analysis", "not-found"], ["/api/lab/analysis-run", "not-found"], ["/api/lab/analysis-start", "not-found"], ["/api/lab/analysis-stop", "not-found"], ["/api/lab/analyses", "not-found"],
     [`/api/game/${GAME}/analysis`, "not-found"]])
     assert.equal(remoteRouteOf(route), kind, route);
 });

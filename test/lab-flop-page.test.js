@@ -2058,7 +2058,7 @@ test('how long the page waits for an answer: what the service itself waits and t
     const controller = createLabController({ setTimer: () => null, clearTimer() {}, setDeadline: () => null, clearDeadline() {},
       api: async (path, options = {}) => {
         const route = path.split('?')[0];
-        seen.push([`${options.method ?? 'GET'} ${route.slice('/api/lab/'.length)}`, options.waitMs]);
+        if (route.startsWith('/api/lab/')) seen.push([`${options.method ?? 'GET'} ${route.slice('/api/lab/'.length)}`, options.waitMs]);
         return (await svc.fetcher(path, { method: options.method ?? 'GET', ...(options.body ? { body: JSON.stringify(options.body) } : {}) })).json();
       } });
     await controller.start();
