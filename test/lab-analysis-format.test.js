@@ -53,9 +53,14 @@ test('where no decision is in the sum no amount is said', () => {
 test('every reason, cause, axis and cell of the record has words of its own', () => {
   assert.deepEqual(Object.keys(format.ANALYSIS_REASON_LABELS), [...ANALYSIS_REASONS]);
   assert.deepEqual(Object.keys(format.ANALYSIS_CAUSE_LABELS), [...NOT_SOLVED_CAUSES]);
-  assert.deepEqual(Object.keys(format.ANALYSIS_AXES), Object.keys(LEAK_AXES));
-  for (const [axis, { names }] of Object.entries(LEAK_AXES)) assert.deepEqual(format.ANALYSIS_AXES[axis].names === null ? null : Object.keys(format.ANALYSIS_AXES[axis].names).sort(), names === null ? null : [...names].sort(), axis);
-  for (const words of [format.ANALYSIS_REASON_LABELS, format.ANALYSIS_CAUSE_LABELS, ...Object.values(format.ANALYSIS_AXES).map(({ names }) => names ?? {})]) assert.equal(new Set(Object.values(words)).size, Object.values(words).length);
+  const axes = format.analysisAxes(LEAK_AXES);
+  assert.deepEqual(axes.map(({ name }) => name), Object.keys(LEAK_AXES));
+  assert.equal(new Set(axes.map(({ label }) => label)).size, axes.length);
+  for (const { name, names } of axes) assert.deepEqual(names === null ? null : Object.keys(names).sort(), LEAK_AXES[name].names === null ? null : [...LEAK_AXES[name].names].sort(), name);
+  // The sums are divided by the axes they have. (A page that was loaded before the prizes takes the six there were from the list itself.)
+  assert.deepEqual(format.analysisAxes({ hand: [], street: [] }).map(({ name }) => name), ['street', 'hand']);
+  assert.deepEqual(Object.keys(format.ANALYSIS_AXES), Object.keys(LEAK_AXES).filter((name) => name !== 'pressure'));
+  for (const words of [format.ANALYSIS_REASON_LABELS, format.ANALYSIS_CAUSE_LABELS, ...axes.map(({ names }) => names ?? {})]) assert.equal(new Set(Object.values(words)).size, Object.values(words).length);
   const details = RARE_DETAILS.map((detail) => said(rarely(detail)));
   assert.equal(new Set(details.map((text) => text.split('\n')[4])).size, RARE_DETAILS.length);
   // The two that come out the same however often they are tried are told so, the others are not.
@@ -140,6 +145,10 @@ test('why a decision has no value is no more than what is so of every hand that 
   // What is rarely played is the line, the hand there or the action.
   assert.match(words['rarely-played'], /라인·패·행동/);
   assert.match(words['stack-range'], /팟/);
+  // The lab has a solver for a deeper table before the flop, which the analysis does not ask: that is the reason, not that there is none.
+  assert.match(words['stack-range'], /프리플랍에서 5~25BB 밖인 좌석이 있음\(더 깊은 판의 프리플랍 풀이는 아직 분석에 잇지 않음\)/);
+  assert.equal(format.analysisOutcome(excluded('stack-range', { street: 'preflop' })), '프리플랍은 모든 좌석이 5~25BB일 때만 분석함(더 깊은 판의 풀이는 아직 분석에 잇지 않음)');
+  for (const street of ['flop', 'turn', 'river']) assert.equal(format.analysisOutcome(excluded('stack-range', { street })), '스택이나 팟이 플랍부터 푸는 범위 밖', street);
   // A push/fold decision has no board.
   for (const detail of ['line-not-reached', 'hand-not-possible', 'action-not-supported']) {
     const own = said({ ...rarely(detail), street: 'preflop', kind: 'pushfold', measured: PUSHFOLD });
@@ -263,15 +272,15 @@ test('the refusals of an analysis have words of their own, the lab\'s others kee
   assert.ok(analysisError('LAB_ANALYSIS_TOO_LARGE').includes(ANALYSIS_LIMITS.rows.toLocaleString('en-US')));
 });
 
-test('a game reads by its day, and by its name where there is none; the merged view says what its sum leaves out', () => {
-  const savedAt = new Date(2026, 11, 5, 12).toISOString();
-  assert.equal(analysisGameLabel({ gameId: GAME, savedAt, seatCount: 6, completedHandCount: 48 }), '2026-12-05 · 6인 · 48핸드');
+test('a game reads by when it was last saved, to the minute, and by its name where there is none; the merged view says what its sum leaves out', () => {
+  const savedAt = new Date(2026, 11, 5, 9, 7).toISOString();
+  assert.equal(analysisGameLabel({ gameId: GAME, savedAt, seatCount: 6, completedHandCount: 48 }), '2026-12-05 09:07 · 6인 · 48핸드');
   assert.equal(analysisGameLabel({ gameId: GAME, savedAt: null, seatCount: null, completedHandCount: null }), '게임 12345678');
   const games = [['ok', savedAt], ['ok', null], ['outdated', null], ['newer', null], ['corrupt', null], ['corrupt', null], ['unavailable', null]].map(([state, at]) => ({ gameId: GAME, state, savedAt: at }));
   const view = analysisMergedView({ games, unread: 3 });
   assert.equal(view.head, '합친 토너먼트 2개. 분석을 저장하지 않은 토너먼트는 들어 있지 않습니다.');
   assert.deepEqual(view.left, ['다른 규칙으로 푼 기록 1개는 합계에 들어 있지 않습니다.', '더 새 버전의 기록 1개는 합계에 들어 있지 않습니다.', '손상된 기록 2개는 합계에 들어 있지 않습니다.', '읽지 못한 기록 1개는 합계에 들어 있지 않습니다.', '한도 때문에 열지 않은 기록 3개는 합계에 들어 있지 않습니다.']);
-  assert.deepEqual(view.games.map(({ text }) => text), ['2026-12-05', '게임 12345678', '게임 12345678 · 다른 규칙으로 푼 기록', '게임 12345678 · 더 새 버전의 기록', '게임 12345678 · 손상된 기록', '게임 12345678 · 손상된 기록', '게임 12345678 · 읽지 못한 기록']);
+  assert.deepEqual(view.games.map(({ text }) => text), ['2026-12-05 09:07', '게임 12345678', '게임 12345678 · 다른 규칙으로 푼 기록', '게임 12345678 · 더 새 버전의 기록', '게임 12345678 · 손상된 기록', '게임 12345678 · 손상된 기록', '게임 12345678 · 읽지 못한 기록']);
   assert.deepEqual(analysisMergedView({ games: [], unread: 0 }), { head: '합친 토너먼트 0개. 분석을 저장하지 않은 토너먼트는 들어 있지 않습니다.', left: [], games: [] });
 });
 

@@ -214,7 +214,7 @@ test('what a postflop decision depends on has the prizes and the stacks of who h
   assert.notEqual(linear.input, whole.input);
 });
 
-test('three left of nine that are paid: the spot is for what they still play for', async () => {
+test('three seats that are all paid: the spot is for what they still play for', async () => {
   const hand = { ...SRP, script: { ...SRP.script, preflop: { BTN: [['raise', 125]], SB: [['fold']], BB: [['call']] } } };
   const [played3] = await played({ aiCount: 2, hands: [hand], payouts: 'sng-50-30-20' });
   const turn = plansOf(played3, optionsOf(SNG)).find(({ street }) => street === 'turn');

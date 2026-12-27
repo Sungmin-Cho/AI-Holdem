@@ -1386,10 +1386,14 @@ const ANALYSIS_ERRORS = {
 };
 export const analysisError = (code) => ANALYSIS_ERRORS[code] ?? labError(code);
 
-const localDay = (iso) => (typeof iso === 'string' && !Number.isNaN(Date.parse(iso)) ? day(iso) : null);
+// (To the minute: more than one tournament can be of a day.)
+const savedText = (iso) => {
+  const at = new Date(typeof iso === 'string' ? iso : NaN);
+  return Number.isNaN(at.getTime()) ? null : `${day(iso)} ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+};
 /** A tournament of the play record as a row to choose from. */
 export function analysisGameLabel(game) {
-  const parts = [localDay(game.savedAt) ?? `게임 ${game.gameId.slice(0, 8)}`];
+  const parts = [savedText(game.savedAt) ?? `게임 ${game.gameId.slice(0, 8)}`];
   if (Number.isSafeInteger(game.seatCount)) parts.push(`${game.seatCount}인`);
   if (Number.isSafeInteger(game.completedHandCount)) parts.push(`${game.completedHandCount}핸드`);
   return parts.join(' · ');
@@ -1419,7 +1423,7 @@ export function analysisRunLine(run) {
 /** Why a decision has no value, in the order of the record's closed list: each says no more than is so of every decision it is said of. */
 export const ANALYSIS_REASON_LABELS = Object.freeze({
   'legacy-record': '옛 규칙으로 기록된 핸드', unreadable: '기록이 불완전하거나 서로 맞지 않음',
-  forced: '시간 초과 등으로 자동 처리된 행동이 있음', multiway: '플랍을 세 명 이상이 봄', 'stack-range': '풀이기가 다루는 스택 깊이나 팟 크기 밖', ante: '앤티를 BB의 100%로 정하지 않은 게임의 푸시/폴드', 'no-preflop-range': '기준표가 다루지 않는 프리플랍 라인·크기·스택 깊이이거나 2인 테이블',
+  forced: '시간 초과 등으로 자동 처리된 행동이 있음', multiway: '플랍을 세 명 이상이 봄', 'stack-range': '프리플랍에서 5~25BB 밖인 좌석이 있음(더 깊은 판의 프리플랍 풀이는 아직 분석에 잇지 않음), 또는 플랍부터의 스택·팟이 푸는 범위 밖', ante: '앤티를 BB의 100%로 정하지 않은 게임의 푸시/폴드', 'no-preflop-range': '기준표가 다루지 않는 프리플랍 라인·크기·스택 깊이이거나 2인 테이블',
   'line-not-in-tree': '앞의 행동이나 블라인드 비율이 푸는 게임에 없음', 'action-not-in-tree': '내 행동이 푸는 게임에 없음', 'hand-outside-range': '플랍에서 내 패가 추정 레인지 밖', payouts: '여러 순위 상금인데 이 스택과 상금으로 $EV 풀이를 만들 수 없음', 'table-missing': '3인 올인 표가 없음',
   'rarely-played': '풀이에서 이 라인·패·행동이 거의 나오지 않음',
 });
@@ -1431,7 +1435,7 @@ export const ANALYSIS_CAUSE_LABELS = Object.freeze({
   accuracy: '정확도 기준에 이르지 못함(다시 해도 같습니다)', 'too-large': '이 연구실이 푸는 크기를 넘음(다시 해도 같습니다)', deadline: '시한 안에 풀지 못함(다시 하면 풀릴 수 있습니다)',
   memory: '메모리가 모자람(다른 프로그램을 닫고 다시 하면 풀릴 수 있습니다)', failed: '풀이가 실패함(다시 하면 풀릴 수 있습니다)',
 });
-export const ANALYSIS_AXES = Object.freeze({
+const AXES = Object.freeze({
   street: { label: '거리', names: STREETS_ALL },
   position: { label: '자리', names: null },
   depth: { label: '유효 스택', names: { '0-10': '10BB 이하', '10-15': '10BB 초과 15BB 이하', '15-25': '15BB 초과 25BB 이하', '25-50': '25BB 초과 50BB 이하', '50+': '50BB 초과' } },
@@ -1440,6 +1444,11 @@ export const ANALYSIS_AXES = Object.freeze({
   pressure: { label: '상금까지', names: { 'before-bubble': '버블 전', bubble: '버블', 'in-the-money': '상금권', 'winner-take-all': '승자 독식' } },
   hand: { label: '시작 패', names: { pair: '포켓 페어', broadway: '두 장 모두 T 이상', ace: 'A와 9 이하', suited: '그 밖의 같은 무늬', offsuit: '그 밖의 다른 무늬' } },
 });
+/** The axes a record's sums (`leaks`) are divided by, in the order they are offered: { name, label, names }. */
+export const analysisAxes = (leaks) => Object.entries(AXES).filter(([name]) => Object.hasOwn(leaks, name)).map(([name, axis]) => ({ name, ...axis }));
+// A page that was loaded before the prizes offers every axis of this list, and its service has no `pressure`.
+const { pressure: _since, ...axesBefore } = AXES;
+export const ANALYSIS_AXES = Object.freeze(axesBefore);
 
 const amountBb = (value) => fineAmount(value, 'BB');
 const both = ({ chip, prize }) => `칩 EV 손실 ${amountBb(chip)} · $EV 손실 ${amountBb(prize)}`;
@@ -1488,7 +1497,7 @@ export function analysisCauseRows(decisions) {
 }
 /** The cells of one axis as rows; `largest`, one of `decisions`, is there where the record names it (one game's): by its loss of prize money. */
 export function analysisLeakRows(leaks, axis, decisions = []) {
-  const { names } = ANALYSIS_AXES[axis];
+  const { names } = AXES[axis];
   return (leaks?.[axis] ?? []).map((cell) => ({ name: names ? names[cell.name] ?? cell.name : cell.name ?? '자리 없음', decisions: cell.decisions, loss: both(cell.lossBb),
     largest: cell.largest ? { id: cell.largest.id, text: prizeText(decisions.find(({ id }) => id === cell.largest.id)) } : null }));
 }
@@ -1527,11 +1536,14 @@ const SMALL_LOSS = '0.001BB 미만';
 const chipText = ({ value }) => (value.lossBb.chip === 0 && !sameStep(value.chosen, value.best) ? SMALL_LOSS : amountBb(value.lossBb.chip));
 const prizeText = (row) => (basisOf(row) === 'winner-take-all' ? chipText(row) : row.value.lossBb.prize === 0 && row.value.lossPool > 0 ? SMALL_LOSS : amountBb(row.value.lossBb.prize));
 const lossText = (row) => (basisOf(row) === 'flat' ? `칩 EV 손실 ${chipText(row)} · $EV 손실 없음(남은 상금이 모두 같음)` : `칩 EV 손실 ${chipText(row)} · $EV 손실 ${prizeText(row)}`);
+// (The list has one reason for both; of one decision it is known which. The lab has a solver for a deeper table before the flop,
+// 15 to 100 big blinds: the analysis does not ask it yet.)
+const OUT_OF_RANGE = (street) => (street === 'preflop' ? '프리플랍은 모든 좌석이 5~25BB일 때만 분석함(더 깊은 판의 풀이는 아직 분석에 잇지 않음)' : '스택이나 팟이 플랍부터 푸는 범위 밖');
 /** What the record says of a decision, in a few words: its loss, or why it has none. */
 export function analysisOutcome(row) {
   if (row.status === 'pending') return '이 기록에 아직 결과가 없습니다';
   if (row.status === 'not-solved') return ANALYSIS_CAUSE_LABELS[row.cause] ?? '풀이 결과가 없습니다';
-  if (row.status === 'excluded') return reasonsOf(row.prizes === undefined)[row.reason] ?? '분석하지 않는 결정';
+  if (row.status === 'excluded') return (row.reason === 'stack-range' ? OUT_OF_RANGE(row.street) : reasonsOf(row.prizes === undefined)[row.reason]) ?? '분석하지 않는 결정';
   if (!compares(row)) {
     // (Of two solves, whichever had nothing to compare it with.)
     const { compared, prize } = row.value;
@@ -1648,6 +1660,6 @@ export function analysisMergedView({ games, unread }) {
     head: `합친 토너먼트 ${added}개. 분석을 저장하지 않은 토너먼트는 들어 있지 않습니다.`,
     left: [...Object.entries(MERGED_STATES).map(([state, label]) => [label, games.filter((game) => game.state === state).length]), ['한도 때문에 열지 않은 기록', unread]]
       .filter(([, n]) => n > 0).map(([label, n]) => `${label} ${n}개는 합계에 들어 있지 않습니다.`),
-    games: games.map(({ gameId, state, savedAt }) => ({ gameId, text: [localDay(savedAt) ?? `게임 ${gameId.slice(0, 8)}`, MERGED_STATES[state]].filter(Boolean).join(' · ') })),
+    games: games.map(({ gameId, state, savedAt }) => ({ gameId, text: [savedText(savedAt) ?? `게임 ${gameId.slice(0, 8)}`, MERGED_STATES[state]].filter(Boolean).join(' · ') })),
   };
 }
