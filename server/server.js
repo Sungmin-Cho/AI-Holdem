@@ -1930,13 +1930,23 @@ export function startServer({ gameDir, port = 8877, token, studyUrl, controlProt
     server.listen(port, '127.0.0.1', () => {
       server.removeListener('error', onError);
       const actualPort = server.address().port;
-      writeRelayJsonAtomic(owner, 'lock.json', {
-        serverPid: process.pid,
-        ...(controlProtocolVersion === 1 ? {controlProtocolVersion} : {}),
-        port: actualPort,
-        sessionToken: token,
-        startedAt: new Date().toISOString(),
-      });
+      try {
+        writeRelayJsonAtomic(owner, 'lock.json', {
+          serverPid: process.pid,
+          ...(controlProtocolVersion === 1 ? {controlProtocolVersion} : {}),
+          port: actualPort,
+          sessionToken: token,
+          startedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        // #552: the server is already listening. A throw out of this callback would leave the start promise unsettled and the
+        // port bound, so the server is closed first (waited for) and the start is rejected with the write's own error. A close
+        // that fails too does not replace it: that error rides along as `closeError`.
+        close().then(() => {}, (closeError) => {
+          try { Object.defineProperty(error, 'closeError', { value: closeError, configurable: true, writable: true }); } catch { /* a frozen error keeps its own fields */ }
+        }).then(() => reject(error));
+        return;
+      }
       resolve({ server, port: actualPort, close });
     });
   });
