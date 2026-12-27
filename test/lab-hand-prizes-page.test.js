@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ICM_UNIT_KO, LAB_CHIP_EV_KO, LAB_HAND_PRIZES_KO, LAB_ICM_SPOT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_PRIZE_SPOT_KO, LAB_RANGE_CAVEAT_KO, PRIZE_UNIT_KO, accuracyLine, gradeView,
   prizesLine, solveLine, spotUnit } from '../server/drill-public/lab-format.js';
-import { ESTIMATE, GAME, HTML, PRESETS, open, service, statusRead } from './helpers/lab-page-harness.mjs';
+import { ESTIMATE, GAME, HTML, PRESETS, flopSpot, open, service, statusRead } from './helpers/lab-page-harness.mjs';
 import { treePreset } from '../training/solver/presets.js';
 
 const VIEWS = { ...PRESETS, labViews: 1 };
@@ -180,6 +180,29 @@ test('a chip solve of a played hand, and a tournament spot from the form, say it
   assert.equal(accuracyLine({ stopped: null, exploitabilityShare: 0.002, converged: true }), '완료 · 균형까지 두 사람 몫의 평균 0.20%');
 });
 
+test('a tournament spot from the form still says how close it is in its line, as it runs and as it ends', async (t) => {
+  for (const street of ['turn', 'flop']) {
+    const svc = service({ presets: VIEWS, answers: {
+      '/api/health': () => ({ ok: true, capabilities: { labHandPrizes: 1 } }),
+      '/api/lab/spot': (body, query, s, base) => { const made = base(body, query); return { ...made, spec: { ...made.spec, utility: UTILITY } }; },
+      // (A service of these views gives them with the node; a page that never gets them asks for them for ever.)
+      '/api/lab/node': (body, query, s, base) => { const said = base(body, query); return said.ok && body.extra ? { ...said, extra: { classes: [], categories: { made: [], draws: [] } } } : said; } } });
+    const page = await open(t, { svc });
+    if (street === 'flop') { await flopSpot(page); page.$('flop-solve').click(); } else { page.pick('f-street', street); page.$('spot-form').dispatch('submit'); }
+    await page.settled();
+    const icm = { potValues: [1.8, 1.9], gains: [0.02, 0.04], gainShares: [0.002, 0.0034] };
+    svc.at(20, 'running', { ...CLOSE, stopped: null, icm });
+    await page.poll();
+    assert.match(page.line(), /반복 20\/300 · 균형까지 두 사람 몫의 평균 0\.27%\(각 0\.20%·0\.34%\)/, `${street}: as it runs`);
+    svc.at(40, 'done', { ...CLOSE, icm });
+    await page.poll();
+    await page.settled();
+    assert.equal(page.line(), '목표 도달 · 반복 40 · 균형까지 두 사람 몫의 평균 0.27%(각 0.20%·0.34%)', street);
+    assert.ok(page.controller.state.node, 'its node is on screen');
+    assert.deepEqual([page.controller.state.accuracy, accuracies(page)], [null, []], `${street}: said once`);
+  }
+});
+
 test('it leaves the screen with the result, and comes back with it: a cover, a lock, another tab, the page hidden', async (t) => {
   for (const street of ['turn', 'flop']) {
     // A minute with nothing heard of the gate; the gate then says open.
@@ -299,10 +322,11 @@ test('on a flop: another category or view puts it away with the node until it is
     await page.settled();
     assert.deepEqual(accuracies(page), [SAID], what);
   }
-  // A look at it that finds it standing as it stood reads nothing again.
-  const reads = page.svc.sent('/api/lab/grade').length;
+  // A look at it that finds it standing as it stood reads nothing again, and draws nothing: how close it is, which its status
+  // says and the page does not keep there, is no news.
+  const [reads, drawn] = [page.svc.sent('/api/lab/grade').length, page.views.length];
   await page.poll();
-  assert.deepEqual([page.svc.sent('/api/lab/grade').length, accuracies(page)], [reads, [SAID]]);
+  assert.deepEqual([page.svc.sent('/api/lab/grade').length, page.views.length, accuracies(page)], [reads, drawn, [SAID]]);
   // A read nobody waits for any more finds it moved: it goes with everything read of it.
   const stale = page.svc.hold('/api/lab/node', { answered: false });
   void page.controller.go([], []);
@@ -331,6 +355,54 @@ test('on a flop: another category or view puts it away with the node until it is
   await polled;
   await refused.settled();
   assert.deepEqual([refused.controller.state.mine, Boolean(refused.controller.state.mineRefused), accuracies(refused)], [null, true, [SAID]]);
+});
+
+test('it goes in the turn its node goes in, before anything else is heard: a solve found moved, a comparison refused', async (t) => {
+  // A read nobody waits for any more finds a turn solve moved. Where it stands now is asked next: until that is heard nothing is said.
+  const page = await compared(t, 'turn');
+  const stale = page.svc.hold('/api/lab/node', { answered: false });
+  void page.controller.go([], []);
+  await stale.reached;
+  void page.controller.go([0], []);
+  page.svc.stand(60, 'running');
+  const looked = page.svc.hold(statusRead);
+  stale.go();
+  await looked.reached;
+  assert.deepEqual([page.controller.state.node, page.controller.state.accuracy], [null, null]);
+  saysNothing(page, 'found moved');
+  looked.go();
+  await page.settled();
+
+  // The user goes to the root of a flop before its comparison is answered; the comparison, made later, is refused.
+  const svc = playing('flop');
+  svc.answers['/api/lab/grade'] = () => ({ ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-hand' });
+  const flop = await open(t, { svc, search: `?game=${GAME}&hand=3` });
+  await flop.settled();
+  await flop.controller.pick('d-3-flop-7', 'minimal', 'flop');
+  await flop.settled();
+  flop.$('flop-solve').click();
+  await flop.settled();
+  svc.stand(40);
+  const grade = svc.hold('/api/lab/grade');
+  const first = flop.poll();
+  await grade.reached;
+  void flop.controller.go([], []);
+  grade.go();
+  await first;
+  await flop.settled();
+  assert.deepEqual([Boolean(flop.controller.state.node), flop.controller.state.mineRefused, accuracies(flop)], [true, null, [SAID]], 'the root is on screen, and nothing of the comparison');
+  // (A look that fails once: the next one is not "nothing new", and what the tab shows is read.)
+  svc.refusals['/api/lab/solve'] = { ok: false, code: 'LOCKED' };
+  await flop.poll();
+  const node = svc.hold('/api/lab/node');
+  const again = flop.poll();
+  await node.reached;
+  assert.deepEqual([Boolean(flop.controller.state.mineRefused), flop.controller.state.node, flop.controller.state.accuracy], [true, null, null]);
+  saysNothing(flop, 'the comparison is refused');
+  node.go();
+  await again;
+  await flop.settled();
+  assert.deepEqual(accuracies(flop), [SAID]);
 });
 
 test('a flop solve for the prizes that is told to go on says nothing of how close it was, though its answer does', async (t) => {

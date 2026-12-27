@@ -2285,10 +2285,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     else if (ownSolveId !== null || state.solve) { unwatch(); staleRuns = 0; state.stalled = false; clearContent(); Object.assign(state, { solve: null, occupied: null, progressError: null }); }
     ownSolveId = null;
   }
-  // A solve that this page started took the place: an offer to replace the one that held it is no one's now, on whichever tab. (The
-  // analysis tab's own is gone already: it goes as that tab is left, and as a start is asked for there.)
+  // A solve that this page started took the place: an offer to replace the one that held it is no one's now, on whichever tab, nor
+  // is it so any more that another holds it. (The start may have waited to be retried, which any tab lets it be.)
   function noOffers() {
-    for (const tab of [state, state.pf, state.pre]) tab.occupied = null;
+    for (const tab of [state, state.pf, state.pre, state.an]) tab.occupied = null;
+    for (const tab of [state.pf, state.pre]) if (tab.error === 'LAB_OCCUPIED') tab.error = null;
   }
   function placeTaken() {
     heldOver();
@@ -2534,7 +2535,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function anMoreGames() {
     const { games, next, listError, limit } = state.an;
     if (listError === null && games !== null && next === null) return Promise.resolve();
-    if (listError === 'REPLAY_LIMIT_EXCEEDED') state.an.limit = Math.max(1, Math.floor(limit / 2));
+    // (Said at once, however long the list waits for its turn: whether the next click still asks for fewer.)
+    if (listError === 'REPLAY_LIMIT_EXCEEDED') { state.an.limit = Math.max(1, Math.floor(limit / 2)); emit(); }
     return enqueue(anListNow);
   }
 
