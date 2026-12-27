@@ -100,7 +100,12 @@ export const NAMED = {
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
   // reason; the lighter solver-kernel-* files spread by name. solver-kernel itself moved to loop at #470.
   // server-security-gates left for loop-b at #514.
-  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js'],
+  // lab-preflop-service (#498 PR-B2b: the preflop lab's service in prize money, admissions and real solve children) grew to
+  // 1.7 / 1.3 min on Windows Node 20 / 22 and 1.4 / 1.1 on Linux in its PR's run 52105376608. Hashed, it was in Windows rest,
+  // which ran its tests 34.8 / 33.7 min there (main's push run 52098761977: 30.8 / 31.2). Pinned by the test.yml rule in
+  // recovery, the lowest Windows max of the #550 table (29.2; on Linux services, 26.2).
+  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js',
+    'lab-preflop-service.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land. lab-service was hashed into
   // study-b (2.5 min on Windows). lab-solver-process (#445): the solver child's relay and lifetime with real processes,
   // 1.7 / 1.8 min on Windows Node 20 / 22 and 1.4 / 1.5 on Linux in its PR's run 50255218647 (attempt 1, in study-a).
