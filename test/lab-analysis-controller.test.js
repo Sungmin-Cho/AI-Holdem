@@ -909,42 +909,153 @@ test('an analysis another window started, found by a reading or as the holder of
   }
 });
 
-test('an analysis found by a reading takes no saved preflop result off, which holds no place', async (t) => {
-  const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: {
-    '/api/lab/preflop-solve': (body) => ({ ok: true, preflop: PRE_META('done', { elapsedMs: null, limitMs: null }), ...(body === undefined ? { summary: PRE_SUMMARY } : {}) }), '/api/lab/preflop-node': () => ({ ok: true, node: PRE_NODE }) } }) });
+// Every look that is due, of whatever solve.
+const tick = async (page) => { for (const timer of page.live()) { timer.live = false; timer.fn(); } await page.settled(); };
+// The preflop solve of a service whose one solve is this page's until an analysis takes its place: over in `state.over`, it is there to
+// be read whatever holds the place; not over by then, it is not there any more.
+const prePlace = (it) => ({ '/api/lab/preflop-node': () => ({ ok: true, node: PRE_NODE }),
+  '/api/lab/preflop-solve': (body, _query, { an }) => (body && an.holder && an.holder.solveId !== body.replace ? { ok: false, code: 'LAB_OCCUPIED', solve: an.holder }
+    : body && !it.saved ? { ok: true, preflop: PRE_META('running') }
+      : it.saved || it.over ? { ok: true, preflop: PRE_META('done', body ? { elapsedMs: null, limitMs: null } : {}), ...(body ? {} : { summary: PRE_SUMMARY }) }
+        : an.run ? { ok: false, code: 'LAB_NOT_FOUND' } : { ok: true, preflop: PRE_META('running') }) });
+async function preflopTab(t, it) {
+  const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: prePlace(it) }) });
   await page.controller.setMode('preflop');
   await page.settled();
   page.$('pre-form').dispatch('submit');
   await page.settled();
-  assert.equal(page.controller.state.pre.summary?.converged, true);
-  const { solve } = page.controller.state.pre;
-  page.svc.an.begin(A);
+  return page;
+}
+/** Another window's analysis is found: by a reading, or as what holds the place a start asks for. */
+async function found(page, id) {
   await page.controller.setMode('analysis');
   await page.settled();
-  page.$('an-read').click();
+  page.$(id).click();
   await page.settled();
-  assert.deepEqual([page.controller.state.an.run?.id, page.controller.state.pre.solve], ['flop-run-1', solve]);
+  assert.equal(page.controller.state.an.run?.id, page.svc.an.run.id, id);
+}
+
+test('an analysis another window started takes no preflop result off that is there to be read: it holds no place', async (t) => {
+  for (const how of ['saved', 'solved here', 'solved here, then asked for again', 'over since the last look']) for (const id of ['an-read', 'an-start']) {
+    const said = `${how}, ${id}`;
+    const it = { saved: how === 'saved', over: false };
+    const page = await preflopTab(t, it);
+    const { state } = page.controller;
+    it.over = true;
+    if (how.startsWith('solved here')) await page.poll();
+    if (how.endsWith('again')) { it.saved = true; page.$('pre-form').dispatch('submit'); await page.settled(); }
+    assert.equal(state.pre.summary !== null, how !== 'over since the last look', said);
+    page.svc.an.begin(A);
+    await found(page, id);
+    assert.equal(state.pre.solve?.solveId, PRE_META('done').solveId, said);
+    await tick(page);
+    await page.controller.setMode('preflop');
+    await page.settled();
+    assert.deepEqual([state.pre.solve?.state, state.pre.summary?.converged, state.pre.node?.index, state.pre.solveError], ['done', true, 0, null], said);
+    // It is not named by what is started next: the analysis is what goes on.
+    it.saved = false;
+    page.$('pre-form').dispatch('submit');
+    await page.settled();
+    assert.deepEqual([page.svc.sent('/api/lab/preflop-solve', 'POST').at(-1).body.replace, state.pre.occupied?.id], [undefined, 'flop-run-1'], said);
+  }
 });
 
-test('an analysis found by a reading closed the preflop or push/fold solve this page held: it is not on its tab any more', async (t) => {
-  for (const [mode, form, route, answer] of [
-    ['preflop', 'pre-form', '/api/lab/preflop-solve', () => ({ ok: true, preflop: PRE_META('running') })],
-    ['pushfold', 'pf-form', '/api/lab/pushfold-solve', () => PF_LIVE],
-  ]) {
-    const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: { [route]: answer } }) });
-    const held = () => (mode === 'preflop' ? page.controller.state.pre : page.controller.state.pf).solve;
+test('an analysis another window started closed the preflop solve this page held: its next look is told so, and it is not on its tab any more', async (t) => {
+  for (const id of ['an-read', 'an-start']) {
+    const page = await preflopTab(t, { saved: false, over: false });
+    const { state } = page.controller;
+    assert.equal(state.pre.solve?.state, 'running', id);
+    page.svc.an.begin(A);
+    await found(page, id);
+    await tick(page);
+    assert.deepEqual([state.pre.solve, state.pre.solveError, page.live().length], [null, 'LAB_NOT_FOUND', 1], id);
+  }
+});
+
+test('an analysis found by a reading closed the push/fold solve this page held: it is not on its tab any more', async (t) => {
+  const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: { '/api/lab/pushfold-solve': () => PF_LIVE } }) });
+  await page.controller.setMode('pushfold');
+  await page.settled();
+  page.$('pf-form').dispatch('submit');
+  await page.settled();
+  assert.ok(page.controller.state.pf.solve);
+  page.svc.an.begin(A);
+  await found(page, 'an-read');
+  assert.equal(page.controller.state.pf.solve, null);
+});
+
+test('an offer to end an analysis stands as that one is found, and goes as another is: whatever this page held before', async (t) => {
+  const occupied = (base) => (body, query, svc, own) => (body && svc.an.holder && svc.an.holder.solveId !== body.replace ? { ok: false, code: 'LAB_OCCUPIED', solve: svc.an.holder } : (base ?? own)(body, query, svc, own));
+  const offers = { spot: (state) => state.occupied?.solveId, pushfold: (state) => state.pf.occupied?.id, preflop: (state) => state.pre.occupied?.id };
+  for (const [mode, form] of [['spot', 'spot-form'], ['pushfold', 'pf-form'], ['preflop', 'pre-form']]) for (const id of ['an-read', 'an-start']) {
+    const said = `${mode}, ${id}`;
+    const it = { saved: false, over: true };
+    const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: { ...prePlace(it), '/api/lab/solve': occupied(), '/api/lab/pushfold-solve': occupied(() => PF_LIVE) } }) });
+    const { state } = page.controller;
+    const submit = async () => { if (mode === 'spot') page.pick('f-street', 'river'); page.$(form).dispatch('submit'); await page.settled(); };
     await page.controller.setMode(mode);
     await page.settled();
+    await submit();
+    page.svc.solve = null;
+    page.svc.an.begin(A);
+    // (What this page held, it does not know to be closed. The same is asked for again: the analysis holds the place.)
+    if (mode === 'spot') page.pick('f-turn', 'bet75-call');
+    await submit();
+    assert.equal(offers[mode](state), 'flop-run-1', said);
+    await found(page, id);
+    assert.equal(offers[mode](state), 'flop-run-1', `${said}: it can be ended from there still`);
+    // The next one is found: nobody is asked about the first.
+    page.svc.an.begin(B);
+    await page.controller.anRead(B);
+    await page.settled();
+    assert.deepEqual([state.an.run?.id, offers[mode](state)], ['flop-run-2', undefined], said);
+  }
+});
+
+test('an offer to end an analysis for a flop goes with the flop spot, which goes with its solve as the analysis is found', async (t) => {
+  const page = await open(t, { svc: analysisService({ answers: { '/api/lab/solve': (body, query, { an }, base) => (body && an.holder ? { ok: false, code: 'LAB_OCCUPIED', solve: an.holder } : base(body, query)) } }) });
+  await stoppedFlop(page);
+  const { state } = page.controller;
+  page.svc.an.begin(A);
+  await page.controller.solve({ replace: state.solve.solveId });
+  await page.settled();
+  assert.deepEqual([state.occupied?.solveId, state.spot !== null], ['flop-run-1', true]);
+  await found(page, 'an-read');
+  assert.deepEqual([state.spot, state.solve, state.occupied], [null, null, null]);
+});
+
+test('an offer to end another solve goes from every tab as an analysis is found: that solve holds the place no more', async (t) => {
+  const other = { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'other-1' } };
+  const offers = { spot: (state) => state.occupied?.solveId, pushfold: (state) => state.pf.occupied?.id, preflop: (state) => state.pre.occupied?.id };
+  for (const [mode, form, route] of [['spot', 'spot-form', '/api/lab/solve'], ['pushfold', 'pf-form', '/api/lab/pushfold-solve'], ['preflop', 'pre-form', '/api/lab/preflop-solve']]) for (const id of ['an-read', 'an-start']) {
+    const page = await open(t, { svc: analysisService({ presets: WITH_PREFLOP, answers: { [route]: () => other } }) });
+    const { state } = page.controller;
+    await page.controller.setMode(mode);
+    await page.settled();
+    if (mode === 'spot') page.pick('f-street', 'river');
     page.$(form).dispatch('submit');
     await page.settled();
-    assert.ok(held(), mode);
+    assert.equal(offers[mode](state), 'other-1', `${mode}, ${id}`);
     page.svc.an.begin(A);
-    await page.controller.setMode('analysis');
-    await page.settled();
-    page.$('an-read').click();
-    await page.settled();
-    assert.deepEqual([page.controller.state.an.run?.id, held()], ['flop-run-1', null], mode);
+    await found(page, id);
+    assert.equal(offers[mode](state), undefined, `${mode}, ${id}`);
   }
+  // The tab's own: the start that is refused for the other solve is answered after the reading was asked for.
+  const page = await analysisTab(t);
+  page.svc.an.holder = { solveId: 'other-1' };
+  const start = page.svc.hold('/api/lab/analysis-start');
+  const read = page.svc.hold('/api/lab/analysis', { answered: false });
+  page.$('an-start').click();
+  await start.reached;
+  page.$('an-read').click();
+  start.go();
+  await read.reached;
+  assert.equal(page.an().occupied?.id, 'other-1');
+  page.svc.an.begin(A);
+  read.go();
+  await page.settled();
+  assert.deepEqual([page.an().run?.id, page.an().occupied], ['flop-run-1', null]);
+  assert.doesNotMatch(page.view(), /그 풀이를 닫고 분석 시작/);
 });
 
 test('that nothing is on record of a game is not said on beside the analysis of it that was made since', async (t) => {
@@ -1001,6 +1112,30 @@ test('a look that is answered after one that was not: the page says no more that
   await page.settled();
   assert.deepEqual([page.an().stalled, page.an().run.seen?.done], [false, 6]);
   assert.match(page.runLine(), /6\/10개/);
+});
+
+test('a look that is not answered after one that was: the page looks no more by itself', async (t) => {
+  const page = await running(t);
+  const { svc } = page;
+  // (As above; the page's own look is answered, and that of the reading, which comes after it, is not.)
+  const [answer, looks] = [svc.answers['/api/lab/analysis-run'], []];
+  const read = svc.hold('/api/lab/analysis');
+  page.$('an-read').click();
+  await read.reached;
+  const polled = page.poll();
+  svc.answers['/api/lab/analysis-run'] = (body, query) => { looks.push(query.get('id')); return looks.length === 2 ? HELD : answer(body, query); };
+  read.go();
+  await polled;
+  await page.settled();
+  assert.deepEqual([looks.length, page.an().stalled, page.live().length], [2, true, 0]);
+});
+
+test('that nothing is on record goes from the screen with the look that says it, also where nothing moved', async (t) => {
+  const page = await running(t);
+  await page.read();
+  assert.ok(page.view().includes(ANALYSIS_NONE_KO));
+  await page.poll();
+  assert.deepEqual([page.an().record, page.view().includes(ANALYSIS_NONE_KO)], [null, false]);
 });
 
 test('a stop answered by a measurement run after the authorization was refused breaks nothing', async (t) => {

@@ -198,7 +198,10 @@ test('a push/fold decision shows the chips that were played beside the stacks th
   const text = said(row);
   assert.ok(text.includes('스택(빅 블라인드 400칩): UTG 2,002칩 → 푼 스택 5.01BB · BTN 2,003칩 → 푼 스택 5.01BB · SB 4,000칩 → 푼 스택 10.00BB · BB 10,000칩 → 푼 스택 25.00BB'), text);
   assert.match(text, /0\.01BB로 반올림했습니다/);
-  assert.match(text, /서로 다른 두 스택이 같아졌습니다/);
+  assert.match(text, /서로 다른 두 스택이 같아졌습니다\./);
+  // The two that are one may be what is left to play for: the big blind's once its ante is in.
+  const ante = said({ ...row, shown: { ...row.shown, anteBb: 1 }, measured: { ...measured, stacks: { played: [4002, 5200, 4403], bb: 400, solved: [1001, 1300, 1101], rounded: true, tied: true } } });
+  assert.match(ante, /서로 다른 두 스택이 같아졌습니다\(BB는 앤티를 낸 뒤의 스택으로도 견줍니다\)\./);
   assert.match(text, /좌석 독립 근사 \+ 팟 최대 3인/);
   // What was done there can be a call, for less than the stack.
   assert.match(text, /내 행동: 콜 4\.01BB\n고른 행동 콜 4\.01BB → 값이 가장 높은 행동 폴드\./);
@@ -315,6 +318,8 @@ test('what a tournament was played for and where the host finished is one line, 
   assert.equal(line(SNG_50_30_20, { place: 3, placeTo: 3, share: 0.2 }), `상금: 1위부터 50% · 30% · 20%. 실제 결과: 3위, 전체 상금의 20%.${end}`);
   assert.equal(line(SNG_50_30_20, { place: 2, placeTo: 3, share: 0.25 }), `상금: 1위부터 50% · 30% · 20%. 실제 결과: 2~3위 공동, 전체 상금의 25%.${end}`);
   assert.equal(line([10000], { place: 4, placeTo: 4, share: 0 }), `상금: 승자 독식. 실제 결과: 4위, 전체 상금의 0%.${end}`);
+  // Four that began alike, three of them out in one hand: a third of the last place that is paid is no nothing.
+  assert.equal(line([9999, 1], { place: 2, placeTo: 4, share: 1 / 30000 }), `상금: 1위부터 99.99% · 0.01%. 실제 결과: 2~4위 공동, 전체 상금의 0.01% 미만.${end}`);
   assert.equal(line([5555, 4445], null), `상금: 1위부터 55.55% · 44.45%. 실제 결과: 기록에 없습니다.${end}`);
   assert.deepEqual(summary([solvedRow()], { terms: null }).lines, []);
 });
@@ -424,12 +429,15 @@ test('the limits said of a view are those of what it shows', () => {
 });
 
 test('the reasons of the ante and of the prizes say no more than is so now, and of a service of before them what was so of it', () => {
-  const words = (reason, old) => analysisOutcome(excluded(reason), old);
+  // (Which of the two said it is told by what is said: a row and the sums of before the prizes do not have their fields.)
+  const before = ({ prizes: _prizes, side: _side, ...row }) => row;
+  const words = (reason, old = false) => analysisOutcome(old ? before(excluded(reason)) : excluded(reason));
   assert.match(words('ante'), /100%로 정하지 않은 게임의 푸시\/폴드/);
   assert.match(words('payouts'), /\$EV 풀이를 만들 수 없음/);
   assert.deepEqual([words('ante', true), words('payouts', true)], ['앤티가 있는 핸드', '여러 순위에 상금이 있는 토너먼트']);
   const rows = [excluded('ante'), excluded('payouts'), excluded('multiway')];
-  assert.deepEqual(analysisReasonRows(totalsOf(rows), true).map(({ reason, label }) => [reason, label]).sort(), [['ante', '앤티가 있는 핸드'], ['multiway', '플랍을 세 명 이상이 봄'], ['payouts', '여러 순위에 상금이 있는 토너먼트']]);
-  assert.match(analysisDecisionView(excluded('ante'), true).result[0], /^값 없음 — 앤티가 있는 핸드\.$/);
+  const { by: _by, lossPool: _pool, anteRanges: _ante, ...sums } = totalsOf(rows);
+  assert.deepEqual(analysisReasonRows(sums).map(({ reason, label }) => [reason, label]).sort(), [['ante', '앤티가 있는 핸드'], ['multiway', '플랍을 세 명 이상이 봄'], ['payouts', '여러 순위에 상금이 있는 토너먼트']]);
+  assert.match(analysisDecisionView(before(excluded('ante'))).result[0], /^값 없음 — 앤티가 있는 핸드\.$/);
   for (const reason of ANALYSIS_REASONS.filter((name) => name !== 'ante' && name !== 'payouts')) assert.equal(words(reason, true), words(reason), reason);
 });

@@ -2588,10 +2588,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (state.an.run) anOver();
     Object.assign(state.an, { run: { id, gameId, seen: null, stopSent: false }, ended: null, stalled: false });
   }
-  // One that this page did not know of: it closed whatever solve the page held, as one started here does. (A preflop result that was
-  // saved holds no place, and stays. So does an offer to end this very run.)
+  // One that this page did not know of: it holds the place, and closed the postflop or push/fold solve the page held, as one started
+  // here does. A preflop solve that was over by then holds no place, and its result is there to be read; one that was not is not there
+  // any more, which its next look is told. An offer to end this very run is good; one to end anything else is no one's.
   function anCame(id, gameId = null) {
-    if (state.an.run?.id !== id) { heldOver(); if (preHeld !== null) preReplaced(); }
+    if (state.an.run?.id !== id) {
+      const { spot, occupied } = state;
+      heldOver();
+      preHeld = null;
+      state.occupied = occupied?.solveId === id && state.spot === spot ? occupied : null;
+      for (const tab of [state.an, state.pf, state.pre]) if (tab.occupied?.id !== id) tab.occupied = null;
+    }
     anFound(id, gameId);
   }
   // An offer to end the run `id`, which is over, is no one's, on whichever tab.
@@ -2638,7 +2645,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // One look at the run. What it says is shown only where it was asked for: after a cover, a lock or another tab it is asked for again.
   async function anLook(id, gen) {
     if (gen !== anGen || state.an.run?.id !== id) return NOTHING_NEW;
-    const before = JSON.stringify([state.an.run, state.lost]);
+    const seen = () => JSON.stringify([state.an.run, state.lost, state.an.record === null]);
+    const before = seen();
     const answer = usable(await ask(`/api/lab/analysis-run?id=${encodeURIComponent(id)}`));
     if (answer.code === 'DISPOSED') return undefined;
     if (!answer.ok && pfPageWide(answer.code)) { failure(answer.code, 'readError'); return undefined; }
@@ -2646,9 +2654,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (answer.ok) anHear(answer.run);
     else if (answer.code === 'LAB_NOT_FOUND') anHear({ id, gameId: state.an.run.gameId, state: 'unknown' });
     // The connection is gone: the page stops asking by itself ("look again" is the user's). A busy service is asked again.
-    else if (serviceLost(answer.code)) { lose(answer.code); state.an.stalled = true; } else anWatch();
+    // (Nor does one it had planned since it asked.)
+    else if (serviceLost(answer.code)) { lose(answer.code); anUnwatch(); state.an.stalled = true; } else anWatch();
     // (Nothing moved: what is on screen is not painted again, and stays as it was scrolled and focused.)
-    return !unpainted && JSON.stringify([state.an.run, state.lost]) === before && !state.an.stalled ? NOTHING_NEW : undefined;
+    return !unpainted && seen() === before && !state.an.stalled ? NOTHING_NEW : undefined;
   }
   /** What the tab needs to be used: the list, and where the run stands. No value is read. */
   async function anShow() {
@@ -4279,9 +4288,11 @@ export function mountLab({ doc = document, location = window.location, history =
     const listed = an.games ?? [];
     // (A game a link names may be further down the list than what was read of it.)
     const games = an.gameId === null || listed.some(({ gameId }) => gameId === an.gameId) ? listed : [{ gameId: an.gameId }, ...listed];
-    const drawn = JSON.stringify(games.map(({ gameId }) => gameId));
+    // (The one a link names says more of itself once the list has it.)
+    const entries = games.map((game) => [game.gameId, analysisGameLabel(game)]);
+    const drawn = JSON.stringify(entries);
     if (gamesDrawn !== drawn || anBoxes.games.children.length !== games.length) {
-      anBoxes.games.replaceChildren(...games.map((game) => option(game.gameId, analysisGameLabel(game))));
+      anBoxes.games.replaceChildren(...entries.map(([gameId, text]) => option(gameId, text)));
       gamesDrawn = drawn;
     }
     anBoxes.games.value = an.gameId ?? '';
@@ -4312,8 +4323,8 @@ export function mountLab({ doc = document, location = window.location, history =
   const keyed = (b, key) => { b.dataset.labCell = `an:${key}`; return b; };
   // Why decisions have no value, with what there is to do about the three-seat table where it is one of the reasons. (Those that wait
   // or could not be solved are counted beside the sums: they have no value either, and no reason.)
-  function anReasons(totals, old) {
-    const rows = analysisReasonRows(totals, old);
+  function anReasons(totals) {
+    const rows = analysisReasonRows(totals);
     if (rows.length === 0 && totals.pending === 0 && totals.notSolved === 0) return [];
     const box = card('값이 없는 결정', el('p', ANALYSIS_NO_VALUE_KO), ...(rows.length ? [listOf(rows.map(({ label, count }) => `${label}: ${count}개`))] : []));
     if (rows.some(({ reason }) => reason === 'table-missing')) {
@@ -4343,11 +4354,9 @@ export function mountLab({ doc = document, location = window.location, history =
     return card('어디에서 잃었나', el('p', ANALYSIS_SMALL_KO, 'ui-caption'), picks, rows.length ? wide : el('p', '합계에 든 결정이 없습니다.', 'ui-muted'));
   }
   const anBounds = (of) => card('이 값이 뜻하는 것', listOf(analysisBounds(of)));
-  // What a service of before the prizes answers names no rules: its words are the wider ones (lab-format.js).
-  const anOld = ({ rules }) => rules === undefined;
   // One decision, under its row of the list.
   function anDecision(gameId, row, asking) {
-    const view = analysisDecisionView(row, anOld(state.an.record));
+    const view = analysisDecisionView(row);
     const box = el('div', null, 'lab-an-decision ui-card');
     const head = el('p', null, 'lab-node-head');
     if (view.hole.length) head.append(el('span', '내 패 '), cards(view.hole));
@@ -4367,7 +4376,7 @@ export function mountLab({ doc = document, location = window.location, history =
     return rows.map((row) => {
       const item = el('li');
       const open = state.an.picked === row.id;
-      const b = keyed(button(`${analysisRowLabel(row)} · ${analysisOutcome(row, anOld(state.an.record))}`, () => controller.anView({ picked: open ? null : row.id }), 'ui-btn ui-btn--ghost lab-an-row'), `row:${row.id}`);
+      const b = keyed(button(`${analysisRowLabel(row)} · ${analysisOutcome(row)}`, () => controller.anView({ picked: open ? null : row.id }), 'ui-btn ui-btn--ghost lab-an-row'), `row:${row.id}`);
       b.setAttribute('aria-expanded', String(open));
       item.append(b);
       if (open) item.append(anDecision(gameId, row, asking));
@@ -4377,18 +4386,17 @@ export function mountLab({ doc = document, location = window.location, history =
   function paintAnRecord(lab, asking) {
     const { an } = state;
     const { gameId, analysis, summary, terms = null } = an.record;
-    const old = anOld(an.record);
     lab.append(el('h2', `${gameName(gameId)}의 솔버 분석`, 'ui-h2'), el('p', ANALYSIS_SOURCE_KO, 'ui-caption'));
     if (!summary) { lab.append(el('p', analysis?.outdated ? ANALYSIS_OUTDATED_KO : ANALYSIS_NONE_KO, 'ui-muted')); return; }
     const { decisions } = analysis;
-    const view = analysisSummaryView({ totals: summary.totals, unreadableHands: analysis.game.unreadableHands, causes: analysisCauseRows(decisions), terms, old });
+    const view = analysisSummaryView({ totals: summary.totals, unreadableHands: analysis.game.unreadableHands, causes: analysisCauseRows(decisions), terms });
     const { valued, valueless } = analysisOrder(decisions);
     // Opens a decision wherever it is in the list, and goes to it.
     const open = (id) => {
       controller.anView({ picked: id, shown: Math.max(an.shown, valued.findIndex((row) => row.id === id) + 1) });
       for (const b of viewBox.querySelectorAll('[data-lab-cell]')) if (b.dataset.labCell === `an:row:${id}`) { b.focus(); break; }
     };
-    lab.append(card(null, el('p', view.head), el('p', view.loss, 'lab-an-loss'), ...view.lines.map((line) => el('p', line)), el('p', ANALYSIS_ROUNDED_KO, 'ui-caption')), ...anReasons(summary.totals, old), anLeaks(summary.leaks, decisions, open));
+    lab.append(card(null, el('p', view.head), el('p', view.loss, 'lab-an-loss'), ...view.lines.map((line) => el('p', line)), el('p', ANALYSIS_ROUNDED_KO, 'ui-caption')), ...anReasons(summary.totals), anLeaks(summary.leaks, decisions, open));
     const list = card('결정', el('p', '합계에 든 결정을 $EV 손실이 큰 순서로(같으면 칩 EV 손실이 큰 순서로) 보이고, 레인지 밖과 견줄 행동이 없던 결정은 그 뒤에 둡니다.', 'ui-caption'));
     if (valued.length === 0) list.append(el('p', '값이 나온 결정이 없습니다.', 'ui-muted'));
     // (Every row of both lists counts: a long tournament is not drawn whole at once.)
@@ -4400,13 +4408,12 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   function paintAnAll(lab, asking) {
     const { summary } = state.an.all;
-    const old = anOld(state.an.all);
     const view = analysisMergedView(state.an.all);
     lab.append(el('h2', '저장된 분석을 합친 것', 'ui-h2'), el('p', ANALYSIS_SOURCE_KO, 'ui-caption'));
     const left = view.left.map((line) => el('p', line));
     if (summary) {
-      const sums = analysisSummaryView({ totals: summary.totals, unreadableHands: summary.unreadableHands, merged: true, old });
-      lab.append(card(null, el('p', view.head), el('p', sums.head), el('p', sums.loss, 'lab-an-loss'), ...left, ...sums.lines.map((line) => el('p', line)), el('p', ANALYSIS_ROUNDED_KO, 'ui-caption')), ...anReasons(summary.totals, old), anLeaks(summary.leaks));
+      const sums = analysisSummaryView({ totals: summary.totals, unreadableHands: summary.unreadableHands, merged: true });
+      lab.append(card(null, el('p', view.head), el('p', sums.head), el('p', sums.loss, 'lab-an-loss'), ...left, ...sums.lines.map((line) => el('p', line)), el('p', ANALYSIS_ROUNDED_KO, 'ui-caption')), ...anReasons(summary.totals), anLeaks(summary.leaks));
     } else lab.append(card(null, el('p', '합칠 수 있는 기록이 없습니다.'), ...left));
     if (view.games.length) {
       lab.append(card('기록이 있는 토너먼트', listOf(view.games.map(({ gameId, text }) => {

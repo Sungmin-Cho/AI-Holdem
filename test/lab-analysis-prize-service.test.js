@@ -14,6 +14,7 @@ import { documentState } from '../training/solver/analysis-record.js';
 import { ICM_PUSH, FOLD, GAME, SRP, pushed, scripted } from './helpers/lab-analysis-game.mjs';
 import { documentState as documentStateV1 } from './helpers/lab-analysis-record-v1.mjs';
 import { DONE, FILE, SNG, codeOf, lab, measured, measuring, paidFor, recorded, sleep, states, stub, thread, until } from './helpers/lab-analysis-service.mjs';
+import { pushedRow, unsolvedRow } from './helpers/lab-analysis-rows.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
 const holdLoop = setInterval(() => {}, 1000);
@@ -231,7 +232,48 @@ test('without the three-seat table a decision says what it was played for, and n
   assert.deepEqual([wanting.reason, wanting.prizes, threads], ['table-missing', { basis: 'icm', contested: 4000, rest: [3000, 1000] }, 0]);
 });
 
+test('what a push/fold decision lost for the prizes, and how well each of its two solves went, stays without the three-seat table', async (t) => {
+  let threads = 0;
+  const { store, start, over } = await lab(t, { hands: paidFor([pushed(ICM_PUSH)]), terms: SNG, pushFoldTablesDir: createOwnedTempDir('lab-analysis-tables'), makeAnalysisThread: () => { threads += 1; return thread(); } });
+  assert.equal((await over(await start())).state, 'done');
+  const doc = recorded(store);
+  const [{ id, hand, at, decisionId, input, prizes, shown }] = doc.decisions;
+  const own = { id, hand, at, decisionId, input, prizes, shown };
+  // (Solved where the table was: a value of both, and one that the solve for the prizes was too rough for.)
+  for (const settled of [{ ...pushedRow({ prizes, loss: 0.4, prize: 0.1, chosen: 'allin', best: 'fold' }), ...own }, { ...unsolvedRow('accuracy', { kind: 'pushfold', street: 'preflop', side: 'prize' }), ...own }]) {
+    assert.ok(settled.measured.maxGainBb >= 0 && settled.measured.prize.maxGainBb >= 0);
+    const there = { ...doc, decisions: [settled] };
+    assert.equal(documentState(there, GAME), 'ok');
+    fs.writeFileSync(path.join(store, FILE), JSON.stringify(there));
+    assert.equal((await over(await start())).state, 'done');
+    assert.deepEqual([recorded(store).decisions, threads], [[settled], 0]);
+  }
+});
+
 const TRIPLE = process.env.PF_ALLIN3_FILE;
+test('the second solve of a push/fold decision, stopped or met by a measurement run, leaves nothing of either on record', { skip: TRIPLE ? false : 'PF_ALLIN3_FILE is not set' }, async (t) => {
+  // (The threads are told what to say; the table is read before one is made.)
+  for (const cut of ['stop', 'measure']) {
+    const threads = [];
+    const { store, service, start, over } = await lab(t, { hands: paidFor([pushed(ICM_PUSH)]), terms: SNG, pushFoldTablesDir: path.dirname(TRIPLE), makeAnalysisThread: () => { threads.push(thread({ hangs: threads.length === 1 })); return threads.at(-1); } });
+    const run = await start();
+    await until(() => threads.length === 2 && threads[1].asked.includes('start'), 'the second solve begins');
+    assert.deepEqual(states(recorded(store).decisions), ['1:0 pending']);
+    const kept = fs.readFileSync(path.join(store, FILE));
+    if (cut === 'stop') await service.analysisStop(run.id, () => {}); else measuring(store);
+    threads[1].emit('message', { event: 'done', progress: { phase: 'done' }, result: {} });
+    await until(() => threads[1].terminated > 0, 'its thread is ended');
+    await sleep(50);
+    assert.deepEqual([threads.length, fs.readFileSync(path.join(store, FILE)).equals(kept)], [2, true], cut);
+    if (cut === 'measure') measured(store);
+    const { run: ended } = await service.analysisRun(run.id, () => {});
+    assert.deepEqual([ended.state, ended.code, ended.done], ['stopped', cut === 'stop' ? 'USER' : 'GRID_LOCKED', 0]);
+    // Both are solved again.
+    assert.equal((await over(await start())).state, 'done');
+    assert.deepEqual([threads.length, states(recorded(store).decisions)], [4, ['1:0 solved']]);
+  }
+});
+
 test('three seats, with two of three prizes still to be won: the lab\'s own thread solves both, and each says how well', { skip: TRIPLE ? false : 'PF_ALLIN3_FILE is not set', timeout: 600_000 }, async (t) => {
   assert.equal(path.basename(TRIPLE), TRIPLE_FILE);
   const threads = [];

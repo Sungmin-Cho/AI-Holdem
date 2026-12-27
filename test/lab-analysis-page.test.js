@@ -4,10 +4,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANALYSIS_ANTE_RANGES_KO, ANALYSIS_BOUNDS_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO, ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO,
-  ANALYSIS_UNIT_KO, LAB_HONESTY_KO } from '../server/drill-public/lab-format.js';
+  ANALYSIS_UNIT_KO, LAB_HONESTY_KO, analysisDecisionView, analysisGameLabel, analysisOutcome, analysisReasonRows, analysisSummaryView } from '../server/drill-public/lab-format.js';
 import { GAMES, SNG_50_30_20, allOf, analysisService, analysisTab, beforePrizes, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
 import { HTML, TOKEN, open } from './helpers/lab-page-harness.mjs';
-import { ICM, LINEAR, PAID, notSolved, plannedRow, pushedRow, solvedRow, unsolvedRow } from './helpers/lab-analysis-rows.mjs';
+import { ICM, LINEAR, notSolved, plannedRow, pushedRow, solvedRow, unsolvedRow } from './helpers/lab-analysis-rows.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 import { startDrillServer } from '../tools/drill-server.js';
@@ -254,6 +254,16 @@ test('a service of before the prizes, whose answers name no rules: the page says
   checked(page.view());
 });
 
+test('what the service says is read for what it is by the words alone: a page that was loaded before the prizes gets the words of both', () => {
+  // The page and its words are two files, read as they are asked for: over an update the one can be of before and the other of after.
+  const rows = [solvedRow({ hand: 1, at: 1, loss: 1.25, best: 'bet' }), excluded('ante', { hand: 3, at: 1 })];
+  const { summary: { totals }, analysis: { decisions } } = beforePrizes(recordOf(A, rows));
+  assert.match(analysisSummaryView({ totals }).loss, /칩 EV 손실 1\.25BB · \$EV 손실 1\.25BB \(승자 독식이라 두 값이 같습니다\)\.$/);
+  assert.deepEqual(analysisReasonRows(totals).map(({ label }) => label), ['앤티가 있는 핸드']);
+  assert.deepEqual(decisions.map((row) => analysisOutcome(row)), ['칩 EV 손실 1.25BB · $EV 손실 1.25BB', '앤티가 있는 핸드']);
+  assert.match(analysisDecisionView(decisions[1]).result[0], /^값 없음 — 앤티가 있는 핸드\.$/);
+});
+
 test('a link of the play record chooses its tournament on the tab: nothing is read, nothing is started, and a game the list does not hold has an entry', async (t) => {
   const far = 'abcdef01-1111-4111-8111-111111111111';
   for (const gameId of [B, far]) {
@@ -265,6 +275,11 @@ test('a link of the play record chooses its tournament on the tab: nothing is re
     await page.start();
     assert.deepEqual(page.svc.sent('/api/lab/analysis-start').map(({ body }) => body), [{ gameId }]);
   }
+  // The one tournament there is: its entry says what the list says of it once that is read.
+  const svc = analysisService();
+  svc.an.games = [gameRow(B)];
+  const one = await analysisTab(t, { svc, search: `?analysis=${B}`, tab: false });
+  assert.deepEqual([...one.$('an-games').children].map((node) => node.textContent), [analysisGameLabel(gameRow(B))]);
   const old = await analysisTab(t, { svc: analysisService({ capabilities: { solverLab: 1 } }), search: `?analysis=${B}`, tab: false });
   assert.deepEqual([old.controller.state.mode, old.$('tab-analysis').hidden, old.svc.requests.length], ['spot', true, 2]);
   const odd = await analysisTab(t, { search: '?analysis=../etc', tab: false });
