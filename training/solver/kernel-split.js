@@ -14,7 +14,8 @@
 // (asynchronously, tools/solver-workers.js). The pure code never sees a thread.
 import { NODE, asCoded, isObject, listOf, plainTyped, wholeTyped } from './kernel-base.js';
 import { ownSpot } from './kernel-spot.js';
-import { assertBinding, createPart, runoutKey, TABLE_BYTES_PER_HAND, LANES, laneChoice } from './kernel.js';
+import { assertBinding, createPart } from './kernel.js';
+import { LANES, TABLE_BYTES_PER_HAND, heapPlan, hotChoice, hotEligible, hotOf, laneChoice, levelVectors, runoutsOf } from './kernel-heap.js';
 import { pairMass } from './cfr.js';
 import { checkUtility, spotUtility, utilityOfPart } from './kernel-utility.js';
 import { spotIcm } from './icm-table.js';
@@ -149,9 +150,9 @@ export function valuesQuery(spot, plan, address, pl, opp) {
 }
 
 /** A transport that evaluates every entry in this thread: one shard part holding them all. */
-export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null, locks = null }) {
+export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null, locks = null, hot = false }) {
   if (plan.split) throw coded('SOLVER_INTERNAL', 'a split plan needs workers');
-  const shard = createPart({ spot, utility, lanes, role: 'shard', entries: plan.entries[0], binding, locks });
+  const shard = createPart({ spot, utility, lanes, role: 'shard', entries: plan.entries[0], binding, locks, hot });
   const count = plan.entries[0].length;
   const outs = [new Float64Array(count * shard.size[0]), new Float64Array(count * shard.size[1])];
   return {
@@ -429,14 +430,15 @@ export function canonicalPageCells(plan) {
  * storage, kernel-tree.js bindStorage) makes both parts write into another solver's arrays instead of pages. `check`, if
  * given, is called wherever the storage is checked (before an operation, before its result is taken, before the pages
  * are given out) and may end the solve through solver.breakWith. `locks` (kernel.js checkLocks) are the decisions whose
- * player does not choose.
+ * player does not choose. `hot` (kernel.js createPart) asks for the shard's loops in WebAssembly; the upper part, a few
+ * dozen decisions, is always on ordinary arrays.
  */
-export function createLocalSolver({ spot: given, utility = null, lanes = null, binding = null, check = null, locks = null }) {
+export function createLocalSolver({ spot: given, utility = null, lanes = null, binding = null, check = null, locks = null, hot = false }) {
   const spot = ownSpot(given);
   const internal = checkUtility(spot, utility ?? spotUtility(spot));
   const plan = planSplit(spot, { threads: 0 });
   const upper = createPart({ spot, utility: internal, lanes, role: 'upper', binding, locks });
-  const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding, locks });
+  const transport = sameThreadTransport({ spot, plan, utility: internal, lanes, binding, locks, hot });
   // The storage is out of these hands: shared, or given out by pages(). A buffer transferred elsewhere leaves its
   // array empty, which would be solved on as nothing.
   const own = () => canonicalPages(plan, upper.pages(), [transport.shard.pages()]);
@@ -452,7 +454,7 @@ export function createLocalSolver({ spot: given, utility = null, lanes = null, b
   const solver = createSplitSolver({ spot, plan, upper, transport, utility: internal, intact });
   // What a part chose and holds, for diagnostics; the parts themselves stay here, since their traversals and pages
   // would show the storage of a solve that failed.
-  const describe = (part) => Object.freeze({ storageBytes: part.storageBytes,
+  const describe = (part) => Object.freeze({ storageBytes: part.storageBytes, engine: part.engine, heaps: part.heaps,
     lanes: Object.freeze({ forced: part.lanes.forced, blocks: part.lanes.blocks, fold: part.lanes.fold, showdown: part.lanes.showdown }) });
   const parts = Object.freeze({ upper: describe(upper), shard: describe(transport.shard) });
   return {
@@ -494,67 +496,6 @@ function templateBytes(spot) {
 }
 
 /**
- * Runouts a holder of `entries` reaches, as keys. A first street that shows down itself is a river, whose one holder has
- * the upper part as well.
- */
-function runoutsOf(spot, entries) {
-  const set = spot.templateSet;
-  const { templates } = set;
-  // depths[t]: how many more cards are dealt below an instance of t before each of its showdowns.
-  const depths = new Array(templates.length);
-  const order = [...templates.keys()].sort((a, b) => templates[b].street - templates[a].street);
-  for (const t of order) {
-    const T = templates[t];
-    const own = new Set();
-    for (let node = 0; node < T.size; node += 1) if (T.kind[node] === NODE.SHOWDOWN) own.add(0);
-    for (let e = 0; e < T.exits; e += 1) for (const d of depths[T.exitTemplate[e]]) own.add(d + 1);
-    depths[t] = own;
-  }
-  const keys = new Set();
-  if (depths[set.root].has(0)) keys.add(runoutKey([]));
-  const deck = Array.from(set.deck);
-  for (const { slot, card } of entries) {
-    for (const d of depths[templates[set.root].exitTemplate[slot]]) {
-      if (d === 0) keys.add(runoutKey([card]));
-      // From the flop: the turn card of the entry and any river card.
-      else for (const other of deck) { if (other !== card) keys.add(runoutKey([card, other])); }
-    }
-  }
-  return keys.size;
-}
-
-// How many vectors a part makes for the levels of its traversals (kernel.js walk and collect), at the depths it reaches.
-// A decision takes a reach and a value for every action (the opponent's in the traversal of one player is the other's
-// own), an exit that is walked on the reach and the value of its child. A block in three passes has its arenas instead.
-// The upper part goes no further than the exits of the root. A shard has a card of every one of them (planSplit) and
-// starts below, one level under the pair its entries share; it is asked for nothing where there is no exit.
-function levelVectors(spot, choice, shard) {
-  const { root, templates } = spot.templateSet;
-  const vectors = []; // of each depth
-  const take = (depth, count) => { vectors[depth] = Math.max(vectors[depth] ?? 0, count); };
-  const entered = templates.map(() => new Set()); // the depths a template is entered at
-  const enter = (t, start) => {
-    if (choice[t] || entered[t].has(start)) return;
-    entered[t].add(start);
-    const T = templates[t];
-    const below = new Uint16Array(T.size); // a node comes after its parent
-    for (let node = 0; node < T.size; node += 1) {
-      const depth = start + below[node];
-      if (T.kind[node] === NODE.DECISION) {
-        take(depth, 2 * T.childCount[node]);
-        for (let a = 0; a < T.childCount[node]; a += 1) below[T.kids[T.childStart[node] + a]] = below[node] + 1;
-      } else if (T.kind[node] === NODE.EXIT && shard) {
-        take(depth, 2);
-        enter(T.exitTemplate[T.exitIndex[node]], depth + 1);
-      }
-    }
-  };
-  if (!shard) enter(root, 0);
-  else for (const t of templates[root].exitTemplate) { take(0, 2); enter(t, 1); }
-  return vectors.reduce((sum, count) => sum + count, 0);
-}
-
-/**
  * The vectors of a part's query arena (kernel.js childValues): a query that starts inside a block walks the rest of it on
  * levels of its own, one for each depth under the block's root, shared by every block of the part and kept once made.
  * Counted as levelVectors counts (a decision two vectors an action) from the root's children down, the largest of each
@@ -586,14 +527,29 @@ export function queryTableBytes(spot) {
   return 4 * templates.reduce((sum, T) => sum + T.size + T.exits + 1, 0);
 }
 
+// What a part keeps from its first query on: its arena, and its tables. The heaps of a shard share them.
+const keptBytes = (spot, choice, shard) => queryArenaVectors(spot, choice, shard) * 8 * Math.max(...spot.layout.counts) + queryTableBytes(spot);
+
 /**
- * What one solve holds at once, from preparation to the export of its storage, for `threads` (0: this thread, 1: one
+ * What one solve holds at once, from preparation to the end of its last operation (the export of its storage included,
+ * unless `hot`), for `threads` (0: this thread, 1: one
  * whole worker, 2+: shard workers). The storage, the strength tables and the scratch memory are exact (the bytes the
  * parts allocate); messages and templates are estimates; the fixed base of a process and of a worker is measured.
  * Returns { total, storage, coordinator: {...}, workers: [{...}] }, each holder with its share; with `locks` also what
  * they take, `locks`, counted once in `total` and in nobody's share (one copy on shared memory, whoever reads it).
+ *
+ * With `hot` (kernel-heap.js hotOf), of a solve whose shards can be hot, the shards are counted as the heaps they would
+ * be: `scratch` is then what the heaps have besides storage and tables, with what the part keeps outside them. Such a
+ * share has `hot`: { heaps (the bytes of each), storage (what is in them), kept (what queries leave in the shard) }; one
+ * whose entries do not fit a heap has none and is counted as ever. The memory of a heap cannot be handed to another
+ * thread, so an export copies it: `exportBytes` says what the solve then holds at most (exportNeed), and is not in
+ * `total`, because a flop solve of the lab exports nothing. Whoever admits one that will be exported has to ask for it.
+ *
+ * Not counted: the JavaScript objects of a part, which each heap of a shard has for itself. On a small spot they are about
+ * 80 KB for each heap after the first (0.66 MB more with 9 heaps than with one, 3.8 MB with 49); on a large spot they were
+ * not measured. Whether to count them is left for later.
  */
-export function estimateKernelBytes(given, { threads = 0, lanes = null, general = null, locks = null } = {}) {
+export function estimateKernelBytes(given, { threads = 0, lanes = null, general = null, locks = null, hot: asked = false } = {}) {
   const spot = ownSpot(given);
   // Unless told, the utility the spot's description says (kernel-utility.js spotUtility): every caller then estimates
   // the solve that will run.
@@ -605,17 +561,24 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   const templates = templateBytes(spot);
   const { templates: T, root } = spot.templateSet;
   const choice = laneChoice(T, lanes, general);
+  const hot = hotOf(asked);
+  const heaped = hot && hotEligible({ spot, general, lanes, locks }) ? hotChoice(T) : null;
   let maxActions = 1;
   for (const template of T) for (let node = 0; node < template.size; node += 1) if (template.childCount[node] > maxActions) maxActions = template.childCount[node];
   // What a part makes to work with. From the start (createPart's scratchBytes): the arenas, lanes and node lists for the
   // largest block it walks in three passes, the upper part the root's, a shard one of the others; a strategy, three sweep
   // vectors and the card sums; the reach and the values at the root; each hand's twin, the hands by card and the lanes'
   // places. Then the vectors of its levels.
-  const scratchOf = (shard) => {
+  const largestOf = (chosen, shard) => {
     let largest = 0;
-    T.forEach((template, t) => { if (choice[t] && (t !== root) === shard) largest = Math.max(largest, template.size); });
-    return (largest > 0 ? 8 * (2 * (largest + 1) * maxN + 2 * LANES * maxN + LANES * 52) + 4 * 4 * largest : 0)
-      + 8 * ((maxActions + 3) * maxN + 52) + (2 * 8 + 3 * 4) * (n[0] + n[1]) + 16 * LANES
+    T.forEach((template, t) => { if (chosen[t] && (t !== root) === shard) largest = Math.max(largest, template.size); });
+    return largest;
+  };
+  // What every part makes on ordinary arrays, on a heap or not.
+  const common = (largest) => 4 * 4 * largest + 8 * ((maxActions + 3) * maxN + 52) + (2 * 8 + 3 * 4) * (n[0] + n[1]) + 16 * LANES;
+  const scratchOf = (shard) => {
+    const largest = largestOf(choice, shard);
+    return (largest > 0 ? 8 * (2 * (largest + 1) * maxN + 2 * LANES * maxN + LANES * 52) : 0) + common(largest)
       + levelVectors(spot, choice, shard) * 8 * maxN;
   };
   const scratch = { upper: scratchOf(false), shard: scratchOf(true) };
@@ -625,10 +588,15 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   const holder = (list, upper, shard) => {
     const parts = upper + shard;
     const storage = entryBytes(list) + (upper ? plan.pageCells.upper * 8 : 0);
-    const tables = runoutsOf(spot, list) * perTable;
+    const planned = shard && heaped ? heapPlan(spot, list, hot.limit) : null;
+    const heaps = planned ? planned.heaps : [];
+    // (Of a flop spot, and only of one are there heaps, the upper part reaches no runout.)
+    const tables = (planned ? heaps.reduce((sum, { runouts }) => sum + runouts, 0) : runoutsOf(spot, list)) * perTable;
+    const below = planned ? heaps.reduce((sum, heap) => sum + heap.bytes - heap.storage - heap.runouts * perTable + common(largestOf(heaped, true)), 0) : scratch.shard;
     // The child vectors of its entries (both players) and the slot reach it reads.
     const messages = list.length * 8 * (n[0] + n[1]) + plan.slots * 8 * maxN;
-    return { storage, tables, scratch: (upper ? scratch.upper : 0) + (shard ? scratch.shard : 0), messages, templates: templates * (parts + 2) };
+    return { storage, tables, scratch: (upper ? scratch.upper : 0) + (shard ? below : 0), messages, templates: templates * (parts + 2),
+      ...(planned ? { hot: { heaps: heaps.map(({ bytes }) => bytes), storage: entryBytes(list), kept: keptBytes(spot, heaped, true) } } : {}) };
   };
   const total = (share) => share.storage + share.tables + share.scratch + share.messages + share.templates + share.base;
   let coordinator;
@@ -653,6 +621,37 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   coordinator.total = total(coordinator);
   for (const share of workers) share.total = total(share);
   const lockBytes = locks === null ? 0 : locks.index.byteLength + locks.cells.byteLength;
-  return { total: coordinator.total + workers.reduce((sum, share) => sum + share.total, 0) + lockBytes, storage: spot.layout.cells * 8, coordinator, workers,
+  const estimate = { total: coordinator.total + workers.reduce((sum, share) => sum + share.total, 0) + lockBytes, storage: spot.layout.cells * 8, coordinator, workers,
     ...(locks === null ? {} : { locks: lockBytes }) };
+  if (heaped) {
+    // What the parts keep of queries: the upper part's, and each shard's.
+    estimate.kept = keptBytes(spot, choice, false) + [coordinator, ...workers].reduce((sum, share) => sum + (share.hot ? share.hot.kept : 0), 0)
+      + [coordinator, ...workers].filter((share) => share.storage > plan.pageCells.upper * 8 && !share.hot).length * keptBytes(spot, choice, true);
+    estimate.exportBytes = exportNeed(estimate, estimate.total, () => true);
+  }
+  return estimate;
+}
+
+/**
+ * What a solve of `estimate` (one with `hot`) that holds `total` bytes holds at most while its storage is exported: a copy
+ * of what is in heaps, all of them at once, and what queries left behind. `wasm(h)`: whether the shard of holder h (a
+ * worker, or this thread) is in heaps after all.
+ */
+export function exportNeed(estimate, total, wasm) {
+  const holders = estimate.workers.length > 0 ? estimate.workers : [estimate.coordinator];
+  return total + estimate.kept + holders.reduce((sum, { hot }, h) => sum + (hot && wasm(h) ? hot.storage : 0), 0);
+}
+
+/**
+ * What a solve that is to be hot is admitted with: { total, hot, plain }. `hot` and `plain` are the estimates with heaps
+ * and without (`hot` null when it cannot be hot), `total` the larger of the two for each holder: a shard that turns out to
+ * have no heap (its machine has no WebAssembly, or no memory for one) is within it. What the machine has is not asked, so a
+ * service and the process that solves for it say the same.
+ */
+export function kernelBudget(given, { hot, ...options }) {
+  const plain = estimateKernelBytes(given, options);
+  const heaped = estimateKernelBytes(given, { ...options, hot });
+  if (heaped.exportBytes === undefined) return { total: plain.total, hot: null, plain };
+  const larger = (a, b) => Math.max(a.total, b.total);
+  return { total: larger(plain.coordinator, heaped.coordinator) + plain.workers.reduce((sum, share, h) => sum + larger(share, heaped.workers[h]), 0), hot: heaped, plain };
 }
