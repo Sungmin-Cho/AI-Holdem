@@ -143,12 +143,12 @@ export function admitFlop(kernelSpot, { threads, limit, hot = FLOP_HOT }) {
  * The same of a solve whose workers are chosen (the solver child, told how many by the service that admitted it):
  * { fits, bytes, hot, reason }. `reason` is 'not-admitted' for one that could be hot and fits only as the JavaScript kernel
  * solves it. A service that was started before this code admits by the numbers it loaded: here the limit is checked
- * again with what will run, and fewer workers are never chosen: a count that admitFlop never gives (none, or more than
- * the flop deals cards) does not fit.
+ * again with what will run, and fewer workers are never chosen: a count that admitFlop never gives (none, more than the
+ * flop deals cards, or no whole number) does not fit.
  */
 export function admitFlopAt(kernelSpot, { threads, limit, hot = FLOP_HOT }) {
   const may = hot && flopHot(kernelSpot);
-  if (threads < 1 || threads > kernelSpot.templateSet.deck.length) return { fits: false, bytes: flopBytes(kernelSpot, 1, false), hot: false, reason: null };
+  if (!Number.isInteger(threads) || threads < 1 || threads > kernelSpot.templateSet.deck.length) return { fits: false, bytes: flopBytes(kernelSpot, 1, false), hot: false, reason: null };
   if (may) {
     const bytes = flopBytes(kernelSpot, threads, hot);
     if (bytes <= limit) return { fits: true, bytes, hot: true, reason: null };
@@ -165,9 +165,9 @@ const NS_PER_CELL = 12.5;
 // With the hot loops (#502, Node 26, the same spots and two smaller ones): 3.1 to 3.8 on one thread.
 const HOT_NS_PER_CELL = 3.6;
 const SPEEDUP = Object.freeze([1, 2, 2.9, 3.6, 4.4]);
-// A tournament spot's terminals are valued by its prize model and its kernel runs without lanes: about twice as long an
-// iteration as chips take the JavaScript kernel, which solves it (#445 PR-D, the ruling of the measurement that confirms
-// it). A rougher number than the chips'.
+// A tournament spot's terminals are valued by its prize model and the JavaScript kernel solves it, without lanes: said as
+// twice what chips take that kernel (#445 PR-D, a ruling). It is on the long side: on the flop an iteration took about 1.2
+// to 1.3 times the number said of the JavaScript kernel in chips, on the turn and river 1.3 to 1.6 times one in chips (#502).
 export const ICM_FACTOR = 2;
 /**
  * About how long one iteration over `cells` cells lasts on `threads` threads, in ms: an order of magnitude, not a promise.

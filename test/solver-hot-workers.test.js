@@ -172,6 +172,18 @@ test('a worker without memory for its heap solves on ordinary arrays beside one 
     const budget = kernelBudget(kernelSpot, { threads: 2, general: false, hot: HOT });
     const need = exportNeed(budget.hot, budget.total, (h) => h === 0);
     assert.ok(need < exportNeed(budget.hot, budget.total, () => true));
+    // Which worker's it is counts: the other one's storage is not as large.
+    assert.notEqual(need, exportNeed(budget.hot, budget.total, (h) => h === 1));
+    const fakes = fakeWorkers();
+    const tight = await createWorkerSolver({ kernelSpot, threads: 2, hot: HOT, maxBytes: need - 1, createWorker: fakes.createWorker });
+    engineIs(tight, 'mixed', 'no-memory');
+    await tight.iterate();
+    assert.equal(await codeOf(() => tight.exportFinal()), 'SOLVER_TOO_LARGE');
+    assert.ok(fakes.created.every(({ received }) => received.every(({ type }) => type !== 'export')), 'no worker was asked');
+    assert.equal(tight.state, 'ready');
+    await tight.close();
+    // (The check is known by now and makes no memory again.)
+    made = 1;
     const solver = await createWorkerSolver({ kernelSpot, threads: 2, hot: HOT, maxBytes: need, createWorker: fakeWorkers().createWorker });
     engineIs(solver, 'mixed', 'no-memory');
     await solver.iterate();
@@ -381,6 +393,7 @@ test('the child refuses a count of workers the service never admits: none, or mo
     const kernelSpot = prepareKernelSpot(description);
     const deck = kernelSpot.templateSet.deck.length;
     assert.equal(admitFlop(kernelSpot, { threads: deck + 1, limit: 2 ** 40 }).threads, deck);
+    assert.deepEqual([undefined, NaN, 2.5, '2'].map((threads) => admitFlopAt(kernelSpot, { threads, limit: 2 ** 40 }).fits), [false, false, false, false]);
     assert.deepEqual([0, 1, deck, deck + 1].map((threads) => admitFlopAt(kernelSpot, { threads, limit: 2 ** 40 }).fits), [false, true, true, false]);
     const fakes = fakeWorkers();
     assert.equal(await codeOf(() => createLabSolve(description, { workers: deck + 1, active: 1, maxBytes: 2 ** 32, createWorker: fakes.createWorker })), 'SOLVER_INTERNAL');
