@@ -481,7 +481,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
           // What the views read is of the revision the caller saw, and so is a flop solve's question (#445 PR-D design 2a).
           if (route === 'node' && (body.extra !== undefined || body.equity !== undefined) && body.revision === undefined) fail('USAGE');
-          if (route === 'deal' && namesFlop(body.solveId) && body.revision === undefined) fail('USAGE');
+          // (None is dealt of three players: that is said whatever else is missing.)
+          if (route === 'deal' && namesFlop(body.solveId) && !namesThreeway(body.solveId) && body.revision === undefined) fail('USAGE');
           // One stack for each seat.
           if (route === 'preflop-solve' && body.stacksBb.length !== body.seats) fail('USAGE');
           // Three cards are a flop's board, and a flop has no line before it.

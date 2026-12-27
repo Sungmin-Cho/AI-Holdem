@@ -16,6 +16,7 @@ import { threewayPresetKeys, threewayPresetOptions, threewayPresetSpot } from '.
 import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { flopWorkers, openRun } from './helpers/lab-flop-worker.mjs';
+import { GAME, SRP, gameOf, scripted } from './helpers/lab-analysis-game.mjs';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -32,6 +33,8 @@ const ICM = { ...RIVER, ante: 'bb', icm: { stacks: [30, 25, 20, 22, 8, 20], payo
 const FEW = [{ AA: 1, QJs: 0.3 }, { JTs: 0.2, KQs: 1 }, { 88: 1, A9s: 0.6 }];
 const FOUND = ['gains', 'gainShares', 'maxGainShare', 'measuredAt', 'converged'];
 const ID = /^threeway-[0-9a-f]{24}$/;
+// A practice that is under way: no run that hides a chart, and another session than none, so that a view goes on record again.
+const PRACTICE = { sessionId: '22222222-2222-4222-8222-222222222222', mode: 'free', queue: [{}, {}], index: 0, answers: [], pending: null };
 
 const training = (store, name) => path.join(store, '.training', name);
 const ledger = (store) => (fs.existsSync(training(store, 'grid-exposure-log.json')) ? JSON.parse(fs.readFileSync(training(store, 'grid-exposure-log.json'), 'utf8')).rows : []);
@@ -189,6 +192,13 @@ test('the three ranges are edited together: the spot says whose were, and the bi
   assert.deepEqual([estimate.fits, estimate.reason, estimate.hands, estimate.hands > estimate.mostHands], [false, 'threeway-time', 3 * (48 * 47) / 2, true]);
   const { hands, mostHands, solveMs, limitMs, solveBound } = estimate;
   assert.deepEqual(await json('POST', 'solve', { spotId }), { status: 413, ok: false, code: 'LAB_TOO_LARGE', reason: 'threeway-time', hands, mostHands, solveMs, limitMs, solveBound });
+  assert.equal(solveBound, 'at-least');
+  // As many hands as were solved, in more time than there is on one thread: about how long is said, and that it is about that.
+  const deep = await json('POST', 'spot', { ...TURN, tree: 'medium', depth: 100 });
+  const slow = (await json('POST', 'estimate', { spotId: deep.spotId, threads: 1 })).estimate;
+  assert.deepEqual([slow.fits, slow.reason, slow.solveBound, slow.hands <= slow.mostHands, slow.solveMs > slow.limitMs], [false, 'threeway-time', 'about', true, true]);
+  assert.deepEqual(await json('POST', 'solve', { spotId: deep.spotId, threads: 1 }), { status: 413, ok: false, code: 'LAB_TOO_LARGE', reason: 'threeway-time',
+    hands: slow.hands, mostHands: slow.mostHands, solveMs: slow.solveMs, limitMs: slow.limitMs, solveBound: 'about' });
 });
 
 // ---------------------------------------------------------------- the solve
@@ -209,9 +219,14 @@ test('a solve of three from start to end: what the solver is told, what is said 
     assert.equal(typeof done.converged, 'boolean');
     assert.equal(Object.hasOwn(done, 'icm'), input === ICM);
     assert.doesNotMatch(JSON.stringify(done), /exploitab/i);
-    const node = await json('POST', 'node', { solveId: begun.solveId, path: [], revision: 20 });
-    assert.deepEqual([node.status, node.node.player, node.solve.revision], [200, 0, 20]);
-    assert.deepEqual([ledger(store).length, fs.readdirSync(path.join(store, '.training')).filter((name) => name.startsWith('lab-trainer'))], [rows, []]);
+    // The same session has these charts on record already; another one has not, and a node shows all three.
+    const read = () => json('POST', 'node', { solveId: begun.solveId, path: [], revision: 20 });
+    const node = await read();
+    assert.deepEqual([node.status, node.node.player, node.solve.revision, ledger(store).length], [200, 0, 20, rows]);
+    session(store, PRACTICE);
+    assert.deepEqual((await read()).node, node.node);
+    assert.deepEqual(ledger(store).slice(rows).map(({ spotKey }) => spotKey).sort(), [...threewayPresetKeys(input)].sort());
+    assert.deepEqual(fs.readdirSync(path.join(store, '.training')).filter((name) => name.startsWith('lab-trainer')), []);
     // More iterations of the same solve: by its spot, and by its id.
     const more = await json('POST', 'solve', { spotId, iterations: 21 });
     assert.equal(more.solve.solveId, begun.solveId);
@@ -304,7 +319,9 @@ test('a solve of three that failed, was let go of or was replaced says nothing o
   assert.equal((await json('POST', 'node', { solveId: next.solveId, path: [], revision: next.revision })).status, 200);
   lost = true;
   assert.equal((await json('POST', 'node', { solveId: next.solveId, path: [0], revision: next.revision })).code, 'LAB_FAILED');
-  bare((await json('GET', `solve?id=${next.solveId}`)).solve);
+  const { solve: over } = await json('GET', `solve?id=${next.solveId}`);
+  bare(over);
+  assert.deepEqual([over.stopped, over.iteration], ['failed', next.revision], 'as its solver said it');
 });
 
 test('a node that waited for the gate leaves only while its solve stands where it was read: not after it went on, nor when another took its place at the same revision', async (t) => {
@@ -399,6 +416,7 @@ test('no question is dealt, graded or recorded of three, no other view is made, 
   const refused = (reason) => ({ status: 400, ok: false, code: 'LAB_SPEC_INVALID', reason });
   assert.deepEqual(await json('POST', 'deal', { solveId, revision }), refused('threeway-trainer'));
   assert.deepEqual(await json('POST', 'deal', { solveId, revision, apart: true }), refused('threeway-trainer'));
+  assert.deepEqual(await json('POST', 'deal', { solveId }), refused('threeway-trainer'), 'whatever else is missing');
   assert.deepEqual(await json('POST', 'grade', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision }), refused('threeway-trainer'));
   assert.deepEqual(await json('POST', 'node', { solveId, path: [], revision, extra: true }), refused('threeway-views'));
   assert.deepEqual(await json('POST', 'node', { solveId, path: [], revision, equity: true }), refused('threeway-views'));
@@ -457,14 +475,18 @@ test('an answer may take six iterations on one thread and a minute more, and so 
 });
 
 test('nodes of three are read one at a time, and one whose turn comes after a run was opened is not read', async (t) => {
-  const { store, json, few, solved, made } = await served(t);
+  let passed = 0;
+  const { store, json, few, solved, made } = await served(t, { gate: async (...args) => { const said = await labGate(...args); passed += 1; return said; } });
   const { solveId, revision } = await solved(await few());
   const nodes = () => made[0].types().filter((type) => type === 'node').length;
   const letGo = made[0].hold();
   const first = json('POST', 'node', { solveId, path: [], revision });
   await until(() => nodes() === 1);
+  // (The gate it passes as it comes in is all that is before the line: it stands in it from there on.)
+  const before = passed;
   const second = json('POST', 'node', { solveId, path: [0], revision });
-  await sleep(50);
+  await until(() => passed === before + 1, 'the second came in');
+  await sleep(20);
   assert.equal(nodes(), 1, 'the second waits for the first');
   session(store, openRun());
   letGo();
@@ -498,6 +520,134 @@ test('a solver that does not say it solves three players is let go of', async (t
   await until(() => made[0].terminated);
   old = false;
   assert.equal((await solved(spotId)).state, 'done');
+});
+
+test('what a solver of three says of its solve is looked at as it is heard: one that says what none could say is let go of, and nothing it found is told', async (t) => {
+  let change = null;
+  const { json, few, over, solved, made } = await served(t, { heard: (message) => (change ? change(message) : message) });
+  const [river, icm] = [await few(), await few(ICM)];
+  // (A field said to be `undefined` is not there.)
+  const changed = (status, edit) => Object.fromEntries(Object.entries({ ...status, ...edit(status) }).filter(([, value]) => value !== undefined));
+  const said = (event, edit) => (message) => (message.event === event ? { ...message, status: changed(message.status, edit) } : message);
+  const answer = (edit) => (message) => (message.ok && message.result?.status?.iteration === 0 ? edit(message) : message);
+  const cases = {
+    'the largest share is another': said('done', () => ({ maxGainShare: 0, converged: true })),
+    'it converged and did not, or the other way round': said('done', ({ converged }) => ({ converged: !converged })),
+    'what was measured of earlier strategies is said of these': said('done', ({ iteration }) => ({ measuredAt: iteration - 1 })),
+    'measured of later ones': said('done', ({ iteration }) => ({ measuredAt: iteration + 1, converged: null })),
+    'measured before it began': said('done', () => ({ measuredAt: -1, converged: null })),
+    'measured and not when': said('done', () => ({ measuredAt: null })),
+    'two gains': said('done', ({ gains }) => ({ gains: gains.slice(1) })),
+    'a gain that is no number': said('done', () => ({ gains: [null, 0, 0] })),
+    'gains without their shares': said('done', () => ({ gainShares: null })),
+    'the shares of two, the largest among them': said('done', ({ gainShares }) => ({ gainShares: [...gainShares].sort((a, b) => b - a).slice(0, 2) })),
+    'nothing of what it found': said('done', () => Object.fromEntries(FOUND.map((key) => [key, undefined]))),
+    'two players': said('done', () => ({ players: 2 })),
+    'another revision than its iteration': said('done', ({ revision }) => ({ revision: revision - 1 })),
+    'done, and it runs': said('done', () => ({ running: true })),
+    'it stands and was said to go on': said('progress', () => ({ running: false })),
+    'it goes back': said('progress', () => ({ iteration: 30, revision: 30 })),
+    'it stopped for no known reason': said('done', () => ({ stopped: 'bored' })),
+    'done, and nothing stopped it': said('done', () => ({ stopped: null })),
+    'it runs, and something stopped it': said('progress', () => ({ stopped: 'goal' })),
+    'done, and it failed': said('done', () => ({ stopped: 'failed', ...Object.fromEntries(FOUND.map((key) => [key, undefined])) })),
+    'failed, and what it found': (message) => (message.event === 'done' ? { ...message, event: 'failed', code: 'SOLVER_INTERNAL', status: { ...message.status, stopped: 'failed' } } : message),
+    'no target': said('done', () => ({ target: null })),
+    'fewer decisions than none': said('done', () => ({ decisions: -1 })),
+    'the hands of two': said('done', ({ hands }) => ({ hands: hands.slice(1) })),
+    'no time': said('done', () => ({ elapsedMs: 'long' })),
+    'nothing of what its game leaves out': said('done', () => ({ approximate: undefined })),
+    'done without a word of it': (message) => (message.event === 'done' ? { ...message, status: undefined } : message),
+    'an event there is none of': (message) => (message.event === 'done' ? { ...message, event: 'over' } : message),
+    // The start is answered before anything else is said, of a solve that has yet to begin.
+    'done before it began': answer((message) => ({ event: 'done', status: { ...message.result.status, running: false, stopped: 'stopped' }, notices: 0 })),
+    'begun further on': answer((message) => ({ ...message, result: { ...message.result, status: { ...message.result.status, iteration: 5, revision: 5 } } })),
+    'begun as a solve of two': answer((message) => ({ ...message, result: { ...message.result, status: { ...message.result.status, players: 2, exploitabilityBb: 1.6, exploitabilityShare: 0.2 } } })),
+    'begun, and not said to run': answer((message) => ({ ...message, result: { ...message.result, status: changed(message.result.status, () => ({ running: undefined })) } })),
+    'begun without a word': answer((message) => ({ ...message, result: {} })),
+  };
+  const failed = async (label, spotId, count) => {
+    const { solve } = await json('POST', 'solve', { spotId, iterations: 20 });
+    const { solveId, state, ...rest } = await over(solve.solveId);
+    assert.deepEqual([state, rest.players, FOUND.filter((key) => Object.hasOwn(rest, key))], ['failed', 3, []], label);
+    assert.doesNotMatch(JSON.stringify(rest), /exploitab/i, label);
+    if (label.startsWith('begun') || label.startsWith('done before')) assert.deepEqual(rest, { spotId, players: 3 }, label);
+    assert.equal((await json('POST', 'node', { solveId, path: [], revision: 20 })).code, 'LAB_FAILED', label);
+    await until(() => made[count].terminated, label);
+  };
+  for (const [k, [label, edit]] of Object.entries(cases).entries()) { change = edit; await failed(label, river, k); }
+  change = said('done', () => ({ icm: { potValues: [1, 2] } }));
+  await failed('what the pot is worth to two', icm, made.length);
+  // What it says besides, as it ends or as it answers, is not told, and takes nothing away from the rest.
+  const besides = (status) => ({ ...status, exploitabilityBb: 1, secret: 'x', approximate: { ...status.approximate, secret: 'x' } });
+  change = (message) => (message.status ? { ...message, status: besides(message.status) } : message.result?.status ? { ...message, result: { ...message.result, status: besides(message.result.status) } } : message);
+  const keys = ['solveId', 'spotId', 'state', 'players', 'iteration', 'revision', 'target', 'running', 'stopped', ...FOUND, 'approximate', 'elapsedMs', 'decisions', 'hands'];
+  for (const [spotId, more] of [[river, []], [icm, ['icm']]]) {
+    const done = await solved(spotId);
+    for (const told of [done, (await json('POST', 'stop', { solveId: done.solveId })).solve]) {
+      assert.deepEqual([told.state, Object.keys(told).sort(), told.approximate], ['done', [...keys, ...more].sort(), { sidePot: spotId === icm }]);
+    }
+    // (It is lost, so that the next one finds the place free.)
+    made.at(-1).emit('exit', 1);
+  }
+});
+
+test('a node is told, and its charts go on record, only when the solver answers with one, of the strategies its solve stands at', async (t) => {
+  let change = null;
+  let last = null;
+  const heard = (message) => { if (!message.ok || !message.result?.node) return message; const told = change ? change(message, last) : message; last = message; return told; };
+  const { store, json, few, solved, made } = await served(t, { heard });
+  const spotId = await few();
+  const status = (edit) => ({ result, ...message }) => ({ ...message, result: { ...result, status: edit(result.status) } });
+  const cases = {
+    'no node': ({ result, ...message }) => ({ ...message, result: { status: result.status } }),
+    'not a node': ({ result, ...message }) => ({ ...message, result: { ...result, node: 'check' } }),
+    'no word of the solve': status(() => undefined),
+    'of a solve that went on by itself': status((now) => ({ ...now, iteration: now.iteration + 1, revision: now.revision + 1 })),
+    'of a solve that runs': status((now) => ({ ...now, running: true, stopped: null })),
+    'of a solve that failed': status((now) => ({ ...now, stopped: 'failed' })),
+    // What it answered at the revision before, once more.
+    'the node of an earlier revision': (message, earlier) => ({ ...message, result: earlier.result }),
+  };
+  for (const [k, [label, edit]] of Object.entries(cases).entries()) {
+    session(store, null);
+    const first = await solved(spotId);
+    assert.equal((await json('POST', 'node', { solveId: first.solveId, path: [], revision: 20 })).status, 200, label);
+    const { solveId, revision } = await solved(spotId, { iterations: 21 });
+    assert.deepEqual([solveId, revision, made.length], [first.solveId, 21, k + 1]);
+    session(store, PRACTICE);
+    const rows = ledger(store).length;
+    change = edit;
+    assert.equal((await json('POST', 'node', { solveId, path: [], revision })).code, 'LAB_FAILED', label);
+    change = null;
+    assert.equal(ledger(store).length, rows, `${label}: nothing was shown`);
+    const { solve } = await json('GET', `solve?id=${solveId}`);
+    assert.deepEqual([solve.state, solve.iteration, FOUND.filter((key) => Object.hasOwn(solve, key))], ['failed', 21, []], label);
+    await until(() => made[k].terminated, label);
+  }
+});
+
+test('a solve of three that runs and is to have more keeps the time it has, and is waited for no longer; one that stood has all of it again', async (t) => {
+  const waits = [];
+  const { setTimeout: real } = globalThis;
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => { waits.push(ms); return real(run, ms, ...rest); });
+  const { json, few, over, made } = await served(t, { gains: () => [1, 1, 1], workers: { pause: () => new Promise((resolve) => { real(resolve, 2); }) } });
+  const spotId = await few();
+  const { perIterationMs } = threewayEstimate(prepareThreewaySpot(normalizeThreewaySpot({ ...presetOf(RIVER).spec, ranges: FEW })), { threads: 1 });
+  const watch = THREEWAY_DEADLINES.river + Math.ceil(perIterationMs * 6 + 60_000);
+  const watched = () => waits.filter((ms) => ms === watch).length;
+  const { solve: { solveId } } = await json('POST', 'solve', { spotId, iterations: 900 });
+  await until(async () => (await json('GET', `solve?id=${solveId}`)).solve.iteration > 0);
+  assert.equal(watched(), 1);
+  const { solve } = await json('POST', 'solve', { spotId, iterations: 1000 });
+  assert.deepEqual([solve.state, solve.target, solve.limitMs, watched()], ['running', 1000, THREEWAY_DEADLINES.river, 1]);
+  await json('POST', 'stop', { solveId });
+  const { iteration, elapsedMs } = await over(solveId);
+  assert.ok(iteration < 900, 'it was still running');
+  const again = (await json('POST', 'solve', { spotId, iterations: 1000 })).solve;
+  assert.deepEqual([again.state, again.limitMs, watched(), made.length], ['running', elapsedMs + THREEWAY_DEADLINES.river, 2, 1]);
+  await json('POST', 'stop', { solveId });
+  await over(solveId);
 });
 
 test('threads and memory are asked for on every street, and a solve with others is another solve', async (t) => {
@@ -562,6 +712,26 @@ test('a solve of two takes the place of one of three that it names, and the othe
   assert.deepEqual([taken.code, taken.solve.solveId, taken.solve.state], ['LAB_OCCUPIED', second.solveId, 'done']);
   const third = await solved(three, { replace: second.solveId });
   assert.deepEqual([third.players, third.state, made.length, made[1].terminated], [3, 'done', 3, true]);
+});
+
+test('a solve of three and the analysis of a tournament have the one place between them: each takes it from the other it names, once that one is gone', async (t) => {
+  const game = gameOf(await scripted([SRP]));
+  const { json, few, solved, over, made } = await served(t, { readGame: async () => structuredClone(game), limits: { ...LAB_LIMITS, terminateMs: 50 } });
+  const spotId = await few();
+  const three = await solved(spotId);
+  assert.deepEqual(await json('POST', 'analysis-start', { gameId: GAME }), { status: 409, ok: false, code: 'LAB_OCCUPIED', solve: { solveId: three.solveId, spotId, street: 'river' } });
+  const { run } = await json('POST', 'analysis-start', { gameId: GAME, replace: three.solveId });
+  assert.deepEqual([run.state, made[0].terminated, (await json('GET', `solve?id=${three.solveId}`)).code], ['running', true, 'LAB_NOT_FOUND']);
+  await until(() => made.length === 2, 'its first solve begins');
+  assert.deepEqual(await json('POST', 'solve', { spotId }), { status: 409, ok: false, code: 'LAB_OCCUPIED', solve: { solveId: run.id, kind: 'analysis' } });
+  // Its solver is asked to go and is not seen to: the run is over, and no solver of three is made beside it.
+  made[1].unconfirmed = true;
+  assert.equal((await json('POST', 'solve', { spotId, replace: run.id })).code, 'LAB_STUCK');
+  const over2 = (await json('GET', `analysis-run?id=${run.id}`)).run;
+  assert.deepEqual([over2.state, over2.code, made.length], ['stopped', 'REPLACED', 2]);
+  made[1].unconfirmed = false;
+  const { solve } = await json('POST', 'solve', { spotId, iterations: 20 });
+  assert.deepEqual([(await over(solve.solveId)).state, made.length, made[1].terminated], ['done', 3, true]);
 });
 
 test('solved in the real child, with its own threads: the answers are those of its job in this process', async (t) => {

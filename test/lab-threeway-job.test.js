@@ -148,7 +148,7 @@ test('it is said of the strategies that are read alone whether they have converg
   assert.deepEqual([(await again).status.measuredAt, measured], [31, [20, 30, 31]]);
 });
 
-test('on every street it answers what the solve in one thread answers, from its workers, and again after it went on', async () => {
+test('on a turn and on a river, for prize money too, it answers what the solve in one thread answers, from its workers, and again after it went on', async () => {
   for (const [spec, workers, target] of [[RIVER, 1, 30], [TURN, 2, 3], [ICM, 1, 3]]) {
     const spot = prepareThreewaySpot(spec);
     const local = createLocalThreeway({ spot }).solver;

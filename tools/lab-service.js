@@ -222,6 +222,35 @@ function unfit({ reason = 'memory', bytes, limit, hands, mostHands, solveMs, lim
 }
 // What the progress of a solve of three players says: what its solver said last, and once it failed nothing of what it found.
 const THREEWAY_FOUND = ['gains', 'gainShares', 'maxGainShare', 'measuredAt', 'converged'];
+const THREEWAY_STOPS = [null, 'goal', 'target', 'stopped', 'deadline', 'failed'];
+const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+const isRecord = (value) => value !== null && typeof value === 'object';
+const threeOf = (list, is) => Array.isArray(list) && list.length === 3 && list.every(is);
+/**
+ * What a solver of three players says of its solve (tools/lab-solver-job.js threewayStatus): a copy with the fields such a
+ * status has and no other, or null when no solver of three could say it. `last`: what it said before (null: its first word).
+ * It runs until something stopped it, and an iteration only grows, and only while it runs. What was found is there until the
+ * solve is lost, was measured of strategies it had, and says of the ones it has now alone whether they converged.
+ */
+function threewayStatus(status, last) {
+  if (!isRecord(status)) return null;
+  const { players, iteration, revision, target, running, stopped, approximate, icm, elapsedMs, decisions, hands } = status;
+  if (players !== 3 || ![iteration, target, decisions].every(isCount) || !threeOf(hands, isCount) || revision !== iteration || running !== (stopped === null)
+    || !THREEWAY_STOPS.includes(stopped) || !Number.isFinite(elapsedMs) || typeof approximate?.sidePot !== 'boolean') return null;
+  if (icm !== undefined && !threeOf(icm?.potValues, Number.isFinite)) return null;
+  const stood = last?.iteration ?? 0;
+  if (last?.running ? iteration < stood : iteration !== stood) return null;
+  const { gains, gainShares, maxGainShare, measuredAt, converged } = status;
+  const found = THREEWAY_FOUND.some((key) => Object.hasOwn(status, key));
+  if (found ? stopped === 'failed' : !running && stopped !== 'failed') return null;
+  if (found && measuredAt === null && [gains, gainShares, maxGainShare, converged].some((value) => value !== null)) return null;
+  if (found && measuredAt !== null && !(isCount(measuredAt) && measuredAt <= iteration && threeOf(gains, Number.isFinite) && threeOf(gainShares, Number.isFinite)
+    && maxGainShare === Math.max(...gainShares) && converged === (measuredAt === iteration ? maxGainShare <= CONVERGED_SHARE : null))) return null;
+  return structuredClone({ players, iteration, revision, target, running, stopped, ...(found ? { gains, gainShares, maxGainShare, measuredAt, converged } : {}),
+    approximate: { sidePot: approximate.sidePot }, ...(icm === undefined ? {} : { icm: { potValues: icm.potValues } }), elapsedMs, decisions, hands });
+}
+// The one event such a status is told with.
+const threewayEvent = ({ running, stopped }) => (running ? 'progress' : stopped === 'failed' ? 'failed' : 'done');
 function threewayProgress(status, failed) {
   const told = { players: 3, ...structuredClone(status) };
   if (failed) for (const key of THREEWAY_FOUND) delete told[key];
@@ -685,7 +714,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
         void retire(entry, 'the solver stopped answering');
       }, entry.bounds.replyMs);
       timer.unref?.();
-      entry.pending.set(requestId, { resolve, reject, timer });
+      entry.pending.set(requestId, { type, resolve, reject, timer });
       try { entry.worker.postMessage({ id: requestId, type, ...body }); } catch {
         clearTimeout(timer);
         entry.pending.delete(requestId);
@@ -756,9 +785,26 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
   // A flop solve that failed holds what it held at its largest (gigabytes) until its process ends, so that is ended as
   // soon as what was asked of it is answered. What is said of the solve stays: it failed.
   const dismiss = (entry) => { if (entry.flop && entry.failed && entry.pending.size === 0) void retire(entry, 'failed'); };
+  // What a solver of three players says, with what it says of its solve looked at (threewayStatus), or null when that, or its
+  // place, is none it could have: its start is answered before anything else is told, an event is the one its status is told with,
+  // and a node comes from a solve that stands. Everything it is asked is answered with how its solve stands.
+  function heardOfThree(entry, message) {
+    if (message.event === 'heard') return message;
+    if (message.event) {
+      const status = entry.status === null ? null : threewayStatus(message.status, entry.status);
+      return status !== null && message.event === threewayEvent(status) ? { ...message, status } : null;
+    }
+    const waiter = entry.pending.get(message.id);
+    if (!waiter || !message.ok) return message;
+    const status = threewayStatus(message.result?.status, entry.status);
+    if (status === null || (waiter.type === 'node' && (status.running || !isRecord(message.result.node)))) return null;
+    return { ...message, result: { ...message.result, status } };
+  }
   function attach(entry) {
-    entry.worker.on('message', (message) => {
-      if (entry.retired || !message || typeof message !== 'object') return;
+    entry.worker.on('message', (told) => {
+      if (entry.retired || !told || typeof told !== 'object') return;
+      const message = entry.three ? heardOfThree(entry, told) : told;
+      if (message === null) { entry.failed = 'LAB_FAILED'; void retire(entry, 'the solver said what none of three players says'); return; }
       // How many notices it has heard: never more than were sent.
       if (Number.isSafeInteger(message.notices) && message.notices > entry.heard && message.notices <= entry.notices) entry.heard = message.notices;
       if (message.event) {
@@ -953,6 +999,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
     // A bot's solve with nothing left to go on with (one that has ended) says so: it stays done, and nothing waits for a
     // done. (A solve without a bot is told to run as in main.)
     if (live.bot && answered?.status?.running === false) return;
+    // A solve of three that was running goes on in the time it was given as it set out (tools/lab-solver-job.js more): it is
+    // waited for no longer than before. (One of two players is watched for anew, as in main.)
+    if (live.three && live.state === 'running') return;
     live.state = 'running';
     watch(live);
   }
@@ -1244,10 +1293,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
         fresh.active = playing() ? 1 : count;
         const { deadlineMs } = fresh.bounds;
         // Handled from the start: nothing here waits for it, and what follows may fail.
-        fresh.started = ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs, workers: count, active: fresh.active, maxBytes: limit }).then((started) => {
+        fresh.started = ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs, workers: count, active: fresh.active, maxBytes: limit }).then(() => {
           if (fresh.retired) return;
-          // (A solver that knows no spot of three does not say that it solves one.)
-          if (three && started?.status?.players !== 3) { fresh.failed = 'LAB_FAILED'; return; }
           if (fresh.state === 'starting') { fresh.state = 'running'; watch(fresh); }
           follow(fresh);
         }, () => { fresh.failed ??= 'LAB_FAILED'; });
