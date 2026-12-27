@@ -4,8 +4,9 @@
 // hand is played for is the rest, and only that is solved. Taking the same share from every seat's equity changes no strategy
 // and no order of two actions, so the solve is of `rest` as it is, with nothing rounded to make it add up to 10000, and its
 // values are in the money that is contested. `prizeLoss` is the one place that makes a loss of the whole pool of them.
+// (The analysis of a whole tournament and the lab's hand tab ask the same functions here.)
 import { PAYOUT_SCALE, remainingPrizes } from '../../shared/payouts.js';
-import { HOST_ID } from './from-replay.js';
+import { HOST_ID, replayChips, replayPrefix } from './from-replay.js';
 import { SOLVED_STREETS, normalizeSpotFields } from './spot.js';
 
 /** What game the prizes that are left make; of several that hold, the first. */
@@ -85,6 +86,22 @@ export function prizeSpec(spec, table, prizes) {
     if (error?.code === 'SOLVER_SPEC_INVALID') return null;
     throw error;
   }
+}
+/**
+ * What the lab's hand tab solves for a decision of a tournament hand (from-replay.js replaySpot's `made`), given what the game
+ * pays (`shares`): { spec, prizes }. `prizes` is said with the spot, { basis, contested }: `linear` and `flat` are solved in
+ * chips, `icm` for the prizes (`spec.utility`), and `unsolvable` is an `icm` whose table makes no such spot, solved in chips. It
+ * is null, and the spec the one it was, where one place is paid.
+ */
+export function handPrizes(replay, decisionId, made, shares) {
+  const prefix = replayPrefix(replay, decisionId);
+  const prizes = prizesOf(shares, Object.keys(prefix.startStacks).length);
+  const { basis, contested } = prizes;
+  if (basis === 'winner-take-all') return { spec: made.spec, prizes: null };
+  if (basis !== 'icm') return { spec: made.spec, prizes: { basis, contested } };
+  const before = replayChips(prefix);
+  const spec = before && prizeSpec(made.spec, tableAt(prefix, before, made.hero.side), prizes);
+  return spec ? { spec, prizes: { basis, contested } } : { spec: made.spec, prizes: { basis: 'unsolvable', contested } };
 }
 /** The very push/fold request that is solved in chips, with the prizes. */
 export const prizeRequest = (request, prizes) => ({ ...request, ...payoutsOf(prizes) });
