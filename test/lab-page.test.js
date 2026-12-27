@@ -1735,6 +1735,17 @@ test('#371 a page opened out of view starts covered, and reads nothing for the s
   assert.equal(order.find((event) => event === 'gate answered' || event === 'node sent'), 'gate answered', 'the gate answered before the root was read');
 });
 
+// What a solve against a bot costs is the policy calls of its conversion (the bot's decisions x its hands x 32 seeds), so
+// the three tests that run one to its end ask for the pair whose ranges are the narrowest of the form's: UTG opens, SB calls
+// (the bot's side holds 97 hands, not the ~600 of the form's BTN against BB), about a third of the work and the same
+// solve (#565: on a slow runner the default pair took 50 to 120 s, a wait of 120 s does not hold for it).
+const NARROW_PAIR = 'UTG:SB';
+const NARROW_SEAT = 'SB';
+function narrowPair(page) {
+  page.$('f-pair').value = NARROW_PAIR;
+  page.$('f-pair').dispatch('change');
+}
+
 test('#487 a solve against a bot: picked on the form, named by every request to solve, said by phase, its findings shown once it has ended', async (t) => {
   const page = await open(t);
   // The bot is offered on the turn and the river (not the flop), its seat once one is picked.
@@ -1758,6 +1769,7 @@ test('#487 a solve against a bot: picked on the form, named by every request to 
   assert.ok(page.shown('f-bot-side-wrap'));
   // The bot acts first: the root is its decision.
   page.$('f-bot-side').value = '0';
+  narrowPair(page);
   // What is asked: the spot without the bot, every solve with it. The first answer is made one of a solve that stood still
   // at its deadline in its equilibrium phase (the page cannot tell), so that "more" is asked for.
   const bodies = [];
@@ -1784,7 +1796,7 @@ test('#487 a solve against a bot: picked on the form, named by every request to 
   for (const body of solves) assert.deepEqual(body.exploit, { policyId: 'calling-station-v3', side: 0 });
   assert.equal(answers[1].solve.solveId, answers[0].solve.solveId, 'the same solve went on');
   assert.match(page.text('solve-line'), /최적 대응까지 끝/);
-  assert.match(page.view(), /상대 봇: 콜을 많이 하는 유형\(콜링 스테이션\) · 봇 자리: BB/);
+  assert.match(page.view(), new RegExp(`상대 봇: 콜을 많이 하는 유형\\(콜링 스테이션\\) · 봇 자리: ${NARROW_SEAT}`));
   assert.match(page.view(), /봇의 결정입니다: 봇 정책을 이 트리로 옮긴 고정 전략입니다\./);
   assert.match(page.view(), /봇 공략 결과/);
   assert.match(page.view(), /최적 대응 값: 쌍당 -?[0-9.]+BB ± /);
@@ -1812,6 +1824,7 @@ function pickBot(page, side = '0') {
   page.$('f-bot').value = 'calling-station-v3';
   page.$('f-bot').dispatch('change');
   page.$('f-bot-side').value = side;
+  narrowPair(page);
 }
 
 test('#487 a solve against a bot opened in the trainer: what it found comes with its first question, before any node is read', async (t) => {
