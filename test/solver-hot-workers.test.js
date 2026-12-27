@@ -47,10 +47,13 @@ async function withWasm(changes, run) {
   globalThis.WebAssembly = changes === null ? undefined : { ...Object.fromEntries(Object.getOwnPropertyNames(real).map((key) => [key, real[key]])), ...changes(real) };
   try { return await run(); } finally { globalThis.WebAssembly = real; fresh(); }
 }
-/** WebAssembly instances of which `change(name, args)` runs after a function did (its arguments; the memory is the heap's). */
-const tampered = (change) => (real) => ({ Instance: function Instance(module, imports) {
+/**
+ * WebAssembly instances of which `change(name, args)` runs after a function did (its arguments; the memory is the heap's):
+ * after any of them, or after the one named `only`, the others called as they are (a check makes millions of calls).
+ */
+const tampered = (change, only = null) => (real) => ({ Instance: function Instance(module, imports) {
   const { exports } = new real.Instance(module, imports);
-  return { exports: Object.fromEntries(Object.entries(exports).map(([name, fn]) => [name, (...args) => { fn(...args); change(name, args, imports.m.memory.buffer); }])) };
+  return { exports: Object.fromEntries(Object.entries(exports).map(([name, fn]) => [name, only !== null && name !== only ? fn : (...args) => { fn(...args); change(name, args, imports.m.memory.buffer); }])) };
 } });
 
 test('a hot solve on 0, 1, 2 and 5 threads is the JavaScript one bit for bit, every shard in a heap', async () => {
@@ -235,7 +238,7 @@ test('loops that give another number, whichever they are, do not pass the check,
     return args[0];
   };
   for (const family of families) {
-    const verdict = await withWasm(tampered((name, args, buffer) => { if (name === family) last(buffer, written(name, args, buffer)); }), () => hotCheck());
+    const verdict = await withWasm(tampered((name, args, buffer) => last(buffer, written(name, args, buffer)), family), () => hotCheck());
     assert.deepEqual(verdict, { passed: false, reason: 'check-failed' }, family);
   }
   const failed = await withWasm((real) => ({ Instance: function Instance(module, imports) {
