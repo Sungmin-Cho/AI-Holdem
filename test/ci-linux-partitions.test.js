@@ -135,9 +135,11 @@ test('a partition is its NAMED groups in order, then its hashed test files, and 
 });
 
 test('the hash assignments stay fixed', () => {
-  // future-area-55696 is on the mixed-b side of the last boundary by its first 16 bits and on the rest side by its first 32.
-  assert.deepEqual(['archive.test.js', 'cards.test.js', 'lab-kernel.test.js', 'policy-v2.test.js', 'future-area-55696.test.js'].map((name) => [name, spreadPartition(name)]), [
+  // future-area-55696 is on the mixed-b side of the last boundary by its first 16 bits and on the rest side by its first 32;
+  // hash-width-4267729 is in loops by its first 24 bits and in mixed by its first 32.
+  assert.deepEqual(['archive.test.js', 'cards.test.js', 'lab-kernel.test.js', 'policy-v2.test.js', 'future-area-55696.test.js', 'hash-width-4267729.test.js'].map((name) => [name, spreadPartition(name)]), [
     ['archive.test.js', 'rest'], ['cards.test.js', 'mixed-b'], ['lab-kernel.test.js', 'mixed-b'], ['policy-v2.test.js', 'mixed-b'], ['future-area-55696.test.js', 'rest'],
+    ['hash-width-4267729.test.js', 'mixed'],
   ]);
 });
 
@@ -166,7 +168,7 @@ test('unnamed test files spread over every partition by a stable hash, so a new 
 });
 
 test('future helper, fixture, browser and nested modules are assigned to rest', () => {
-  const added = ['newdir/deep/thing.test.js', 'helpers/new-helper.mjs', 'fixtures/new-fixture.cjs', 'helpers/study-service.test.js', 'new-top-level.mjs'];
+  const added = ['newdir/deep/thing.test.js', 'helpers/new-helper.mjs', 'fixtures/new-fixture.cjs', 'helpers/study-service.test.js', 'new-top-level.mjs', 'helper.js'];
   const files = [...realInventory(), ...added].sort();
   for (const name of added) {
     assert.deepEqual(LINUX_PARTITION_NAMES.filter((partition) => linuxPartition(files, partition).includes(name)), ['rest'], name);
@@ -580,11 +582,12 @@ test('the Linux required checks fail when any one partition did not succeed or n
   const passed = await judge(green);
   assert.equal(passed.code, 0, passed.text);
   for (const [index, name] of expected.entries()) {
-    for (const over of [...['failure', 'cancelled', 'skipped', 'timed_out', 'neutral'].map((conclusion) => ({ conclusion })),
+    for (const over of [...['failure', 'cancelled', 'skipped', 'timed_out', 'neutral', null].map((conclusion) => ({ conclusion })),
       { status: 'in_progress', conclusion: null }, { status: 'queued', conclusion: null }]) {
       const run = await judge(green.map((job, at) => (at === index ? { ...job, ...over } : job)));
       assert.equal(run.code, 1, `${name} ${JSON.stringify(over)}`);
       assert.ok(run.text.includes(`FAIL ${name} |`), `${name} ${JSON.stringify(over)}: ${run.text}`);
+      assert.equal(run.text.match(/^ok {3}Node /gm).length, expected.length - 1, `${name} ${JSON.stringify(over)}: the other legs stay ok`);
     }
     const absent = await judge(green.filter((_, at) => at !== index));
     assert.equal(absent.code, 1, `${name} absent`);
