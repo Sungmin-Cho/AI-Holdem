@@ -1295,6 +1295,15 @@ test('B2b: an admission gives the service its turn before each of its steps: onc
     assert.equal((await errorOf(admitted.it.service.preflopSolve(SIX_ICM, () => {}))).code, 'PFLAB_TABLE_MISMATCH');
     assert.deepEqual([admitted.given(), admitted.it.made.length], [steps, 0]);
   }
+  // the service closed during a turn it gave: the admission goes no further (the tables are not read: they would be refused)
+  for (const at of [1, 2]) {
+    let given = 0;
+    let it = null;
+    const yieldTurn = () => { given += 1; if (given === at) void it.service.dispose(); return new Promise((resolve) => { setImmediate(resolve); }); };
+    it = lab(t, { pushFoldTablesDir: tables, memory: () => 2 ** 50, threads: () => 5, yieldTurn });
+    assert.equal((await errorOf(it.service.preflopSolve(SIX_ICM, () => {}))).code, 'LAB_NOT_FOUND', `closed at turn ${at}`);
+    assert.deepEqual([given, it.made.length], [at, 0], `closed at turn ${at}`);
+  }
 });
 
 test('B2b: while a nine-seat admission in prize money estimates its five counts, the service\'s timers run between its steps', async (t) => {
