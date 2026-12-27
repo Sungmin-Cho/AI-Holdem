@@ -116,6 +116,23 @@ test('an export whose copy does not fit the limit is refused before anything is 
   }
 });
 
+test('the check has let go of its heap when it returns, whichever answer it is compared with', () => {
+  // Collected by the check itself: nothing here asks for it, and a registry (unlike a WeakRef) keeps nothing until the job ends.
+  const script = `
+    import { hotCheck } from './tools/solver-hot-check.js';
+    const Real = WebAssembly.Memory; let made = 0; const gone = [];
+    const registry = new FinalizationRegistry((k) => gone.push(k));
+    WebAssembly.Memory = function Memory(options) { const memory = new Real(options); registry.register(memory, made); made += 1; return memory; };
+    const said = hotCheck(...JSON.parse(process.argv[1]));
+    for (let k = 0; k < 5; k += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+    console.log(JSON.stringify([said, made, gone]));`;
+  for (const [args, reason] of [[[], null], [['another answer'], 'pin-stale']]) {
+    const run = spawnSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', script, JSON.stringify(args)], { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 60_000 });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), [{ passed: true, reason }, 1, [0]]);
+  }
+});
+
 test('an ended local solve lets go of its heaps though its handle is kept', () => {
   const script = `
     import { createWorkerSolver } from './tools/solver-workers.js';
@@ -340,9 +357,10 @@ test('a solve that is not a flop in chips is not touched: no check, no engine, t
 
 test('a limit the check of the machine does not fit in is not exceeded by making it: the JavaScript kernel solves, until the check was made within one that holds it', async () => {
   const kernelSpot = prepareKernelSpot(FLOP);
-  const { total, plain } = kernelBudget(kernelSpot, { threads: 0, hot: HOT });
+  const { total, plain, hot } = kernelBudget(kernelSpot, { threads: 0, hot: HOT });
   let made = 0;
-  await withWasm((real) => ({ Memory: function Memory(...args) { made += 1; return new real.Memory(...args); } }), async () => {
+  const bytes = [];
+  await withWasm((real) => ({ Memory: function Memory(...args) { made += 1; const memory = new real.Memory(...args); bytes.push(memory.buffer.byteLength); return memory; } }), async () => {
     const need = hotCheckBytes();
     // The check's heap, and beside it the JavaScript kernel's solve of the same spot: more than this small solve takes.
     const check = kernelBudget(prepareKernelSpot(CHECK.spec), { threads: 0, hot: HOT });
@@ -358,6 +376,7 @@ test('a limit the check of the machine does not fit in is not exceeded by making
     engineIs(checked, 'wasm');
     await checked.close();
     assert.equal(made, 2, 'the check\'s and the solve\'s');
+    assert.deepEqual(bytes, [...check.hot.coordinator.hot.heaps, ...hot.coordinator.hot.heaps]);
     assert.equal(hotCheckBytes(), 0);
     const known = await createWorkerSolver({ kernelSpot, hot: HOT, maxBytes: total });
     engineIs(known, 'wasm');

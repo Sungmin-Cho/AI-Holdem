@@ -49,29 +49,32 @@ export function hotCheckBytes() {
   return total + plain.total - BASE_BYTES.process;
 }
 
+// What the check finds: { answer, stale } (`stale`: not `pin`, and yet the JavaScript kernel's here), or { missing }. All
+// that it solves with is held by this call alone: nothing of it once it has returned.
+function found(pin) {
+  const spot = prepareKernelSpot(CHECK.spec);
+  const local = createLocalSolver({ spot, hot: { limit: HOT_LIMIT } });
+  // Never the ordinary arrays against themselves: a shard that is not in a heap is not what is asked about.
+  if (local.parts.shard.engine?.name !== 'wasm') return { missing: local.parts.shard.engine?.reason ?? 'not-compiled' };
+  const answer = checkAnswer(local);
+  return { answer, stale: answer !== pin && answer === checkAnswer(createLocalSolver({ spot })) };
+}
+
 /**
  * { passed, reason }. Passed: the answer is the written one, or (`reason` 'pin-stale') it is not and yet the one the
  * JavaScript kernel gives here and now: the discounts are computed by JavaScript, and an engine that rounds them another
  * way is no fault of the loops. Not passed: 'check-failed', or why there was nothing to check (kernel-heap.js openHeaps),
  * which is asked again the next time. The heap is the check's own, whatever limit the solve has, and is let go of before
- * the solve takes its memory. (`pin` is another answer to compare with: the tests.)
+ * the solve takes its memory: collected here where a process can ask for it, as the lab's solver child can. (`pin` is
+ * another answer to compare with: the tests.)
  */
 export function hotCheck(pin = CHECK.pin) {
   if (known) return known;
-  let answer = null;
-  let missing = null;
-  try {
-    const spot = prepareKernelSpot(CHECK.spec);
-    const local = createLocalSolver({ spot, hot: { limit: HOT_LIMIT } });
-    // Never the ordinary arrays against themselves: a shard that is not in a heap is not what is asked about.
-    if (local.parts.shard.engine?.name !== 'wasm') missing = local.parts.shard.engine?.reason ?? 'not-compiled';
-    else {
-      answer = checkAnswer(local);
-      if (answer !== pin && answer === checkAnswer(createLocalSolver({ spot }))) known = Object.freeze({ passed: true, reason: 'pin-stale' });
-    }
-  } catch { /* it did not get to an answer: not passed */ }
+  let result = {};
+  try { result = found(pin); } catch { /* it did not get to an answer: not passed */ }
   globalThis.gc?.();
+  const { answer = null, stale = false, missing = null } = result;
   if (missing) return { passed: false, reason: missing };
-  known ??= Object.freeze(answer === pin ? { passed: true, reason: null } : { passed: false, reason: 'check-failed' });
+  known = Object.freeze(stale ? { passed: true, reason: 'pin-stale' } : answer === pin ? { passed: true, reason: null } : { passed: false, reason: 'check-failed' });
   return known;
 }

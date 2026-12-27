@@ -131,6 +131,9 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *   active        how many of the shard workers compute at once (all of them when omitted); see setActive
  *   maxBytes      SOLVER_TOO_LARGE, before any worker starts, when estimateKernelBytes says more; and of a solve in heaps
  *                 when its export, which copies them, would hold more (exportNeed: refused before it begins)
+ *                 The limit is on what those estimates count: small things of the coordinator (the utility, the plan) are
+ *                 in the measured base of the process, and what queries keep is not in it: who asks them admits it too, as
+ *                 the lab does (training/solver/flop-limits.js flopQueryBytes)
  *   utility       a general utility table (kernel-utility.js generalUtility); omitted, the spot's own: chip EV, or a
  *                 tournament spot's ICM table (spotUtility, which refuses one given for such a spot)
  *   signal        an AbortSignal: aborting closes the solver (SOLVER_CLOSED)
@@ -147,6 +150,7 @@ const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
  *                 are the same. `engine` of the solver then says how it runs: { name: 'wasm' | 'js' | 'mixed', reason };
  *                 null when it was not asked or not eligible. Asked with a `maxBytes` that only the JavaScript kernel
  *                 fits in, or that the check of the machine, not made yet, does not fit in, that is what solves it
+ *                 ('not-admitted')
  * A start that fails ends the workers it started and rejects; the error carries `close()` to retry an end that was
  * not confirmed. What these may be for the solve to be what it says: training/solver/kernel-base.js.
  */
