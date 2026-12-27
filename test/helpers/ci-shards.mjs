@@ -77,6 +77,10 @@ export const NAMED = {
     'lab-solver-threeway.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
     'solver-threeway-terminals.test.js',
+    // the tournament analysis (#545) over the lab's service, a few whole solves in it: 2.2 min on Windows Node 20 and 0.8 on Linux in its
+    // PR's run 51930799876, where it was hashed into rest and took that to 35.5 on Windows. Over the five main runs and PR 529's named
+    // above, Linux rest is the one row over 35 (36.9 on Node 20) without it; loop-b has the lowest Windows max there, 28.9 / 27.7, and Linux mixed 23.3 / 24.1.
+    'lab-analysis-service.test.js',
     // The flop's hot loops in WebAssembly (#502): 2.0 / 1.6 min together on Windows Node 20 / 22 and 1.3 / 1.8 on Linux in its
     // PR's run 52016801149, where they were unnamed (in learning-b and learning-a, 34 / 30 and 25 / 35 min in all; Linux rest,
     // 28 / 36). There loop-b had the lowest Windows max, 23 / 28, and Linux mixed took 22 / 20.
