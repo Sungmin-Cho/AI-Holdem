@@ -90,6 +90,9 @@ export async function runLabAnalysisJourney(outDir) {
     assert.equal(checks.includes(name), false, `duplicate journey check: ${name}`);
     checks.push(name); evidence[name] = details;
   };
+  // A button that stands across the lower edge of the window is pressed at its middle, below the edge, where nothing hears it: it is
+  // brought into the window first.
+  const click = async (selector) => { await evaluate(`document.querySelector(${JSON.stringify(selector)})?.scrollIntoView({ block: 'center' })`); await browser(['click', selector]); };
   // Presses the one element `selector` names, in the page (found and pressed in one step: the page may draw it anew).
   const press = async (selector) => assert.equal(await evaluate(`(() => { const node = document.querySelector(${JSON.stringify(selector)}); if (!node || node.disabled || node.hidden) return false; node.click(); return true; })()`), true, `${selector} can be pressed`);
   try {
@@ -100,14 +103,14 @@ export async function runLabAnalysisJourney(outDir) {
     await browser(['set', 'viewport', '1280', '900']);
     await browser(['open', `http://127.0.0.1:${server.port}/lab.html#token=${token}`]);
     await waitUi((value) => value.offered, 'the tab the service offers');
-    await browser(['click', '#tab-analysis']);
+    await click('#tab-analysis');
     const listed = await waitUi((value) => value.tab && value.games.length > 0 && value.mayStart, 'the finished tournaments');
     assert.deepEqual([listed.games, listed.game], [[gameId], gameId]);
     check('tournament-listed', { games: listed.games.length });
     assert.deepEqual(listed.asked, []);
     check('nothing-asked-unasked', {});
 
-    await browser(['click', '#an-start']);
+    await click('#an-start');
     const done = await waitUi((value) => /분석이 끝났습니다/.test(value.line), 'the analysis');
     assert.match(done.line, /결정 3\/3개까지/);
     assert.equal(done.mayStop, false);
@@ -116,7 +119,7 @@ export async function runLabAnalysisJourney(outDir) {
     assert.doesNotMatch(done.view, /손실/);
     check('no-value-until-asked', { asked: done.asked.length });
 
-    await browser(['click', '#an-read']);
+    await click('#an-read');
     const record = await waitUi((value) => value.rows.length > 0, 'the record');
     assert.match(record.view, /전체 3개 결정 가운데 지원 2개\(이 기록에서 값이 나온 결정\)\. 그 가운데 레인지 안인데 견줄 행동이 없던 결정은 0개입니다\./);
     assert.match(record.view, /합계에 든 결정 2개의 손실: 칩 EV 손실 [1-9][\d.]*BB · \$EV 손실 [1-9][\d.]*BB/, 'aces folded for fifteen big blinds are a loss');
