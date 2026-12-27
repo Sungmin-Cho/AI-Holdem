@@ -76,7 +76,11 @@ export const NAMED = {
     // without them and at 38.2 / 35.2 with them.
     'lab-solver-threeway.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
-    'solver-threeway-terminals.test.js'],
+    'solver-threeway-terminals.test.js',
+    // The flop's hot loops in WebAssembly (#502): 2.0 / 1.6 min together on Windows Node 20 / 22 and 1.3 / 1.8 on Linux in its
+    // PR's run 52016801149, where they were unnamed (in learning-b and learning-a, 34 / 30 and 25 / 35 min in all; Linux rest,
+    // 28 / 36). There loop-b had the lowest Windows max, 23 / 28, and Linux mixed took 22 / 20.
+    'solver-hot-workers.test.js', 'solver-kernel-hot.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
