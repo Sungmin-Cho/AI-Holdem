@@ -96,11 +96,11 @@ test('a node is locked at the frequencies written, the spot solved again with it
   assert.doesNotMatch(view, /봇의 결정/);
   assert.ok(page.$('lab-honesty').textContent.includes(LAB_LOCK_HONESTY_KO));
   assert.equal(lockButton(page), null, 'a locked node is let go of, not locked again');
-  // More of it: the same solve, by its id, with its locks kept.
+  // More of it: the same solve, by its id, with its locks kept (to its target and a hundred more: 300 + 100 over 2 × 80).
   page.$('solve-more').click();
   await page.settled();
-  assert.deepEqual(starts(page).at(-1), { spotId: 'spot-1', iterations: 180, locks: [{ path: [], frequencies: null }], replace: 'locked-1' });
-  page.svc.at(180, 'done', { locks: lockOf([[]]) });
+  assert.deepEqual(starts(page).at(-1), { spotId: 'spot-1', iterations: 400, locks: [{ path: [], frequencies: null }], replace: 'locked-1' });
+  page.svc.at(400, 'done', { locks: lockOf([[]]) });
   await page.poll();
   assert.match(page.view(), /고정한 노드 1개/);
   // Let go of it: the spot solved again without it.
