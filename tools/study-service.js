@@ -56,6 +56,8 @@ const STOP_CLEANUP_MS = process.platform === 'win32' ? 10_000 : 0;
 // is left behind: the descriptor and the lock are cleaned and the process ends, so the replacement is not kept waiting on a solver
 // child that is not confirmed gone (tools/lab-solver-watch.js ends it with its parent). Inside the client's stop budget.
 const GUARDED_DISPOSE_MS = process.platform === 'win32' ? 20_000 : 5_000;
+// What an acknowledged guarded stop is given to finish: its disposal bound, the cleanup after it, and the polls around them.
+const GUARDED_COMPLETE_MS = GUARDED_DISPOSE_MS + (process.platform === 'win32' ? 25_000 : 10_000);
 const STOP_CLEANUP_RETRY_MS = 50;
 const HEX = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -1168,7 +1170,7 @@ async function inspectStudyServiceWithinBudget(storeDir) {
   return { status: 'running', ...publicHandle(value) };
 }
 async function stopStudyServiceWithinBudget(storeDir, { expectedInstanceId, guard } = {}) {
-  const deadline = platformNow() + platformTimeout(WAIT_MS);
+  let deadline = platformNow() + platformTimeout(WAIT_MS);
   if (!UUID.test(expectedInstanceId)) fail('STUDY_IDENTITY_MISMATCH');
   if (guard !== undefined && guard !== 'unless-open-run' && guard !== 'confirmed') throw new TypeError('invalid study stop guard');
   const { ctx, descriptor, owner } = await readSettled(() => readContextOwnership(storeDir), deadline);
@@ -1191,6 +1193,11 @@ async function stopStudyServiceWithinBudget(storeDir, { expectedInstanceId, guar
     if (response.status === 500 && code === 'STUDY_RESTART_RELEASE_FAILED') fail('STUDY_RESTART_RELEASE_FAILED');
   }
   if (response.status !== 200 || response.body.ok !== true) fail();
+  // #446: a guarded stop that was acknowledged has committed: the service closes its listener, lets its disposal run for at
+  // most GUARDED_DISPOSE_MS, then cleans its descriptor and lock. Waiting for that is its own budget, not what a slow
+  // verification left of the first one: a client that gave up at the end of the first would leave the app without a
+  // replacement for a service that is going away.
+  if (guard !== undefined) { deadline = Math.max(deadline, platformNow() + GUARDED_COMPLETE_MS); extendPlatformDeadline(deadline); }
   // #211: while the service pid still runs, the stop cannot have completed and no
   // replacement can exist, so a kill(0) probe is enough to keep waiting. The full ACL and
   // identity check (a PowerShell spawn each on Windows) runs once the pid is gone, at least
@@ -1487,6 +1494,8 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     // A guarded restart closes the listener first and the lab's disposal can outlast it: nothing the process holds open then
     // keeps it up, and it must not end before its descriptor and lock are cleaned.
     const keepAlive = guarded ? setInterval(() => {}, 1000) : null;
+    // Set where the `finally` below can read it (a `let` inside the `try` is not in scope there).
+    let disposalLeft = false;
     try {
     try { process.stderr.write(`STUDY_CHILD_STOPPED ${reason} pid=${own.pid} instance=${instanceId ?? 'none'}\n`); } catch { /* closed stdio */ }
     if (guarded) {
@@ -1505,14 +1514,14 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     // The listener is closed either way; a solver child of the lab that could not be confirmed gone does not outlive
     // this process (tools/lab-solver-watch.js) and does not hold it. Say so and go on: the descriptor and the lock must
     // not be left behind for that.
-    let disposalLeft = false;
     try {
       if (guarded && server) {
         const disposal = Promise.resolve(server.close());
         disposal.catch(() => {});
-        let timer;
-        const outlasted = await Promise.race([disposal.then(() => false), new Promise((resolve) => { timer = setTimeout(() => resolve(true), GUARDED_DISPOSE_MS); })]);
-        clearTimeout(timer);
+        let bound;
+        let outlasted;
+        try { outlasted = await Promise.race([disposal.then(() => false), new Promise((resolve) => { bound = setTimeout(() => resolve(true), GUARDED_DISPOSE_MS); })]); }
+        finally { clearTimeout(bound); }
         if (outlasted) { disposalLeft = true; try { process.stderr.write(`STUDY_CHILD_CLOSE disposal-outlasted pid=${own.pid}\n`); } catch { /* closed stdio */ } }
         else await disposal;
       } else await server?.close();
