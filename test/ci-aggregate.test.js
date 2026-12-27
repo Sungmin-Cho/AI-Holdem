@@ -28,15 +28,15 @@ const greenJobs = (names, over = {}) => names.map((name) => job(name, over));
 const noise = () => [job('Node 20.x (ubuntu-latest)', { status: 'in_progress', conclusion: null }), job('Windows suite', { status: 'in_progress', conclusion: null }), job('UI browser')];
 
 test('the aggregate waits for the legs the workflow matrix expands to, with no list of its own', () => {
-  assert.equal(LINUX.length, 8);
+  assert.equal(LINUX.length, 10);
   assert.equal(WINDOWS.length, 20);
   assert.ok(LINUX.includes('Node 22.x (ubuntu-latest, loops)'));
   assert.ok(WINDOWS.includes('Node 20.x (windows-latest, study-b)'));
   assert.throws(() => expectedLegNames(WORKFLOW_TEXT, 'nope'), /not in the workflow/);
   // An exclude in the workflow shrinks the expectation by itself.
-  const excluded = WORKFLOW_TEXT.replace('        partition:\n          - services\n          - loops\n          - mixed\n          - rest\n', '        partition:\n          - services\n          - loops\n          - mixed\n          - rest\n        exclude:\n          - node-version: 20.x\n            partition: loops\n');
+  const excluded = WORKFLOW_TEXT.replace('        partition:\n          - services\n          - loops\n          - mixed\n          - mixed-b\n          - rest\n', '        partition:\n          - services\n          - loops\n          - mixed\n          - mixed-b\n          - rest\n        exclude:\n          - node-version: 20.x\n            partition: loops\n');
   assert.notEqual(excluded, WORKFLOW_TEXT);
-  assert.equal(expectedLegNames(excluded, 'test').length, 7);
+  assert.equal(expectedLegNames(excluded, 'test').length, 9);
 });
 
 test('every leg succeeded in this attempt: all ok, noise and other jobs ignored', () => {
@@ -272,8 +272,8 @@ test('main passes only when needs is success and every leg is ok, and logs a lin
   assert.equal(green.code, 0, green.err);
   assert.equal(green.out.split('\n').filter((line) => line.startsWith('ok   ')).length, LINUX.length);
   for (const name of LINUX) assert.ok(green.out.includes(`${name} | id=`), name);
-  assert.match(green.out, /8 legs expected of job "test", attempt 1; needs result: success/);
-  assert.match(green.out, /all 8 legs succeeded in attempt 1/);
+  assert.match(green.out, /10 legs expected of job "test", attempt 1; needs result: success/);
+  assert.match(green.out, /all 10 legs succeeded in attempt 1/);
 });
 
 test('main fails when one leg was cancelled although needs says success', async () => {
@@ -282,7 +282,7 @@ test('main fails when one leg was cancelled although needs says success', async 
   const run = await runMain({ fetchFn: scriptedFetch([page(jobs)]).fetchFn });
   assert.equal(run.code, 1);
   assert.match(run.out, /FAIL Node 20\.x \(ubuntu-latest, loops\) \| id=\d+ run_attempt=1 status=completed conclusion=cancelled/);
-  assert.match(run.err, /1 of 8 legs did not succeed: Node 20\.x \(ubuntu-latest, loops\)/);
+  assert.match(run.err, /1 of 10 legs did not succeed: Node 20\.x \(ubuntu-latest, loops\)/);
 });
 
 test('main fails when a leg is missing from the list', async () => {
@@ -399,7 +399,7 @@ const sendJobs = (jobs) => (req, res) => {
 test('the command line exits 0 for every green leg and 1 when one was cancelled, ending on its own', async (t) => {
   const green = await runCli(t, sendJobs(greenJobs(LINUX)));
   assert.equal(green.code, 0, green.err);
-  assert.match(green.out, /all 8 legs succeeded/);
+  assert.match(green.out, /all 10 legs succeeded/);
   assert.deepEqual(green.requests.map((request) => request.url), [`/repos/o/r/actions/runs/9/attempts/1/jobs?per_page=${PER_PAGE}&page=1`]);
   assert.equal(green.requests[0].auth, `Bearer ${TOKEN}`);
   const jobs = greenJobs(LINUX);
