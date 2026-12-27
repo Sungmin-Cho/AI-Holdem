@@ -45,7 +45,7 @@ export const FLOP_STREETS = Object.freeze(['flop']);
 //   ante              the hand was played with a big-blind ante (rules v3, issue 406); its dead money is not modeled yet
 export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence', 'ante']);
 const STREETS = Object.freeze(['preflop', 'flop', 'turn', 'river']);
-const ACTION_KEYS = Object.freeze(['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId', 'forced']);
+export const ACTION_KEYS = Object.freeze(['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId', 'forced']);
 // What a rules-v2 action row always carries (engine/hand.js applyAction). A v2 row without one of them is damaged.
 const V2_ROW = Object.freeze(['decisionId', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board']);
 const round4 = (value) => Math.round(value * 10000) / 10000;

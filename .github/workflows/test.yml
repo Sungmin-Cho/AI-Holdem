@@ -145,29 +145,29 @@ concurrency:
 # 51953038624, 51932553645, 51912494071; PR runs 52038041382, 52014880368, 52003184631, 51997289545, 51978129273, 51978106448,
 # 51969431942, 51940197168, 51918981613). The cancelled job's own slow minutes are not in the samples (its files take the median).
 # Test minutes, median/max, Node 20 | Node 22:
-# before (the layout of main b04b2ec), Linux:
+# before (the layout of main b1dc150), Linux:
 #   services 26.4/34.9 | 27.4/32.6
 #   loops 26.0/30.3 | 22.6/26.7
-#   mixed 22.9/30.9 | 21.7/29.8
-#   rest 31.3/37.7 | 30.3/35.1
+#   mixed 24.4/32.6 | 23.6/32.1
+#   rest 31.4/37.9 | 30.4/35.2
 # after, Linux:
-#   services 21.7/26.2 | 22.2/26.1
-#   loops 21.0/23.5 | 19.0/22.0
-#   mixed 20.7/28.0 | 20.5/26.9
-#   mixed-b 22.5/25.9 | 19.4/22.9
+#   services 21.8/26.2 | 22.2/26.2
+#   loops 21.0/23.6 | 19.1/22.1
+#   mixed 22.2/29.7 | 22.4/29.2
+#   mixed-b 22.5/26.0 | 19.5/23.0
 #   rest 20.8/27.5 | 20.7/23.7
-# before and after, Windows (NAMED and SPREAD did not change; study-a and rest were over the line once each):
+# before and after, Windows (NAMED and SPREAD did not change; study-a, loop-b and rest have a max over the line):
 #   study-a 23.6/31.4 | 21.6/37.8
-#   study-b 31.4/33.2 | 29.6/32.1
-#   learning-a 29.9/33.9 | 27.7/33.2
+#   study-b 31.4/33.3 | 29.7/32.1
+#   learning-a 30.1/34.1 | 27.9/33.4
 #   learning-b 30.2/32.9 | 28.9/32.0
 #   loop 25.6/31.8 | 26.3/31.9
-#   loop-b 28.7/34.3 | 25.5/32.7
+#   loop-b 31.7/37.3 | 27.8/34.9
 #   loop-c 28.1/32.0 | 30.5/33.0
 #   recovery 28.3/29.2 | 26.9/28.7
 #   study-c 31.6/33.6 | 26.0/32.0
-#   rest 33.2/37.0 | 31.8/34.5
-# Four partitions could not do it: the whole Linux suite is 107.4 min on Node 20 (median), 26.9 for each of four in an equal split.
+#   rest 33.8/37.6 | 32.5/35.2
+# Four partitions could not do it: the whole Linux suite is 109.1 min on Node 20 (median), 27.3 for each of four in an equal split.
 # The next heavy file goes to recovery (29.2 max; Linux services, 26.2). Cost: a run has 20 Windows + 10 Linux matrix jobs, 37 jobs
 # in all (before: 35), against the 20 concurrent jobs of the Free plan, so two more wait for a slot, and each spends its own set-up.
 # Re-plan: `node scripts/ci-shard-timing.mjs collect <run>... --out <dir>` (gh, first attempts; push runs; --allow-pr also takes

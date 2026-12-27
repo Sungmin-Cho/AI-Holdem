@@ -80,7 +80,10 @@ test("remote names normalize to the Host and Origin spellings a browser sends", 
     ["/api/app/x", "not-found"], ["/api/commands/a/b", "not-found"], ["/api/nothing", "not-found"],
     // (#498: the lab's preflop routes are the study service's, never the remote listener's)
     ["/api/lab/preflop-solve", "not-found"], ["/api/lab/preflop-node", "not-found"], ["/api/lab/preflop-stop", "not-found"],
-    ["/api/study/lab/preflop-solve", "not-found"]])
+    ["/api/study/lab/preflop-solve", "not-found"],
+    // (#545: nor is the analysis of a tournament.)
+    ["/api/lab/analysis", "not-found"], ["/api/lab/analysis-run", "not-found"], ["/api/lab/analysis-start", "not-found"], ["/api/lab/analysis-stop", "not-found"],
+    [`/api/game/${GAME}/analysis`, "not-found"]])
     assert.equal(remoteRouteOf(route), kind, route);
 });
 

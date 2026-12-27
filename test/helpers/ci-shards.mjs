@@ -76,7 +76,11 @@ export const NAMED = {
     // without them and at 38.2 / 35.2 with them.
     'lab-solver-threeway.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
-    'solver-threeway-terminals.test.js'],
+    'solver-threeway-terminals.test.js',
+    // the tournament analysis (#545) over the lab's service, a few whole solves in it: 2.2 min on Windows Node 20 and 0.8 on Linux in its
+    // PR's run 51930799876, where it was hashed into rest and took that to 35.5 on Windows. Over the five main runs and PR 529's named
+    // above, Linux rest is the one row over 35 (36.9 on Node 20) without it; loop-b has the lowest Windows max there, 28.9 / 27.7, and Linux mixed 23.3 / 24.1.
+    'lab-analysis-service.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
