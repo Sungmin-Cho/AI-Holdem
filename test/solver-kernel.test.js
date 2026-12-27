@@ -2009,8 +2009,8 @@ test('a local solve that failed keeps its storage closed: pages() is refused wit
       assert.equal(codeOf(() => local.solver.gameValue(0)), code);
       assert.equal(codeOf(() => local.pages()), code);
       // The parts are not given out, only what they chose and hold: nothing else reads the storage.
-      assert.deepEqual(Object.keys(local.parts.upper).sort(), ['lanes', 'storageBytes']);
-      assert.deepEqual(Object.keys(local.parts.shard).sort(), ['lanes', 'storageBytes']);
+      assert.deepEqual(Object.keys(local.parts.upper).sort(), ['engine', 'heaps', 'lanes', 'storageBytes']);
+      assert.deepEqual(Object.keys(local.parts.shard).sort(), ['engine', 'heaps', 'lanes', 'storageBytes']);
       assert.ok(!Object.values(local).some((value) => typeof value?.bottomUp === 'function' || typeof value?.evaluate === 'function'));
     }
     assert.ok(binding.regret.some((array) => array.some((value) => value !== 0)), 'the failed iteration had updated the storage');
