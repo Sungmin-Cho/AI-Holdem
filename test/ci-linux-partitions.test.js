@@ -206,6 +206,10 @@ test('every NAMED shard has one partition and each partition gets a shard', () =
   // The test.yml header states the same weights.
   const header = fs.readFileSync(path.join(ROOT, '.github/workflows/test.yml'), 'utf8');
   assert.ok(header.includes(`${Object.keys(LINUX_SPREAD).join(':')} = ${Object.values(LINUX_SPREAD).join(':')};`), 'the header has other weights');
+  // And the number of jobs a run has: every leg of every job of the workflow.
+  const wf = readWorkflow(ROOT);
+  const jobs = Object.keys(wf.jobs).reduce((sum, id) => sum + (wf.jobs[id].strategy ? expectedLegNames(header, id).length : 1), 0);
+  assert.ok(header.includes(` ${jobs} jobs\n`), `the header does not say a run has ${jobs} jobs`);
   assert.deepEqual(Object.keys(LINUX_NAMED_PARTITION).sort(), Object.keys(NAMED).sort());
   for (const [shard, partition] of Object.entries(LINUX_NAMED_PARTITION)) {
     assert.ok(LINUX_PARTITION_NAMES.includes(partition), `${shard} -> ${partition}`);
@@ -432,35 +436,39 @@ test('the CLI exits with the status of the partition it ran', (t) => {
   }
 });
 
-// The real command with its own environment, clock and stdout. The copy's warning line is 0 minutes, so any run is over it, and a
-// preload holds the warning back as a full log pipe does: the command must not end before its output is out.
-test('the CLI writes the warning on Actions and does not end before the log has taken it', (t) => {
+// The real command with its own environment, clock and stdout. In the command's process only, a preload moves Date.now on by 36
+// minutes between its two readings and holds the warning's write back, as a full log pipe does: the command must not end before
+// its output is out, whether its tests passed or failed.
+test('the CLI warns on Actions by its own clock and does not end before the log has taken the warning', (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ci-linux-warn-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const helpers = path.join(root, 'test', 'helpers');
   fs.mkdirSync(helpers, { recursive: true });
   writeEsmStubRoot(root);
-  fs.copyFileSync(HELPER, path.join(helpers, 'ci-linux-partitions.mjs'));
-  const shards = fs.readFileSync(path.join(path.dirname(HELPER), 'ci-shards.mjs'), 'utf8');
-  const lowered = shards.replace('SHARD_WARN_MINUTES = 35;', 'SHARD_WARN_MINUTES = 0;');
-  assert.notEqual(lowered, shards);
-  fs.writeFileSync(path.join(helpers, 'ci-shards.mjs'), lowered);
-  for (const name of namedFilesOf('rest')) fs.writeFileSync(path.join(root, 'test', name), '');
-  const preload = path.join(root, 'slow-warning.mjs');
-  fs.writeFileSync(preload, `const write = process.stdout.write.bind(process.stdout);
-process.stdout.write = (text, ...rest) => (String(text).startsWith('::warning') ? (setTimeout(() => write(text, ...rest), 300), false) : write(text, ...rest));
+  for (const file of ['ci-linux-partitions.mjs', 'ci-shards.mjs']) fs.copyFileSync(path.join(path.dirname(HELPER), file), path.join(helpers, file));
+  const stubs = namedFilesOf('rest').map((name) => path.join(root, 'test', name));
+  const preload = path.join(root, 'preload.mjs');
+  fs.writeFileSync(preload, `if (process.argv[1]?.endsWith('ci-linux-partitions.mjs') && process.argv[2] === 'run') {
+  let readings = 0;
+  Date.now = () => 36 * 60_000 * readings++;
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (text, ...rest) => (String(text).startsWith('::warning') ? (setTimeout(() => write(text, ...rest), 300), false) : write(text, ...rest));
+}
 `);
   const run = (actions) => {
     const env = { ...noDetectEnv(), GITHUB_ACTIONS: actions };
     env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --import=${pathToFileURL(preload).href}`.trim();
     return spawnSync(process.execPath, [path.join(helpers, 'ci-linux-partitions.mjs'), 'run', 'rest'], { cwd: root, encoding: 'utf8', env });
   };
-  const warned = run('true');
-  assert.equal(warned.status, 0, warned.stdout + warned.stderr);
-  assert.equal(warned.stdout.match(/^::warning title=Linux partition test time::rest ran its tests for /gm)?.length, 1, warned.stdout);
-  const quiet = run('false');
-  assert.equal(quiet.status, 0, quiet.stdout + quiet.stderr);
-  assert.doesNotMatch(quiet.stdout, /::warning/);
+  for (const [body, status] of [['', 0], ["import test from 'node:test';\ntest('fails', () => { throw new Error('boom'); });\n", 1]]) {
+    for (const stub of stubs) fs.writeFileSync(stub, body);
+    const warned = run('true');
+    assert.equal(warned.status, status, warned.stdout + warned.stderr);
+    assert.equal(warned.stdout.match(/^::warning title=Linux partition test time::rest ran its tests for 36\.0 min \(over 35\);/gm)?.length, 1, warned.stdout);
+    const quiet = run('false');
+    assert.equal(quiet.status, status, quiet.stdout + quiet.stderr);
+    assert.doesNotMatch(quiet.stdout, /::warning/);
+  }
 });
 
 test('the CLI rejects bad input and a foreign cwd without running any test', () => {

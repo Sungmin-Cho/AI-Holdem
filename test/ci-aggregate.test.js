@@ -159,11 +159,11 @@ test('a body that contradicts itself fails: bad counts, changing counts, odd row
   await fails([page(six, -1)], /body without a jobs list/, 'negative total');
   await fails([page(six, 1.5)], /body without a jobs list/, 'fractional total');
   await fails([page(six, 2 ** 60)], /body without a jobs list/, 'unsafe total');
-  await fails([page(six, 0)], /8 jobs listed for a total_count of 0/, 'zero total');
-  await fails([page(six, 3)], /8 jobs listed for a total_count of 3/, 'more rows than total');
-  await fails([page(six, 9), page([], 7), page([job('x')], 7)], /total_count changed between pages/, 'total changes');
-  await fails([page(six, 9), page([], 9)], /fewer jobs were listed/, 'empty page before the total');
-  await fails([page([...six, six[0]], 9)], /listed twice/, 'repeated id');
+  await fails([page(six, 0)], /10 jobs listed for a total_count of 0/, 'zero total');
+  await fails([page(six, 3)], /10 jobs listed for a total_count of 3/, 'more rows than total');
+  await fails([page(six, 11), page([], 7), page([job('x')], 7)], /total_count changed between pages/, 'total changes');
+  await fails([page(six, 11), page([], 11)], /fewer jobs were listed/, 'empty page before the total');
+  await fails([page([...six, six[0]], 11)], /listed twice/, 'repeated id');
   for (const [label, row] of [
     ['run_attempt true', job('a', { run_attempt: true })], ['run_attempt string', job('a', { run_attempt: '1' })], ['run_attempt zero', job('a', { run_attempt: 0 })],
     ['no id', { ...job('a'), id: undefined }], ['string id', job('a', { id: '7' })], ['token as id', job('a', { id: TOKEN })], ['negative id', job('a', { id: -3 })],
