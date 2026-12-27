@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import { startDrillServer } from '../tools/drill-server.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
+import { prepareSpot } from '../training/solver/spot.js';
+import { cardStr } from '../shared/poker-eval.js';
 
 const TOKEN = 'lab-lock-api-token';
 const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
@@ -49,6 +51,11 @@ test('a node of a finished solve is locked at the frequencies asked; the solve t
   // A locked decision is not graded.
   const graded = await call('POST', '/api/lab/grade', { solveId: done.solveId, path: [], side: 0, hand: ['As', 'Ad'], action: 0, revision: done.revision });
   assert.equal(graded.code, 'LAB_SPEC_INVALID');
+  // Nothing bets now: a lock on the decision facing the bet has no hand to fill, and the route says why.
+  const facing = await call('POST', '/api/lab/node', { solveId: done.solveId, path: [1], revision: done.revision });
+  const even = facing.node.actions.map(() => 1 / facing.node.actions.length);
+  const unreached = await call('POST', '/api/lab/solve', { spotId: spot.spotId, replace: done.solveId, locks: [{ path: [], frequencies: null }, { path: [1], frequencies: even }], basis: { revision: done.revision } });
+  assert.deepEqual([unreached.status, unreached.code, unreached.reason], [400, 'LAB_SPEC_INVALID', 'lock-unreached']);
   // More of the same solve: by its id with its locks kept.
   const more = await call('POST', '/api/lab/solve', { spotId: spot.spotId, replace: done.solveId, locks: [{ path: [], frequencies: null }], iterations: 120 });
   assert.equal(more.solve.solveId, done.solveId);
@@ -74,6 +81,8 @@ test('what the routes refuse of locks, with their reasons', async (t) => {
   assert.deepEqual(await said({ locks: Array.from({ length: 65 }, () => ({ path: [], frequencies: null })) }), [400, 'USAGE', null]);
   assert.deepEqual(await said({ locks: [{ path: [], frequencies: [2] }], basis: { revision: 1 } }), [400, 'USAGE', null]);
   assert.deepEqual(await said({ locks: [{ path: [] }] }), [400, 'USAGE', null]);
+  assert.deepEqual(await said({ locks: [{ path: [], frequencies: Array(17).fill(1 / 17) }], basis: { revision: basis.revision } }), [400, 'USAGE', null]);
+  assert.deepEqual(await said({ locks: [{ path: [], frequencies: [0.5, 0.5] }], basis: { revision: basis.revision, more: 1 } }), [400, 'USAGE', null]);
   // The lab's.
   assert.deepEqual(await said({ locks: [{ path: [], frequencies: null }, { path: [], frequencies: null }] }), [400, 'LAB_SPEC_INVALID', 'locks']);
   assert.deepEqual(await said({ locks: [{ path: [], frequencies: [0.5, 0.5] }], basis: { revision: basis.revision }, exploit: { policyId: 'tag-v3', side: 1 } }), [400, 'LAB_SPEC_INVALID', 'lock-bot']);
@@ -108,4 +117,22 @@ test('an opponent seat\'s observed tendencies from a played game: its seats by n
   assert.deepEqual([host.status, host.code, host.reason], [400, 'LAB_SPEC_INVALID', 'tendency-seat']);
   const odd = await call('POST', '/api/lab/tendency', { seats: [{ gameId: game.gameId, playerId: 'p1', name: 'x' }] });
   assert.deepEqual([odd.status, odd.code], [400, 'USAGE']);
+  const many = await call('POST', '/api/lab/tendency', { seats: Array.from({ length: 21 }, (_, k) => ({ gameId: game.gameId, playerId: `p${k}` })) });
+  assert.deepEqual([many.status, many.code], [400, 'USAGE']);
+  const nope = await call('GET', '/api/lab/tendency-seats?game=nope');
+  assert.deepEqual([nope.status, nope.code, nope.reason], [400, 'LAB_SPEC_INVALID', 'tendency']);
+});
+
+test('more cells than a solve takes are refused over HTTP with their reason', async (t) => {
+  const { call } = await serve(t);
+  const turn = await call('POST', '/api/lab/spot', { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'turn', flopLine: 'xx', board: ['Ks', '9d', '4c', '7h'], tree: 'light' });
+  const { tree } = prepareSpot(turn.spec);
+  const paths = [];
+  (function visit(node, at) {
+    if (paths.length >= 64) return;
+    if (node.type === 'decision') { paths.push(at); node.children.forEach((child, a) => visit(child, [...at, a])); }
+    else if (node.type === 'chance') node.children.forEach((child, k) => visit(child, [...at, cardStr(node.cards[k])]));
+  })(tree.root, []);
+  const refused = await call('POST', '/api/lab/solve', { spotId: turn.spotId, locks: paths.map((path) => ({ path, frequencies: null })) });
+  assert.deepEqual([refused.code, refused.reason], ['LAB_TOO_LARGE', 'locks']);
 });

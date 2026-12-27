@@ -5,16 +5,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { LAB_LOCK_HONESTY_KO, labError } from '../server/drill-public/lab-format.js';
-import { PRESETS, open, service } from './helpers/lab-page-harness.mjs';
+import { GAME, PRESETS, open, service, stoppedFlop } from './helpers/lab-page-harness.mjs';
+import { treePreset } from '../training/solver/presets.js';
 
 const LOCKS = { ...PRESETS, locks: 1 };
 const HASH = 'a'.repeat(64);
 const lockOf = (paths) => ({ paths, nodes: paths.length });
 /** The scripted service: a start with locks is another solve that says them (going on with that one when they are all kept and
  * it is named), and its nodes say which of them are locked, with the basis each was made from. */
-function lockService({ presets = LOCKS } = {}) {
+function lockService({ presets = LOCKS, answers = {} } = {}) {
   let made = 0;
   return service({ presets, answers: {
+    ...answers,
     '/api/lab/solve': (body, query, svc, base) => {
       if (body === undefined || !Array.isArray(body.locks)) return base(body, query);
       if (svc.locked) return { ok: false, code: svc.locked };
@@ -131,4 +133,202 @@ test('a lock asked again after a refusal that may pass is asked with its locks a
   page.$('solve-more').click();
   await page.settled();
   assert.ok(page.status().includes(labError('LAB_STALE', { code: 'LAB_STALE', reason: 'lock-basis' })), page.status());
+});
+
+test('a flop solve, a tournament spot and a solve against a bot are offered no lock, by a service that takes locks', async (t) => {
+  const flop = await open(t, { svc: lockService() });
+  await stoppedFlop(flop);
+  assert.equal(lockButton(flop), null);
+  assert.equal(flop.$('lab-view').querySelector('[data-lab="lock"]'), null);
+  // A tournament spot: its spec says the utility it is solved with.
+  const icm = await open(t, { svc: lockService({ answers: { '/api/lab/spot': (body, query, svc, base) => {
+    const made = base(body, query);
+    return { ...made, spec: { ...made.spec, utility: { kind: 'icm', stacks: [30, 25, 20], payouts: [5000, 3000, 2000], seats: [0, 1] } } };
+  } } }) });
+  await riverSolved(icm);
+  assert.equal(lockButton(icm), null);
+  // A solve against a bot, ended.
+  const bot = await open(t, { svc: lockService({ presets: { ...LOCKS, exploit: { policies: ['calling-station-v3'] } } }) });
+  bot.pick('f-street', 'river');
+  bot.pick('f-bot', 'calling-station-v3');
+  bot.$('f-bot-side').value = '0';
+  bot.$('spot-form').dispatch('submit');
+  await bot.settled();
+  assert.deepEqual(starts(bot).at(-1).exploit, { policyId: 'calling-station-v3', side: 0 });
+  bot.svc.at(40, 'done', { exploit: { policyId: 'calling-station-v3', side: 0, phase: 'done' } });
+  await bot.poll();
+  assert.match(bot.view(), /팟 40001BB/);
+  assert.equal(lockButton(bot), null);
+  // (The same service offers one on a river solve in chips of no bot.)
+  const plain = await open(t, { svc: lockService() });
+  await riverSolved(plain);
+  assert.notEqual(lockButton(plain), null);
+});
+
+test('a lock being written is of the revision it was opened on; a node held is not opened again; a second lock keeps the first', async (t) => {
+  const page = await open(t, { svc: lockService() });
+  await riverSolved(page);
+  lockButton(page).click();
+  await page.settled();
+  assert.notEqual(input(page, 0), null);
+  // The solve goes on before anything is locked: what was being written was of revision 40, and goes.
+  page.$('solve-more').click();
+  await page.settled();
+  page.svc.at(400, 'done');
+  await page.poll();
+  assert.equal(input(page, 0), null);
+  assert.notEqual(lockButton(page), null);
+  lockButton(page).click();
+  await page.settled();
+  write(page, ['100', '0']);
+  page.press('고정하고 다시 풀기');
+  await page.settled();
+  assert.deepEqual(starts(page).at(-1), { spotId: 'spot-1', replace: 'solve-1', locks: [{ path: [], frequencies: [1, 0] }], basis: { revision: 400 } });
+  page.svc.at(480, 'done', { locks: lockOf([[]]) });
+  await page.poll();
+  // The root is held: asked to open its lock, nothing opens.
+  page.controller.openLock();
+  assert.equal(page.controller.lockDraft(), null);
+  assert.equal(input(page, 0), null);
+  // A second node locked: the first is kept, by its path, with no frequencies.
+  await page.controller.descend(0);
+  await page.settled();
+  assert.deepEqual(page.controller.state.path, [0]);
+  lockButton(page).click();
+  await page.settled();
+  write(page, ['0', '100']);
+  page.press('고정하고 다시 풀기');
+  await page.settled();
+  assert.deepEqual(starts(page).at(-1), { spotId: 'spot-1', replace: 'locked-1', locks: [{ path: [], frequencies: null }, { path: [0], frequencies: [0, 1] }], basis: { revision: 480 } });
+});
+
+test('a lock waiting its turn behind a check that finds a measurement run open is not sent', async (t) => {
+  const page = await open(t, { svc: lockService() });
+  await riverSolved(page);
+  lockButton(page).click();
+  await page.settled();
+  write(page, ['100', '0']);
+  const before = starts(page).length;
+  page.svc.locked = 'GRID_LOCKED';
+  page.checkGate();
+  await page.controller.lockNode();
+  await page.settled();
+  assert.equal(starts(page).length, before);
+  assert.equal(page.controller.state.locked, true);
+});
+
+const QUESTION = { side: 0, hand: ['As', 'Ad'], path: [], history: [],
+  node: { kind: 'decision', street: 'river', player: 0, pot: 5.5, toCall: 0, commit: [0, 0], base: 0, board: ['Ks', '9d', '4c', '7h', '2s'], actions: [{ kind: 'check', to: null }, { kind: 'bet', to: 2.75 }] } };
+const graded = (action) => ({ node: { ...QUESTION.node, actions: [{ kind: 'check', to: null, supported: true }, { kind: 'bet', to: 2.75, supported: true }], overall: [0.5, 0.5], classes: [], opponent: [],
+  reached: true, lineShare: 1, hand: { cards: ['As', 'Ad'], reached: true, reach: 1, freq: [0.25, 0.75], ev: [1, 2] } }, action, comparable: true, reason: null, outside: false, best: 2, bestAction: 1,
+  alternatives: 2, gap: action === 1 ? 0 : 1, gapShare: action === 1 ? 0 : 0.18, band: 'clear', frequency: [0.25, 0.75][action] });
+const DECISION = { decisionId: 'd-3-turn-7', street: 'turn', action: 'bet', amount: 90, eligible: true, reason: null };
+const HERO = { side: 1, hand: ['As', 'Kd'], line: [{ player: 0, kind: 'check' }], chosen: { player: 1, kind: 'bet', to: 1.8 }, path: [0], action: 1 };
+// Questions and their grades, and a played turn decision made into a spot.
+const PLAYED = {
+  '/api/lab/deal': (body, query, svc) => (body.revision !== svc.solve.revision ? { ok: false, code: 'LAB_STALE' } : { ok: true, question: QUESTION, solve: svc.solve }),
+  '/api/lab/grade': (body, query, svc) => (body.revision !== svc.solve.revision ? { ok: false, code: 'LAB_STALE' } : { ok: true, grade: graded(body.action), solve: svc.solve }),
+  '/api/lab/hand': (body, query) => ({ ok: true, gameId: GAME, handNo: 3, bigBlind: 100, tournament: false, decisions: query.get('street') === 'flop' ? [] : [DECISION] }),
+  '/api/lab/hand-spot': (body, query, svc) => {
+    svc.spot = { spotId: 'spot-h1', street: 'turn' };
+    svc.streets['spot-h1'] = 'turn';
+    return { ok: true, eligible: true, spotId: 'spot-h1',
+      spec: { street: 'turn', board: ['Ks', '9d', '4c', '7h'], pot: 5.5, stack: 37.5, tree: treePreset('light', 'turn'), line: [{ player: 0, kind: 'check' }], observed: { player: 1, kind: 'bet', to: 1.8 } },
+      context: { origin: 'replay', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], lines: [], tree: 'light', gameId: GAME, handNo: 3, decisionId: DECISION.decisionId, depthBb: 40 }, hero: HERO };
+  },
+};
+
+test('an answer in the trainer on a solve with locks set by hand is kept apart from the practice mean', async (t) => {
+  const page = await open(t, { svc: lockService({ answers: PLAYED }) });
+  await riverSolved(page);
+  lockButton(page).click();
+  await page.settled();
+  write(page, ['100', '0']);
+  page.press('고정하고 다시 풀기');
+  await page.settled();
+  page.svc.at(80, 'done', { locks: lockOf([[]]), converged: true });
+  await page.poll();
+  page.$('tab-trainer').click();
+  await page.settled();
+  page.press('체크');
+  await page.settled();
+  assert.match(page.view(), /이 창의 연습: 문제 0개 · 견줄 수 있었던 답 0개 · 고정한 상대로 답한 1개는 이 평균과 따로입니다/);
+});
+
+test('a decision of the host\'s locked by hand is not compared again: its node is read in its place, said as set by hand', async (t) => {
+  const page = await open(t, { svc: lockService({ answers: PLAYED }), search: `?game=${GAME}&hand=3` });
+  await page.settled();
+  await page.controller.pick(DECISION.decisionId, 'light', null);
+  await page.settled();
+  page.svc.at(40, 'done');
+  await page.poll();
+  await page.settled();
+  const grades = () => page.svc.sent('/api/lab/grade').length;
+  assert.equal(grades(), 1);
+  assert.deepEqual(page.controller.state.path, [0]);
+  lockButton(page).click();
+  await page.settled();
+  write(page, ['100', '0']);
+  page.press('고정하고 다시 풀기');
+  await page.settled();
+  assert.deepEqual(starts(page).at(-1).locks, [{ path: [0], frequencies: [1, 0] }]);
+  page.svc.at(80, 'done', { locks: lockOf([[0]]) });
+  await page.poll();
+  await page.settled();
+  assert.equal(grades(), 1, 'not compared');
+  assert.deepEqual(page.controller.state.path, [0]);
+  assert.match(page.view(), /직접 정한 고정입니다/);
+});
+
+const cellOf = (n, shares) => ({ n, actions: Object.fromEntries(Object.entries(shares).map(([kind, share]) => [kind, { k: Math.round(share * n), share, low: 0, high: 1 }])) });
+const tendencyOf = (page) => page.$('lab-view').querySelector('[data-lab="tendency"]');
+const inTendency = (page, mark) => tendencyOf(page).querySelector(`[data-lab="${mark}"]`);
+
+test('an opponent\'s observed tendency: a game in play is said so, a refusal says why, and a lock is filled from it, or told why not', async (t) => {
+  const told = { running: true, n: 19 };
+  const page = await open(t, { svc: lockService({ presets: { ...LOCKS, tendency: true }, answers: {
+    '/api/lab/tendency-seats': () => ({ ok: true, seats: [{ playerId: 'p2', name: '봇 2' }], hands: 12, running: told.running }),
+    '/api/lab/tendency': (body) => ({ ok: true, seats: body.seats.map((seat) => ({ ...seat, name: '봇 2' })), games: 1, hands: 12, skipped: 0,
+      streets: { flop: { first: { headsUp: cellOf(told.n, { check: 0.6, bet: 0.4 }), all: cellOf(told.n, { check: 0.6, bet: 0.4 }) } } } }),
+  } }) });
+  await riverSolved(page);
+  inTendency(page, 'tendency-game').value = GAME;
+  inTendency(page, 'tendency-seats').click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/tendency-seats').map((request) => request.search), [`game=${GAME}`]);
+  assert.match(page.view(), /이 게임은 진행 중이라 행동을 세지 않습니다/);
+  told.running = false;
+  inTendency(page, 'tendency-seats').click();
+  await page.settled();
+  assert.doesNotMatch(page.view(), /이 게임은 진행 중이라/);
+  assert.match(page.view(), /끝난 핸드 12개/);
+  const seat = tendencyOf(page).querySelector('.lab-tendency-seat').querySelector('input');
+  seat.checked = true;
+  seat.dispatch('change');
+  // Refused: why, in its words, and nothing counted on screen.
+  const refusal = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'tendency-running' };
+  page.svc.refusals['/api/lab/tendency'] = refusal;
+  inTendency(page, 'tendency-read').click();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/tendency').map((request) => request.body), [{ seats: [{ gameId: GAME, playerId: 'p2' }] }]);
+  assert.ok(page.view().includes(labError(refusal.code, refusal)), page.view());
+  assert.equal(page.$('lab-view').querySelector('[data-lab="tendency-table"]'), null);
+  // Counted, too few times to fill a lock with: why, and the inputs as they were.
+  inTendency(page, 'tendency-read').click();
+  await page.settled();
+  assert.notEqual(page.$('lab-view').querySelector('[data-lab="tendency-table"]'), null);
+  lockButton(page).click();
+  await page.settled();
+  page.press('관측 성향으로 채우기');
+  await page.settled();
+  assert.match(page.view(), /관측이 20번보다 적어\(헤즈업 19번, 전체 19번\) 채우지 않았습니다/);
+  assert.deepEqual([input(page, 0).value, input(page, 1).value], ['50', '50']);
+  // Enough of them: filled, and said where from.
+  told.n = 25;
+  inTendency(page, 'tendency-read').click();
+  await page.settled();
+  page.press('관측 성향으로 채우기');
+  await page.settled();
+  assert.deepEqual([input(page, 0).value, input(page, 1).value], ['60', '40']);
+  assert.match(page.view(), /관측 성향으로 채웠습니다\(헤즈업, 25번\)/);
 });

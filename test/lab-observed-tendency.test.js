@@ -62,6 +62,18 @@ test('a hand whose actions do not fit their situation is skipped whole; a seat n
   assert.equal(absent.skipped, 0);
 });
 
+test('a row of a seat not dealt in, or of one that folded, does not fit: the hand is skipped; so is a replay of another shape', () => {
+  // p9 was not dealt in; p2 folded before the flop and then acts on it.
+  const stranger = replay([...PRE, row('p9', 'check', 'flop'), row('p1', 'check', 'flop')]);
+  const ghost = replay([...PRE, row('p2', 'check', 'flop'), row('p1', 'check', 'flop')]);
+  const seen = observeTendency([stranger, ghost], 'p1');
+  assert.deepEqual([seen.hands, seen.skipped, seen.streets.flop.first.all.n, seen.streets.flop.checkedTo.all.n], [0, 2, 0, 0]);
+  // No seats dealt in, or no rows, as a list: not read as a hand of none.
+  for (const shape of [{ ...replay([]), startStacks: null }, { ...replay([]), actions: null }]) {
+    assert.deepEqual([observeTendency([shape], 'p1').hands, observeTendency([shape], 'p1').skipped], [0, 1]);
+  }
+});
+
 test('a fold where a check was there to make, by any seat, is no situation: the hand is skipped; a forced fold only takes the seat out', () => {
   const three = [row('user', 'call', 'preflop', { amount: 10 }), row('p1', 'call', 'preflop', { amount: 10 }), row('p2', 'check', 'preflop')];
   // p1 folds with no bet to face, then p2 checks: p2's check is neither first nor after checks only.
@@ -116,6 +128,11 @@ test('Wilson 95% intervals, and nothing for no sample', () => {
   const all = wilson(20, 20);
   assert.ok(Math.abs(all.high - 1) < 1e-12 && Math.abs(all.low - 0.838870) < 1e-6, `${all.low} ${all.high}`);
   assert.equal(OBSERVED_RULE.minSample, 20);
+  // Within [0, 1] where the formula's rounding would step out of it (k = 0 and k = n).
+  for (let n = 1; n <= 200; n += 1) {
+    assert.ok(wilson(0, n).low >= 0 && Object.is(wilson(0, n).low, Math.abs(wilson(0, n).low)), `0 of ${n}`);
+    assert.ok(wilson(n, n).high <= 1, `${n} of ${n}`);
+  }
 });
 
 test('the view: per action k, share and interval, rounded; the rule it used', () => {

@@ -94,6 +94,35 @@ test('refusals: no weight at all, frequencies that are not probabilities of thes
   assert.equal(codeOf(() => fillByStrength({ ...base, strength: f64([0.9]) })), 'SOLVER_SPEC_INVALID');
   assert.equal(codeOf(() => fillByStrength({ ...base, actions: [...FACING, { kind: 'shove', to: 9 }], frequencies: [0.3, 0.5, 0.2, 0] })), 'SOLVER_SPEC_INVALID');
   assert.equal(codeOf(() => fillByStrength(base)), null);
+  // More frequencies than actions, the extra one of none: still not a frequency for every action.
+  assert.equal(codeOf(() => fillByStrength({ ...base, frequencies: [0.3, 0.5, 0.2, 0] })), 'SOLVER_SPEC_INVALID');
+  // A weight below 0 (the others summing above 0) or without end is no weight of a hand.
+  assert.equal(codeOf(() => fillByStrength({ ...base, weight: f64([-0.5, 2]) })), 'SOLVER_SPEC_INVALID');
+  assert.equal(codeOf(() => fillByStrength({ ...base, weight: f64([Infinity, 1]) })), 'SOLVER_SPEC_INVALID');
+});
+
+test('frequencies a little short of 1 (within what a fill takes) are read as their share of their sum', () => {
+  // Sum 1 - 8e-10: each action takes its frequency over the sum, not the frequency itself.
+  const frequencies = [0.3, 0.5, 0.2 - 8e-10];
+  const sum = frequencies.reduce((s, x) => s + x, 0);
+  const weight = f64([1, 1, 1, 1, 1]);
+  const rows = fillByStrength({ actions: FACING, frequencies, strength: f64([0.9, 0.7, 0.5, 0.3, 0.1]), weight });
+  overall(rows, weight).forEach((x, a) => assert.ok(Math.abs(x - frequencies[a] / sum) < 1e-13, `action ${a}: ${x}, not ${frequencies[a] / sum}`));
+});
+
+test('the last action that has a frequency takes the hands of no weight at the end, not an action of none after it', () => {
+  // Fold has none and comes last: the weakest hand, of no weight, sits at the end and calls (the strongest, the only hand of
+  // any weight, takes both frequencies).
+  const rows = fillByStrength({ actions: FACING, frequencies: [0, 0.5, 0.5], strength: f64([0.9, 0.1]), weight: f64([1, 0]) });
+  assert.deepEqual(rows, [[0, 0], [0.5, 1], [0.5, 0]]);
+});
+
+test('a hand of a weight small beside where it lies, across a band\'s edge, sums to 1 all the same', () => {
+  // The middle hand lies at 1e6 and is 1e-6 wide: its two shares are each rounded to the doubles near 1e6.
+  const weight = f64([1e6, 1e-6, 1e6]);
+  const rows = fillByStrength({ actions: [{ kind: 'check', to: null }, { kind: 'bet', to: 5 }], frequencies: [0.5, 0.5], strength: f64([3, 2, 1]), weight });
+  checkStrategy(Float64Array.from(rows.flat()), 2, 3);
+  assert.ok(rows[0][1] > 0 && rows[1][1] > 0, 'the middle hand is mixed');
 });
 
 test('a hand whose weight is lost to rounding where it lies still gets one action: no row is empty (cd3)', () => {

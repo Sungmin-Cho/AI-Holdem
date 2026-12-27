@@ -59,16 +59,20 @@ function library(games, { limit = 128 * 1024 * 1024, onRead = () => {} } = {}) {
       const hands = game.hands.map((actions, k) => only({ replay: guarded(replay(k + 1, actions, game.told)), decisions: [{ secret: 1 }], biased: false }, ['replay'], 'hand'));
       return only({ identity: 'x', meta: { seats: 3, policy: 'secret', opponent: 'secret' }, hands, unreadable: game.unreadable ?? 0, final: true }, ['hands', 'unreadable'], 'game');
     },
-    async listHands(gameId, { offset }) {
+    // (`list`: the hands as the library lists them, available or not; `completed`: how many the game completed.)
+    async listHands(gameId, { offset, limit = 100 }) {
+      reads.push(['list', gameId, offset]);
       const game = games[gameId];
       if (!game) throw coded('REPLAY_NOT_FOUND');
-      return { game: { completedHandCount: game.hands.length }, hands: offset > 0 ? [] : game.hands.map((_, k) => ({ handNo: k + 1, available: true })), nextOffset: null };
+      const list = game.list ?? game.hands.map((_, k) => ({ handNo: k + 1, available: true }));
+      return { game: { completedHandCount: game.completed ?? game.hands.length }, hands: list.slice(offset, offset + limit), nextOffset: offset + limit < list.length ? offset + limit : null };
     },
     async readHand(gameId, handNo) {
       reads.push(['hand', gameId, handNo]);
       if (!games[gameId]) throw coded('REPLAY_NOT_FOUND');
+      if (games[gameId].rosterTooLarge) throw coded('REPLAY_LIMIT_EXCEEDED');
       return { game: only({ seats: SEATS.map((seat) => only({ ...seat }, ['playerId', 'name'], 'seat')), persona: 'secret' }, ['seats'], 'roster'), handNo,
-        replay: replay(handNo, games[gameId].hands[handNo - 1], games[gameId].told) };
+        replay: replay(handNo, games[gameId].hands[handNo - 1] ?? [], games[gameId].told) };
     },
   };
 }
@@ -232,4 +236,67 @@ test('the presets are main\'s with `locks: 1`, and `tendency: true` only where p
   const { locks: _a, tendency: _b, replay: _c, ...restWith } = withGames;
   const { locks: _d, replay: _e, ...restBare } = bare;
   assert.equal(JSON.stringify(restWith), JSON.stringify(restBare));
+});
+
+test('the host\'s seat and a request of another form are refused before anything is read', async (t) => {
+  const lib = library({ [GAME_A]: { hands: HANDS } });
+  const { service } = lab(t, lib);
+  const one = (playerId, gameId = GAME_A) => ({ gameId, playerId });
+  assert.deepEqual(await reasonOf(service.tendency({ seats: [one('p1'), one('user')] }, sender())), ['LAB_SPEC_INVALID', 'tendency-seat']);
+  for (const [what, seats] of [['not a game id', [one('p1', 'game-1')]], ['a game id of capitals', [one('p1', GAME_A.toUpperCase())]],
+    ['an empty seat id', [one('')]], ['a seat id too long', [one('p'.repeat(65))]]]) {
+    assert.deepEqual(await reasonOf(service.tendency({ seats }, sender())), ['LAB_SPEC_INVALID', 'tendency'], what);
+  }
+  assert.deepEqual(await reasonOf(service.tendencySeats({ gameId: GAME_A.toUpperCase() }, sender())), ['LAB_SPEC_INVALID', 'tendency']);
+  assert.deepEqual(lib.reads, []);
+  // (A seat id of 64 characters is one of the form: it is looked for, and the game does not have it.)
+  assert.deepEqual(await reasonOf(service.tendency({ seats: [one('p'.repeat(64))] }, sender())), ['LAB_SPEC_INVALID', 'tendency-seat']);
+});
+
+test('a game the library does not have, or whose roster hand is past its bounds, is refused with the lab\'s own reasons', async (t) => {
+  const { service } = lab(t, library({ [GAME_A]: { hands: HANDS } }));
+  const send = sender();
+  assert.deepEqual(await reasonOf(service.tendency({ seats: [{ gameId: GAME_B, playerId: 'p1' }] }, send)), ['LAB_SPEC_INVALID', 'tendency']);
+  assert.deepEqual(send.told, [{ refused: 'LAB_SPEC_INVALID', reason: 'tendency' }]);
+  assert.deepEqual(await reasonOf(service.tendencySeats({ gameId: GAME_B }, sender())), ['LAB_SPEC_INVALID', 'tendency']);
+  const big = lab(t, library({ [GAME_A]: { hands: HANDS, rosterTooLarge: true } })).service;
+  assert.deepEqual(await reasonOf(big.tendencySeats({ gameId: GAME_A }, sender())), ['LAB_TOO_LARGE', 'tendency-size']);
+  assert.deepEqual(await reasonOf(big.tendency({ seats: [{ gameId: GAME_A, playerId: 'p1' }] }, sender())), ['LAB_TOO_LARGE', 'tendency-size']);
+});
+
+test('a game\'s roster is of its first hand that can be read, looked for page by page; with none, no seats and no hand read', async (t) => {
+  // 150 hands listed, the first 120 not available: the roster is hand 121's, on the second page; 149 completed.
+  const list = Array.from({ length: 150 }, (_, k) => ({ handNo: k + 1, available: k >= 120 }));
+  const lib = library({ [GAME_A]: { hands: HANDS, list, completed: 149 } });
+  const seats = await lab(t, lib).service.tendencySeats({ gameId: GAME_A }, sender());
+  assert.deepEqual([seats.seats, seats.hands], [[{ playerId: 'p1', name: 'Ari' }, { playerId: 'p2', name: 'Bo' }], 149]);
+  assert.deepEqual(lib.reads, [['list', GAME_A, 0], ['list', GAME_A, 100], ['hand', GAME_A, 121]]);
+  const none = library({ [GAME_A]: { hands: HANDS, list: [{ handNo: 1, available: false }], completed: 1 } });
+  const empty = await lab(t, none).service.tendencySeats({ gameId: GAME_A }, sender());
+  assert.deepEqual([empty.seats, empty.hands], [[], 1]);
+  assert.deepEqual(none.reads, [['list', GAME_A, 0]]);
+});
+
+test('whether a game may run is said as its seats leave, not as they were read', async (t) => {
+  let looks = 0;
+  const { service } = lab(t, library({ [GAME_A]: { hands: HANDS } }), { playing: () => { looks += 1; return looks >= 2; }, current: () => ({ gameId: GAME_A }) });
+  const seats = await service.tendencySeats({ gameId: GAME_A }, sender());
+  assert.deepEqual([seats.running, looks], [true, 2]);
+});
+
+test('one reading of played games at a time; once it has ended the next begins', async (t) => {
+  let hold;
+  const held = new Promise((resolve) => { hold = resolve; });
+  let reading = false;
+  const lib = library({ [GAME_A]: { hands: HANDS } });
+  const slow = { ...lib, async readReportGame(...args) { reading = true; await held; return lib.readReportGame(...args); } };
+  const { service } = lab(t, slow);
+  const seats = [{ gameId: GAME_A, playerId: 'p1' }];
+  const first = service.tendency({ seats }, sender());
+  for (let k = 0; !reading; k += 1) { assert.ok(k < 400, 'the first reading began'); await new Promise((resolve) => { setTimeout(resolve, 5); }); }
+  const second = reasonOf(service.tendency({ seats }, sender()));
+  assert.deepEqual(await Promise.race([second, new Promise((resolve) => { setTimeout(() => resolve('waiting'), 200); })]), ['LAB_BUSY', null]);
+  hold();
+  assert.equal((await first).hands, 2);
+  assert.equal((await service.tendency({ seats }, sender())).hands, 2, 'the next reading');
 });

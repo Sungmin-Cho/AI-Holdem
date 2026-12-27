@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { cardInt } from '../shared/poker-eval.js';
 import { lockDigest } from '../training/solver/locks.js';
 import { normalizeSpec, prepareSpot } from '../training/solver/spot.js';
-import { createLabJob, createLabSolve } from '../tools/lab-solver-job.js';
+import { admitLocks, createLabJob, createLabSolve } from '../tools/lab-solver-job.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { spec as spotOf } from './helpers/solver-kernel-fixtures.mjs';
 
@@ -107,4 +107,66 @@ test('a flop solve is not filled: its answers come from its workers, and no lock
   assert.equal(done.event, 'done');
   const said = await lab.ask('fill', { path: [], frequencies: [0.5, 0.5], revision: done.status.revision });
   assert.deepEqual([said.ok, said.code, said.reason ?? null], [false, 'LAB_SPEC_INVALID', null]);
+});
+
+// Every hand of a player on one action: a lock that leaves no choice there.
+const always = (count, action, actions = 2) => Array.from({ length: actions }, (_, a) => Array.from({ length: count }, () => (a === action ? 1 : 0)));
+async function standing(spec, locks) {
+  const lab = drive();
+  const reply = await lab.ask('start', { ...START, spec, target: 40, locks });
+  assert.equal(reply.ok, true, reply.code);
+  const done = await lab.settled();
+  return { lab, revision: done.status.revision };
+}
+const support = (row) => row.flatMap((x, i) => (x > 0 ? [i] : []));
+
+test('the strength is the equity against the opponent reach at the node: of a bet made only with a hand both calls beat, the tie goes by the range', async () => {
+  // River 2c 7d 9h 3s 4c. OOP bets QJs and checks 88 (locked); IP holds AKs (hands 0-3) and 22 (4-6, a set). Facing the bet
+  // both beat every hand that bets: equity 1 each, so the order is the range's and the strongest of the fill is an AKs.
+  // (Against OOP's whole range, 88 included, the set would be stronger: the reach of the node is what the fill reads.)
+  const spec = normalizeSpec(spotOf({ street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 10, stack: 10,
+    ranges: [{ QJs: 1, 88: 1 }, { AKs: 1, 22: 1 }], tree: { bet: [1], raise: [], maxRaises: 0 } }));
+  const { hands } = prepareSpot(spec);
+  const oop = hands[0].c1.length;
+  const qj = Array.from({ length: oop }, (_, i) => i < 4);
+  const { lab, revision } = await standing(spec, [{ path: [], strategy: [qj.map((x) => (x ? 0 : 1)), qj.map((x) => (x ? 1 : 0))] }]);
+  const filled = await lab.ask('fill', { path: [1], frequencies: [0.99, 0.01], revision });
+  assert.equal(filled.ok, true, filled.code);
+  assert.deepEqual(support(filled.result.strategy[1]), [0], 'the first AKs alone calls');
+});
+
+test('the strength at a river decision of a turn solve is the equity on the board with the river dealt', async () => {
+  // Turn Ks 9d 4c 2h: OOP holds QQ (hands 0-5) and 76s (6-9, 6h7h a flush draw), IP KJ; both check the turn (locked). On the
+  // turn 6h7h has the better equity against KJ; on the river Qd the queens make a set and the 76s nothing. Betting a sliver
+  // there, it is a queen that bets (the first that does not hold the Qd), not 6h7h.
+  const spec = normalizeSpec(spotOf({ street: 'turn', board: ['Ks', '9d', '4c', '2h'], pot: 10, stack: 10,
+    ranges: [{ QQ: 1, '76s': 1 }, { KJo: 1, KJs: 1 }], tree: { bet: [1], raise: [], maxRaises: 0 } }));
+  const { hands } = prepareSpot(spec);
+  const [oop, ip] = [hands[0].c1.length, hands[1].c1.length];
+  const { lab, revision } = await standing(spec, [{ path: [], strategy: always(oop, 0) }, { path: [0], strategy: always(ip, 0) }]);
+  const filled = await lab.ask('fill', { path: [0, 0, 'Qd'], frequencies: [0.99, 0.01], revision });
+  assert.equal(filled.ok, true, filled.code);
+  assert.deepEqual(support(filled.result.strategy[1]), [0], 'QsQh alone bets');
+});
+
+test('admitLocks says a solve with locks fits exactly where its start does: the child\'s own share and the locks\' counted', async () => {
+  const { hands } = prepareSpot(POLARIZED);
+  const [oop, ip] = [hands[0].c1.length, hands[1].c1.length];
+  // OOP locked at both its decisions: one exact best response of IP. IP locked after a check: a solve around the lock.
+  for (const [label, locks] of [['a best response', [{ path: [], strategy: always(oop, 0) }, { path: [0, 1], strategy: always(oop, 1) }]],
+    ['a solve around a lock', [{ path: [0], strategy: always(ip, 1) }]]]) {
+    const { fits, bytes } = admitLocks(POLARIZED, locks, { limit: Infinity });
+    assert.equal(fits, true, label);
+    for (const [maxBytes, taken] of [[bytes, true], [bytes - 1, false]]) {
+      assert.equal(admitLocks(POLARIZED, locks, { limit: maxBytes }).fits, taken, `${label}: admitted at ${maxBytes}`);
+      const lab = drive();
+      const reply = await lab.ask('start', { ...START, maxBytes, spec: POLARIZED, target: 2, locks });
+      assert.equal(reply.ok, taken, `${label}: started at ${maxBytes} (${reply.code})`);
+      if (taken) await lab.settled();
+    }
+  }
+  // Ranges that block each other almost everywhere are refused as a start refuses them, before any size is counted.
+  const blocked = normalizeSpec({ ...POLARIZED, ranges: [{ AA: 1, KK: 0.0001 }, { AA: 1 }], board: ['2c', '7d', 'Ah', 'Ad', '4c'] });
+  const count = prepareSpot(blocked).hands[0].c1.length;
+  assert.throws(() => admitLocks(blocked, [{ path: [], strategy: always(count, 0) }], { limit: Infinity }), { code: 'LAB_SPEC_INVALID', message: /block each other/ });
 });

@@ -22,6 +22,9 @@ test('a decision locked by hand says so, with the reach its frequencies were of,
 test('an exact best response to locks says its value and that it exploits; anything else says nothing', () => {
   const lines = manualSummaryLines({ method: 'best-response', hero: 1, value: 1.234 }, ['BTN', 'BB']);
   assert.deepEqual(lines, ['한쪽의 결정을 모두 고정해 다른 쪽(BB)의 정확한 최적 대응을 풀었습니다.', '최적 대응 값: 쌍당 1.23BB', '최적 대응은 착취 전략이라 상대가 바뀌면 손해일 수 있습니다.']);
+  // Without the positions: which side, by who acts first.
+  assert.match(manualSummaryLines({ method: 'best-response', hero: 1, value: 1 })[0], /다른 쪽\(나중에 행동하는 쪽\)/);
+  assert.match(manualSummaryLines({ method: 'best-response', hero: 0, value: 1 })[0], /다른 쪽\(먼저 행동하는 쪽\)/);
   assert.deepEqual(manualSummaryLines({ value: 1, gain: 1 }), []);
   assert.deepEqual(manualSummaryLines(null), []);
 });
@@ -39,6 +42,8 @@ test('a lock starts at the node\'s overall frequencies, one decimal, summing to 
   }
   assert.equal(lockPercents(null), null);
   assert.equal(lockPercents([0, 0]), null);
+  assert.equal(lockPercents([0.5, -0.1]), null, 'a share below 0');
+  assert.equal(lockPercents([NaN, 1]), null, 'a share of no number');
 });
 
 test('a lock is sent with the percentages divided by their sum, which must be 100 within 0.05', () => {
@@ -46,7 +51,9 @@ test('a lock is sent with the percentages divided by their sum, which must be 10
   assert.ok(Math.abs(sent.frequencies.reduce((sum, x) => sum + x, 0) - 1) <= 1e-12);
   assert.ok(lockFrequencies(['50.04', '50']).frequencies);
   assert.match(lockFrequencies(['50.06', '50']).error, /합이 100%/);
-  assert.ok(lockFrequencies(['33.33', '33.33', '33.33']).frequencies, '99.99 is within the slack');
+  const short = lockFrequencies(['33.33', '33.33', '33.33']).frequencies;
+  assert.ok(short, '99.99 is within the slack');
+  assert.ok(Math.abs(short.reduce((sum, x) => sum + x, 0) - 1) <= 1e-12, 'and is sent divided by its sum');
   assert.match(lockFrequencies(['33.3', '33.3', '33.3']).error, /합이 100%/);
   assert.match(lockFrequencies(['', '100']).error, /0에서 100/);
   assert.match(lockFrequencies(['-1', '101']).error, /0에서 100/);
@@ -76,6 +83,8 @@ test('a fill uses the heads-up count when it has the sample, else all of them, e
   // A share with no action to go to: a raise facing an all-in, a check facing a bet.
   const allIn = { street: 'river', toCall: 90, actions: [{ kind: 'fold' }, { kind: 'call' }] };
   assert.match(tendencyFill(tendency('river', 'facing', cell(30, shares), cell(30, shares)), allIn, [1]).error, /레이즈가 갈 행동이 이 노드에 없어/);
+  const noCall = { street: 'river', toCall: 90, actions: [{ kind: 'fold' }, { kind: 'allin', to: 100 }] };
+  assert.match(tendencyFill(tendency('river', 'facing', cell(30, shares), cell(30, shares)), noCall, [1]).error, /콜이 갈 행동이 이 노드에 없어/);
   // First to act: checks and bets, the bet's share over the bet sizes.
   const first = { street: 'turn', toCall: 0, actions: [{ kind: 'check' }, { kind: 'bet', to: 5 }, { kind: 'bet', to: 10 }] };
   assert.deepEqual(tendencyFill(tendency('turn', 'first', cell(25, { check: 0.6, bet: 0.4 }), cell(25, { check: 0.6, bet: 0.4 })), first, []).percents, [60, 20, 20]);
@@ -85,6 +94,9 @@ test('observed rows say the sample, the scope and the interval, and mark a sampl
   const rows = tendencyRows(tendency('flop', 'facing', cell(5, { fold: 0.2, call: 0.8, raise: 0 }), cell(25, { fold: 0.4, call: 0.4, raise: 0.2 })));
   assert.deepEqual(rows.map((row) => [row.street, row.situation, row.scope, row.n, row.low]), [['플랍', '베팅을 마주함', '헤즈업', 5, true], ['플랍', '베팅을 마주함', '멀티웨이 포함', 25, false]]);
   assert.match(rows[1].actions, /폴드 40%\(0%–100%\)/);
+  // A cell of no sample: a dash for each action, no share and no interval.
+  const none = { n: 0, actions: { check: { k: 0, share: null, low: null, high: null }, bet: { k: 0, share: null, low: null, high: null } } };
+  assert.equal(tendencyRows(tendency('turn', 'first', none, none))[0].actions, '체크 — · 벳 —');
 });
 
 test('every reason a lock or a tendency is refused for has its own words', () => {

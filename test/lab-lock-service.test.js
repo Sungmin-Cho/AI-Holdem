@@ -12,6 +12,7 @@ import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { prepareSpot } from '../training/solver/spot.js';
 import { nodeAt } from '../training/solver/solution.js';
 import { LOCK_LIMITS, lockDigest } from '../training/solver/locks.js';
+import { cardStr } from '../shared/poker-eval.js';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -67,14 +68,14 @@ function filled(spec, decision, frequencies) {
  * `content` changes it); a fill makes the strategy above at the revision asked (or as `fill` says). `at` is where a solve
  * stands when it is read.
  */
-function childOf({ start = (said) => said, content = (said) => said, fill = null, at = () => status() } = {}) {
+function childOf({ start = (said) => said, content = (said) => said, fill = null, at = () => status(), more = () => status({ running: true }) } = {}) {
   return scripted((message, worker) => {
     if (message.type === 'start') {
       worker.spec = message.spec;
       worker.facts = message.locks ? { locked: { nodes: message.locks.length, hash: lockDigest(message.locks) } } : {};
       return { ok: true, result: { bytes: 1, ...start(worker.facts, message), status: status(STARTING) } };
     }
-    if (message.type === 'more') return { ok: true, result: { status: status({ running: true }) } };
+    if (message.type === 'more') return { ok: true, result: { status: more() } };
     if (message.type === 'stop') return { ok: true, result: { status: at() } };
     if (message.type === 'fill') {
       if (fill) return fill(message, worker);
@@ -154,10 +155,10 @@ test('a flop or a tournament spot takes no locks, and a request with no locks go
   assert.deepEqual(await reasonOf(service.solve({ spotId: `flop-${'0'.repeat(24)}`, locks: [lockAt(root)], basis: { revision: 40 } }, send)), ['LAB_SPEC_INVALID', 'lock-spot']);
   assert.deepEqual(send.told, [{ refused: 'LAB_SPEC_INVALID', reason: 'lock-spot' }]);
   // A tournament spot of the turn or the river.
-  const icm = await service.spot({ ...RIVER, depth: 10, icm: { stacks: [10, 10, 30, 40], payouts: [5000, 3000, 2000] } }, () => {}).catch((error) => error);
-  if (icm?.spotId) {
-    assert.deepEqual(await reasonOf(service.solve({ spotId: icm.spotId, replace: solveId, locks: [lockAt(root)], basis: { revision: 40 } })), ['LAB_SPEC_INVALID', 'lock-spot']);
-  }
+  const icm = await service.spot({ ...RIVER, depth: 10, icm: { stacks: [30, 25, 20, 10, 15, 12], payouts: 'sng-50-30-20' } }, () => {});
+  assert.equal(icm.spec.utility === undefined, false, 'a tournament spot');
+  assert.deepEqual(await reasonOf(service.solve({ spotId: icm.spotId, replace: solveId, locks: [lockAt(root)], basis: { revision: 40 } })), ['LAB_SPEC_INVALID', 'lock-spot']);
+  assert.equal(service.status(solveId).state, 'done', 'the basis stands');
   // No locks: the same spot goes on as on main, in the same child.
   const again = await service.solve({ spotId: spot.spotId, iterations: 600 });
   assert.equal(again.solveId, solveId);
@@ -352,6 +353,9 @@ test('a fill the basis refuses is said inside the gate with its reason; one of a
   }
   for (const [what, fill] of [
     ['another shape', (message, worker) => ({ ok: true, result: { strategy: filled(worker.spec, message.path, message.frequencies).slice(1), status: status() } })],
+    ['rows of another length', (message, worker) => ({ ok: true, result: { strategy: filled(worker.spec, message.path, message.frequencies).map((row) => row.slice(1)), status: status() } })],
+    ['rows of no numbers', (message, worker) => ({ ok: true, result: { strategy: filled(worker.spec, message.path, message.frequencies).map((row) => row.map(String)), status: status() } })],
+    ['rows that are no lists', (message, worker) => ({ ok: true, result: { strategy: filled(worker.spec, message.path, message.frequencies).map((row) => ({ ...row, length: row.length })), status: status() } })],
     ['another revision', (message, worker) => ({ ok: true, result: { strategy: filled(worker.spec, message.path, message.frequencies), status: status({ revision: 41 }) } })],
     ['no strategy', () => ({ ok: true, result: { status: status() } })]]) {
     const { service, workers, spot, solveId, root } = await basis(t, { make: () => childOf({ fill }) });
@@ -412,4 +416,43 @@ test('a solve with locks asks no question of the record, and a plain one still d
   assert.equal(Object.hasOwn(apart.question, 'questionId'), false);
   // The question of the solve it replaced is no longer answerable.
   assert.equal(await codeOf(service.answer({ questionId: plain.question.questionId, action: 0 }, () => {})), 'LAB_QUESTION_GONE');
+});
+
+test('an exact best response to locks set by hand says its value with its content, and asked to go on with nothing left it stays done', async (t) => {
+  const exact = { method: 'best-response', hero: 1, value: 2.5 };
+  const { service, workers, spot, solveId, root } = await basis(t, { make: (k) => (k > 0
+    ? childOf({ content: (said) => ({ ...said, exploit: exact }), more: () => status({ running: false }) }) : childOf()) });
+  const made = await service.solve({ spotId: spot.spotId, replace: solveId, locks: [lockAt(root)], basis: { revision: 40 } }, sender());
+  workers[1].event({ event: 'done', status: status() });
+  await until(() => service.status(made.solveId).state === 'done', 'it stands');
+  const node = await service.node({ solveId: made.solveId, path: [] }, () => {});
+  assert.deepEqual(node.exploit, exact);
+  // Going on: the child says it does not run (a best response has nothing left to do). The solve stays done, nothing waits.
+  const more = await service.solve({ spotId: spot.spotId, replace: made.solveId, locks: [{ path: root.path, frequencies: null }], iterations: 500 }, sender());
+  assert.equal(more.solveId, made.solveId);
+  assert.ok(workers[1].posted.some((message) => message.type === 'more'));
+  assert.equal(service.status(made.solveId).state, 'done');
+  assert.deepEqual((await service.node({ solveId: made.solveId, path: [] }, () => {})).exploit, exact, 'and is read as it was');
+});
+
+test('more cells than a solve takes, or ranges that block each other, are refused before any basis is read', async (t) => {
+  const { service, workers } = lab(t);
+  // A turn spot: any 64 of its decisions hold more cells than LOCK_LIMITS.cells (a decision has two actions or more, and each
+  // player more than 512 hands).
+  const turn = await service.spot({ seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'turn', flopLine: 'xx', board: ['Ks', '9d', '4c', '7h'], tree: 'light' }, () => {});
+  const prepared = prepareSpot(turn.spec);
+  const paths = [];
+  (function visit(node, at) {
+    if (paths.length >= LOCK_LIMITS.nodes) return;
+    if (node.type === 'decision') { paths.push({ path: at, cells: node.actions.length * prepared.hands[node.player].c1.length }); node.children.forEach((child, a) => visit(child, [...at, a])); }
+    else if (node.type === 'chance') node.children.forEach((child, k) => visit(child, [...at, cardStr(node.cards[k])]));
+  })(prepared.tree.root, []);
+  assert.equal(paths.length, LOCK_LIMITS.nodes);
+  assert.ok(paths.reduce((sum, one) => sum + one.cells, 0) > LOCK_LIMITS.cells, 'the cells are past the limit');
+  assert.deepEqual(await reasonOf(service.solve({ spotId: turn.spotId, locks: paths.map(({ path }) => ({ path, frequencies: null })) }, sender())), ['LAB_TOO_LARGE', 'locks']);
+  // An edited river spot whose ranges block each other almost everywhere (the child's own limit, asked before any solve goes).
+  const river = await service.spot({ ...RIVER, board: ['Ah', 'Ad', '4c', '7h', '2s'] }, () => {});
+  const blocked = await service.editSpot({ spotId: river.spotId, ranges: [{ AA: 1, KK: 0.0001 }, { AA: 1 }] }, () => {});
+  assert.deepEqual(await reasonOf(service.solve({ spotId: blocked.spotId, locks: [{ path: [], frequencies: null }] }, sender())), ['LAB_SPEC_INVALID', 'lock-blocking']);
+  assert.equal(workers.length, 0, 'no solve was started');
 });
