@@ -25,6 +25,9 @@ export const SPOT_LIMITS = Object.freeze({
 // shares (shared/payouts.js: whole parts of 10000, a place never paid more than the one above it) and the two seats in
 // the hand, player 0's then player 1's. Winner-take-all is chip EV (the utility is dropped); a pot that is worth
 // next to nothing to a player is refused, as the units of the solve (training/solver/solution.js) divide by it.
+// `contested` (#545 PR-C) is there when part of the pool is every player's already: the payouts are then what is left of each
+// place above that, as they are (nothing is rounded to make them whole parts of 10000), and add up to `contested`, 1 to 9999.
+// The values of the solve are those of the contested money alone. Only the analysis makes such a spot (analysis-prizes.js).
 export const ICM_LIMITS = Object.freeze({ minSeats: 3, maxSeats: 9, payoutTotal: 10000, minPotValue: 1e-6 });
 const LINE_KINDS = Object.freeze(['check', 'call', 'bet', 'raise', 'allin']);
 const SIZED = new Set(['bet', 'raise', 'allin']);
@@ -68,7 +71,7 @@ const plainZero = (value) => (typeof value === 'number' ? value + 0 : value);
 
 function normalizeUtility(utility, pot, stack) {
   if (utility === undefined || utility === null) return null;
-  closed(utility, ['kind', 'stacks', 'payouts', 'seats'], 'utility');
+  closed(utility, ['kind', 'stacks', 'payouts', 'seats', 'contested'], 'utility');
   if (utility.kind !== 'icm') throw coded('SOLVER_SPEC_INVALID', 'utility kind');
   if (!Array.isArray(utility.stacks) || utility.stacks.length < ICM_LIMITS.minSeats || utility.stacks.length > ICM_LIMITS.maxSeats) {
     throw coded('SOLVER_SPEC_INVALID', 'utility stacks');
@@ -90,10 +93,16 @@ function normalizeUtility(utility, pot, stack) {
     if (!Number.isSafeInteger(share) || share < 0 || (place > 0 && share > payouts[place - 1])) throw coded('SOLVER_SPEC_INVALID', 'utility payouts');
     total += share;
   });
-  if (total !== ICM_LIMITS.payoutTotal) throw coded('SOLVER_SPEC_INVALID', 'utility payouts');
+  const { contested } = utility;
+  if (contested !== undefined && !(Number.isInteger(contested) && contested >= 1 && contested < ICM_LIMITS.payoutTotal)) throw coded('SOLVER_SPEC_INVALID', 'utility contested');
+  if (total !== (contested ?? ICM_LIMITS.payoutTotal)) throw coded('SOLVER_SPEC_INVALID', 'utility payouts');
   while (payouts[payouts.length - 1] === 0) payouts.pop();
-  if (payouts.length === 1) return null;
-  const normalized = { kind: 'icm', stacks, payouts, seats };
+  if (payouts.length === 1) {
+    // (One place left to play for is chip EV too, but in the money of that place: who names it knows that and solves the chips.)
+    if (contested !== undefined) throw coded('SOLVER_SPEC_INVALID', 'utility contested: one place is chip EV');
+    return null;
+  }
+  const normalized = { kind: 'icm', stacks, payouts, seats, ...(contested === undefined ? {} : { contested }) };
   const model = icmModel({ pot, utility: normalized });
   for (const p of [0, 1]) {
     if (!(model.potValue(p, [0, 0]) >= ICM_LIMITS.minPotValue * pot)) {

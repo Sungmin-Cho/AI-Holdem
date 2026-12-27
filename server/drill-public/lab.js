@@ -14,8 +14,8 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   FGS_NOTE_KO, FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm,
   ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_EXPLOIT_SHARES_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_ELSEWHERE_VIEWS_KO, LAB_FLOP_ROW_WAIT_KO, LAB_ICM_SPOT_KO,
   LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_UNREAD_KO, LAB_HAND_READING_KO, LAB_HAND_MISSED_KO, LAB_HAND_UNREAD_KO, LAB_READ_AGAIN_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel,
-  ANALYSIS_AXES, ANALYSIS_BOUNDS_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
-  ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
+  ANALYSIS_AXES, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
+  ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisBounds, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView } from './lab-format.js';
 
@@ -713,7 +713,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       emit();
       const health = usable(await ask('/api/health'));
       if (health.code === 'UNAUTHORIZED' || health.code === 'FORBIDDEN') { failure(health.code); return; }
-      state.an.offered = health.ok && health.capabilities?.labAnalysis === 1;
+      state.an.offered = health.ok && [1, 2].includes(health.capabilities?.labAnalysis);
     });
   }
 
@@ -4246,8 +4246,8 @@ export function mountLab({ doc = document, location = window.location, history =
   const keyed = (b, key) => { b.dataset.labCell = `an:${key}`; return b; };
   // Why decisions have no value, with what there is to do about the three-seat table where it is one of the reasons. (Those that wait
   // or could not be solved are counted beside the sums: they have no value either, and no reason.)
-  function anReasons(totals) {
-    const rows = analysisReasonRows(totals);
+  function anReasons(totals, old) {
+    const rows = analysisReasonRows(totals, old);
     if (rows.length === 0 && totals.pending === 0 && totals.notSolved === 0) return [];
     const box = card('값이 없는 결정', el('p', ANALYSIS_NO_VALUE_KO), ...(rows.length ? [listOf(rows.map(({ label, count }) => `${label}: ${count}개`))] : []));
     if (rows.some(({ reason }) => reason === 'table-missing')) {
@@ -4263,22 +4263,25 @@ export function mountLab({ doc = document, location = window.location, history =
     const picks = el('div', null, 'lab-an-axes');
     picks.setAttribute('role', 'group');
     picks.setAttribute('aria-label', '나누는 기준');
-    for (const [name, { label }] of Object.entries(ANALYSIS_AXES)) {
+    // (An axis the sums do not have is one the service does not know.)
+    for (const [name, { label }] of Object.entries(ANALYSIS_AXES).filter(([name]) => Object.hasOwn(leaks, name))) {
       const b = keyed(button(label, () => controller.anView({ axis: name })), `axis:${name}`);
       b.setAttribute('aria-pressed', String(axis === name));
       picks.append(b);
     }
     const rows = analysisLeakRows(leaks, axis, decisions);
-    const table = fiTable([ANALYSIS_AXES[axis].label, '결정', '손실 합', ...(open ? ['가장 큰 결정'] : [])],
+    const table = fiTable([ANALYSIS_AXES[axis].label, '결정', '손실 합', ...(open ? ['$EV 손실이 가장 큰 결정'] : [])],
       rows.map((row) => [row.name, `${row.decisions}`, row.loss, ...(open ? [row.largest ? keyed(button(`핸드 ${row.largest.id.split(':')[0]} · ${row.largest.text}`, () => open(row.largest.id)), `largest:${row.name}`) : '—'] : [])]));
     const wide = el('div', null, 'lab-an-wide');
     wide.append(table);
     return card('어디에서 잃었나', el('p', ANALYSIS_SMALL_KO, 'ui-caption'), picks, rows.length ? wide : el('p', '합계에 든 결정이 없습니다.', 'ui-muted'));
   }
-  const anBounds = () => card('이 값이 뜻하는 것', listOf(ANALYSIS_BOUNDS_KO));
+  const anBounds = (of) => card('이 값이 뜻하는 것', listOf(analysisBounds(of)));
+  // What a service of before the prizes answers names no rules: its words are the wider ones (lab-format.js).
+  const anOld = ({ rules }) => rules === undefined;
   // One decision, under its row of the list.
   function anDecision(gameId, row, asking) {
-    const view = analysisDecisionView(row);
+    const view = analysisDecisionView(row, anOld(state.an.record));
     const box = el('div', null, 'lab-an-decision ui-card');
     const head = el('p', null, 'lab-node-head');
     if (view.hole.length) head.append(el('span', '내 패 '), cards(view.hole));
@@ -4298,7 +4301,7 @@ export function mountLab({ doc = document, location = window.location, history =
     return rows.map((row) => {
       const item = el('li');
       const open = state.an.picked === row.id;
-      const b = keyed(button(`${analysisRowLabel(row)} · ${analysisOutcome(row)}`, () => controller.anView({ picked: open ? null : row.id }), 'ui-btn ui-btn--ghost lab-an-row'), `row:${row.id}`);
+      const b = keyed(button(`${analysisRowLabel(row)} · ${analysisOutcome(row, anOld(state.an.record))}`, () => controller.anView({ picked: open ? null : row.id }), 'ui-btn ui-btn--ghost lab-an-row'), `row:${row.id}`);
       b.setAttribute('aria-expanded', String(open));
       item.append(b);
       if (open) item.append(anDecision(gameId, row, asking));
@@ -4307,35 +4310,37 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   function paintAnRecord(lab, asking) {
     const { an } = state;
-    const { gameId, analysis, summary } = an.record;
+    const { gameId, analysis, summary, terms = null } = an.record;
+    const old = anOld(an.record);
     lab.append(el('h2', `${gameName(gameId)}의 솔버 분석`, 'ui-h2'), el('p', ANALYSIS_SOURCE_KO, 'ui-caption'));
     if (!summary) { lab.append(el('p', analysis?.outdated ? ANALYSIS_OUTDATED_KO : ANALYSIS_NONE_KO, 'ui-muted')); return; }
     const { decisions } = analysis;
-    const view = analysisSummaryView({ totals: summary.totals, unreadableHands: analysis.game.unreadableHands, causes: analysisCauseRows(decisions) });
+    const view = analysisSummaryView({ totals: summary.totals, unreadableHands: analysis.game.unreadableHands, causes: analysisCauseRows(decisions), terms, old });
     const { valued, valueless } = analysisOrder(decisions);
     // Opens a decision wherever it is in the list, and goes to it.
     const open = (id) => {
       controller.anView({ picked: id, shown: Math.max(an.shown, valued.findIndex((row) => row.id === id) + 1) });
       for (const b of viewBox.querySelectorAll('[data-lab-cell]')) if (b.dataset.labCell === `an:row:${id}`) { b.focus(); break; }
     };
-    lab.append(card(null, el('p', view.head), el('p', view.loss, 'lab-an-loss'), ...view.lines.map((line) => el('p', line)), el('p', ANALYSIS_ROUNDED_KO, 'ui-caption')), ...anReasons(summary.totals), anLeaks(summary.leaks, decisions, open));
-    const list = card('결정', el('p', '합계에 든 결정을 손실이 큰 순서로 보이고, 레인지 밖과 견줄 행동이 없던 결정은 그 뒤에 둡니다.', 'ui-caption'));
+    lab.append(card(null, el('p', view.head), el('p', view.loss, 'lab-an-loss'), ...view.lines.map((line) => el('p', line)), el('p', ANALYSIS_ROUNDED_KO, 'ui-caption')), ...anReasons(summary.totals, old), anLeaks(summary.leaks, decisions, open));
+    const list = card('결정', el('p', '합계에 든 결정을 $EV 손실이 큰 순서로(같으면 칩 EV 손실이 큰 순서로) 보이고, 레인지 밖과 견줄 행동이 없던 결정은 그 뒤에 둡니다.', 'ui-caption'));
     if (valued.length === 0) list.append(el('p', '값이 나온 결정이 없습니다.', 'ui-muted'));
     // (Every row of both lists counts: a long tournament is not drawn whole at once.)
     const rows = an.valueless ? [...valued, ...valueless] : valued;
     list.append(listOf(anRows(gameId, rows.slice(0, an.shown), asking), 'lab-decisions'));
     if (rows.length > an.shown) list.append(keyed(button(`더 보기(${rows.length - an.shown}개 남음)`, () => controller.anView({ shown: an.shown + AN_ROWS })), 'more'));
     if (valueless.length > 0) list.append(keyed(button(an.valueless ? '값이 없는 결정 접기' : `값이 없는 결정도 보기(${valueless.length}개)`, () => controller.anView({ valueless: !an.valueless })), 'valueless'));
-    lab.append(list, anBounds());
+    lab.append(list, anBounds({ totals: summary.totals, decisions }));
   }
   function paintAnAll(lab, asking) {
     const { summary } = state.an.all;
+    const old = anOld(state.an.all);
     const view = analysisMergedView(state.an.all);
     lab.append(el('h2', '저장된 분석을 합친 것', 'ui-h2'), el('p', ANALYSIS_SOURCE_KO, 'ui-caption'));
     const left = view.left.map((line) => el('p', line));
     if (summary) {
-      const sums = analysisSummaryView({ totals: summary.totals, unreadableHands: summary.unreadableHands, merged: true });
-      lab.append(card(null, el('p', view.head), el('p', sums.head), el('p', sums.loss, 'lab-an-loss'), ...left, ...sums.lines.map((line) => el('p', line)), el('p', ANALYSIS_ROUNDED_KO, 'ui-caption')), ...anReasons(summary.totals), anLeaks(summary.leaks));
+      const sums = analysisSummaryView({ totals: summary.totals, unreadableHands: summary.unreadableHands, merged: true, old });
+      lab.append(card(null, el('p', view.head), el('p', sums.head), el('p', sums.loss, 'lab-an-loss'), ...left, ...sums.lines.map((line) => el('p', line)), el('p', ANALYSIS_ROUNDED_KO, 'ui-caption')), ...anReasons(summary.totals, old), anLeaks(summary.leaks));
     } else lab.append(card(null, el('p', '합칠 수 있는 기록이 없습니다.'), ...left));
     if (view.games.length) {
       lab.append(card('기록이 있는 토너먼트', listOf(view.games.map(({ gameId, text }) => {
@@ -4346,7 +4351,7 @@ export function mountLab({ doc = document, location = window.location, history =
         return item;
       }), 'lab-decisions')));
     }
-    if (summary) lab.append(anBounds());
+    if (summary) lab.append(anBounds({ totals: summary.totals }));
   }
   function paintAnalysis(lab, asking) {
     const { an } = state;

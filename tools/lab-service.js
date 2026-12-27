@@ -22,6 +22,7 @@ import { admitFlop, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopShape, kernelShape, pe
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
+import { PAYOUT_SCALE, prizeForPlace } from '../shared/payouts.js';
 import { startLabSolver } from './lab-solver-process.js';
 import { createPushFoldLab } from './pushfold-lab-service.js';
 import { loadVerifiedPushFoldTables, pushFoldTablesStatus, TRIPLE_FILE } from './pushfold-tables.js';
@@ -40,7 +41,7 @@ import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
 import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
 import { readCachedResult, writeCachedResult } from './preflop-cache.js';
-import { ANALYSIS_LIMITS, counts, leaksOf, mergeRows, notSolved, postflopCause, postflopRow, postflopUnsolved, pushFoldRow, totalsOf } from '../training/solver/analysis-record.js';
+import { ANALYSIS_LIMITS, ANALYSIS_RULES, counts, leaksOf, mergeRows, postflopAnswer, postflopCause, pushFoldAnswer, totalsOf, unanswered } from '../training/solver/analysis-record.js';
 import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from './lab-analysis-store.js';
 import { analysisHands, planRows, runAnalysis, startAnalysisWorker, toSolve } from './lab-analysis.js';
 
@@ -240,6 +241,7 @@ function sameRange(a, b) {
  * createLabService({ storeDir, readHand, proof })
  *   readHand(gameId, handNo)  the replay library's hand DTO (or absent: played hands are not offered)
  *   readGame(gameId, { signal })  the replay library's readReportGame (or absent: no tournament is analysed)
+ *   readTerms(gameId)             the replay library's readTournamentTerms (goes with readGame)
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
@@ -260,7 +262,7 @@ function sameRange(a, b) {
  * `status` and `stop` take `send` as well. `send.refuse(error)`, when there is one, is called with a refusal inside the
  * lock; the method throws it as well.
  */
-export function createLabService({ storeDir, readHand = null, readGame = null, proof = () => {}, chart = labChart, gate = labGate,
+export function createLabService({ storeDir, readHand = null, readGame = null, readTerms = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
   maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined, icmSlot = null, icmMachine = {},
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot, digestOf = specDigest,
@@ -1143,14 +1145,14 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
   }
   /** A solve that broke, or was ended, has no value: not one it had answered by then either. */
   const standsStill = (entry) => { if (entry.failed || entry.retired) throw coded(entry.failed || 'LAB_FAILED', 'the solve failed'); };
-  /** One postflop decision: solved to the lab's goal, graded, its solver ended. */
-  async function analysePostflop(mine, row, plan) {
+  /** One solve of a postflop decision, in chips or for the prizes: to the lab's goal, graded, its solver ended. */
+  async function analysePostflop(mine, plan) {
     const flop = plan.spec.street === 'flop';
     let count = threadsNow();
     let maxBytes = memory();
     if (flop) {
       const admitted = admit(kernelSpotOf(plan.spec), settingsOf('flop', {}));
-      if (!admitted.fits) return notSolved(row, 'memory');
+      if (!admitted.fits) return unanswered('memory');
       count = admitted.threads;
       maxBytes = admitted.limit;
     }
@@ -1176,26 +1178,25 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
       });
       try { await started; } catch (error) {
         // (What a spot may be was judged as it was planned: what is too large here is so for this machine.)
-        if (translate(error)?.code === 'LAB_TOO_LARGE') return notSolved(row, 'memory');
+        if (translate(error)?.code === 'LAB_TOO_LARGE') return unanswered('memory');
         throw error;
       }
       await over;
       standsStill(fresh);
-      const cause = postflopCause(fresh.status);
-      if (cause !== null) return postflopUnsolved(row, plan, fresh.status, cause);
+      if (postflopCause(fresh.status) !== null) return postflopAnswer(plan, fresh.status);
       const { path: at, side, hole, action } = plan;
       // The grade is computed by the same threads: on one while a game is played, as everything asked of a solve.
       share(fresh);
       const { grade, status } = await ask(fresh, 'grade', { path: at, side, hand: hole, action, revision: fresh.status.revision });
       standsStill(fresh);
-      return postflopRow(row, plan, grade, status);
+      return postflopAnswer(plan, status, grade);
     } finally {
       if (fresh) await retire(fresh, 'analysed');
       if (run === mine && owned.size) throw coded('LAB_STUCK', 'a solver could not be stopped');
     }
   }
-  /** One push/fold decision: the lab's own solve, in a thread that answers what the decision lost. */
-  async function analysePushFold(mine, row, plan) {
+  /** One solve of a push/fold decision, in chips or for the prizes: the lab's own, in a thread that answers what the decision lost. */
+  async function analysePushFold(mine, plan) {
     // (The slot is made once and its threads are many: each tells the decision it was made for.)
     analysisPf ??= createPushFoldLab({ tablesDir: pushFoldTablesDir, limits: { ...PUSHFOLD_LIMITS, ...(limits.analysis ?? LAB_LIMITS.analysis) },
       makeThread: (options) => {
@@ -1212,7 +1213,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
     const ended = new Promise((resolve) => { pushFoldOver = resolve; });
     try {
       let prepared;
-      try { prepared = slot.check(plan.request); } catch (error) { if (error?.code === 'PFLAB_TOO_LARGE') return notSolved(row, 'memory'); throw error; }
+      try { prepared = slot.check(plan.request); } catch (error) { if (error?.code === 'PFLAB_TOO_LARGE') return unanswered('memory'); throw error; }
       // (As above: the thread is made, and owned by the slot, inside the gate.)
       let started = null;
       await inGate(mine, () => { started = slot.start(plan.request, prepared); started.catch(() => {}); });
@@ -1221,7 +1222,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
       const entry = slot.entryOf(solveId);
       const answer = await slot.grid(entry, { node: plan.node, cls: plan.cls, action: plan.action });
       standsStill(entry);
-      return pushFoldRow(row, plan, answer);
+      return pushFoldAnswer(plan, answer);
     // (Its thread is seen to be gone, whatever became of the question, or the run ends: LAB_STUCK. The slot of a run that is over is
     // cleared by what ended it.)
     } finally { if (run === mine) await slot.clear('analysed'); }
@@ -1250,17 +1251,24 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
     let end;
     try {
       end = await runAnalysis({ rows: mine.rows, plans: mine.plans, alive: () => run === mine, commit: (meta) => commitRun(mine, meta),
-        solve: (row, plan) => (plan.kind === 'pushfold' ? analysePushFold(mine, row, plan) : analysePostflop(mine, row, plan)),
+        solve: (plan) => (plan.kind === 'pushfold' ? analysePushFold(mine, plan) : analysePostflop(mine, plan)),
         onStep: (row) => { mine.current = row === null ? null : { id: row.id, street: row.street, kind: row.kind }; } });
     } catch { end = { state: 'failed', code: 'LAB_FAILED' }; }
     if (end !== null) endRun(mine, end.state, end.code);
   }
   const ANALYSIS_REFUSED = Object.freeze({ newer: 'LAB_ANALYSIS_NEWER', unavailable: 'LAB_ANALYSIS_UNAVAILABLE' });
   const startable = ({ state }) => { if (Object.hasOwn(ANALYSIS_REFUSED, state)) throw coded(ANALYSIS_REFUSED[state], 'the record on disk cannot be replaced'); };
+  /** What a page is told of a tournament's prizes: the structure, and the host's own place with what it paid (a part of all). */
+  async function termsToTell(gameId) {
+    try {
+      const { payouts, result } = await readTerms(gameId);
+      return { shares: [...payouts.shares], result: result && { place: result.place, placeTo: result.placeTo, share: prizeForPlace(payouts, result.place, result.placeTo) / PAYOUT_SCALE } };
+    } catch { return null; }
+  }
   /** A finished tournament, read and planned: nothing of it is kept but what the analysis may know. */
   async function plannedGame(gameId, send) {
     const heard = () => { open(); if (send?.gone?.()) throw coded('CLIENT_GONE', 'nobody is waiting for the answer'); };
-    if (!readGame) throw coded('NOT_FOUND');
+    if (!readGame || !readTerms) throw coded('NOT_FOUND');
     startable(readAnalysis(trainerRoot, gameId));
     // (The library's hands, with every card they show, are let go of here: what is planned is the reduced ones.)
     const { inputs, savedAt, game } = await (async () => {
@@ -1271,9 +1279,14 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
       if (reduced.decisions > ANALYSIS_LIMITS.rows) throw coded('LAB_ANALYSIS_TOO_LARGE', 'too many decisions');
       return { inputs: reduced.inputs, savedAt: meta.savedAt, game: { seats: meta.seats, hands: hands.length + unreadable, unreadableHands: unreadable } };
     })();
+    // (What it was played for is the whole game's: read once, and a game that does not say it is one that cannot be read.)
+    const played = await readTerms(gameId);
+    heard();
+    if (played === null) throw coded('LAB_ANALYSIS_UNSUPPORTED', 'only a finished tournament is analysed');
+    const terms = { shares: played.payouts.shares, antePercent: played.ante?.bbPercent ?? null };
     const pins = committedPins();
     const tables = { pair: pins.pair, triple: pins.triple, built: preflopTableStatus(tablesOptions()).triple === 'present' };
-    const planned = await planRows(inputs, { chartOf, tables }, async () => { await yieldTurn(); heard(); });
+    const planned = await planRows(inputs, { chartOf, tables, terms }, async () => { await yieldTurn(); heard(); });
     return { planned, savedAt, game };
   }
 
@@ -2160,7 +2173,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
 
     /**
      * What is on record of a game's analysis, with its sums. The views of the charts behind the postflop values it carries go on
-     * record as it leaves, as every content of the lab's. Everything is made of one reading of the file.
+     * record as it leaves, as every content of the lab's. Everything is made of one reading of the file, but for what the
+     * tournament paid and where the host finished (`terms`): that is the game's own, and null when it cannot be read any more.
      */
     async analysis(gameId, send) {
       open();
@@ -2182,7 +2196,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
         });
         content = { analysis: { gameId, outdated: false, meta: doc.meta, game: doc.game, decisions }, summary: { totals: totalsOf(doc.decisions), leaks: leaksOf(doc.decisions) } };
       }
-      return say([...spotKeys], send, () => ({ ...content, run: told }));
+      const terms = state === 'ok' ? await termsToTell(gameId) : null;
+      open();
+      return say([...spotKeys], send, () => ({ ...content, terms, rules: ANALYSIS_RULES, run: told }));
     },
 
     /**
@@ -2204,7 +2220,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
         leaks: Object.fromEntries(Object.entries(leaksOf(rows)).map(([axis, cells]) => [axis, cells.map(({ largest: _within, ...cell }) => cell)])),
         unreadableHands: docs.reduce((sum, { game }) => sum + game.unreadableHands, 0) };
       const games = read.map(({ gameId, state, doc }) => ({ gameId, state, savedAt: doc?.meta.savedAt ?? null }));
-      return say([...spotKeys], send, () => ({ games, summary, unread }));
+      return say([...spotKeys], send, () => ({ games, summary, unread, rules: ANALYSIS_RULES }));
     },
 
     // ---- Large-field ICM and the game simulation (#472 PR-C) -----------------------------------------------

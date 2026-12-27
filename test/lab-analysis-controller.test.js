@@ -18,12 +18,14 @@ test('whether the service analyses tournaments is asked once, of a service with 
   const page = await analysisTab(t, { tab: false });
   assert.deepEqual(page.svc.requests.map(({ route }) => route), ['/api/lab/presets', '/api/health']);
   assert.equal(page.$('tab-analysis').hidden, false);
-  for (const options of [{ capabilities: undefined }, { capabilities: { labAnalysis: 7 } }, { capabilities: { solverLab: 1 } }, { answers: { '/api/health': () => ({ ok: false, code: 'CONNECTION' }) } }]) {
+  for (const options of [{ capabilities: undefined }, { capabilities: { labAnalysis: 3 } }, { capabilities: { labAnalysis: true } }, { capabilities: { solverLab: 1 } }, { answers: { '/api/health': () => ({ ok: false, code: 'CONNECTION' }) } }]) {
     const svc = analysisService(options);
     if (options.capabilities === undefined && !options.answers) svc.answers['/api/health'] = () => ({ ok: true });
     const other = await analysisTab(t, { svc, tab: false });
     assert.deepEqual([other.$('tab-analysis').hidden, other.svc.requests.length, other.status()], [true, 2, ''], JSON.stringify(options));
   }
+  // (1: a service of before the prizes, whose answers the page reads as well.)
+  assert.equal((await analysisTab(t, { svc: analysisService({ capabilities: { labAnalysis: 1 } }), tab: false })).$('tab-analysis').hidden, false);
   const bare = await analysisTab(t, { svc: analysisService({ presets: { ...PRESETS, replay: false } }), tab: false });
   assert.deepEqual([bare.svc.requests.map(({ route }) => route), bare.$('tab-analysis').hidden], [['/api/lab/presets'], true]);
   const refused = await analysisTab(t, { svc: analysisService({ answers: { '/api/health': () => ({ ok: false, code: 'UNAUTHORIZED' }) } }), tab: false });

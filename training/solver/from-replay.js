@@ -42,7 +42,11 @@ export const FLOP_STREETS = Object.freeze(['flop']);
 //   limit             the street's line is longer than the model takes (more raises than it follows)
 //   legacy            the hand was recorded under the engine's earlier rules (before rules v2), which this replay does not mirror
 //   evidence          the record is incomplete or does not add up
-//   ante              the hand was played with a big-blind ante (rules v3, issue 406); its dead money is not modeled yet
+//   ante              the hand was played with a big-blind ante (rules v3, issue 406) and the caller did not ask for one
+//
+// Whoever asks for ante hands (`{ ante: true }`, #545 PR-C: the tournament analysis) has them replayed with the ante the big
+// blind paid as dead money: it is in the pot and in nobody's bet. The ranges stay the chart's, which knows no ante; the
+// spot's context says so (`projection` names 'ante'). The hand may then be a reduced one, without the ledger of its end.
 export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence', 'ante']);
 const STREETS = Object.freeze(['preflop', 'flop', 'turn', 'river']);
 export const ACTION_KEYS = Object.freeze(['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId', 'forced']);
@@ -59,13 +63,16 @@ function refuse(reason) {
 
 /**
  * What was known at one host decision, or null when the decision cannot be
- * found exactly once. The result shares nothing with the DTO.
+ * found exactly once. The result shares nothing with the DTO. With `ante`, a
+ * hand of rules v3 has its ante rows too (`antes`), and is checked as a hand in
+ * play is: by its blinds and its ante, not by how it ended.
  */
-export function replayPrefix(replay, decisionId) {
+export function replayPrefix(replay, decisionId, { ante = false } = {}) {
   if (!isObject(replay) || !Array.isArray(replay.actions) || typeof decisionId !== 'string') return null;
   // The record contract every reader shares (issue 406): an unknown rules version, an ante
   // row on a hand of other rules or a malformed one leaves no prefix to read.
-  try { rulesOfRecord(replay); } catch { return null; }
+  let rules;
+  try { rules = rulesOfRecord(replay, { live: ante }); } catch { return null; }
   const matches = [];
   replay.actions.forEach((action, k) => { if (isObject(action) && action.decisionId === decisionId && action.playerId === HOST_ID) matches.push(k); });
   if (matches.length !== 1) return null;
@@ -85,6 +92,7 @@ export function replayPrefix(replay, decisionId) {
     blinds: Array.isArray(replay.blinds) ? [...replay.blinds] : null,
     startStacks: isObject(replay.startStacks) ? { ...replay.startStacks } : null,
     posts: Array.isArray(replay.posts) ? replay.posts.map((post) => (isObject(post) ? { playerId: post.playerId, amount: post.amount, ...(post.allIn === undefined ? {} : { allIn: post.allIn }) } : null)) : [],
+    ...(ante && rules.antes ? { antes: rules.antes } : {}),
     positions: isObject(replay.positions) ? { ...replay.positions } : null,
     actions,
     at,
@@ -129,23 +137,27 @@ function seatOrder(positions, pids) {
  * Whatever a row says is checked against the replay, whether or not anything else depends on it: the bet to match,
  * the board (none before the flop), a blind post's all-in mark, and the engine's decision id (hand, street and place
  * in the hand; no two rows share one). A record that says it follows rules v2 must carry every field a v2 row has.
+ *
+ * With `ante`, a hand of rules v3 is replayed as well: they are v2's and the ante, which the big blind pays from what its
+ * blind left. It is dead money: in the pot, and in no player's `contrib`.
  */
-export function replayChips(prefix) {
-  return replayOf(prefix, null);
+export function replayChips(prefix, { ante = false } = {}) {
+  return replayOf(prefix, null, ante);
 }
-function replayOf(prefix, trace) {
-  const { before, failedAt } = replayRows(prefix, trace);
+function replayOf(prefix, trace, ante) {
+  const { before, failedAt } = replayRows(prefix, trace, ante);
   return failedAt === null ? before : null;
 }
 // The replay itself: the states before the rows that agree, and the first row that does not (-1: the table or the
 // blinds; null: every row agrees).
-function replayRows(prefix, trace = null) {
+function replayRows(prefix, trace = null, ante = false) {
   if (trace) trace.replays = (trace.replays ?? 0) + 1;
   const wrong = (at, before = []) => ({ before, failedAt: at });
-  // The mirror has no dead money (issue 406): only a record of the rules before the ante
-  // (none named, or 2) with no ante rows is replayed; rules 3 and unknown versions are not.
-  if ((prefix.rulesVersion != null && prefix.rulesVersion !== 2) || Object.hasOwn(prefix, 'antes')) return wrong(-1);
-  const strict = prefix.rulesVersion === 2;
+  // Dead money is replayed for who asks for it (issue 406): else only a record of the rules before the ante
+  // (none named, or 2) with no ante rows is; rules 3 and unknown versions are not.
+  const paysAnte = ante && prefix.rulesVersion === 3;
+  if ((prefix.rulesVersion != null && prefix.rulesVersion !== 2 && !paysAnte) || Object.hasOwn(prefix, 'antes') !== paysAnte) return wrong(-1);
+  const strict = prefix.rulesVersion === 2 || paysAnte;
   const pids = Object.keys(prefix.startStacks ?? {});
   const order = seatOrder(prefix.positions, pids);
   const blinds = prefix.blinds;
@@ -179,6 +191,9 @@ function replayRows(prefix, trace = null) {
     if (strict ? typeof posts[k].allIn !== 'boolean' : posts[k].allIn !== undefined && typeof posts[k].allIn !== 'boolean') return wrong(-1);
     if (posts[k].allIn !== undefined && posts[k].allIn !== (stack[pid] === 0)) return wrong(-1);
   }
+  // The ante comes out of what the blind left. (Whose it is and what it may be, rulesOfRecord has said by the second post.)
+  let dead = 0;
+  if (paysAnte) for (const { playerId: payer, amount } of prefix.antes) { dead = amount; stack[payer] -= amount; }
   let street = 'preflop';
   let currentBet = bb;
   let lastRaise = bb;
@@ -230,7 +245,7 @@ function replayRows(prefix, trace = null) {
       if (strict && action.decisionId !== `d-${prefix.handNo}-${street}-${row}`) return wrong(row, before);
     }
     if (action.currentBet !== undefined && action.currentBet !== currentBet) return wrong(row, before);
-    const pot = order.reduce((sum, id) => sum + contrib[id], 0);
+    const pot = order.reduce((sum, id) => sum + contrib[id], dead);
     const mine = bets[pid];
     const owed = Math.max(0, toMatch(pid) - mine);
     const price = Math.min(owed, stack[pid]);
@@ -316,9 +331,9 @@ function preflopLine(prefix, seated, bb) {
 }
 
 // `memo` (one per hand) keeps the ranges at the start of a street: every decision of that street shares them.
-function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS) {
-  // An ante hand is refused whatever the street: the whole hand is outside the model.
-  if (prefix.rulesVersion === 3) return refuse('ante');
+function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS, ante = false) {
+  // An ante hand nobody asked for is refused whatever the street.
+  if (prefix.rulesVersion === 3 && !ante) return refuse('ante');
   if (!streets.includes(prefix.street)) return refuse('street');
   // An action the engine took for a player (a timed-out turn) says nothing about a range, on this street or before.
   if (prefix.actions.some((action) => action.forced === true)) return refuse('forced');
@@ -328,11 +343,12 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
   const street = prefix.street;
   const board = prefix.board.map((card) => cardInt(card));
   if (board.length !== BOARD_CARDS[street] || board.some((card) => card < 0) || new Set(board).size !== board.length) return refuse('evidence');
-  // The mirror below is of the engine's rules v2; a hand recorded under the earlier rules is not replayed by it.
-  if (prefix.rulesVersion !== 2) return refuse('legacy');
+  // The mirror below is of the engine's rules v2 (and v3, which adds the ante); a hand recorded under the earlier rules is not
+  // replayed by it.
+  if (prefix.rulesVersion !== 2 && prefix.rulesVersion !== 3) return refuse('legacy');
   // One replay of the hand serves all its decisions: a prefix agrees when the first row that does not comes later.
   const whole = memo?.get('chips');
-  const before = whole && prefix.at <= whole.upTo ? (whole.failedAt === null || whole.failedAt > prefix.at ? whole.before : null) : replayOf(prefix, trace);
+  const before = whole && prefix.at <= whole.upTo ? (whole.failedAt === null || whole.failedAt > prefix.at ? whole.before : null) : replayOf(prefix, trace, ante);
   if (!before) return refuse('evidence');
   const flopAt = prefix.actions.findIndex((action) => action.street === 'flop');
   const first = prefix.actions.findIndex((action) => action.street === street);
@@ -354,7 +370,8 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
   if (!situation || ![situation.openerId, situation.defenderId].every((pid) => sawFlop.includes(pid))) return refuse('no-preflop-range');
   const depth = Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb;
   if (!within(depth, V3_BANDS.deepProjected)) return refuse('no-preflop-range');
-  const projected = [...(within(depth, V3_BANDS.deepExact) ? [] : ['depth']), ...situation.projected];
+  // (The chart is of a game without an ante, whatever this one's was.)
+  const projected = [...(within(depth, V3_BANDS.deepExact) ? [] : ['depth']), ...(prefix.rulesVersion === 3 ? ['ante'] : []), ...situation.projected];
   const charted = preflopSituation(situation, chartOf);
   if (!charted) return refuse('no-preflop-range');
 
@@ -448,10 +465,10 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
   };
 }
 
-function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS) {
-  const prefix = replayPrefix(replay, decisionId);
+function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS, ante = false) {
+  const prefix = replayPrefix(replay, decisionId, { ante });
   if (!prefix) return refuse('evidence');
-  try { return analyze(prefix, chartOf, tree, memo, trace, streets); } catch (error) {
+  try { return analyze(prefix, chartOf, tree, memo, trace, streets, ante); } catch (error) {
     if (error?.code === 'SOLVER_TOO_LARGE') throw error;
     return refuse('evidence');
   }
@@ -510,14 +527,14 @@ export function* replayDecisionRows(replay, chartOf, { trace = null, streets = R
  * the stacks. `streets`: those whose decisions may be eligible (REPLAY_STREETS; FLOP_STREETS for a flop decision, whose
  * tree is one of the flop's; its spec has the line and the action taken, which only the kernel takes on a flop, and the
  * effective stack the hand started with is said besides, `depthBb`: with it the lab decides whether the spot is made,
- * flop-limits.js kernelShape).
+ * flop-limits.js kernelShape). `ante`: a hand with a big-blind ante is taken too.
  */
-export function replaySpot(replay, decisionId, chartOf, { tree = 'standard', streets = REPLAY_STREETS } = {}) {
+export function replaySpot(replay, decisionId, chartOf, { tree = 'standard', streets = REPLAY_STREETS, ante = false } = {}) {
   const flop = streets.includes('flop');
   treePreset(tree, flop ? 'flop' : null);
-  const found = inspect(replay, decisionId, chartOf, tree, null, null, streets);
+  const found = inspect(replay, decisionId, chartOf, tree, null, null, streets, ante);
   if (!found.eligible) return found;
-  const context = { origin: 'replay', handNo: replayPrefix(replay, decisionId).handNo, decisionId, seated: found.seated, potType: found.potType,
+  const context = { origin: 'replay', handNo: replayPrefix(replay, decisionId, { ante }).handNo, decisionId, seated: found.seated, potType: found.potType,
     positions: found.positions, tree, openBb: found.openBb, threeBetBb: found.threeBetBb,
     ranges: { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false,
       projected: found.projected.length > 0, projection: found.projected, depthBb: found.depthBb, heroOutside: found.outside } };
