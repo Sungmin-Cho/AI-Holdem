@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { runAnalysis } from '../tools/lab-analysis.js';
-import { readAnalysis, writeAnalysis } from '../tools/lab-analysis-store.js';
-import { notSolved } from '../training/solver/analysis-record.js';
+import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from '../tools/lab-analysis-store.js';
+import { documentText, notSolved } from '../training/solver/analysis-record.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { plannedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
 
@@ -140,4 +140,77 @@ test('what cannot be read is not called broken, and a game id is one', (t) => {
   assert.equal(readAnalysis(linked, GAME).state, 'unavailable');
   assert.throws(() => writeAnalysis(linked, { ...DOC, decisions: [] }), { code: 'UNSAFE_PATH' });
   assert.deepEqual(fs.readdirSync(other), [], 'nothing is written through a link');
+});
+
+test('the records of every game are read in the order of their names, as far as the bounds go, and what is not read is counted', async (t) => {
+  const idOf = (n) => `${String(n).padStart(8, '0')}-3333-4333-8333-333333333333`;
+  const rootWith = (files) => {
+    const root = path.join(createOwnedTempDir('lab-analysis-store'), '.training');
+    const dir = path.join(root, 'solver', 'analysis', 'v1');
+    fs.mkdirSync(dir, { recursive: true });
+    for (const [name, content] of files) {
+      const file = path.join(dir, name);
+      if (typeof content === 'number') { fs.writeFileSync(file, ''); fs.truncateSync(file, content); } else fs.writeFileSync(file, content);
+    }
+    return root;
+  };
+  const text = (n, extra = {}) => JSON.stringify({ ...JSON.parse(documentText({ ...DOC, gameId: idOf(n), decisions: [solvedRow({ loss: 0.1 })] })), ...extra });
+  const told = async (root, limits) => { const { read, unread } = await readAnalyses(root, limits); return [read.map(({ gameId, state }) => `${Number(gameId.slice(0, 8))} ${state}`), unread]; };
+  assert.deepEqual({ ...ANALYSES_LIMITS }, { files: 200, bytes: 64 * 1024 * 1024 });
+  // No folder, and one with nothing of ours in it.
+  const none = path.join(createOwnedTempDir('lab-analysis-store'), '.training');
+  assert.deepEqual(await readAnalyses(none), { read: [], unread: 0 });
+  fs.mkdirSync(none);
+  assert.deepEqual(await readAnalyses(none), { read: [], unread: 0 });
+  assert.deepEqual(await told(rootWith([['notes.txt', 'x'], [`.${idOf(1)}.json.77.1.tmp`, 'x'], [`${idOf(1)}.json.bak`, 'x'], [`${idOf(1).replace('4333', '1333')}.json`, 'x']])), [[], 0]);
+  // Whatever one of them is, the next is read.
+  const OVER = 8 * 1024 * 1024 + 1;
+  const every = rootWith([[`${idOf(5)}.json`, text(5)], [`${idOf(1)}.json`, '{'], [`${idOf(2)}.json`, OVER], [`${idOf(3)}.json`, text(3, { rules: '0' })], [`${idOf(4)}.json`, '{"schemaVersion":2}']]);
+  assert.deepEqual(await told(every), [['1 corrupt', '2 unavailable', '3 outdated', '4 newer', '5 ok'], 0]);
+  assert.equal((await readAnalyses(every)).read[4].doc.decisions.length, 1);
+  assert.equal((await readAnalyses(every)).read[2].doc, null, 'of other rules: nothing of it is used');
+  // The number of files, on both sides of it.
+  const three = rootWith([1, 2, 3].map((n) => [`${idOf(n)}.json`, text(n)]));
+  assert.deepEqual(await told(three, { files: 3, bytes: 1e6 }), [['1 ok', '2 ok', '3 ok'], 0]);
+  assert.deepEqual(await told(three, { files: 2, bytes: 1e6 }), [['1 ok', '2 ok'], 1]);
+  // The bytes: read exactly, one short, and those of a broken file. What is left does not hold the next one: it and the rest wait.
+  const size = Buffer.byteLength(text(1));
+  assert.deepEqual(await told(three, { files: 9, bytes: 3 * size }), [['1 ok', '2 ok', '3 ok'], 0]);
+  assert.deepEqual(await told(three, { files: 9, bytes: 3 * size - 1 }), [['1 ok', '2 ok'], 1]);
+  const broken = rootWith([[`${idOf(1)}.json`, 'x'.repeat(size)], [`${idOf(2)}.json`, text(2)], [`${idOf(3)}.json`, text(3)]]);
+  assert.deepEqual(await told(broken, { files: 9, bytes: 2 * size }), [['1 corrupt', '2 ok'], 1]);
+  // One that what is left does not hold is not read to find that out.
+  const taken = t.mock.method(fs, 'readSync');
+  assert.deepEqual(await told(three, { files: 9, bytes: size + 10 }), [['1 ok'], 2]);
+  const bytesRead = taken.mock.calls.reduce((sum, { result }) => sum + result, 0);
+  taken.mock.restore();
+  assert.equal(bytesRead, size);
+  // One over a file's own bound is that, whatever is left of the bytes: it takes none of them.
+  const large = rootWith([[`${idOf(1)}.json`, text(1)], [`${idOf(2)}.json`, OVER], [`${idOf(3)}.json`, text(3)]]);
+  assert.deepEqual(await told(large, { files: 9, bytes: 2 * size }), [['1 ok', '2 unavailable', '3 ok'], 0]);
+  // A turn is given up after each file, and what is thrown there ends it.
+  let turns = 0;
+  await readAnalyses(three, undefined, async () => { turns += 1; });
+  assert.equal(turns, 3);
+  await assert.rejects(readAnalyses(three, undefined, async () => { throw Object.assign(new Error('gone'), { code: 'CLIENT_GONE' }); }), { code: 'CLIENT_GONE' });
+  // One that is gone by the time it is read is not there; a folder that cannot be listed is not an empty one.
+  const going = rootWith([1, 2].map((n) => [`${idOf(n)}.json`, text(n)]));
+  const { read, unread } = await readAnalyses(going, undefined, async () => { fs.rmSync(path.join(going, 'solver', 'analysis', 'v1', `${idOf(2)}.json`), { force: true }); });
+  assert.deepEqual([read.length, unread], [1, 0]);
+  const file = rootWith([]);
+  fs.rmSync(path.join(file, 'solver', 'analysis', 'v1'), { recursive: true });
+  fs.writeFileSync(path.join(file, 'solver', 'analysis', 'v1'), 'x');
+  await assert.rejects(readAnalyses(file), { code: 'UNAVAILABLE' });
+  // The bound of the files as it is.
+  const many = rootWith(Array.from({ length: 201 }, (_, k) => [`${idOf(k + 1)}.json`, text(k + 1)]));
+  const all = await readAnalyses(many);
+  assert.deepEqual([all.read.length, all.read.at(-1).gameId, all.unread], [200, idOf(200), 1]);
+  fs.rmSync(path.join(many, 'solver', 'analysis', 'v1', `${idOf(7)}.json`));
+  const fits = await readAnalyses(many);
+  assert.deepEqual([fits.read.length, fits.read.at(-1).gameId, fits.unread], [200, idOf(201), 0]);
+  if (process.platform === 'win32') return t.diagnostic('no links here');
+  const linked = path.join(createOwnedTempDir('lab-analysis-store'), '.training');
+  fs.mkdirSync(linked);
+  fs.symlinkSync(path.join(three, 'solver'), path.join(linked, 'solver'));
+  assert.deepEqual(await told(linked), [['1 unavailable', '2 unavailable', '3 unavailable'], 0], 'nothing is read through a link');
 });

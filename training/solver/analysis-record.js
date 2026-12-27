@@ -7,6 +7,7 @@
 //
 // Values are made here from what the solvers answer, field by field: a range, a strategy table or anything else an answer
 // carries never reaches a row.
+import { classOfCards } from '../../shared/poker-eval.js';
 import { CONVERGED_SHARE } from './solution.js';
 
 export const ANALYSIS_SCHEMA_VERSION = 1;
@@ -138,12 +139,21 @@ function shiftOf({ lossBb, chosen, best }) {
 const banded = (bounds, names) => (value) => names[bounds.findIndex((bound) => value <= bound)] ?? names.at(-1);
 const depthBand = banded([10, 15, 25, 50], ['0-10', '10-15', '15-25', '25-50', '50+']);
 const seatBand = banded([2, 3, 6], ['2', '3', '4-6', '7-9']);
+// The hand that was dealt, whatever the street: the first of these that holds.
+function handGroup(hole) {
+  const cls = classOfCards(hole);
+  if (cls.length === 2) return 'pair';
+  if (/^[AKQJT]{2}/.test(cls)) return 'broadway';
+  if (cls.startsWith('A')) return 'ace';
+  return cls.endsWith('s') ? 'suited' : 'offsuit';
+}
 export const LEAK_AXES = Object.freeze({
   street: Object.freeze({ names: Object.freeze(['preflop', 'flop', 'turn', 'river']), of: (row) => row.street }),
   position: Object.freeze({ names: null, of: (row) => row.shown.position }),
   depth: Object.freeze({ names: Object.freeze(['0-10', '10-15', '15-25', '25-50', '50+']), of: (row) => depthBand(row.shown.depthBb) }),
   seats: Object.freeze({ names: Object.freeze(['2', '3', '4-6', '7-9']), of: (row) => seatBand(row.shown.seats) }),
   shift: Object.freeze({ names: Object.freeze(['folded-too-much', 'called-too-much', 'too-passive', 'too-aggressive', 'sizing', 'none']), of: (row) => shiftOf(row.value) }),
+  hand: Object.freeze({ names: Object.freeze(['pair', 'broadway', 'ace', 'suited', 'offsuit']), of: (row) => handGroup(row.shown.hole) }),
 });
 
 /** Where the counted losses are, along each axis: only cells with a decision, in the axis' own order. */

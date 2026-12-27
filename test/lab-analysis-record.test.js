@@ -108,6 +108,15 @@ test('leaks: each axis splits the counted decisions, and nothing else', () => {
   for (const axis of Object.values(leaks)) assert.equal(axis.reduce((sum, cell) => sum + cell.decisions, 0), 7);
 });
 
+test('leaks by the hand that was dealt: five classes, the first that holds, whatever the street', () => {
+  const HANDS = { pair: ['AsAd', '2s2d', 'TsTd'], broadway: ['AsKs', 'KdQh', 'TsJs'], ace: ['As9s', '2dAh', '5sAs'], suited: ['Ks9s', '3h2h', '9sTs'], offsuit: ['Kd9h', '3h2d', '9sTh'] };
+  const rows = Object.values(HANDS).flat().map((hole, k) => solvedRow({ at: k, loss: 0.1 * (1 + Math.floor(k / 3)), street: ['flop', 'turn', 'river'][k % 3], hole: [hole.slice(0, 2), hole.slice(2)] }));
+  const { hand } = leaksOf([...rows, solvedRow({ at: 50, loss: 9, outside: true })]);
+  assert.deepEqual(hand.map(({ name, decisions, lossBb }) => [name, decisions, lossBb.chip]), [['pair', 3, 0.3], ['broadway', 3, 0.6], ['ace', 3, 0.9], ['suited', 3, 1.2], ['offsuit', 3, 1.5]]);
+  for (const [name, holes] of Object.entries(HANDS)) for (const hole of holes) assert.deepEqual(leaksOf([solvedRow({ hole: [hole.slice(0, 2), hole.slice(2)] })]).hand.map((cell) => cell.name), [name], hole);
+  assert.deepEqual(Object.keys(leaksOf([])), ['street', 'position', 'depth', 'seats', 'shift', 'hand']);
+});
+
 test('an earlier record gives only what is settled for the very same input', () => {
   const planned = [1, 2, 3, 4, 5, 6].map((at, k) => plannedRow({ at, input: String(k).repeat(64) }));
   const settled = [solvedRow({ at: 1, input: '0'.repeat(64), loss: 0.2 }), { ...solvedRow({ at: 2, input: 'f'.repeat(64) }) }, notSolved({ ...planned[2] }, 'accuracy', POSTFLOP),

@@ -601,6 +601,7 @@ export function decisionRow(row, bigBlind) {
   return { decisionId: row.decisionId, eligible: row.eligible, text: `${streetLabel(row.street)} · ${action}${amount}`, reason: row.eligible ? null : reasonText(row.reason) };
 }
 
+const GAME_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 /**
  * The lab's entry from the address. The token is read from the fragment only (a query string would have gone to the
  * server and into its logs); a played hand may be named in the query.
@@ -611,6 +612,7 @@ export function readLabEntry(location) {
   const token = fragment.get('token') ?? '';
   const game = url.searchParams.get('game');
   const hand = url.searchParams.get('hand');
+  const analysis = url.searchParams.get('analysis');
   url.searchParams.delete('token');
   url.hash = token ? new URLSearchParams({ token }).toString() : '';
   return {
@@ -618,8 +620,10 @@ export function readLabEntry(location) {
     cleanUrl: url.href,
     studyUrl: `/drill.html#${new URLSearchParams({ token })}`,
     replayUrl: `/replay.html#${new URLSearchParams({ token })}`,
-    game: /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(game ?? '') ? game : null,
+    game: GAME_ID.test(game ?? '') ? game : null,
     hand: /^[1-9][0-9]{0,8}$/.test(hand ?? '') ? Number(hand) : null,
+    // A finished tournament whose analysis is asked about (the play record links to it): chosen on its tab, and nothing read.
+    analysis: GAME_ID.test(analysis ?? '') ? analysis : null,
   };
 }
 
@@ -1314,4 +1318,249 @@ export function preflopDetail(node, cls) {
   const rows = node.actions.map((action, a) => ({ label: action.label, share: pct(entry.strategy[a], 1) }));
   const value = entry.mass > 0 && Number.isFinite(entry.value) ? `이 자리에서 ${cls}의 EV ${evLabel(entry.value)}BB(시작 스택 기준, 이 자리에 왔을 때)` : `${cls}는 이 자리에 오지 않아 값이 없습니다.`;
   return { cls, rows, value };
+}
+
+// ---- the analysis of a finished tournament (#545) ------------------------------------------------------------
+// What the record of an analysis says, in words. A loss is always said by its two names; a decision without a value is said to
+// have none, and never to have lost nothing; a sum is never said without how many decisions it leaves out.
+
+export const ANALYSIS_SOURCE_KO = '솔버 분석 — 연구실 풀이기로 푼 단순화한 게임과 내 선택을 견준 것입니다.';
+export const ANALYSIS_HONESTY_KO = '이 분석은 단순화한 게임의 근사 균형과 견준 것입니다. 플랍·턴·리버는 추정 레인지와 정해 둔 벳 크기만 있는 게임이고, 전 좌석이 5~25BB인 프리플랍은 올인·콜·폴드만 있는 게임입니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 들어가지 않습니다.';
+export const ANALYSIS_EXPOSURE_KO = '플랍·턴·리버의 값이 있으면 그 결정의 기준표를 본 것으로 기록됩니다.';
+export const ANALYSIS_RESUME_KO = '같은 규칙과 입력으로 이미 답이 정해진 결정은 다시 풀지 않습니다.';
+export const ANALYSIS_NO_VALUE_KO = '값이 없다는 것이 손실이 없다는 뜻은 아닙니다.';
+export const ANALYSIS_SMALL_KO = '표본이 작아 경향의 증거가 아닙니다.';
+export const ANALYSIS_ROUNDED_KO = '합계는 0.001BB 단위로 적어 둔 손실의 합이라, 화면에 보이는 수를 더한 것과 끝자리가 다를 수 있습니다.';
+export const ANALYSIS_WHOLE_KO = '푼 게임 전체의 수이고 이 결정의 오차가 아닙니다.';
+export const ANALYSIS_LIVE_KO = '토너먼트 분석이 돌고 있습니다. 계속하면 분석은 멈춥니다. 이미 답이 정해진 결정은 기록에 남고 나중에 이어서 할 수 있습니다.';
+export const ANALYSIS_FOUND_KO = '이미 돌고 있는 분석이 있어 새로 시작하지 않았습니다.';
+export const ANALYSIS_UNSURE_KO = '분석이 시작됐는지 알 수 없습니다. 다시 누르면 도는 분석을 찾고, 돌고 있지 않으면 이어서 시작합니다.';
+export const ANALYSIS_STOP_SENT_KO = '중단을 요청했습니다. 상태는 연구실 내용을 다시 볼 수 있을 때 보입니다.';
+export const ANALYSIS_UNKNOWN_KO = '서비스가 이 분석의 상태를 더 알지 못합니다. 기록된 데까지는 "결과 보기"로 볼 수 있습니다.';
+/** What the box says where another solve holds the place of the one asked for (an analysis: ANALYSIS_LIVE_KO). */
+export const LAB_OCCUPIED_KO = '다른 창에서 연 풀이가 있습니다. 풀이는 한 번에 하나만 열 수 있어, 계속하면 그 풀이는 닫힙니다.';
+/** What the page knows of a run while it may not say, or has not heard, how it stands. */
+export const ANALYSIS_UNSEEN_KO = '이 창이 아는 분석이 있습니다. 지금 상태는 확인할 수 없습니다.';
+export const ANALYSIS_STALLED_KO = '분석의 상태를 확인하지 못해 읽기를 멈췄습니다.';
+export const ANALYSIS_NONE_KO = '저장된 분석 기록이 없습니다. "분석 시작"을 누르면 이 토너먼트의 내 결정을 하나씩 풉니다.';
+export const ANALYSIS_OUTDATED_KO = '다른 규칙으로 푼 기록이라 값을 보이지 않습니다. 분석을 시작하면 새로 풉니다.';
+/** What every view of an analysis says of what it is worth. */
+export const ANALYSIS_BOUNDS_KO = Object.freeze([
+  '플랍·턴·리버: 두 사람의 레인지는 기준표와 공개 행동으로 추정한 것이고, 정해 둔 벳 크기와 실제로 쓴 크기만 있는 게임입니다.',
+  '플랍·턴·리버: 풀이에서 그 패가 거의 하지 않는 행동의 손실은 크기가 불확실합니다. 그 행동 뒤의 전략은 풀이가 거의 다듬지 않습니다.',
+  '푸시/폴드: 처음 들어가는 사람은 올인하거나 폴드하고, 그 뒤는 앞의 올인에 콜하거나 폴드합니다(더 올릴 수 없습니다). 한 자리는 많아야 한 번 결정하고, 네 명부터는 셋까지만 팟에 들어갑니다. 레인지는 추정하지 않고 풀이가 정합니다.',
+  '둘 다 근사 균형입니다. 같은 결정을 다른 트리로 풀어 본 시험에서 손실이 0.7BB까지 달랐습니다.',
+  '상대의 실제 패는 공개됐더라도 쓰지 않습니다.',
+  '점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않습니다.',
+]);
+
+const ANALYSIS_ERRORS = {
+  LAB_ANALYSIS_UNSUPPORTED: '끝난 토너먼트만 분석합니다.',
+  LAB_ANALYSIS_TOO_LARGE: '이 토너먼트에는 내 결정이 분석 한도(2,000개)보다 많아 분석하지 않습니다. 다시 눌러도 같습니다.',
+  LAB_ANALYSIS_NEWER: '더 새 버전의 학습 서비스가 쓴 분석 기록이라 읽지도 고쳐 쓰지도 않습니다.',
+  LAB_ANALYSIS_CORRUPT: '분석 기록 파일이 손상되어 읽을 수 없습니다. 분석을 시작하면 새로 씁니다(손상된 파일은 남기지 않습니다).',
+  LAB_ANALYSIS_UNAVAILABLE: '분석 기록을 읽을 수 없습니다(너무 크거나 접근할 수 없습니다).',
+  LAB_OCCUPIED: '열려 있는 풀이가 있습니다. 풀이는 한 번에 하나만 열 수 있어, 계속하면 그 풀이는 닫힙니다.',
+  LAB_FAILED: '분석이 실패했습니다. 다시 시도해 주세요.',
+  LAB_NOT_FOUND: ANALYSIS_UNKNOWN_KO,
+  ANALYSIS_FOUND: ANALYSIS_FOUND_KO,
+  ANALYSIS_UNSURE: ANALYSIS_UNSURE_KO,
+  REPLAY_NOT_FOUND: '그 토너먼트의 기록을 찾을 수 없습니다.',
+  REPLAY_UNAVAILABLE: '그 토너먼트의 기록을 확인할 수 없습니다.',
+  REPLAY_UNSUPPORTED: '지원하지 않는 형식의 기록이라 분석하지 않습니다.',
+  REPLAY_LIMIT_EXCEEDED: '플레이 기록이 한 번에 읽을 수 있는 양을 넘었습니다.',
+};
+export const analysisError = (code) => ANALYSIS_ERRORS[code] ?? labError(code);
+
+const localDay = (iso) => (typeof iso === 'string' && !Number.isNaN(Date.parse(iso)) ? day(iso) : null);
+/** A tournament of the play record as a row to choose from. */
+export function analysisGameLabel(game) {
+  const parts = [localDay(game.savedAt) ?? `게임 ${game.gameId.slice(0, 8)}`];
+  if (Number.isSafeInteger(game.seatCount)) parts.push(`${game.seatCount}인`);
+  if (Number.isSafeInteger(game.completedHandCount)) parts.push(`${game.completedHandCount}핸드`);
+  return parts.join(' · ');
+}
+
+const STREETS_ALL = { preflop: '프리플랍', ...STREETS };
+const RUN_ENDS = {
+  USER: '분석을 중단했습니다.', REPLACED: '다른 풀이가 시작되어 분석이 멈췄습니다.', CLOSED: '연구실이 닫히면서 분석이 멈췄습니다.',
+  GRID_LOCKED: '측정 실행이 열려 분석이 멈췄습니다.', STUDY_BUSY: '학습실의 연습 상태를 확인할 수 없어 분석이 멈췄습니다.',
+  LAB_STUCK: '앞 풀이가 끝난 것을 확인하지 못해 분석을 이어 가지 못했습니다.', LAB_ANALYSIS_UNWRITTEN: '분석 기록을 쓰지 못해 멈췄습니다.', LAB_FAILED: '분석이 실패해 멈췄습니다.',
+};
+/** How far a run got, or how it ended. It holds no value. */
+export function analysisRunLine(run) {
+  if (!run) return '';
+  if (run.state === 'unknown') return ANALYSIS_UNKNOWN_KO;
+  const far = `${run.done}/${run.total}개`;
+  if (run.state === 'running') {
+    const at = run.current ? ` · 지금 ${STREETS_ALL[run.current.street]} 결정을 풀고 있습니다` : '';
+    return `분석 중 · 결정 ${far}${at}`;
+  }
+  const how = run.state === 'done' ? '분석이 끝났습니다.' : RUN_ENDS[run.code] ?? '분석이 멈췄습니다.';
+  return `${how} 결정 ${far}까지 기록했습니다. "결과 보기"를 누르세요.`;
+}
+
+/** Why a decision has no value, in the order of the record's closed list: each says no more than is so of every decision it is said of. */
+export const ANALYSIS_REASON_LABELS = Object.freeze({
+  'legacy-record': '옛 규칙으로 기록된 핸드', ante: '앤티가 있는 핸드', unreadable: '기록이 불완전하거나 서로 맞지 않음', payouts: '여러 순위에 상금이 있는 토너먼트',
+  forced: '시간 초과 등으로 자동 처리된 행동이 있음', multiway: '플랍을 세 명 이상이 봄', 'stack-range': '풀이기가 다루는 스택 깊이나 팟 크기 밖', 'no-preflop-range': '기준표가 다루지 않는 프리플랍 라인·크기·스택 깊이이거나 2인 테이블',
+  'line-not-in-tree': '앞의 행동이나 블라인드 비율이 푸는 게임에 없음', 'action-not-in-tree': '내 행동이 푸는 게임에 없음', 'hand-outside-range': '플랍에서 내 패가 추정 레인지 밖', 'table-missing': '3인 올인 표가 없음',
+  'rarely-played': '풀이에서 이 라인·패·행동이 거의 나오지 않음',
+});
+/** Why a decision was not solved, and whether trying again can change it. */
+export const ANALYSIS_CAUSE_LABELS = Object.freeze({
+  accuracy: '정확도 기준에 이르지 못함(다시 해도 같습니다)', 'too-large': '이 연구실이 푸는 크기를 넘음(다시 해도 같습니다)', deadline: '시한 안에 풀지 못함(다시 하면 풀릴 수 있습니다)',
+  memory: '메모리가 모자람(다른 프로그램을 닫고 다시 하면 풀릴 수 있습니다)', failed: '풀이가 실패함(다시 하면 풀릴 수 있습니다)',
+});
+export const ANALYSIS_AXES = Object.freeze({
+  street: { label: '거리', names: STREETS_ALL },
+  position: { label: '자리', names: null },
+  depth: { label: '유효 스택', names: { '0-10': '10BB 이하', '10-15': '10BB 초과 15BB 이하', '15-25': '15BB 초과 25BB 이하', '25-50': '25BB 초과 50BB 이하', '50+': '50BB 초과' } },
+  seats: { label: '인원', names: { 2: '2인', 3: '3인', '4-6': '4~6인', '7-9': '7~9인' } },
+  shift: { label: '어떻게 달랐나', names: { 'folded-too-much': '폴드했는데 더 나은 행동이 있었음', 'called-too-much': '콜했는데 폴드가 나았음', 'too-passive': '체크·콜했는데 벳·레이즈가 나았음', 'too-aggressive': '벳·레이즈했는데 체크·콜·폴드가 나았음', sizing: '벳·레이즈의 크기가 달랐음', none: '기록된 손실 없음(0.001BB 미만 포함)' } },
+  hand: { label: '시작 패', names: { pair: '포켓 페어', broadway: '두 장 모두 T 이상', ace: 'A와 9 이하', suited: '그 밖의 같은 무늬', offsuit: '그 밖의 다른 무늬' } },
+});
+
+const both = ({ chip, prize }, say = (value) => fineAmount(value, 'BB')) => `칩 EV 손실 ${say(chip)} · $EV 손실 ${say(prize)}`;
+/**
+ * The sums of one record, or of several (`merged`), as text: `head` how much of the tournament they speak of, `loss` what the
+ * counted decisions lost, `lines` what is not in the sum. `causes` names why decisions were not solved (one record only).
+ */
+export function analysisSummaryView({ totals, unreadableHands = 0, causes = null, merged = false }) {
+  const { decisions, counted, hypothetical, uncompared, notSolved, pending, lossBb } = totals;
+  const lines = [];
+  if (hypothetical > 0) lines.push(`레인지 밖 가상 비교 ${hypothetical}개는 합계에 넣지 않았습니다(견줄 행동이 없던 것도 여기에 셉니다).`);
+  if (pending > 0) lines.push(`이 기록에 아직 결과가 없는 결정이 ${pending}개 있습니다. ${merged ? '분석은 게임마다 따로 시작합니다.' : '이 게임을 고르고 "분석 시작"을 누르면 이어서 합니다.'}`);
+  if (notSolved > 0) lines.push(`풀이 결과가 없는 결정이 ${notSolved}개 있습니다${causes?.length ? `: ${causes.map(({ label, count: n }) => `${label} ${n}개`).join(' · ')}` : ''}.`);
+  if (unreadableHands > 0) lines.push(`읽지 못한 핸드 ${unreadableHands}개의 결정은 전체 수에 들어 있지 않습니다.`);
+  return {
+    head: `전체 ${decisions}개 결정 가운데 지원 ${counted + hypothetical + uncompared}개(이 기록에서 값이 나온 결정). 그 가운데 레인지 안인데 견줄 행동이 없던 결정은 ${uncompared}개입니다.`,
+    loss: counted === 0 ? '합계에 든 결정이 없습니다.' : `합계에 든 결정 ${counted}개의 손실: ${both(lossBb)} (승자 독식이라 두 값이 같습니다).`,
+    lines,
+  };
+}
+/** Of the decisions without a value, how many there are for each reason (those there are; the most first, then the list's order). */
+export function analysisReasonRows(totals) {
+  return Object.entries(ANALYSIS_REASON_LABELS).map(([reason, label]) => ({ reason, label, count: totals.excluded[reason] ?? 0 })).filter((row) => row.count > 0).sort((a, b) => b.count - a.count);
+}
+/** Of the decisions that were not solved, how many there are for each cause. */
+export function analysisCauseRows(decisions) {
+  return Object.entries(ANALYSIS_CAUSE_LABELS).map(([cause, label]) => ({ cause, label, count: decisions.filter((row) => row.status === 'not-solved' && row.cause === cause).length })).filter((row) => row.count > 0);
+}
+/** The cells of one axis as rows; `largest`, one of `decisions`, is there where the record names it (one game's). */
+export function analysisLeakRows(leaks, axis, decisions = []) {
+  const { names } = ANALYSIS_AXES[axis];
+  return (leaks?.[axis] ?? []).map((cell) => ({ name: names ? names[cell.name] ?? cell.name : cell.name ?? '자리 없음', decisions: cell.decisions, loss: both(cell.lossBb),
+    largest: cell.largest ? { id: cell.largest.id, text: oneLoss(decisions.find(({ id }) => id === cell.largest.id).value)(cell.largest.lossBb.chip) } : null }));
+}
+
+const compares = (row) => row.status === 'solved' && row.value.compared >= 2;
+const inSum = (row) => compares(row) && !row.value.outside;
+const inOrder = (a, b) => a.hand - b.hand || a.at - b.at;
+/** The decisions of a record in the order they are listed: the counted by their loss, what is compared but not counted, then those without a value. */
+export function analysisOrder(decisions) {
+  const solved = decisions.filter((row) => row.status === 'solved');
+  return {
+    valued: [...solved.filter(inSum).sort((a, b) => b.value.lossBb.chip - a.value.lossBb.chip || inOrder(a, b)), ...solved.filter((row) => !inSum(row)).sort(inOrder)],
+    valueless: decisions.filter((row) => row.status !== 'solved').sort(inOrder),
+  };
+}
+
+// An action of the solved game. What it is raised to counts from the start of the street, as the solve does.
+const stepText = ({ kind, to }, toCallBb = null) => {
+  if (kind === 'fold') return '폴드';
+  if (kind === 'check') return '체크';
+  if (kind === 'call') return Number.isFinite(toCallBb) && toCallBb > 0 ? `콜 ${fineAmount(toCallBb, 'BB')}` : '콜';
+  const name = kind === 'bet' ? '벳' : kind === 'raise' ? '레이즈' : '올인';
+  return Number.isFinite(to) ? `${name} ${fineAmount(to, 'BB')}${kind === 'raise' ? '까지' : ''}` : name;
+};
+const playedText = ({ street, shown }) => {
+  if (shown.action !== 'raise') return stepText({ kind: shown.action }, shown.toCallBb);
+  return stepText({ kind: street !== 'preflop' && shown.toCallBb === 0 ? 'bet' : 'raise', to: shown.toBb });
+};
+const sameStep = (a, b) => a.kind === b.kind && a.to === b.to;
+// A loss of a decision whose best action is another one is there, however small: it was rounded to thousandths.
+const oneLoss = ({ chosen, best }) => (value) => (value === 0 && !sameStep(chosen, best) ? '0.001BB 미만' : fineAmount(value, 'BB'));
+const lossText = (value) => both(value.lossBb, oneLoss(value));
+/** What the record says of a decision, in a few words: its loss, or why it has none. */
+export function analysisOutcome(row) {
+  if (row.status === 'pending') return '이 기록에 아직 결과가 없습니다';
+  if (row.status === 'not-solved') return ANALYSIS_CAUSE_LABELS[row.cause] ?? '풀이 결과가 없습니다';
+  if (row.status === 'excluded') return ANALYSIS_REASON_LABELS[row.reason] ?? '분석하지 않는 결정';
+  if (row.value.compared < 2) return row.value.outside ? '견줄 행동 없음 · 레인지 밖' : '견줄 행동 없음';
+  return `${lossText(row.value)}${row.value.outside ? ' · 레인지 밖 가상 비교(합계 밖)' : ''}`;
+}
+/** One line of the list of decisions. */
+export const analysisRowLabel = (row) => `핸드 ${row.hand} · ${STREETS_ALL[row.street] ?? '거리 모름'} · ${playedText(row)}`;
+
+// The bounds a solve must meet to give a value (training/solver/solution.js CONVERGED_SHARE, pf-lab-job.js GAIN_CLAIM_BB): a measure
+// over its bound that reads as the bound once it is rounded is said to be over it.
+const SHARE_BOUND = 0.005;
+const GAIN_BOUND = 0.01;
+const measureOf = (value, bound, say) => (Number.isFinite(value) ? value > bound && say(value) === say(bound) ? `${say(bound)} 초과` : say(value) : '—');
+// (Thousandths and ten-thousandths: finer than the bounds.)
+const sharePct = (value) => `${(value * 100).toFixed(3)}%`;
+const gainBb = (value) => `${value.toFixed(4)}BB`;
+const tableSeats = (count) => (count === 2 ? ['BTN/SB', 'BB'] : Array.from({ length: count }, (_, k) => {
+  const last = k - (count - 3);
+  if (last >= 0) return ['BTN', 'SB', 'BB'][last];
+  return last === -1 && count >= 5 ? 'CO' : `UTG${k === 0 ? '' : `+${k}`}`;
+}));
+const whole = (chips) => chips.toLocaleString('ko-KR');
+// (The record names the model and holds no error bound of the three-seat table: none is said.)
+const modelName = (model) => (model.kind === 'table-triple' ? '표본으로 만든 3인 올인 표' : pfModelName({ modelKind: model.kind, model }));
+/** How the game was solved that a decision was compared in: accuracy, and for push/fold what each stack was solved as. */
+function solvedLines({ kind, cause, measured }) {
+  if (measured === null) return [];
+  const missed = cause === 'accuracy';
+  if (kind === 'postflop') {
+    return [...(missed ? ['정확도 기준에 이르지 못해 값을 내지 않았습니다. 기준은 착취 가능성 0.5% 이하입니다.'] : []),
+      `푼 게임: 트리 ${treeLabel(measured.tree)} · 착취 가능성 ${measureOf(measured.exploitability, SHARE_BOUND, sharePct)}(그 거리를 시작할 때의 팟 대비) · 반복 ${measured.iterations}번. ${ANALYSIS_WHOLE_KO}`];
+  }
+  const { stacks, model } = measured;
+  const names = tableSeats(stacks.played.length);
+  return [...(missed ? ['정확도 기준에 이르지 못해 값을 내지 않았습니다. 기준은 풀이가 수렴하고 이득이 0.01BB 이하인 것입니다.'] : []),
+    `푼 게임: ${modelName(model)} · 이 모델에서 한 자리가 혼자 바꿔 얻는 이득은 최대 ${measureOf(measured.maxGainBb, GAIN_BOUND, gainBb)} · 반복 ${measured.iterations}번. ${ANALYSIS_WHOLE_KO}`,
+    `스택(빅 블라인드 ${whole(stacks.bb)}칩): ${stacks.played.map((chips, k) => `${names[k]} ${whole(chips)}칩 → 푼 스택 ${(stacks.solved[k] / 100).toFixed(2)}BB`).join(' · ')}`,
+    ...(stacks.rounded ? ['푼 스택은 0.01BB로 반올림했습니다.'] : []), ...(stacks.tied ? ['반올림으로 서로 다른 두 스택이 같아졌습니다.'] : [])];
+}
+// What INCOMPARABLE says of a board, of a game that has none yet.
+const PUSHFOLD_INCOMPARABLE = {
+  'line-not-reached': '모델에서는 이 라인이 거의 나오지 않아(0.1% 미만) 견줄 전략이 없습니다.',
+  'hand-not-possible': '모델에서는 이 패를 들고 이 자리에 오는 일이 사실상 없습니다.',
+};
+/** One decision: `title`, the `cards` and the situation it was made in, `result` (what the comparison says), and how it was solved. */
+export function analysisDecisionView(row) {
+  const { shown, value } = row;
+  const situation = [shown.position, Number.isSafeInteger(shown.seats) && shown.seats > 0 ? `${shown.seats}인` : null, Number.isFinite(shown.potBb) ? `팟 ${bb(shown.potBb)}BB` : null,
+    Number.isFinite(shown.toCallBb) ? `콜 금액 ${fineAmount(shown.toCallBb, 'BB')}` : null, Number.isFinite(shown.depthBb) ? `결정 때의 유효 스택 ${fineAmount(shown.depthBb, 'BB')}` : null, shown.potType ? potTypeLabel(shown.potType) : null];
+  const result = [];
+  if (value === null) {
+    result.push(row.status === 'excluded' || row.status === 'not-solved' ? `값 없음 — ${analysisOutcome(row)}.` : `${analysisOutcome(row)}.`);
+    if (row.reason === 'rarely-played') result.push((row.kind === 'pushfold' && PUSHFOLD_INCOMPARABLE[row.detail]) || INCOMPARABLE[row.detail]);
+    if (row.status !== 'pending') result.push(ANALYSIS_NO_VALUE_KO);
+  } else if (value.compared < 2) {
+    result.push('견줄 행동 없음 — 이 자리에서 값이 있는 행동이 하나뿐이라 손실을 말할 수 없습니다.');
+  } else {
+    const [chosen, best] = [value.chosen, value.best].map((action) => stepText(action, shown.toCallBb));
+    result.push(sameStep(value.chosen, value.best) ? `이 풀이에서 값이 가장 높은 행동을 골랐습니다: ${chosen}.` : `고른 행동 ${chosen} → 값이 가장 높은 행동 ${best}.`, `${lossText(value)}.`);
+  }
+  if (value !== null) {
+    if (value.outside) result.push('레인지 밖 가상 비교 — 내 패가 추정 레인지에 없습니다. 합계에 넣지 않습니다.');
+    result.push(`균형에서 고른 행동의 빈도 ${pct(value.frequency, 1)} · 모형의 행동 ${value.actions}개 가운데 견준 것 ${value.compared}개.`);
+  }
+  return { title: `핸드 ${row.hand} · ${STREETS_ALL[row.street] ?? '거리 모름'}`, hole: shown.hole ?? [], board: shown.board, situation: situation.filter(Boolean).join(' · '), played: `내 행동: ${playedText(row)}`,
+    result, solved: solvedLines(row), inHand: row.kind === 'postflop' && value !== null };
+}
+
+const MERGED_STATES = { outdated: '다른 규칙으로 푼 기록', newer: '더 새 버전의 기록', corrupt: '손상된 기록', unavailable: '읽지 못한 기록' };
+/** The games of the merged view: a line each, how many were added, and what the sum leaves out. */
+export function analysisMergedView({ games, unread }) {
+  const added = games.filter((game) => game.state === 'ok').length;
+  return {
+    head: `합친 토너먼트 ${added}개. 분석을 저장하지 않은 토너먼트는 들어 있지 않습니다.`,
+    left: [...Object.entries(MERGED_STATES).map(([state, label]) => [label, games.filter((game) => game.state === state).length]), ['한도 때문에 열지 않은 기록', unread]]
+      .filter(([, n]) => n > 0).map(([label, n]) => `${label} ${n}개는 합계에 들어 있지 않습니다.`),
+    games: games.map(({ gameId, state, savedAt }) => ({ gameId, text: [localDay(savedAt) ?? `게임 ${gameId.slice(0, 8)}`, MERGED_STATES[state]].filter(Boolean).join(' · ') })),
+  };
 }
