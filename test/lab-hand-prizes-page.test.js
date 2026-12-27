@@ -201,6 +201,16 @@ test('it leaves the screen with the result, and comes back with it: a cover, a l
     await page.controller.setMode('mine');
     await page.settled();
     assert.deepEqual(accuracies(page), [SAID], `${street}: back on the tab`);
+    // A gate that cannot be asked keeps the page covered, until one can.
+    page.hide();
+    page.svc.refusals['/api/lab/gate'] = { ok: false, code: 'LOCKED' };
+    page.back();
+    await page.settled();
+    assert.equal(page.controller.state.veiled, true);
+    saysNothing(page, `${street}: the gate could not be asked`);
+    page.checkGate();
+    await page.settled();
+    assert.deepEqual(accuracies(page), [SAID], `${street}: it could`);
     // Hidden; a measurement run is opened elsewhere; seen again while the gate's answer is on its way, and after it.
     page.hide();
     page.svc.locked = 'GRID_LOCKED';
@@ -213,18 +223,13 @@ test('it leaves the screen with the result, and comes back with it: a cover, a l
     assert.equal(page.controller.state.locked, true);
     saysNothing(page, `${street}: locked`);
     assert.equal(page.controller.state.accuracy, null);
-    // (Its line and its stop are what is left of it.)
-    if (street === 'turn') assert.equal(page.line(), '끝났습니다 · 반복 40 · 정확도는 결과와 함께 보입니다');
+    // (A lock lets go of a turn solve, with its line; a flop's stays the page's, and is read again once the run is over.)
+    assert.equal(page.controller.state.solve === null, street === 'turn');
     page.svc.locked = null;
     page.checkGate();
     await page.settled();
-    assert.deepEqual(accuracies(page), [SAID], `${street}: the run is over`);
-    // A gate that cannot be asked keeps the page covered.
-    page.hide();
-    page.svc.refusals['/api/lab/gate'] = { ok: false, code: 'LOCKED' };
-    page.back();
-    await page.settled();
-    if (page.controller.state.veiled) saysNothing(page, `${street}: the gate could not be asked`);
+    assert.equal(page.controller.state.locked, false);
+    assert.deepEqual(accuracies(page), street === 'turn' ? [] : [SAID], `${street}: the run is over`);
   }
 });
 
