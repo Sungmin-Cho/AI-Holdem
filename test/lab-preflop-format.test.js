@@ -305,3 +305,22 @@ test('B2b caps: the caps sentence of six seats in prize money says they keep two
   // the sentence of the label as before, then this one
   assert.ok(abstractionLine('caps-3332', six).startsWith(abstractionLine('caps-3332')), 'the chip sentence first');
 });
+
+// (the closed check of #498 PR-B2b, the coordinator's ruling) The sentence is said only of caps that keep two seats at some level, and
+// the level is read from those caps: a six-seat result in prize money solved before icm-v1 (caps-3333, an earlier service of this
+// change) is said as the label alone. Seven to nine seats and chip EV keep their sentence to the byte, and the six-seat sentence is
+// said once in the whole list.
+const CAPS_SENTENCE = (caps) => `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps}명). 상한에 닿으면 폴드·올인만 합니다. 설계 전 시제품에서 3벳부터 2명으로 줄이면 상한 3과 견줘 블라인드 밖 좌석의 EV가 6인 100BB에서 최대 0.018BB, 9인 100BB에서 최대 0.032BB 달라졌습니다(블라인드의 차이와 상한 3 자체의 효과는 재지 않았습니다).`;
+test('B2b caps: a six-seat result in prize money whose caps keep three seats at every level is not said to keep two; other sentences keep their bytes', () => {
+  const six = summaryFrom('six');
+  const sixChip = summaryFrom('sixChip');
+  assert.equal(abstractionLine('caps-3333', six), CAPS_SENTENCE('3/3/3/3'), 'caps-3333 in prize money: the label alone');
+  assert.equal(abstractionLine('caps-3333', sixChip), CAPS_SENTENCE('3/3/3/3'));
+  assert.equal(abstractionLine('caps-3322', { ...summaryFrom('four'), seats: 9 }), CAPS_SENTENCE('3/3/2/2'));
+  // the level from the caps (the first that keeps two)
+  assert.match(abstractionLine('caps-3332', six), /4벳부터 두 좌석까지만/);
+  assert.match(abstractionLine('caps-3222', six), /오픈부터 두 좌석까지만/);
+  // said once over every label of the result
+  const said = six.abstraction.map((label) => abstractionLine(label, six)).join(' ');
+  assert.equal(said.split('ICM 6인은').length - 1, 1, said);
+});
