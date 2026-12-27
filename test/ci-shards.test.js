@@ -90,17 +90,18 @@ test('run argv includes concurrency 1 and the 45-minute file timeout', () => {
 
 test('#206 named partitions reserve headroom for Windows recovery', () => {
   assert.deepEqual(new Set(Object.keys(NAMED)), new Set(['study-a', 'study-b', 'study-c', 'learning-a', 'learning-b', 'loop', 'loop-b', 'loop-c', 'recovery']));
-  assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js']);
+  assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js']);
   assert.deepEqual(NAMED['loop-b'], ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'policy-v3-gates.test.js',
     'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js',
     'lab-solver-threeway.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
-    'solver-threeway-terminals.test.js', 'lab-analysis-service.test.js']);
+    'solver-threeway-terminals.test.js']);
   assert.deepEqual(NAMED['loop-c'], ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
     'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
     'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
     'preflop-solver-split.test.js', 'preflop-solver-tree.test.js', 'lab-solver-match.test.js']);
-  assert.deepEqual(NAMED.recovery, ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js']);
+  assert.deepEqual(NAMED.recovery, ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js',
+    'solver-hot-workers.test.js', 'solver-kernel-hot.test.js']);
   assert.deepEqual(NAMED['study-a'], ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'game-loop-publish-rejection.test.js', 'lab-solver-policy.test.js']);
   assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'study-lock-permission.test.js']);
   assert.deepEqual(NAMED['study-c'], ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'lab-solver-process.test.js',
@@ -310,7 +311,7 @@ test('the CLI exits with the status of the shard it ran', (t) => {
     const helper = path.join(root, 'test', 'helpers', 'ci-shards.mjs');
     fs.copyFileSync(HELPER, helper);
     // `loop` is a NAMED shard with no hash-spread files: each file it lists gets the case's body.
-    assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js']);
+    assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js']);
     for (const file of NAMED.loop) fs.writeFileSync(path.join(root, 'test', file), body);
     const run = spawnSync(process.execPath, [helper, 'run', 'loop'], { cwd: root, encoding: 'utf8', env: noDetectEnv() });
     if (ok) assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);
