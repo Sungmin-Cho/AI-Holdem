@@ -69,17 +69,10 @@ export const NAMED = {
   // loop-c. lab-page (2.2 / 2.7, hashed) and server-security-gates (1.8 / 2.5, from recovery) came here into the room left.
   'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'policy-v3-gates.test.js',
     'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js',
-    // the three-player solver (#521): 1.3 / 1.1 min together on Windows Node 20 / 22 and 1.8 / 0.9 on Linux in its PR's run
-    // 51868292976, no file over 0.4. Unnamed, all nine go to Linux rest, which took 37.2 test minutes with them on Node 20 in that
-    // run. Over it, the last run of PR 530 (51861937442) and five of main (51855278731, 51837799504, 51705426740, 51642946115,
-    // 51549346557) loop-b has the lowest Windows max with them, 29.1 / 27.7, and Linux mixed 24.2 / 24.1; Linux rest is at 36.4 / 34.4
-    // without them and at 38.2 / 35.2 with them.
-    'lab-solver-threeway.test.js', 'lab-threeway-job.test.js', 'lab-threeway-service.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
-    'solver-threeway-presets.test.js', 'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
-    'solver-threeway-terminals.test.js',
     // the tournament analysis (#545) over the lab's service, a few whole solves in it: 2.2 min on Windows Node 20 and 0.8 on Linux in its
-    // PR's run 51930799876, where it was hashed into rest and took that to 35.5 on Windows. Over the five main runs and PR 529's named
-    // above, Linux rest is the one row over 35 (36.9 on Node 20) without it; loop-b has the lowest Windows max there, 28.9 / 27.7, and Linux mixed 23.3 / 24.1.
+    // PR's run 51930799876, where it was hashed into rest and took that to 35.5 on Windows. Over five main runs (51855278731, 51837799504,
+    // 51705426740, 51642946115, 51549346557) and PR 529's 51868292976, Linux rest is the one row over 35 (36.9 on Node 20) without it;
+    // loop-b has the lowest Windows max there, 28.9 / 27.7, and Linux mixed 23.3 / 24.1. The three-player solver (#521) left for recovery since.
     'lab-analysis-service.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
@@ -100,7 +93,15 @@ export const NAMED = {
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
   // reason; the lighter solver-kernel-* files spread by name. solver-kernel itself moved to loop at #470.
   // server-security-gates left for loop-b at #514.
-  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js'],
+  recovery: ['app-recovery-exit.test.js', 'release-verifier.test.js', 'relay-seat-scoping.test.js', 'study-service-recovery.test.js', 'mutex-release.test.js', 'study-lock-followups.test.js', 'fold-resume-sweep-depth.test.js', 'solver-kernel-workers.test.js',
+    // the three-player solver and its lab service (#521): 2.9 min together on Windows Node 20 and 2.4 on Linux in the run 52050538465 of
+    // the service's PR, no file over 0.6; unnamed, all twelve would go to Linux rest. They were in loop-b, which ran 37.4 min in that run,
+    // lab-analysis-service (3.0) in it too. Over six main runs (52022992292, 52007081111, 51994046688, 51953038624, 51932553645,
+    // 51912494071; Node 20 | 22, the newer files at their minutes of that run) loop-b is at 30.4/36.5 | 29.3/36.2 with them and
+    // 27.6/33.5 | 26.8/33.5 without, and recovery, whose max is the lowest on Node 20, at 30.7/31.5 | 27.6/30.9 with them. Both are Linux mixed.
+    'lab-solver-threeway.test.js', 'lab-threeway-job.test.js', 'lab-threeway-service.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
+    'solver-threeway-presets.test.js', 'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
+    'solver-threeway-terminals.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land. lab-service was hashed into
   // study-b (2.5 min on Windows). lab-solver-process (#445): the solver child's relay and lifetime with real processes,
   // 1.7 / 1.8 min on Windows Node 20 / 22 and 1.4 / 1.5 on Linux in its PR's run 50255218647 (attempt 1, in study-a).
