@@ -171,7 +171,7 @@ test('S6: a played line goes by the tree\'s own sizes: at a bound it is inside, 
   const tree = treeOf([40, 40], 100);
   assert.deepEqual(tree.nodes[0].actions, ['f', 'l', 'r300', 'a']);
   const open = (to, bb = 100) => line(tree, [[0, 'raise', to], [1, 'call']], bb);
-  assert.deepEqual(open(300), { history: '0r300 1c', projected: [], raises: [{ name: 'open-size', played: 3, solved: 3 }] });
+  assert.deepEqual(open(300), { history: '0r300 1c', projected: [], raises: [{ name: 'open-size', chips: 300, solved: 3 }] });
   // two thirds to one and a half; nine tenths to eleven
   assert.deepEqual([200, 199, 450, 451].map((to) => open(to)?.projected ?? null), [['open-size'], null, ['open-size'], null]);
   assert.deepEqual([270, 269, 330, 331].map((to) => open(to).projected.length), [0, 1, 0, 1]);
@@ -237,8 +237,8 @@ test('S5, S6: a heads-up hand with an ante becomes a spot: the solve\'s ranges, 
     const reach = reachReader(resultOf(treeOf([40, 40], 100), uneven), 2)('0r300 1c').map(rangeOfReach);
     if (street === 'flop') assert.deepEqual(made.spec.ranges, [reach[1], reach[0]], 'as they are');
     else assert.equal(Math.max(...Object.values(made.spec.ranges[0])), 1);
-    assert.deepEqual(made.context.ranges.played, { stacks: [{ position: 'SB', played: 40, solved: 40 }, { position: 'BB', played: 40, solved: 40 }], raises: [{ name: 'open-size', played: 3.3, solved: 3 }],
-      flop: { played: { pot: 7.6, behind: 35.7 }, solved: { pot: 7, behind: 36 } } });
+    assert.deepEqual(made.context.ranges.played, { blind: 100, stacks: [{ position: 'SB', chips: 4000, solved: 40 }, { position: 'BB', chips: 4000, solved: 40 }], raises: [{ name: 'open-size', chips: 330, solved: 3 }],
+      pot: { chips: 760, solved: 7 }, behind: { chips: 3570, solved: 36 } });
     assert.deepEqual([made.context.ranges.source, made.context.ranges.history, made.context.ranges.projection], ['preflop-solver', '0r300 1c', []]);
     assert.deepEqual([Object.hasOwn(made.context.ranges, 'method'), made.context.ranges.method], street === 'flop' ? [false, undefined] : [true, COACH_RANGE_METHOD.id], 'whether they were reweighted since the flop is said');
   }
@@ -249,26 +249,36 @@ test('S5, S6: a heads-up hand with an ante becomes a spot: the solve\'s ranges, 
   assert.deepEqual(replaySpot(plain, idOn(plain, 'turn'), NO_CHART, { tree: 'light', solved: solves() }).spec.pot, 6);
 });
 
-test('S6: a size that differs from the solve\'s by however little is told as another', () => {
-  // (a big blind of 100000: an open to 300001 is 3.00001 of it)
-  const { replay } = play({ stacks: [4_000_000, 4_000_100], blinds0: [50_000, 100_000], act: (legal, label, street) => (street === 'preflop' ? (label === 'BTN/SB' && legal.callAmount === 50_000 ? ['raise', 300_001] : ['call']) : passive(legal)) });
-  const { played } = replaySpot(replay, idOn(replay, 'turn'), NO_CHART, { tree: 'light', solved: solves() }).context.ranges;
-  assert.deepEqual(played.raises, [{ name: 'open-size', played: 3.00001, solved: 3 }]);
-  assert.deepEqual(played.flop, { played: { pot: 7.00002, behind: 35.99999 }, solved: { pot: 7, behind: 36 } });
-  assert.deepEqual(played.stacks.map((one) => one.played !== one.solved).sort(), [false, true]);
-  const { lines } = rangeSourceTexts({ origin: 'replay', seated: 2, potType: 'srp', positions: ['BB', 'SB'], tree: 'light', ranges: { source: 'preflop-solver', seats: 2, stacksBb: [40, 40], anteBbPercent: 100, history: '0r300 1c', projection: [], abstraction: [], played } }, { street: 'turn', pot: 7, stack: 36, tree: {} });
-  assert.match(lines.join('\n'), /오픈 실제 3\.00001BB, 푼 판 3BB/);
-  assert.match(lines.join('\n'), /실제 팟 7\.00002BB·남은 스택 35\.99999BB, 푼 판 팟 7BB·남은 스택 36BB/);
-  // rounded once, to as few places more as tell the two apart: 3.10499 is 3.1, not the 3.11 that rounding it twice would make of it
-  const at = (to, unit = 1, stack = 4_000_499 * unit) => { const { replay: one } = play({ stacks: [stack, stack], blinds0: [50_000 * unit, 100_000 * unit], act: (legal, label, street) => (street === 'preflop' ? (label === 'BTN/SB' && legal.callAmount === 50_000 * unit ? ['raise', to] : ['call']) : passive(legal)) });
-    const { ranges } = replaySpot(one, idOn(one, 'turn'), NO_CHART, { tree: 'light', solved: solves() }).context;
-    return rangeSourceTexts({ origin: 'replay', seated: 2, potType: 'srp', positions: ['BB', 'SB'], tree: 'light', ranges: { ...ranges, seats: 2, stacksBb: [40, 40], anteBbPercent: 100, history: '0r300 1c', abstraction: [] } }, { street: 'turn', pot: 7, stack: 36, tree: {} }).lines.join('\n'); };
-  assert.match(at(300_401), /시작 스택: SB 실제 40\.005BB, 푼 판 40BB[\s\S]*오픈 실제 3\.004BB, 푼 판 3BB/);
-  assert.match(at(310_499), /오픈 실제 3\.1BB, 푼 판 3BB/);
-  // a big blind of a million million: what is a chip more is still more, and what is a chip less than 3.105 is not that
-  const large = 10_000_000;
-  assert.match(at(3_000_000_000_001, large, 40_000_000_000_001), /시작 스택: SB 실제 40\.000000000001BB, 푼 판 40BB[\s\S]*오픈 실제 3\.000000000001BB, 푼 판 3BB/);
-  assert.match(at(3_104_999_999_999, large), /오픈 실제 3\.1BB, 푼 판 3BB/);
+test('S6: what was played goes as chips and the blind they are of, and is told rounded once from those, to as few places as tell it from what was solved', () => {
+  /** The lines of a hand of two stacks of `stack` whose small blind opens to `to` and is called (blinds of `bb / 2` and `bb`), or limps in when `to` is null. */
+  const lines = ({ bb, stack, to = null, other = stack }) => {
+    const { replay } = play({ stacks: [stack, other], blinds0: [bb / 2, bb], act: (legal, label, street) => (street === 'preflop' ? (to !== null && label === 'BTN/SB' && legal.callAmount === bb / 2 ? ['raise', to] : passive(legal)) : passive(legal)) });
+    const made = replaySpot(replay, idOn(replay, 'turn'), NO_CHART, { tree: 'light', solved: solves() });
+    assert.equal(made.eligible, true, made.reason);
+    const { ranges } = made.context;
+    assert.deepEqual([ranges.played.blind, ranges.played.stacks.map(({ chips }) => chips).sort((x, y) => x - y)], [bb, [stack, other].sort((x, y) => x - y)]);
+    return rangeSourceTexts({ origin: 'replay', seated: 2, potType: 'srp', positions: ['BB', 'SB'], tree: 'light', ranges: { ...ranges, seats: 2, stacksBb: [40, 40], anteBbPercent: 100, abstraction: [] } }, { street: 'turn', pot: 7, stack: 36, tree: {} }).lines.join('\n');
+  };
+  // a big blind of 100000: a chip more than 3 of it, and a stack a little over the other
+  const little = lines({ bb: 100_000, stack: 4_000_000, other: 4_000_100, to: 300_001 });
+  assert.match(little, /오픈 실제 3\.00001BB, 푼 판 3BB/);
+  assert.match(little, /실제 팟 7\.00002BB·남은 스택 35\.99999BB, 푼 판 팟 7BB·남은 스택 36BB/);
+  assert.match(little, /시작 스택: (SB|BB) 실제 40\.001BB, 푼 판 40BB$/m, 'the one that differs');
+  // rounded once: 3.10499 is 3.1, not the 3.11 that rounding it twice would make of it
+  assert.match(lines({ bb: 100_000, stack: 4_000_499, to: 310_499 }), /시작 스택: SB 실제 40\.005BB, 푼 판 40BB · BB 실제 40\.005BB, 푼 판 40BB[\s\S]*오픈 실제 3\.1BB, 푼 판 3BB/);
+  assert.match(lines({ bb: 100_000, stack: 4_000_000, to: 300_401 }), /오픈 실제 3\.004BB, 푼 판 3BB/);
+  // the same as what was solved: nothing is said of it
+  assert.doesNotMatch(lines({ bb: 100_000, stack: 4_000_000, to: 300_000 }), /푼 판 3BB|시작 스택: SB|플랍에 들어갈 때/);
+  // blinds as large as whole numbers go: a quotient of doubles falls on the wrong side of a half, or is that of the solve
+  for (const [hand, said, not] of [
+    [{ bb: 1_000_000_000_000, stack: 40_000_000_000_001, to: 3_000_000_000_001 }, [/SB 실제 40\.000000000001BB, 푼 판 40BB/, /오픈 실제 3\.000000000001BB, 푼 판 3BB/]],
+    [{ bb: 1_000_000_000_000, stack: 40_000_000_000_000, to: 3_104_999_999_999 }, [/오픈 실제 3\.1BB, 푼 판 3BB/]],
+    [{ bb: 99_999_999_999_998, stack: 4_000_249_999_999_920, to: 299_999_999_999_994 }, [/SB 실제 40\.003BB, 푼 판 40BB/, /남은 스택 36\.003BB, 푼 판 팟 7BB/], /오픈 실제/],
+    [{ bb: 100_000_000_000_002, stack: 2_500_500_000_000_050 }, [/SB 실제 25\.005BB, 푼 판 25BB/]],
+    [{ bb: 100_000_000_000_002, stack: 2_501_000_000_000_050 }, [/SB 실제 25\.00999999999999\d*BB, 푼 판 25\.01BB/]],
+    [{ bb: 100_000_000_000_002, stack: 4_000_000_000_000_080, to: 300_050_000_000_006 }, [/오픈 실제 3\.0005BB, 푼 판 3BB/]],
+    [{ bb: 100_000_000_000_162, stack: 4_000_000_000_006_480, to: 310_500_000_000_503 }, [/오픈 실제 3\.1BB, 푼 판 3BB/]],
+  ]) { const told = lines(hand); for (const one of said) assert.match(told, one); if (not) assert.doesNotMatch(told, not); }
 });
 
 test('S5: a range the board leaves no hand of is the solve\'s trouble, not the record\'s', () => {
@@ -310,7 +320,7 @@ test('S6: the stacks go to the solve as they were dealt, by seat; the larger one
   assert.deepEqual([made.eligible, lab.asked], [true, [{ stacksBb: [100, 100], anteBbPercent: 100 }]]);
   assert.deepEqual(made.context.ranges.projection, ['stack']);
   const big = limp.replay.startStacks[seatOfBig] / 100;
-  assert.deepEqual([made.spec.pot, made.spec.stack, made.context.ranges.played.flop.solved], [3, Math.min(99, big === 102 ? 100 : 98), { pot: 3, behind: 98 }]);
+  assert.deepEqual([made.spec.pot, made.spec.stack, made.context.ranges.played.pot, made.context.ranges.played.behind.solved], [3, Math.min(99, big === 102 ? 100 : 98), { chips: 300, solved: 3 }, 98]);
   // out of the range a solve takes
   for (const stacks of [[1499, 4000], [10001, 10002]]) {
     const hand = play({ stacks, act: passive }).replay;

@@ -17,7 +17,7 @@ const CAPABLE = { ...PRESETS, labViews: 1, solvedRanges: 1, preflop: { seats: { 
 const BODY = { seats: 2, stacksBb: [40, 38.5], anteBbPercent: 100, payouts: null };
 const LABELS = ['tree-v2', 'eqr-v1-uncalibrated'];
 const RANGES = { source: 'preflop-solver', method: 'coach', specHash: 'f'.repeat(64), seats: 2, stacksBb: [40, 38.5], anteBbPercent: 100, history: '0r300 1c', eqr: { id: 'v1', status: 'uncalibrated' }, abstraction: LABELS, projection: ['open-size'], depthBb: 38.5, heroOutside: false,
-  played: { stacks: [{ position: 'SB', played: 40, solved: 40 }, { position: 'BB', played: 38.5, solved: 38.5 }], raises: [{ name: 'open-size', played: 3.4, solved: 3 }], flop: { played: { pot: 7.8, behind: 34.1 }, solved: { pot: 7, behind: 34.5 } } } };
+  played: { blind: 100, stacks: [{ position: 'SB', chips: 4000, solved: 40 }, { position: 'BB', chips: 3850, solved: 38.5 }], raises: [{ name: 'open-size', chips: 340, solved: 3 }], pot: { chips: 780, solved: 7 }, behind: { chips: 3410, solved: 34.5 } } };
 const classes = Object.fromEntries(HAND_CLASSES.map((cls) => [cls, { mass: 0.5, strategy: [0.2, 0.3, 0.5], value: 0.1 }]));
 // (what the lab's views read besides a node, as test/lab-views-page.test.js scripts it)
 const EXTRA = { classes: [{ cls: 'AA', value: 1.5 }], categories: { made: [{ id: 'overpair', combos: 6, share: 1, classes: ['AA'] }], draws: [{ id: 'gutshot', combos: 2, share: 0.25, classes: ['AA'] }] },
@@ -478,6 +478,34 @@ test('S10: the offer to start a hand\'s solve in the place of another goes with 
   }
 });
 
+test('S10: the offer goes with the link it was made for: another decision of the hand linked since, its start never sent, does not keep it', async (t) => {
+  const { svc, pre } = solvedService();
+  const page = await open(t, { svc, search: HAND });
+  pressIn(solvedBox(page), '턴');
+  await page.settled();
+  pre.occupied = 'c'.repeat(24);
+  pressIn(solvedBox(page), '이 판부터 풀기');
+  await page.settled();
+  assert.ok(page.view().includes('그 풀이를 닫고 풀기'));
+  page.$('tab-mine').click();
+  await page.settled();
+  pressIn(solvedBox(page), '플랍');
+  await page.settled();
+  // (the second start waits for its turn behind the gate's answer, and the tab is left before it comes)
+  const gate = svc.hold('/api/lab/gate');
+  page.checkGate();
+  await gate.reached;
+  pressIn(solvedBox(page), '이 판부터 풀기');
+  page.$('tab-mine').click();
+  gate.go();
+  await page.settled();
+  assert.equal(svc.sent('/api/lab/preflop-solve', 'POST').length, 1, 'the second start was not sent');
+  await page.controller.openHand(GAME, 8);
+  page.$('tab-preflop').click();
+  await page.settled();
+  assert.equal(page.view().includes('그 풀이를 닫고 풀기'), false);
+});
+
 test('S10: a lock and a cover take the list off with what its rows say; it is read again after', async (t) => {
   const { svc } = solvedService();
   const page = await open(t, { svc, search: HAND });
@@ -632,7 +660,7 @@ test('S9: a played hand says both the sizes it had and those that were solved, o
   assert.doesNotMatch(said, /카드 제거/, 'nobody folded');
   assert.deepEqual(simplified, LABELS.map((label) => abstractionLine(label)));
   // the last pot the same with another opening size: the sizes are said all the same; stacks that were cut too
-  const same = rangeSourceTexts({ ...context, ranges: { ...RANGES, played: { ...RANGES.played, stacks: [{ position: 'SB', played: 102, solved: 100 }, { position: 'BB', played: 100, solved: 100 }], flop: { played: { pot: 7, behind: 34 }, solved: { pot: 7, behind: 34 } } } } }, spec).lines.join('\n');
+  const same = rangeSourceTexts({ ...context, ranges: { ...RANGES, played: { ...RANGES.played, stacks: [{ position: 'SB', chips: 10200, solved: 100 }, { position: 'BB', chips: 10000, solved: 100 }], pot: { chips: 700, solved: 7 }, behind: { chips: 3400, solved: 34 } } } }, spec).lines.join('\n');
   assert.match(same, /오픈 실제 3\.4BB/);
   assert.match(same, /시작 스택: SB 실제 102BB, 푼 판 100BB/);
   assert.doesNotMatch(same, /플랍에 들어갈 때/);
@@ -651,7 +679,7 @@ test('S9: a played hand says both the sizes it had and those that were solved, o
   assert.match(help['help-record'][1], /기준표의 레인지를 쓰지 않으므로/);
   assert.doesNotMatch(help['help-record'][1], /레인지는 프리플랍 풀이의 결과/);
   // two sizes that differ by less than is told are told to as many places as tell them apart (a stack is rarely a round number of blinds)
-  const fine = rangeSourceTexts({ ...context, ranges: { ...RANGES, played: { stacks: [{ position: 'SB', played: 40.0049, solved: 40 }, { position: 'BB', played: 2345 / 150, solved: 15.63 }], raises: [{ name: 'open-size', played: 3.0001, solved: 3 }], flop: { played: { pot: 7.0002, behind: 34.5 }, solved: { pot: 7, behind: 34.5 } } } } }, spec).lines.join('\n');
+  const fine = rangeSourceTexts({ ...context, ranges: { ...RANGES, played: { blind: 30000, stacks: [{ position: 'SB', chips: 1200147, solved: 40 }, { position: 'BB', chips: 469000, solved: 15.63 }], raises: [{ name: 'open-size', chips: 90003, solved: 3 }], pot: { chips: 210006, solved: 7 }, behind: { chips: 1035000, solved: 34.5 } } } }, spec).lines.join('\n');
   assert.match(fine, /SB 실제 40\.005BB, 푼 판 40BB · BB 실제 15\.633BB, 푼 판 15\.63BB$/m);
   assert.match(fine, /오픈 실제 3\.0001BB, 푼 판 3BB/);
   assert.match(fine, /실제 팟 7\.0002BB·남은 스택 34\.5BB, 푼 판 팟 7BB·남은 스택 34\.5BB/);

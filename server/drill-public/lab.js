@@ -1891,6 +1891,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const { gameId, handNo } = state.solvedHand;
     const { decisionId, street, tree, body } = refused;
     leaveTab('preflop');
+    dropLink();
     state.link = { gameId, handNo, decisionId, street, tree, body, solveId: null };
     emit();
     return startLinked();

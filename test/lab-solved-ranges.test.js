@@ -201,7 +201,7 @@ test('S7: a hand of a two-seat table with an ante: its decisions are listed as o
     assert.deepEqual([got.context.origin, got.context.gameId, got.context.seated, got.context.positions], ['replay', game.gameId, 2, ['BB', 'SB']]);
     const { ranges } = got.context;
     assert.deepEqual([ranges.source, ranges.history, ranges.eqr.id, ranges.projection, ranges.depthBb], ['preflop-solver', '0r300 1c', 'v1', [], 40]);
-    assert.deepEqual(ranges.played.flop, { played: { pot: 7, behind: 36 }, solved: { pot: 7, behind: 36 } });
+    assert.deepEqual([ranges.played.blind, ranges.played.pot, ranges.played.behind], [50, { chips: 350, solved: 7 }, { chips: 1800, solved: 36 }]);
   }
   // the turn decision is solved as any turn decision
   const turn = await json('POST', 'hand-spot', askFor(game, 'turn'));
@@ -220,7 +220,7 @@ test('S7: the game a hand asks for is its own: its ante and each seat\'s stack, 
   assert.deepEqual([none.reason, none.preflop.stacksBb, none.preflop.anteBbPercent], ['preflop-unsolved', [40, 40], 0]);
   writeCrafted(it.cache, plain, { chance: even });
   const found = await it.json('POST', 'hand-spot', askFor(game, 'turn'));
-  assert.deepEqual([found.eligible, found.context.ranges.anteBbPercent, found.context.ranges.played.flop.solved], [true, 0, { pot: 6, behind: 37 }]);
+  assert.deepEqual([found.eligible, found.context.ranges.anteBbPercent, found.context.ranges.played.pot.solved, found.context.ranges.played.behind.solved], [true, 0, 6, 37]);
   // the second hand: what the first one moved, by seat
   const two = await playScriptedHands(newDir('game'), { aiCount: 1, startStack: 2000, ante: 100, hands: [HANDS, { ...HANDS, hero: 'BB', holes: { user: ['As', 'Kd'] } }] });
   const second = two.replays[1];

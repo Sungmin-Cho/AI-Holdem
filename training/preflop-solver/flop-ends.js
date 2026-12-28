@@ -69,8 +69,8 @@ const RAISES = Object.freeze(['open-size', '3bet-size', '4bet-size']);
 /**
  * Follows a played hand's preflop actions through the tree of a solve: a call, a check and a fold as they are, a raise as the one the tree has
  * at that decision (it has one size there). `actions`: [{ seat, action: 'fold' | 'check' | 'call' | 'raise', to (chips, of a raise), allIn }],
- * `bb` the big blind in chips. Returns { history, projected, raises: [{ name, played, solved }] } (big blinds; `projected` names the raises more than
- * a tenth off), or null: an action the tree has not, an all-in, a size more than half as large again or less than two thirds, or a hand that is
+ * `bb` the big blind in chips. Returns { history, projected, raises: [{ name, chips, solved }] } (`chips` as played, `solved` in big
+ * blinds; `projected` names the raises more than a tenth off), or null: an action the tree has not, an all-in, a size more than half as large again or less than two thirds, or a hand that is
  * not at one of the tree's flop ends afterwards. Whole numbers throughout: a size at a bound is inside it, whatever the chips.
  */
 export function treeLine(tree, actions, bb) {
@@ -93,7 +93,7 @@ export function treeLine(tree, actions, bb) {
       if (300n * chips < 2n * blind * size || 200n * chips > 3n * blind * size) return null;
       const name = RAISES[raises.length];
       if (1000n * chips < 9n * blind * size || 1000n * chips > 11n * blind * size) projected.push(name);
-      raises.push({ name, played: to / bb, solved: Number(size) / 100 });
+      raises.push({ name, chips: to, solved: Number(size) / 100 });
     }
     if (code === null || !node.actions.includes(code)) return null;
     history = `${history}${history === '' ? '' : ' '}${seat}${code}`;

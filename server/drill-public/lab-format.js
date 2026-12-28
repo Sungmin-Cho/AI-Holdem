@@ -441,24 +441,34 @@ const fromSolve = (context) => context?.ranges?.source === 'preflop-solver';
 const solvedGame = ({ seats, stacksBb, anteBbPercent, abstraction }) => ({ seats, stacksBb, anteBbPercent, abstraction, positions: preflopPositions(seats), utility: { kind: 'chip' } });
 const sideNames = (context) => [0, 1].map((side) => context.positions?.[side] ?? (side === 0 ? '먼저 행동하는 쪽' : '나중에 행동하는 쪽'));
 const RAISE_NAMES = { 'open-size': '오픈', '3bet-size': '3벳', '4bet-size': '4벳' };
-/** Two sizes as they are told: to two places, and where that would make two that differ the same, to as few more as tell them apart. */
-function apart(was, solved) {
-  let told = [bb(was), bb(solved)];
-  for (let places = 3; places < 14 && was !== solved && told[0] === told[1]; places += 1) told = [was, solved].map((x) => (places > 12 ? String(x) : String(Number(x.toFixed(places)))));
-  return told;
+/**
+ * What was played, `chips` of a big blind of `blind`, beside what was solved, `solved` big blinds (whole hundredths): null where they are the same, else
+ * what is said of each. Compared and rounded (the half up) in whole numbers, once, to two places, and where that would make the two the same to as few
+ * more as tell them apart: a quotient of large chips can fall on the wrong side of a half, or on the solve's own size.
+ */
+function apart(chips, blind, solved) {
+  const [played, one, hundredths] = [BigInt(chips), BigInt(blind), BigInt(Math.round(solved * 100))];
+  if (played * 100n === hundredths * one) return null;
+  for (let places = 2, unit = 100n; ; places += 1, unit *= 10n) {
+    const told = (2n * played * unit + one) / (2n * one);
+    if (told * 100n !== hundredths * unit) return [`${told / unit}.${String(told % unit).padStart(places, '0')}`.replace(/\.?0+$/, ''), bb(solved)];
+  }
 }
-const wasSolved = (was, solved) => { const [one, other] = apart(was, solved); return `실제 ${one}BB, 푼 판 ${other}BB`; };
 /** What of a played hand was not as it was solved: the stacks, each raise, the pot and what was behind as the flop came. Only what differs. */
 function playedLines({ played }) {
   if (!played) return [];
+  const { blind, stacks, raises, pot, behind } = played;
   const lines = [];
-  const stacks = played.stacks.filter((one) => one.played !== one.solved);
-  if (stacks.length) lines.push(`시작 스택: ${stacks.map(({ position, played: was, solved }) => `${position} ${wasSolved(was, solved)}`).join(' · ')}`);
-  const raises = played.raises.filter((one) => one.played !== one.solved);
-  if (raises.length) lines.push(`프리플랍 크기: ${raises.map(({ name, played: was, solved }) => `${RAISE_NAMES[name] ?? name} ${wasSolved(was, solved)}`).join(' · ')}`);
-  const { played: was, solved } = played.flop;
-  const [pots, behinds] = [apart(was.pot, solved.pot), apart(was.behind, solved.behind)];
-  if (was.pot !== solved.pot || was.behind !== solved.behind) lines.push(`플랍에 들어갈 때: 실제 팟 ${pots[0]}BB·남은 스택 ${behinds[0]}BB, 푼 판 팟 ${pots[1]}BB·남은 스택 ${behinds[1]}BB. 팟과 스택은 실제 값으로 풀고 레인지만 푼 판에서 가져왔습니다`);
+  const others = (list, nameOf) => list.flatMap((one) => { const told = apart(one.chips, blind, one.solved); return told ? [`${nameOf(one)} 실제 ${told[0]}BB, 푼 판 ${told[1]}BB`] : []; });
+  const started = others(stacks, ({ position }) => position);
+  if (started.length) lines.push(`시작 스택: ${started.join(' · ')}`);
+  const raised = others(raises, ({ name }) => RAISE_NAMES[name] ?? name);
+  if (raised.length) lines.push(`프리플랍 크기: ${raised.join(' · ')}`);
+  const [pots, behinds] = [apart(pot.chips, blind, pot.solved), apart(behind.chips, blind, behind.solved)];
+  if (pots || behinds) {
+    const [[wasPot, solvedPot], [wasBehind, solvedBehind]] = [pots ?? [bb(pot.solved), bb(pot.solved)], behinds ?? [bb(behind.solved), bb(behind.solved)]];
+    lines.push(`플랍에 들어갈 때: 실제 팟 ${wasPot}BB·남은 스택 ${wasBehind}BB, 푼 판 팟 ${solvedPot}BB·남은 스택 ${solvedBehind}BB. 팟과 스택은 실제 값으로 풀고 레인지만 푼 판에서 가져왔습니다`);
+  }
   return lines;
 }
 function solvedSpotLines(spec, context) {

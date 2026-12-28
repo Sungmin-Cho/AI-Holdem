@@ -359,9 +359,9 @@ function solvedSource(prefix, { dealt, sawFlop, bb, flopAt }, solved) {
   const projected = [...(starts.some((x) => x > SOLVED_BB.most) ? ['stack'] : []), ...line.projected];
   return { rangeOf: (pid) => ranges[seatOf(pid)], positionOf: (pid) => ['SB', 'BB'][seatOf(pid)], spotKeys: [], seated: 2, potType: POT_NAMES[end.potType], projected,
     depth: Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb, openBb: null, threeBetBb: null,
-    // (What was played is said beside what was solved as it was, not rounded: who tells the two rounds them, once.)
-    solved: { origin: result.originOf(line.history), raises: line.raises.map(({ name, played, solved: size }) => ({ name, played, solved: size })),
-      stacks: pids.map((pid, seat) => ({ position: ['SB', 'BB'][seat], played: prefix.startStacks[pid] / bb, solved: stacks[seat] / 100 })), end: { pot: end.pot / 100, behind: end.behind / 100 } } };
+    // (What was played is said in chips beside what was solved in big blinds: who tells the two compares and rounds them, once, in whole numbers.)
+    solved: { origin: result.originOf(line.history), raises: line.raises,
+      stacks: pids.map((pid, seat) => ({ position: ['SB', 'BB'][seat], chips: prefix.startStacks[pid], solved: stacks[seat] / 100 })), end: { pot: end.pot / 100, behind: end.behind / 100 } } };
 }
 
 const emptyRange = () => Object.assign(new Error('a range of the solve has no hand left'), { code: 'SOLVER_RANGE_EMPTY' });
@@ -532,7 +532,7 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
     spotKeys: source.spotKeys, seated: source.seated, positions, potType: source.potType,
     // Whether the solve holds the host's hand is read from the ranges the solve will use (weights below 0.0001 are gone).
     outside: !(normal.ranges[heroSide][classOfCards(hole)] > 0), projected: source.projected, depthBb: round4(source.depth), openBb: source.openBb, threeBetBb: source.threeBetBb,
-    ...(solved === null ? {} : { solved: { ...source.solved, flop: { pot: before[flopAt].pot / bb, behind: Math.min(...sawFlop.map((pid) => before[flopAt].stack[pid])) / bb } } }),
+    ...(solved === null ? {} : { solved: { ...source.solved, flop: { blind: bb, pot: before[flopAt].pot, behind: Math.min(...sawFlop.map((pid) => before[flopAt].stack[pid])) } } }),
   };
 }
 
@@ -617,7 +617,8 @@ export function replaySpot(replay, decisionId, chartOf, { tree = 'standard', str
   const context = { origin: 'replay', handNo: replayPrefix(replay, decisionId, { ante }).handNo, decisionId, seated: found.seated, potType: found.potType,
     positions: found.positions, tree, ...(solved === null ? { openBb: found.openBb, threeBetBb: found.threeBetBb } : {}),
     ranges: solved !== null ? { source: 'preflop-solver', ...(flop ? {} : { method: COACH_RANGE_METHOD.id }), ...found.solved.origin, projection: found.projected, depthBb: found.depthBb, heroOutside: found.outside,
-      played: { stacks: found.solved.stacks, raises: found.solved.raises, flop: { played: found.solved.flop, solved: found.solved.end } } } : { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false,
+      played: { blind: found.solved.flop.blind, stacks: found.solved.stacks, raises: found.solved.raises,
+        pot: { chips: found.solved.flop.pot, solved: found.solved.end.pot }, behind: { chips: found.solved.flop.behind, solved: found.solved.end.behind } } } : { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false,
       projected: found.projected.length > 0, projection: found.projected, depthBb: found.depthBb, heroOutside: found.outside } };
   const hero = { side: found.heroSide, hand: found.hole, line: found.line, chosen: found.chosen, path: found.path, action: found.action };
   return { eligible: true, spec: found.spec, context, hero, spotKeys: found.spotKeys, ...(flop ? { depthBb: found.depthBb } : {}) };
