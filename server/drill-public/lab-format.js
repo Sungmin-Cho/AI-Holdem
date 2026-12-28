@@ -104,8 +104,143 @@ function reasonOf({ code, reason, actions, maxActions, depth, needed, limit }) {
   if (code === 'LAB_SPEC_INVALID' && reason === 'icm-chip') return '승자 독식은 칩 EV와 같습니다. 칩 EV를 고르거나 다른 상금 구조를 골라 주세요.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'icm-flat') return '이 상금 구조에서는 상금 가치가 칩에 따라 달라지지 않아 토너먼트($EV)로 풀 수 없습니다.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'depth') return '프리플랍과 앞 스트리트의 행동 뒤에 남는 스택이 없습니다. 시작 스택을 늘려 주세요.';
+  // Locks set by hand and an opponent's observed tendencies (#487 PR-C).
+  const own = LOCK_REASONS_KO[`${code}:${reason}`];
+  if (own) return own;
   return null;
 }
+const LOCK_REASONS_KO = {
+  'LAB_SPEC_INVALID:lock-bot': '봇 공략 풀이에는 노드를 직접 고정하지 않습니다. 봇 없이 푼 풀이에서 고정해 주세요.',
+  'LAB_SPEC_INVALID:lock-spot': '노드 고정은 칩 EV로 푼 턴·리버 풀이에서만 씁니다(플랍·토너먼트 스팟은 고정하지 않습니다).',
+  'LAB_SPEC_INVALID:locks': '고정할 노드나 빈도가 올바르지 않습니다. 빈도의 합이 100%인지, 한 번에 한 노드만 새로 고정하는지 확인해 주세요.',
+  'LAB_SPEC_INVALID:lock-blocking': '두 레인지가 이 보드에서 서로 거의 다 막혀 노드를 고정해 풀 수 없습니다. 레인지나 보드를 바꿔 주세요.',
+  'LAB_SPEC_INVALID:lock-unreached': '이 노드에 오는 패가 없어 고정할 전략을 만들 수 없습니다. 다른 노드를 골라 주세요.',
+  'LAB_STALE:lock-basis': '고정하려던 풀이가 그사이 바뀌었습니다(다른 창에서 바꿨거나 더 풀었거나 다시 시작했습니다). 지금 풀이를 보고 다시 고정해 주세요.',
+  'LAB_TOO_LARGE:locks': '고정한 노드나 숫자가 너무 많습니다(노드 64개, 숫자 65,536개까지). 고정을 몇 개 풀어 주세요.',
+  'LAB_SPEC_INVALID:tendency': '고른 좌석이나 게임이 올바르지 않습니다. 목록에서 다시 골라 주세요.',
+  'LAB_SPEC_INVALID:tendency-seat': '그 게임에 그 좌석이 없거나 내 좌석입니다. 상대 좌석만 고를 수 있습니다.',
+  'LAB_SPEC_INVALID:tendency-running': '게임이 진행 중이라 그 게임의 행동을 세지 않습니다. 게임을 멈추거나 끝낸 뒤 다시 읽어 주세요.',
+  'LAB_TOO_LARGE:tendency-size': '고른 게임의 기록이 너무 커서 한 번에 읽을 수 없습니다. 게임을 줄여 주세요.',
+};
+
+// ---- locks set by hand and observed tendencies (#487 PR-C) ----------------------------------------------------
+/** What a solve with locks set by hand is, and is not. */
+export const LAB_LOCK_HONESTY_KO = '직접 고정한 노드가 있는 풀이입니다. 고정은 강도 순으로 채워 블러프가 없고, 빈도는 고정할 때 풀이의 도달 기준입니다. 최적 대응은 착취 전략이라 상대가 바뀌면 손해일 수 있습니다.';
+/** How many decisions a solve may hold locked by hand (the lab's limit, training/solver/locks.js `LOCK_LIMITS.nodes`; the route
+ * refuses a longer list for its form). */
+export const LAB_LOCK_NODES = 64;
+/** What the lock of a node says when the solve on screen holds as many locks as it may. */
+export const LAB_LOCK_FULL_KO = `고정은 노드 ${LAB_LOCK_NODES}개까지입니다. 이 노드를 고정하려면 다른 고정을 먼저 풀어 주세요.`;
+/** What a decision of the host's in a played hand says when it is locked by hand (design 4.5): it is not compared. */
+export const LAB_LOCK_UNGRADED_KO = '고정한 노드는 채점하지 않습니다. 이 결정의 전략은 풀어서 나온 것이 아니라 직접 정한 것이라 내 선택과 견주지 않습니다.';
+/** What a decision whose strategy was set by hand says of itself (`basis`: the iterations of the solve it was made from, when known), or ''. */
+export function manualNodeLine(node, basis = null) {
+  if (!node?.locked) return '';
+  const from = Number.isSafeInteger(basis) && basis > 0 ? `반복 ${count(basis)}회 풀이` : '고정할 때 풀이';
+  return `직접 정한 고정입니다: 강도 순으로 채워 블러프가 없습니다. 빈도는 ${from}의 도달 기준입니다.`;
+}
+/** What an exact best response to locks set by hand found (a content answer's `exploit`), in lines. */
+export function manualSummaryLines(exploit, positions = null) {
+  if (!exploit || exploit.method !== 'best-response' || !Number.isFinite(exploit.value)) return [];
+  const who = positions?.[exploit.hero] ?? (exploit.hero === 0 ? '먼저 행동하는 쪽' : '나중에 행동하는 쪽');
+  return [
+    `한쪽의 결정을 모두 고정해 다른 쪽(${who})의 정확한 최적 대응을 풀었습니다.`,
+    `최적 대응 값: 쌍당 ${bb(exploit.value)}BB`,
+    '최적 대응은 착취 전략이라 상대가 바뀌면 손해일 수 있습니다.',
+  ];
+}
+/**
+ * A node's overall frequencies as percentages with one decimal that sum to exactly 100.0 (the largest remainder
+ * method, in tenths). Null when there are none.
+ */
+export function lockPercents(shares) {
+  if (!Array.isArray(shares) || shares.length === 0 || !shares.every((x) => Number.isFinite(x) && x >= 0)) return null;
+  const sum = shares.reduce((a, b) => a + b, 0);
+  if (!(sum > 0)) return null;
+  const tenths = shares.map((x) => (x / sum) * 1000);
+  const floors = tenths.map(Math.floor);
+  let left = 1000 - floors.reduce((a, b) => a + b, 0);
+  const order = tenths.map((x, a) => [x - floors[a], a]).sort((x, y) => y[0] - x[0] || x[1] - y[1]);
+  for (const [, a] of order) { if (left <= 0) break; floors[a] += 1; left -= 1; }
+  return floors.map((x) => x / 10);
+}
+/** How far from 100 the percentages a lock is sent with may sum. */
+export const LOCK_PERCENT_SLACK = 0.05;
+/**
+ * The frequencies a lock is sent with, from the percentages typed: each in [0, 100], summing to 100 within
+ * LOCK_PERCENT_SLACK, each divided by the sum. { frequencies } or { error } in words.
+ */
+export function lockFrequencies(texts) {
+  const values = texts.map((text) => (typeof text === 'number' ? text : String(text ?? '').trim() === '' ? NaN : Number(text)));
+  if (!values.every((x) => Number.isFinite(x) && x >= 0 && x <= 100)) return { error: '각 행동의 빈도를 0에서 100 사이의 숫자로 적어 주세요.' };
+  const sum = values.reduce((a, b) => a + b, 0);
+  if (!(Math.abs(sum - 100) <= LOCK_PERCENT_SLACK)) return { error: `빈도의 합이 100%여야 합니다(지금 ${Math.round(sum * 100) / 100}%).` };
+  return { frequencies: values.map((x) => x / sum) };
+}
+const AGGRESSIVE = new Set(['bet', 'raise', 'allin']);
+/**
+ * Which of the observed situations a decision is (#487 PR-C design 4.7): facing a bet, the first action of its street (the
+ * spot's first decision, or the first after a card), or checked to. `path` is the node's path on the tree.
+ */
+export function situationOf(node, path) {
+  if (node.toCall > 0) return 'facing';
+  return path.length === 0 || typeof path.at(-1) === 'string' ? 'first' : 'checkedTo';
+}
+/** The least sample a tendency is used at. */
+export const TENDENCY_MIN = 20;
+/**
+ * The percentages an observed tendency fills a lock's inputs with (design 4.7), for a decision `node` at `path`: the
+ * situation's heads-up count when it has TENDENCY_MIN samples, else all of them (multiway included), else nothing. Folds,
+ * calls and checks go to the same action; the share of bets and raises is divided evenly among the node's aggressive
+ * actions. A share with no action of the node to go to fills nothing. { percents, scope: 'headsUp' | 'all', cell } or
+ * { error } in words.
+ */
+export function tendencyFill(tendency, node, path) {
+  const situation = situationOf(node, path);
+  const cells = tendency?.streets?.[node.street]?.[situation];
+  if (!cells) return { error: '이 스트리트와 상황의 관측이 없습니다.' };
+  const scope = cells.headsUp?.n >= TENDENCY_MIN ? 'headsUp' : cells.all?.n >= TENDENCY_MIN ? 'all' : null;
+  if (!scope) return { error: `관측이 ${TENDENCY_MIN}번보다 적어(헤즈업 ${count(cells.headsUp?.n ?? 0)}번, 전체 ${count(cells.all?.n ?? 0)}번) 채우지 않았습니다.` };
+  const cell = cells[scope];
+  const shares = new Array(node.actions.length).fill(0);
+  const aggressive = node.actions.map((action, a) => (AGGRESSIVE.has(action.kind) ? a : -1)).filter((a) => a >= 0);
+  for (const [kind, row] of Object.entries(cell.actions ?? {})) {
+    const share = row?.share ?? 0;
+    if (!(share > 0)) continue;
+    if (kind === 'bet' || kind === 'raise') {
+      if (aggressive.length === 0) return { error: `관측한 ${kind === 'bet' ? '벳이' : '레이즈가'} 갈 행동이 이 노드에 없어 채우지 않았습니다.` };
+      for (const a of aggressive) shares[a] += share / aggressive.length;
+      continue;
+    }
+    const a = node.actions.findIndex((action) => action.kind === kind);
+    if (a < 0) return { error: `관측한 ${{ fold: '폴드가', call: '콜이', check: '체크가' }[kind] ?? kind} 갈 행동이 이 노드에 없어 채우지 않았습니다.` };
+    shares[a] += share;
+  }
+  const percents = lockPercents(shares);
+  if (!percents) return { error: '관측한 빈도가 없어 채우지 않았습니다.' };
+  return { percents, scope, cell };
+}
+const SITUATIONS_KO = { first: '첫 행동', checkedTo: '체크를 받음', facing: '베팅을 마주함' };
+const TENDENCY_ACTIONS_KO = { fold: '폴드', call: '콜', raise: '레이즈', check: '체크', bet: '벳' };
+/** An observed tendency as rows to show: street, situation, scope, sample, and each action's share with its interval. */
+export function tendencyRows(tendency) {
+  const rows = [];
+  for (const street of ['flop', 'turn', 'river']) {
+    for (const situation of ['first', 'checkedTo', 'facing']) {
+      for (const scope of ['headsUp', 'all']) {
+        const cell = tendency?.streets?.[street]?.[situation]?.[scope];
+        if (!cell) continue;
+        const actions = Object.entries(cell.actions ?? {}).map(([kind, row]) => (row.share === null ? `${TENDENCY_ACTIONS_KO[kind] ?? kind} —`
+          : `${TENDENCY_ACTIONS_KO[kind] ?? kind} ${pct(row.share, 0)}(${pct(row.low, 0)}–${pct(row.high, 0)})`));
+        rows.push({ street: streetLabel(street), situation: SITUATIONS_KO[situation], scope: scope === 'headsUp' ? '헤즈업' : '멀티웨이 포함',
+          n: cell.n, low: cell.n < TENDENCY_MIN, actions: actions.join(' · ') });
+      }
+    }
+  }
+  return rows;
+}
+/** What an observed tendency is, in words. */
+export const LAB_TENDENCY_NOTE_KO = '고른 상대 좌석의 공개된 행동만 센 빈도입니다(카드·쇼다운은 쓰지 않습니다). 괄호는 95% 윌슨 구간이고, 20번보다 적게 본 칸은 채우기에 쓰지 않습니다. 채운 값은 입력일 뿐이니 고친 뒤 고정해도 됩니다.';
 /** Errors after which the lab's content must come off the screen. */
 export const hidesContent = (code) => code === 'GRID_LOCKED' || code === 'STUDY_BUSY';
 /** Errors after which the same request can simply be made again. */
