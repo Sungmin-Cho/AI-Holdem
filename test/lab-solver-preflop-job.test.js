@@ -7,7 +7,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import { createPreflopJob, PREFLOP_JOB_LIMITS } from '../tools/lab-solver-preflop-job.js';
-import { labDescriptor, labSpecOf, preflopLabRequest } from '../training/preflop-solver/request.js';
+import {
+  labDescriptor, labSpecOf, labUtilityOf, preflopLabRequest,
+} from '../training/preflop-solver/request.js';
 import { tableModelIdentity } from '../training/preflop-solver/model.js';
 import { decodeResult, encodeResult } from '../training/preflop-solver/result.js';
 import { createPreflopSolver } from '../training/preflop-solver/solver.js';
@@ -389,6 +391,59 @@ test('a real two-seat solve in this thread: the bytes are the result of the spec
   assert.equal(result.converged, true);
   assert.equal(result.iterations, end.status.iteration);
   assert.deepEqual(result.hashes.model, tableModelIdentity({ kind: 'joint2', classes: 169, pins: { pair: PINS.pair } }));
+});
+
+// (#498 PR-B2b) a heads-up request with prizes: ICM
+const ICM_REQUEST = preflopLabRequest({ seats: 2, stacksBb: [15, 25], payouts: [6000, 4000] });
+const ICM_LAB = labSpecOf(ICM_REQUEST, { pins: PINS });
+const icmStart = (extra = {}) => ({
+  id: 1, type: 'preflopStart', request: { ...ICM_REQUEST, gainTarget: 0.009, utility: labUtilityOf(ICM_REQUEST.prizes) }, specHash: ICM_LAB.hash,
+  tables: { pair: { bytes: PAIR, sha256: PINS.pair } }, deadlineMs: 120_000, workers: 0, maxBytes: 2 ** 31, ...extra,
+});
+
+test('#498 PR-B2b an ICM start: the runner is given the spec of its utility, a descriptor and a model made for ICM; a chip start\'s are as before', async () => {
+  const h = harness({ hash: ICM_LAB.hash });
+  h.job.handle(icmStart({ workers: 2, active: 2, maxBytes: 123_456 }));
+  await h.prepare();
+  await h.until((message) => message.id === 1 && message.ok === true);
+  const [call] = h.calls;
+  assert.deepEqual(call.spec, ICM_LAB.spec);
+  assert.equal(call.spec.utility.kind, 'icm');
+  assert.deepEqual(call.descriptor, labDescriptor(2, { pair: PAIR.length, triple: 0 }, { icm: true }));
+  const model = await call.loadModel();
+  assert.ok(model.pairWin instanceof Float64Array && model.pairTie instanceof Float64Array, 'a model made for ICM');
+  // a chip start: its spec, descriptor and model are B2a's
+  const chip = harness();
+  chip.begin();
+  await chip.prepare();
+  const [plain] = chip.calls;
+  assert.equal(plain.spec.utility.kind, 'chip');
+  assert.equal(Object.hasOwn(plain.descriptor, 'icm'), false);
+  assert.equal((await plain.loadModel()).pairWin, undefined);
+});
+
+test('#498 PR-B2b a real two-seat ICM solve in this thread: the result of the spec the service named, in prize-equivalent big blinds; without its utility the child solves chip EV and fails the hash', async () => {
+  const run = async (message) => {
+    const said = [];
+    const job = createPreflopJob({ post: (m) => said.push(m) });
+    job.handle(message);
+    for (let k = 0; k < 6000 && !said.some((m) => m.event === 'done' || m.event === 'failed'); k += 1) await sleep(5);
+    return { said, job, end: said.find((m) => m.event === 'done' || m.event === 'failed') };
+  };
+  const { said, job, end } = await run(icmStart());
+  assert.equal(end?.event, 'done', JSON.stringify(end));
+  job.handle({ id: 2, type: 'result' });
+  const result = decodeResult(said.find((m) => m.id === 2).result.bytes);
+  assert.equal(result.hashes.spec, ICM_LAB.hash);
+  assert.deepEqual(result.utility, labUtilityOf([6000, 4000]));
+  assert.equal(result.abstraction[0], 'icm-outcome-v1');
+  assert.deepEqual(Object.keys(result.icmClip).sort(), ['cells', 'clippedMass', 'clippedShare', 'correction', 'flopMass', 'keys']);
+  // an old child reads no utility: the chip spec it prepares is not the one the service named
+  const { request: { utility: _u, ...chipRequest } } = icmStart();
+  const old = await run(icmStart({ request: chipRequest }));
+  assert.equal(old.end?.event, 'failed');
+  assert.equal(old.end.code, 'LAB_FAILED');
+  assert.equal(old.said.find((m) => m.id === 1)?.code, 'LAB_FAILED', 'the start is refused');
 });
 
 test('a start with active 1 (a game was running) prepares and iterates on one worker at a time to the end (ruling msg_34d7f768ab18, iii)', async () => {

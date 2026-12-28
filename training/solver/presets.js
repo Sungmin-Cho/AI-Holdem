@@ -39,7 +39,7 @@ export const STREET_DEPTHS = Object.freeze([5, 10, 20, 40, 60, 100, 150, 200]);
 const depthsOf = (street) => (street === 'flop' ? FLOP_DEPTHS : STREET_DEPTHS);
 // A big-blind ante, as the tournaments of the app play it: 1 big blind of dead money the big blind pays from what it has
 // left once its blind is in (the app's default share, 100%).
-const ANTE_BB = 1;
+export const ANTE_BB = 1;
 const round4 = (value) => Math.round(value * 10000) / 10000;
 
 function coded(code, message) {
@@ -163,7 +163,10 @@ export function presetSpot(input, chartOf) {
   // puts in before the flop: a player its raise or call (its blind in it), a seat that folded its blind; the big blind
   // the ante besides.
   const seats = PREFLOP_ORDERS_V3[seated];
-  const starts = icm === null ? seats.map(() => depth) : icmStarts(icm, seats, sides, depth);
+  const starts = icm === null ? seats.map(() => depth) : icmStarts(icm, seats);
+  if (icm !== null && Math.min(...sides.map((position) => starts[seats.indexOf(position)])) !== depth) {
+    throw refused('icm-stacks', 'the smaller of the two players\' stacks is the depth');
+  }
   const posted = seats.map((position) => (sides.includes(position) ? committed : position === 'SB' ? 0.5 : position === 'BB' ? 1 : 0)
     + (position === 'BB' ? anteBb : 0));
   const behind = seats.map((position, seat) => round4(starts[seat] - posted[seat]));
@@ -216,8 +219,8 @@ export function presetSpot(input, chartOf) {
 }
 
 // The stacks every seat starts the hand with in a tournament spot, in the preflop order: one number of big blinds per
-// seat, to the fourth decimal; the smaller of the two players' is `depth`.
-function icmStarts(icm, seats, sides, depth) {
+// seat, to the fourth decimal. (Whose the smallest is, the caller checks: it is the spot's `depth`.)
+export function icmStarts(icm, seats) {
   if (icm === null || typeof icm !== 'object' || Array.isArray(icm) || Object.keys(icm).some((key) => key !== 'stacks' && key !== 'payouts')) {
     throw refused('icm-stacks', 'icm');
   }
@@ -229,8 +232,5 @@ function icmStarts(icm, seats, sides, depth) {
   if (!starts.every((value) => typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= SPOT_LIMITS.maxStackBb)) {
     throw refused('icm-stacks', 'a stack');
   }
-  const rounded = starts.map(round4);
-  const [a, b] = sides.map((position) => rounded[seats.indexOf(position)]);
-  if (Math.min(a, b) !== depth) throw refused('icm-stacks', 'the smaller of the two players\' stacks is the depth');
-  return rounded;
+  return starts.map(round4);
 }

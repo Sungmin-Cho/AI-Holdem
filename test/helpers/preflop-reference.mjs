@@ -3,6 +3,7 @@
 // seat for each of its classes. Only the tree's structure (tree.js) is shared with the product: the pot layers, the
 // shares, the SPR band, the EQR rule and the update are written again here.
 import { WEAK_ORDERINGS } from '../../training/pushfold/allin-format.js';
+import { SCALE, icmUtility } from '../../training/pushfold/icm-value.js';
 
 const SPR_BOUNDS = [0.5, 1, 2, 4, 7, 12];
 const SPR_MIDS = [0.3, 0.75, 1.5, 3, 5.5, 9.5, 17];
@@ -133,6 +134,78 @@ export function netsOf(tree, t, cls, model) {
 }
 
 /**
+ * (#498 PR-B2b, DESIGN §13.3) The ICM nets of every seat at end state t for the classes `cls`, written again here from
+ * the outcome model icm-outcome-v1: the end's outcomes with their probabilities, each paying the pots to the best
+ * ranked eligible seats and valued by P2's icmUtility of the start and end stacks. `model` gives, beyond netsOf's:
+ *   pairRow(a, b)   [the first seat wins, ties, loses] (two seats all-in; not for the three-seat joint model)
+ * A flop end's outcome is one seat taking the pot, with that seat's realized share as its probability; a three-seat
+ * share below 0 is clipped and the shares renormalized.
+ */
+export function icmNetsOf(tree, t, cls, model, prizes) {
+  const n = tree.seats;
+  const pots = potsOf(tree, t);
+  const debit = (s) => t.live[s] + (s === n - 1 ? tree.ante : 0);
+  const k = t.inSeats.length;
+  const outcomes = [];
+  if (k === 1) outcomes.push({ p: 1, ranks: [0] });
+  else if (t.kind === 'allin' && k === 2) {
+    let row;
+    if (model.kind === 'joint3') {
+      // the three-seat row with the folded seat's class: the two seats' win, tie, loss
+      const full = model.tripleRow(cls[0], cls[1], cls[2]);
+      const [lo, hi] = t.inSeats;
+      row = [0, 0, 0];
+      WEAK_ORDERINGS.forEach((ranks, o) => {
+        const x = ranks[lo];
+        const y = ranks[hi];
+        row[x < y ? 0 : x === y ? 1 : 2] += full[o];
+      });
+    } else row = model.pairRow(cls[t.inSeats[0]], cls[t.inSeats[1]]);
+    outcomes.push({ p: row[0], ranks: [0, 1] }, { p: row[1], ranks: [0, 0] }, { p: row[2], ranks: [1, 0] });
+  } else if (t.kind === 'allin') {
+    const trio = [...t.inSeats];
+    const row = model.tripleRow(...trio.map((s) => cls[s]));
+    WEAK_ORDERINGS.forEach((ranks, o) => outcomes.push({ p: row[o], ranks: [...ranks] }));
+  } else {
+    // a flop end: the shares of netsOf's single pot, clipped at 0 for three seats
+    const nets = netsOf(tree, t, cls, model);
+    const pot = pots.reduce((x, y) => x + y.size, 0);
+    let shares = t.inSeats.map((s) => (nets[s] + debit(s)) / pot);
+    if (k === 3) {
+      const flop = flopOf(tree, t);
+      const R = (s) => (model.eqr === null ? 1 : realizationOf(model.eqr, flop.band, flop.rel[s], cls[s]));
+      const trio = [...t.inSeats];
+      const raw = rowShares(model.tripleRow(...trio.map((s) => cls[s])), trio, trio);
+      const er = raw.map((x, i) => x * R(trio[i]));
+      const sum = er.reduce((x, y) => x + y, 0);
+      shares = model.eqr === null ? raw : er.map((x) => x + (1 - sum) / 3);
+      if (shares.some((x) => x < 0)) {
+        const kept = shares.map((x) => Math.max(0, x));
+        const total = kept.reduce((x, y) => x + y, 0);
+        shares = kept.map((x) => x / total);
+      }
+    }
+    shares.forEach((p, i) => outcomes.push({ p, ranks: t.inSeats.map((_, j) => (j === i ? 0 : 1)) }));
+  }
+  const nets = new Array(n).fill(0);
+  for (const { p, ranks } of outcomes) {
+    if (p === 0) continue;
+    const rankOf = new Array(n).fill(Infinity);
+    t.inSeats.forEach((s, i) => { rankOf[s] = ranks[i]; });
+    const won = new Array(n).fill(0);
+    for (const pot of pots) {
+      const best = Math.min(...pot.eligible.map((s) => rankOf[s]));
+      const winners = pot.eligible.filter((s) => rankOf[s] === best);
+      for (const s of winners) won[s] += pot.size * (SCALE / winners.length);
+    }
+    const after = tree.stacks.map((chips, s) => chips * SCALE + won[s] - SCALE * debit(s));
+    const u = icmUtility(tree.stacks, after, prizes);
+    for (let s = 0; s < n; s += 1) nets[s] += p * u[s];
+  }
+  return nets;
+}
+
+/**
  * The reference solve. `tuples`: [{ cls: [class per seat], w }] with weights adding up to 1. Returns an object with
  * iterate(t), average(), and the evaluation of a strategy (edges x C): ev, gains (by plan enumeration), per-node
  * ownReach, cfMass and classValue.
@@ -140,7 +213,12 @@ export function netsOf(tree, t, cls, model) {
 export function createReference(tree, C, tuples, model) {
   const n = tree.seats;
   const { child, root } = childrenOf(tree);
-  const nets = tree.terminals.map((t) => new Map(tuples.map((x, i) => [i, netsOf(tree, t, x.cls, model)])));
+  // `model.prizes` (an ICM reference): the ICM nets of icmNetsOf; `model.nets(t, cls)`: nets from elsewhere (P2's payoffOf)
+  const netsAt = (t, x) => {
+    if (model.nets !== undefined) return model.nets(t, x.cls);
+    return model.prizes === undefined ? netsOf(tree, t, x.cls, model) : icmNetsOf(tree, t, x.cls, model, model.prizes);
+  };
+  const nets = tree.terminals.map((t) => new Map(tuples.map((x, i) => [i, netsAt(t, x)])));
   const E = tree.edges;
   const sigma = new Float64Array(E * C);
   const R = new Float64Array(E * C);
@@ -351,6 +429,6 @@ export function createReference(tree, C, tuples, model) {
   }
 
   return {
-    iterate, average, evOf, gainsOf, gainsBySequence, nodeOutputs, plansOf, sigma,
+    iterate, average, evOf, gainsOf, gainsBySequence, nodeOutputs, plansOf, sigma, actionValues,
   };
 }

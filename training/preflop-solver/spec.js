@@ -6,10 +6,11 @@
 //   tables  what a solve reads besides the spec (the caps values, the sizes band, the EQR table or null), each bound
 //           to the spec by its content hash. The solver, the profile evaluator, the estimator and the worker take
 //           both and check the binding (checkTables), because a hash alone cannot bring a table back.
-import { CAPS_TABLES, capsFor, capsTableHash } from './caps.js';
+import { CAPS_TABLES, capsFor, capsRowFor, capsTableHash, defaultCapsTable } from './caps.js';
 import { SIZE_TABLES, sizesFor, sizesTableHash } from './sizes.js';
 import { canonicalJson } from './identity.js';
 import { PRODUCT_EQR, eqrTableHash } from './eqr.js';
+import { ICM_OUTCOME } from './icm-ends.js';
 import { PreflopError, internal, invalid } from './errors.js';
 
 export { PreflopError, internal, invalid };
@@ -69,10 +70,14 @@ function resolveCaps(input, seats, capsTable) {
     checkCapsTable(injected);
     if (Object.hasOwn(CAPS_TABLES, injected.id)) throw invalid(`an injected caps table needs an id other than ${injected.id}`);
   }
+  // (a table without a row for the seats, as icm-v1 below six or above, is refused here, not thrown from capsFor)
   const byId = (id) => {
-    if (Object.hasOwn(CAPS_TABLES, id)) return CAPS_TABLES[id];
-    if (injected !== null && injected.id === id) return injected;
-    throw invalid(`caps table ${id} is not known`);
+    let table = null;
+    if (Object.hasOwn(CAPS_TABLES, id)) table = CAPS_TABLES[id];
+    else if (injected !== null && injected.id === id) table = injected;
+    else throw invalid(`caps table ${id} is not known`);
+    if (!capsRowFor(table, seats)) throw invalid(`caps table ${id} has no row for ${seats} seats`);
+    return table;
   };
   if (typeof input === 'string') {
     const table = byId(input);
@@ -132,6 +137,34 @@ function resolveEqr(input, eqrTable) {
 }
 
 /**
+ * The utility of a spec (#498 PR-B2b, DESIGN §13.2): chip EV `{ kind: 'chip' }`, or ICM `{ kind: 'icm', prizes, outcome }`
+ * with `prizes` the normalized shares of the places paid (positive whole parts of 10000, a lower place paying no more
+ * than a higher one, at most one per seat) and `outcome` the outcome model icm-outcome-v1. Which prizes are chip EV is
+ * the request layer's rule (winner-take-all); here `kind` alone picks the path, so a test can force [10000] through ICM.
+ */
+function resolveUtility(utility, seats) {
+  if (!isPlainObject(utility)) throw invalid('utility is an object');
+  if (utility.kind === 'chip') {
+    onlyKeys(utility, ['kind'], 'utility');
+    return Object.freeze({ kind: 'chip' });
+  }
+  if (utility.kind !== 'icm') throw invalid('utility is chip or icm');
+  onlyKeys(utility, ['kind', 'prizes', 'outcome'], 'utility');
+  if (utility.outcome !== ICM_OUTCOME) throw invalid(`an ICM utility names its outcome model ${ICM_OUTCOME}`);
+  const { prizes } = utility;
+  if (!Array.isArray(prizes) || prizes.length < 1 || prizes.length > seats) throw invalid('utility.prizes lists one share per paid place, at most one per seat');
+  let total = 0;
+  for (let place = 0; place < prizes.length; place += 1) {
+    const share = prizes[place];
+    if (!Number.isSafeInteger(share) || share < 1) throw invalid('a prize share is a positive whole part of 10000');
+    if (place > 0 && share > prizes[place - 1]) throw invalid('a lower place pays no more than a higher one');
+    total += share;
+  }
+  if (total !== 10000) throw invalid('the prize shares add up to 10000');
+  return Object.freeze({ kind: 'icm', prizes: Object.freeze([...prizes]), outcome: ICM_OUTCOME });
+}
+
+/**
  * Validate `input` (DESIGN §1, §4.1) and return the normal form with the tables a solve reads.
  * Throws PREFLOP_SPEC_INVALID on anything outside the supported range or on an unknown key.
  */
@@ -143,16 +176,15 @@ export function resolveSpec(input, { eqrTable, capsTable } = {}) {
   input.stacks.forEach((chips) => wholeIn(chips, MIN_STACK, MAX_STACK, 'a stack in chips'));
   const ante = input.ante === undefined ? 0 : input.ante;
   if (ante !== 0) wholeIn(ante, 10, 100, 'the ante in chips');
-  const utility = input.utility === undefined ? { kind: 'chip' } : input.utility;
-  onlyKeys(utility, ['kind'], 'utility');
-  if (utility.kind !== 'chip') throw invalid('utility is chip EV (ICM comes with PR-B2b)');
+  const utility = resolveUtility(input.utility === undefined ? { kind: 'chip' } : input.utility, seats);
   const treeInput = input.tree === undefined ? {} : input.tree;
   onlyKeys(treeInput, TREE_KEYS, 'tree');
   const sizes = treeInput.sizes === undefined ? 'v1' : treeInput.sizes;
   if (sizes !== 'v1') throw invalid('tree.sizes is v1');
   const shape = treeInput.shape === undefined ? 'full' : treeInput.shape;
   if (!SHAPES.includes(shape)) throw invalid('tree.shape is full or pushfold');
-  const caps = resolveCaps(treeInput.caps === undefined ? 'v1' : treeInput.caps, seats, capsTable);
+  // (a spec that names no caps table takes the one of its utility: icm-v1 for six seats in prize money, v1 for anything else)
+  const caps = resolveCaps(treeInput.caps === undefined ? defaultCapsTable(utility.kind, seats) : treeInput.caps, seats, capsTable);
   const eqrInput = input.eqr === undefined ? (shape === 'pushfold' ? 'none' : 'v1') : input.eqr;
   const eqr = resolveEqr(eqrInput, eqrTable);
   if (shape === 'pushfold') {
@@ -170,7 +202,7 @@ export function resolveSpec(input, { eqrTable, capsTable } = {}) {
     seats,
     stacks: Object.freeze([...input.stacks]),
     ante,
-    utility: Object.freeze({ kind: 'chip' }),
+    utility,
     tree: Object.freeze({ sizes: 'v1', shape, caps: Object.freeze({ ...caps, values: Object.freeze(caps.values) }) }),
     eqr: Object.freeze(eqr.normal),
     maxIterations,

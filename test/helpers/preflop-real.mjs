@@ -40,8 +40,11 @@ export function realModel(seats, { shared = false } = {}) {
   return realIndependent({ pairTable, tripleTable })(shared);
 }
 
-/** A maker of independent-seats models (shared or not) from one snapshot of P2's model of the real tables. */
-export function realIndependent({ pairTable, tripleTable } = realTables()) {
+/**
+ * A maker of independent-seats models (shared or not) from one snapshot of P2's model of the real tables; `icm`: models
+ * made for ICM (#498 PR-B2b), which keep the snapshot's ordering rows.
+ */
+export function realIndependent({ pairTable, tripleTable } = realTables(), { icm = false } = {}) {
   const snapshot = modelSnapshot(buildIndependentModel({ pairTable, tripleTable }), true);
-  return (shared) => independentModel(snapshot, { pair: PAIR_PIN, triple: TRIPLE_PIN }, { shared });
+  return (shared) => independentModel(snapshot, { pair: PAIR_PIN, triple: TRIPLE_PIN }, { shared, icm });
 }

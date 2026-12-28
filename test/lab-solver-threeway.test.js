@@ -2,7 +2,6 @@
 // way they can: nothing of a broken solve leaves, and no iteration that failed is counted (issue 521).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import { readFileSync, readdirSync } from 'node:fs';
 import { cardInt } from '../shared/poker-eval.js';
 import { NODE } from '../training/solver/kernel-base.js';
@@ -14,6 +13,7 @@ import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_WORKER_LIMITS, createThreewayWorkers, startThreewaySolve, threewayRoundTripMs } from '../tools/lab-solver-threeway.js';
 import { PROTOCOL, createThreewayWorkerHandler } from '../tools/lab-solver-threeway-thread.js';
 import { WORKER_LIMITS } from '../tools/solver-workers.js';
+import { fakeWorker, fakes } from './helpers/fake-threeway-worker.mjs';
 import { decisionsOf } from './helpers/solver-threeway-fixtures.mjs';
 
 const TURN = { schemaVersion: 1, kind: 'threeway', street: 'turn', board: ['Ks', '9d', '4c', '7h'], pot: 7.93, stacks: [6.1, 6.1, 6.1], tree: 'small', line: null, observed: null,
@@ -81,38 +81,6 @@ test('a spot that is not taken starts no worker and says why', async () => {
 });
 
 // ------------------------------------------------------------ workers that fail
-/**
- * A worker in this thread around the real handler. `change(answer, type of the request, count of its kind)`: what is posted
- * instead (undefined: the answer; null: nothing), `act(worker, type, count)` runs before a request is handled and says
- * whether it is dropped, `before(type, count)` just before the answer arrives.
- */
-function fakeWorker({ change = () => undefined, act = () => false, before = () => {}, stubborn = 0, log = [] } = {}) {
-  const worker = new EventEmitter();
-  let asked = null;
-  const seen = {};
-  const handle = createThreewayWorkerHandler((answer) => {
-    const [type, count] = asked;
-    const other = change(answer, type, count);
-    if (other === null) return;
-    setImmediate(() => { if (worker.gone) return; before(type, count); worker.emit('message', other === undefined ? answer : other); });
-  });
-  let refusals = stubborn;
-  worker.postMessage = (message) => {
-    log.push(message.type);
-    seen[message.type] = (seen[message.type] ?? 0) + 1;
-    asked = [message.type, seen[message.type]];
-    if (act(worker, ...asked)) return;
-    handle(message);
-  };
-  worker.terminate = () => {
-    log.push('terminate');
-    if (refusals > 0) { refusals -= 1; return new Promise(() => {}); }
-    worker.gone = true;
-    return Promise.resolve(0);
-  };
-  return worker;
-}
-const fakes = (faults) => { const made = []; return { made, createWorker: () => { const worker = fakeWorker(faults[made.length] ?? {}); made.push(worker); return worker; } }; };
 const spotTurn = prepareThreewaySpot(TURN);
 const spotRiver = prepareThreewaySpot(RIVER);
 const spotLast = prepareThreewaySpot({ ...RIVER, pot: 7.5, stacks: [2.5, 2.5, 2.5], utility: { kind: 'icm', stacks: [2.5, 2.5, 2.5], starts: [5, 5, 5], payouts: [6000, 4000], seats: [0, 1, 2] } });
@@ -554,7 +522,7 @@ test('the modules say what they are, and the ways around the admission are used 
   const root = new URL('../', import.meta.url);
   const read = (file) => readFileSync(new URL(file, root), 'utf8');
   const modules = readdirSync(new URL('training/solver/', root)).filter((name) => name.startsWith('threeway-')).map((name) => `training/solver/${name}`);
-  assert.deepEqual(modules.map((file) => file.slice('training/solver/threeway-'.length, -'.js'.length)).sort(), ['kernel', 'limits', 'solution', 'split', 'spot', 'terminals', 'tree', 'utility']);
+  assert.deepEqual(modules.map((file) => file.slice('training/solver/threeway-'.length, -'.js'.length)).sort(), ['kernel', 'limits', 'presets', 'solution', 'split', 'spot', 'terminals', 'tree', 'utility']);
   const runners = ['tools/lab-solver-threeway.js', 'tools/lab-solver-threeway-thread.js'];
   // A gain is a player's own; the one number of a heads-up solve is another thing.
   for (const file of [...modules, ...runners]) assert.doesNotMatch(read(file), /exploitab/i, file);

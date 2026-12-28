@@ -15,6 +15,8 @@
 import { PreflopError, internal } from './errors.js';
 import { createPart } from './kernel.js';
 import { SLOT_EDGE, SLOT_ROOT_VECTOR } from './tree.js';
+import { sumByUnit } from './icm-prep.js';
+import { SCALE, handValues } from '../pushfold/icm-value.js';
 
 export const CHECK_EVERY = 25;
 // a rough cost of one unit's end states, for the division only (it does not change any value)
@@ -23,6 +25,10 @@ const REACH_SLACK = 1e-12;
 // a sigma row adds up to one but for the rounding of its own division
 const SIGMA_SLACK = 1e-9;
 const GAIN_FLOOR = -1e-9;
+// (ICM) the most a part's clipping figures can be: its reach masses (the flop mass, the clipped mass) add up to at most one,
+// and a cell's correction sum |P_k - sh_k| is at most sum |P_k| + sum |sh_k| <= 1 + 7/3 (sh_k >= -1/3 with R < 2), below 4
+// per unit of mass (implementation review r2: the masses were let up to 4 too)
+const CLIP_BOUNDS = Object.freeze([1 + 1e-9, 1 + 1e-9, 4 + 1e-9]);
 
 /**
  * The range of the values a part computes (DESIGN §4.9; the argument, with the kernel lines it reads, is in the PR
@@ -167,7 +173,10 @@ export function createHolder(shared, units, { bb }) {
           p.forward(p.average, inputs);
           p.leaves();
           p.measure(bb);
-          answers.push({ unit: u, t: copy(p.out), b: copy(p.outB) });
+          // ICM: the part's three-seat flop clipping figures of this pass (DESIGN §13.4.6)
+          answers.push(shared.icm === null ? { unit: u, t: copy(p.out), b: copy(p.outB) } : {
+            unit: u, t: copy(p.out), b: copy(p.outB), clip: copy(p.clipStats),
+          });
         } else throw internal(`no request kind ${kind}`);
       }
       return { seq, kind, iteration, units: answers };
@@ -233,7 +242,7 @@ export function createCore(shared, plan, {
   const weights = classWeights(model, n);
   const bounds = answerBounds(tree);
   const state = {
-    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null,
+    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null, clip: null,
   };
 
   const request = (kind, iteration) => {
@@ -273,6 +282,13 @@ export function createCore(shared, plan, {
    */
   const checkPublished = (gains, ev) => {
     const slack = (RANGE_SLACK * bounds.chips) / bb;
+    if (icmRange !== null) {
+      for (let s = 0; s < n; s += 1) {
+        if (!(ev[s] >= icmRange.low[s] - slack && ev[s] <= icmRange.high[s] + slack)) throw badReply(`seat ${s}: an EV outside the game's prize range`);
+        if (!(gains[s] <= icmRange.gain + slack)) throw badReply(`seat ${s}: a gain outside the game's prize range`);
+      }
+      return;
+    }
     for (let s = 0; s < n; s += 1) {
       const own = tree.stacks[s] / bb;
       if (!(ev[s] >= -own - slack && ev[s] <= (bounds.chips / bb - own) + slack)) throw badReply(`seat ${s}: an EV outside the game's chip range`);
@@ -284,6 +300,28 @@ export function createCore(shared, plan, {
    * After a best response's answers are added into the root part: the excess B is finite. With every answer inside the
    * range above no sum of them overflows; this check and checkRoot stay as a second line (DESIGN §4.9).
    */
+  /**
+   * (ICM, DESIGN §13.8) The range of a published EV in prize-equivalent BB: a seat's value lies between losing its
+   * whole start equity V_s and winning the first prize, -V_s and p1 - V_s in prize units, times the chips in play per
+   * prize unit; a gain is at most p1 of them. A decomposed solve (lowrank factors) widens both sides by a tenth of the
+   * chips in play: its outcome probabilities are approximations.
+   */
+  const icmRange = shared.icm === null ? null : (() => {
+    const { prizes } = tree.utility;
+    const pool = prizes.reduce((x, y) => x + y, 0);
+    const now = handValues(tree.stacks, tree.stacks.map((chips) => chips * SCALE), prizes);
+    const perUnit = bounds.chips / pool / bb;
+    const widen = shared.factors !== null && !shared.exact ? (0.1 * bounds.chips) / bb : 0;
+    return {
+      low: now.map((v) => -v * perUnit - widen),
+      high: now.map((v) => (prizes[0] - v) * perUnit + widen),
+      gain: prizes[0] * perUnit + widen,
+    };
+  })();
+  const checkClip = (u, x) => {
+    if (!isF64(x.clip, 3) || !x.clip.every((v, i) => v >= 0 && v <= CLIP_BOUNDS[i])) throw badReply(`unit ${u}: clipping figures outside what a part can compute`);
+  };
+
   const checkExcess = () => {
     if (!finiteAll(root.B)) throw badReply('the best-response answers add up to an excess that is not finite');
   };
@@ -364,15 +402,23 @@ export function createCore(shared, plan, {
     root.forward(root.average, null);
     const askB = request('bestResponse', it);
     const replyB = yield askB;
-    const answersB = unitsOf(replyB, askB, (u, x) => checkSlots(u, x, [['t', bounds.value], ['b', bounds.excess]]));
+    const answersB = unitsOf(replyB, askB, (u, x) => {
+      checkSlots(u, x, [['t', bounds.value], ['b', bounds.excess]]);
+      if (shared.icm !== null) checkClip(u, x);
+    });
     root.leaves();
     for (let u = 0; u < unitCount; u += 1) root.addSlots(u, answersB[u].t, answersB[u].b);
     checkExcess();
     root.measure(bb);
+    // ICM: the pass's clipping figures, summed in unit order (the root part first) whatever order the answers came in
+    const clip = shared.icm === null ? null : sumByUnit([
+      { unit: -1, values: root.clipStats }, ...answersB.map((x, u) => ({ unit: u, values: x.clip })),
+    ], 3);
     const { gains, ev } = rootValues(root, shared, bb);
     if (!gains.every((g) => Number.isFinite(g) && g >= GAIN_FLOOR) || !ev.every(Number.isFinite)) throw badReply('a gain below 0 or not finite');
     checkPublished(gains, ev);
     const ok = gains.every((g) => g <= gainTarget);
+    state.clip = clip;
     if (!ok && it !== maxIterations) {
       state.t = it;
       state.gains = gains;

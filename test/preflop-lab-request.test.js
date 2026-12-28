@@ -1,7 +1,7 @@
 // #498 PR-B1 (DESIGN §11.1, §11.4) and PR-B2a (§12.1, §12.2): what the lab's preflop tab may ask for, read before
-// anything else is looked at, and the spec hash the lab names a solve by before it reads a table. Chip EV with a stack
-// per seat; prizes that are not winner-take-all are a request not taken yet (PREFLOP_UNSUPPORTED, with the reason
-// 'payouts'), not an invalid one.
+// anything else is looked at, and the spec hash the lab names a solve by before it reads a table. A stack per seat;
+// prizes that are not winner-take-all are ICM since PR-B2b (test/preflop-solver-icm-spec.test.js), and the reason
+// 'payouts' of B1 and B2a is no longer told.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -40,16 +40,16 @@ test('a request in range is read into chips: stacks of 15 to 100 big blinds with
   }
 });
 
-test('B2a: a stack per seat is taken; prizes that are not winner-take-all are not taken yet: PREFLOP_UNSUPPORTED payouts', () => {
+test('B2a: a stack per seat is taken; B2b: prizes that are not winner-take-all are taken (ICM), never PREFLOP_UNSUPPORTED payouts', () => {
   // #498 PR-B2a (DESIGN §12.1, §12.2): stacks that differ are a request like any other, read seat by seat
   assert.deepEqual(preflopLabRequest(ask({ stacksBb: [100, 99.99] })), {
     seats: 2, stacks: [10000, 9999], ante: 0, stacksBb: [100, 99.99], anteBbPercent: 0,
   });
   assert.deepEqual(preflopLabRequest(ask({ seats: 4, stacksBb: [100, 100, 100, 15], anteBbPercent: 100 })).stacks, [10000, 10000, 10000, 1500]);
-  assert.deepEqual(reasonOf(() => preflopLabRequest(ask({ seats: 3, stacksBb: [40, 40, 40], payouts: 'sng-50-30-20' }))), ['PREFLOP_UNSUPPORTED', 'payouts']);
-  assert.deepEqual(reasonOf(() => preflopLabRequest(ask({ payouts: [7000, 3000] }))), ['PREFLOP_UNSUPPORTED', 'payouts']);
-  // the reason 'stacks' is no longer told: stacks that differ with prizes are refused for the prizes
-  assert.deepEqual(reasonOf(() => preflopLabRequest(ask({ seats: 3, stacksBb: [40, 40, 30], payouts: 'sng-50-30-20' }))), ['PREFLOP_UNSUPPORTED', 'payouts']);
+  assert.deepEqual(reasonOf(() => preflopLabRequest(ask({ seats: 3, stacksBb: [40, 40, 40], payouts: 'sng-50-30-20' }))), null);
+  assert.deepEqual(preflopLabRequest(ask({ payouts: [7000, 3000] })).prizes, [7000, 3000]);
+  // neither 'stacks' nor 'payouts' is told: stacks that differ with prizes are an ICM request
+  assert.deepEqual(preflopLabRequest(ask({ seats: 3, stacksBb: [40, 40, 30], payouts: 'sng-50-30-20' })).prizes, [5000, 3000, 2000]);
   // an invalid request is invalid before it is unsupported; every seat is still from 15 to 100 BB with two decimals
   assert.equal(codeOf(() => preflopLabRequest(ask({ stacksBb: [100, 101] }))), 'PREFLOP_SPEC_INVALID');
   assert.equal(codeOf(() => preflopLabRequest(ask({ stacksBb: [100, 14.99] }))), 'PREFLOP_SPEC_INVALID');

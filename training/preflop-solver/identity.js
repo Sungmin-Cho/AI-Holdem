@@ -1,7 +1,7 @@
 // Canonical JSON and SHA-256 for the preflop solver's versioned data and its spec hash (pure: no I/O).
 import { createHash } from 'node:crypto';
 import {
-  ENCODING_VERSION, KERNEL_VERSION, LOWRANK_VERSION, RESULT_SCHEMA, TREE_VERSION,
+  ENCODING_VERSION, KERNEL_VERSION, LOWRANK_ICM_VERSION, LOWRANK_VERSION, RESULT_SCHEMA, TREE_VERSION,
 } from './versions.js';
 
 /** JSON with object keys sorted at every depth; arrays keep their order. Only plain data (no undefined, no NaN). */
@@ -58,10 +58,15 @@ export function float64Le(values) {
   return out;
 }
 
+const lowrankOption = (spec, rank) => (spec.utility.kind === 'icm'
+  ? { version: LOWRANK_VERSION, rank, icm: LOWRANK_ICM_VERSION }
+  : { version: LOWRANK_VERSION, rank });
+
 /**
  * The spec hash (DESIGN §4.8): the result schema and encoding, the normal spec, the tree version and sizes table,
  * the model identity, and the solve options (exact mode, kernel version, decomposition version and terms). The
- * thread count is not in it: the bytes of a result do not depend on it.
+ * thread count is not in it: the bytes of a result do not depend on it. An ICM spec's decomposition names the version
+ * of its families as well (LOWRANK_ICM_VERSION, #498 PR-B2b); a chip spec's options are those of before.
  */
 export function specHash(spec, tables, modelIdentity, { exact, rank }) {
   return sha256Hex(canonicalJson({
@@ -71,6 +76,6 @@ export function specHash(spec, tables, modelIdentity, { exact, rank }) {
     tree: TREE_VERSION,
     sizes: tables.sizesHash,
     model: modelIdentity,
-    options: { exact: exact === true, kernel: KERNEL_VERSION, lowrank: exact === true ? null : { version: LOWRANK_VERSION, rank } },
+    options: { exact: exact === true, kernel: KERNEL_VERSION, lowrank: exact === true ? null : lowrankOption(spec, rank) },
   }));
 }
