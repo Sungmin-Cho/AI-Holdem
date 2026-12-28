@@ -59,6 +59,14 @@ function sameIdentity(a, b) {
   return Object.keys(a).length === keys.length && keys.every((key) => Object.hasOwn(a, key) && a[key] === b[key]);
 }
 
+const FLOOR_KEYS = ['flooredMass', 'flooredShare', 'flopMass'];
+/** Whether the floor figures of a result are whole (solver.js flopFloorOf): masses of what is dealt, one a part of the other, and their quotient. */
+function floorFiguresOk(floor) {
+  if (floor === null || typeof floor !== 'object' || Object.keys(floor).sort().join() !== FLOOR_KEYS.join() || !finite([floor.flopMass, floor.flooredMass])) return false;
+  if (floor.flopMass < 0 || floor.flopMass > 1 + 1e-9 || floor.flooredMass < 0 || floor.flooredMass > floor.flopMass * (1 + 1e-9)) return false;
+  return floor.flopMass === 0 ? floor.flooredShare === null : floor.flooredShare === floor.flooredMass / floor.flopMass;
+}
+
 /** The first edge of each node (the tree's order: a node's edges follow those of the nodes before it). */
 function edgeStarts(nodes) {
   const starts = new Array(nodes.length);
@@ -71,16 +79,18 @@ function edgeStarts(nodes) {
  * Whether a decoded result is whole and the one asked for: the spec hash `hash`, the model `identity` (the same fields and
  * values), `seats` seats; nodes of a seat, a history and actions; blocks as long as the tree says; every number finite.
  * The commit of a solve and a read from the cache both ask this (DESIGN §11.5, §11.7). `utility`: the spec's utility
- * (#498 PR-B2b): an ICM result carries it and its clipping figures; chip EV (none, or { kind: 'chip' }): neither.
+ * (#498 PR-B2b): an ICM result carries it and its clipping figures; chip EV (none, or { kind: 'chip' }): neither. `floor`: whether it is one of chips on an
+ * additive table (#498 PR-C2), which carries its floor figures; no other does.
  */
 export function checkResult(result, {
-  hash, identity, seats, utility = undefined,
+  hash, identity, seats, utility = undefined, floor = false,
 }) {
   if (result === null || typeof result !== 'object' || result.hashes === null || typeof result.hashes !== 'object') return false;
   if (result.hashes.spec !== hash || !sameIdentity(result.hashes.model, identity)) return false;
   if (utility === undefined || utility === null || utility.kind === 'chip') {
     if (Object.hasOwn(result, 'utility') || Object.hasOwn(result, 'icmClip')) return false;
   } else if (utility.kind !== 'icm' || !sameUtility(result.utility, utility) || !clipFiguresOk(result.icmClip)) return false;
+  if (Object.hasOwn(result, 'flopFloor') !== floor || (floor && !floorFiguresOk(result.flopFloor))) return false;
   const C = identity.classes;
   if (!Number.isSafeInteger(C) || C < 1 || !Array.isArray(result.nodes) || result.nodes.length < 1) return false;
   for (const node of result.nodes) {
@@ -107,7 +117,7 @@ export const positionsOf = (seats) => [...PREFLOP_ORDERS_V3[seats]];
 /**
  * The summary of a checked result and the request it was solved for (`request`: the lab request as read, whose stacks
  * and ante the result's header does not carry). `utility` is the result's (chip EV for a result without one: B1, B2a);
- * an ICM summary adds the clipping figures without the lists (DESIGN §13.8).
+ * an ICM summary adds the clipping figures without the lists (DESIGN §13.8), one on an additive table the part of the flops at which a class gave up.
  */
 export function summaryOf(result, request) {
   const gains = [...result.gains];
@@ -131,6 +141,7 @@ export function summaryOf(result, request) {
     positions: positionsOf(request.seats),
     root: 0,
     utility: icm ? { kind: 'icm', prizes: [...result.utility.prizes], outcome: result.utility.outcome } : { ...CHIP },
+    ...(result.flopFloor === undefined ? {} : { flopFloor: { ...result.flopFloor } }),
     ...(icm ? {
       icmClip: {
         cells: clip.cells, flopMass: clip.flopMass, clippedMass: clip.clippedMass, clippedShare: clip.clippedShare, correction: clip.correction,

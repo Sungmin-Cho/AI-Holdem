@@ -13,6 +13,8 @@ import { invalid } from './errors.js';
 
 /** Below this a class's share is below nothing. (Not 0: a share of nothing comes out a hair to either side by the order of its sum.) */
 export const FLOOR = -1e-9;
+/** Whoever has summed the shares another way asks here only where one of them is under this: above it no order of a sum can put one below the floor. */
+export const NEAR_FLOOR = 1e-7;
 
 // What a correction is made of. Each effect is a number for each class of each player, times what the end is: { potType (POT_TYPES), side (who raised
 // last: 1 the player in position, -1 the one out of position, 0 nobody: a limped pot), seats (of the table) }.
@@ -42,6 +44,25 @@ export function effectsAt(names, end) {
   if (!(Number.isInteger(band) && band >= 0 && band < SPR_MID.length) || ![-1, 0, 1].includes(side) || (side === 0) !== (potType === 0)) throw invalid('a flop end has a band, a kind of pot and, unless it is limped, who raised last');
   const deep = (SPR_MID[band] / (SPR_MID[band] + 1)) / 0.75;
   return names.map((name) => { if (!Object.hasOwn(EFFECTS, name)) throw invalid(`no effect is called ${name}`); return EFFECTS[name](end) * deep; });
+}
+
+/** A table's effects checked: a list of { name, oop, ip } with a base first, each name once, whole thousandths of the pot from -1000 to 1000 for each class. */
+export function readEffects(effects, classes) {
+  if (!Array.isArray(effects) || effects.length === 0 || effects[0]?.name !== 'base') throw invalid('an additive table is a list of effects, the base first');
+  if (new Set(effects.map(({ name }) => name)).size !== effects.length || !effects.every(({ name }) => Object.hasOwn(EFFECTS, name))) throw invalid('an additive table has effects there are, each once');
+  for (const one of effects) for (const who of ['oop', 'ip']) if (!Array.isArray(one[who]) || one[who].length !== classes || !one[who].every((x) => Number.isInteger(x) && Math.abs(x) <= 1000)) throw invalid('an effect is a whole number of thousandths of the pot for each class, no more than the pot');
+  return Object.freeze(effects.map(({ name, oop, ip }) => Object.freeze({ name, oop: Object.freeze([...oop]), ip: Object.freeze([...ip]) })));
+}
+
+/** The largest correction, up or down, of any class at any end there can be. */
+export function largestOffset(table) {
+  let most = 0;
+  for (let band = 0; band < SPR_MID.length; band += 1) {
+    for (const [potType, side] of [[0, 0], [1, 1], [1, -1], [2, 1], [2, -1]]) {
+      for (const seats of [2, 3]) for (const row of offsetsOf(table, { potType, band, side, seats })) for (const x of row) most = Math.max(most, Math.abs(x));
+    }
+  }
+  return most;
 }
 
 /** The corrections of an end from a table's effects ({ name, oop, ip }, whole thousandths): [out of position, in position], a number for each class. */

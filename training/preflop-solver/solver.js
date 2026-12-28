@@ -13,7 +13,7 @@ import { specHash } from './identity.js';
 import {
   createCore, planSplit, runSync, sameThreadTransport,
 } from './split.js';
-import { abstractionOf, joinUsage, tableMarks, usageOfEnds } from './labels.js';
+import { abstractionOf, joinUsage, usageOfEnds } from './labels.js';
 import { gatherArrays } from './result.js';
 import {
   KERNEL_VERSION, LOWRANK_ICM_VERSION, LOWRANK_TERMS, LOWRANK_VERSION, RESULT_SCHEMA,
@@ -125,9 +125,7 @@ export function prepareSolve(spec, tables, model, {
     sampledTriple: model.sampledTriple === true,
     exact: exact === true,
     rank,
-    eqr: tables.eqr === null ? null : {
-      id: tables.eqr.id, status: tables.eqr.status, ...tableMarks(tables.eqr, tree.terminals.filter((t) => t.kind === 'flop').map((t) => endState(tree, t).flop)),
-    },
+    eqr: tables.eqr === null ? null : { id: tables.eqr.id, status: tables.eqr.status },
     ...(icm ? { utility: 'icm' } : {}),
   };
   const usage = usageOfEnds(tree.terminals.map((t) => ({ kind: t.kind, k: t.inSeats.length })), model.kind);
@@ -153,6 +151,14 @@ export function icmClipOf(prep, stats) {
     clippedShare: flopMass > 0 ? clippedMass / flopMass : null,
     correction,
   };
+}
+
+/**
+ * The floor figures of a chip result on an additive table (DESIGN §14.5.2), from the last best-response pass: the reach mass of the flop ends of two seats, the
+ * part of it at deals where a class gave the pot up, and that as a share (null when no such end is reached).
+ */
+export function flopFloorOf([flopMass, flooredMass]) {
+  return { flopMass, flooredMass, flooredShare: flopMass > 0 ? flooredMass / flopMass : null };
 }
 
 /** The result object of a stopped core (DESIGN §4.7). `parts`: the usages of the parts that computed. */
@@ -188,6 +194,8 @@ export function buildResult(prep, core, partUsages) {
     nodes: tree.nodes.map((node) => ({ seat: node.seat, history: node.history, actions: [...node.actions] })),
     // ICM only (a chip result has neither key): the utility and the clipping figures
     ...(isIcm(spec) ? { utility: { kind: 'icm', prizes: [...spec.utility.prizes], outcome: spec.utility.outcome }, icmClip: icmClipOf(prep, state.clip) } : {}),
+    // (chips on an additive table only)
+    ...(prep.shared.floorOf === null ? {} : { flopFloor: flopFloorOf(state.floor) }),
     ...arrays,
   };
 }
@@ -261,6 +269,7 @@ export function copyResult(result) {
     cfMass: Float64Array.from(result.cfMass),
     classValue: Float64Array.from(result.classValue),
     ...(result.utility === undefined ? {} : { utility: { ...result.utility, prizes: [...result.utility.prizes] } }),
+    ...(result.flopFloor === undefined ? {} : { flopFloor: { ...result.flopFloor } }),
     ...(result.icmClip === undefined ? {} : { icmClip: { ...result.icmClip, keys: result.icmClip.keys.map((k) => ({ ...k })) } }),
   };
 }

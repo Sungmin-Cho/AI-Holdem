@@ -35,17 +35,18 @@ const CLIP_BOUNDS = Object.freeze([1 + 1e-9, 1 + 1e-9, 4 + 1e-9]);
  * notes). A value is an end state's payoff times probability weights that add up to at most one along the leaves below
  * it (class weights normalized to one, reaches products of distributions). A payoff is a pot times a share minus the
  * seat's debit: a pot and a debit are at most the chips in play, a share lies in [-1, 5/3] (two seats [0, 1]; three
- * seats with EQR, R < 2), so |payoff| < 3 x the chips in play. A best response's excess is the difference of two such
+ * seats with EQR, R < 2), so |payoff| < 3 x the chips in play. (By an additive table, in chips, a share of two seats is at most 1 and twice the largest
+ * correction, and not below 0: `added` widens every bound above by that. In prize money it is cut to [0, 1].) A best response's excess is the difference of two such
  * values. Every number a worker answers must lie within that argument times ANSWER_MARGIN; outside it, the worker is
  * broken. Then no sum of answers overflows (at most every unit's answer goes into one sum).
  */
 export const VALUE_BOUND = 3;
 export const ANSWER_MARGIN = 2;
 /** The bounds in chips: { chips, value, excess } (a page's class value is `value` in BB). */
-export function answerBounds(tree) {
+export function answerBounds(tree, added = 0) {
   const chips = tree.stacks.reduce((sum, x) => sum + x, 0);
-  const value = ANSWER_MARGIN * VALUE_BOUND * chips;
-  return { chips, value, excess: 2 * value };
+  const value = ANSWER_MARGIN * VALUE_BOUND * chips * (1 + added);
+  return { chips, value, excess: 2 * value, won: chips * (1 + added) };
 }
 /** The rounding allowed around the chip range of a published EV or gain, as a fraction of the chips in play. */
 const RANGE_SLACK = 1e-9;
@@ -174,9 +175,8 @@ export function createHolder(shared, units, { bb }) {
           p.leaves();
           p.measure(bb);
           // ICM: the part's three-seat flop clipping figures of this pass (DESIGN §13.4.6)
-          answers.push(shared.icm === null ? { unit: u, t: copy(p.out), b: copy(p.outB) } : {
-            unit: u, t: copy(p.out), b: copy(p.outB), clip: copy(p.clipStats),
-          });
+          // (an additive table, chips: its flop ends of two seats and what was given up there, DESIGN §14.5.2)
+          answers.push({ unit: u, t: copy(p.out), b: copy(p.outB), ...(shared.icm === null ? {} : { clip: copy(p.clipStats) }), ...(p.floorStats === null ? {} : { floor: copy(p.floorStats) }) });
         } else throw internal(`no request kind ${kind}`);
       }
       return { seq, kind, iteration, units: answers };
@@ -240,9 +240,9 @@ export function createCore(shared, plan, {
   const slotLen = Array.from({ length: unitCount }, (_, u) => slotLength(tree, C, u));
   const edgesOf = Array.from({ length: unitCount }, (_, u) => unitEdges(tree, u));
   const weights = classWeights(model, n);
-  const bounds = answerBounds(tree);
+  const bounds = answerBounds(tree, shared.floorOf === null ? 0 : 2 * shared.tables.eqr.most);
   const state = {
-    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null, clip: null,
+    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null, clip: null, floor: null,
   };
 
   const request = (kind, iteration) => {
@@ -278,7 +278,8 @@ export function createCore(shared, plan, {
 
   /**
    * Before an EV or a gain is published: each seat's EV lies between minus its own stack and the other seats' stacks,
-   * and its gain between the floor and the chips in play. A value outside is not one of this game's.
+   * and its gain between the floor and the chips in play. (By an additive table a gain may be more: the other seat's settlement is kept while a class of
+   * more than the pot comes oftener. An EV may not: of the deals there are, neither seat's part is below nothing.) A value outside is not one of this game's.
    */
   const checkPublished = (gains, ev) => {
     const slack = (RANGE_SLACK * bounds.chips) / bb;
@@ -292,7 +293,7 @@ export function createCore(shared, plan, {
     for (let s = 0; s < n; s += 1) {
       const own = tree.stacks[s] / bb;
       if (!(ev[s] >= -own - slack && ev[s] <= (bounds.chips / bb - own) + slack)) throw badReply(`seat ${s}: an EV outside the game's chip range`);
-      if (!(gains[s] <= bounds.chips / bb + slack)) throw badReply(`seat ${s}: a gain outside the game's chip range`);
+      if (!(gains[s] <= bounds.won / bb + slack)) throw badReply(`seat ${s}: a gain outside the game's chip range`);
     }
   };
 
@@ -320,6 +321,10 @@ export function createCore(shared, plan, {
   })();
   const checkClip = (u, x) => {
     if (!isF64(x.clip, 3) || !x.clip.every((v, i) => v >= 0 && v <= CLIP_BOUNDS[i])) throw badReply(`unit ${u}: clipping figures outside what a part can compute`);
+  };
+
+  const checkFloor = (u, x) => {
+    if (!isF64(x.floor, 2) || !(x.floor[0] >= 0 && x.floor[0] <= 1 + 1e-9 && x.floor[1] >= 0 && x.floor[1] <= x.floor[0] * (1 + 1e-9))) throw badReply(`unit ${u}: floor figures outside what a part can compute`);
   };
 
   const checkExcess = () => {
@@ -405,6 +410,7 @@ export function createCore(shared, plan, {
     const answersB = unitsOf(replyB, askB, (u, x) => {
       checkSlots(u, x, [['t', bounds.value], ['b', bounds.excess]]);
       if (shared.icm !== null) checkClip(u, x);
+      if (root.floorStats !== null) checkFloor(u, x);
     });
     root.leaves();
     for (let u = 0; u < unitCount; u += 1) root.addSlots(u, answersB[u].t, answersB[u].b);
@@ -414,11 +420,13 @@ export function createCore(shared, plan, {
     const clip = shared.icm === null ? null : sumByUnit([
       { unit: -1, values: root.clipStats }, ...answersB.map((x, u) => ({ unit: u, values: x.clip })),
     ], 3);
+    const floor = root.floorStats === null ? null : sumByUnit([{ unit: -1, values: root.floorStats }, ...answersB.map((x, u) => ({ unit: u, values: x.floor }))], 2);
     const { gains, ev } = rootValues(root, shared, bb);
     if (!gains.every((g) => Number.isFinite(g) && g >= GAIN_FLOOR) || !ev.every(Number.isFinite)) throw badReply('a gain below 0 or not finite');
     checkPublished(gains, ev);
     const ok = gains.every((g) => g <= gainTarget);
     state.clip = clip;
+    state.floor = floor;
     if (!ok && it !== maxIterations) {
       state.t = it;
       state.gains = gains;
