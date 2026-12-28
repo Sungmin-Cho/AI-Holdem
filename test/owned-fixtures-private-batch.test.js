@@ -171,7 +171,8 @@ const made = (dirs, output = JSON.stringify(dirs.map(() => proof()))) => {
 // The script names each directory twice, to create it and to prove it.
 const pathsOf = (script) => [...new Set([...script.matchAll(/'([^']*ai-holdem-pool-[0-9a-f]{32})'/g)].map((match) => match[1]))];
 
-test('a batch that is not proved fails and leaves nothing behind', () => {
+// By its name alone a directory of the batch cannot be told from one already there or put in its place.
+test('a batch that is not proved fails and removes nothing', () => {
   const root = fixtures.createOwnedTempDir('holdem-batch-failure');
   const outcomes = [
     ['the child failed', (dirs) => ({ status: 1, stdout: '', stderr: 'boom' })],
@@ -179,6 +180,7 @@ test('a batch that is not proved fails and leaves nothing behind', () => {
     ['a failure after some directories were made', (dirs) => { fs.mkdirSync(dirs[0]); return { status: 1, stdout: '', stderr: '' }; }],
     ['output that is not the proofs', (dirs) => { dirs.forEach((dir) => fs.mkdirSync(dir)); return { status: 0, stdout: 'nope', stderr: '' }; }],
     ['a proof short', (dirs) => { dirs.forEach((dir) => fs.mkdirSync(dir)); return { status: 0, stdout: JSON.stringify([proof()]), stderr: '' }; }],
+    ['the second name was already taken', (dirs) => { dirs.forEach((dir) => fs.mkdirSync(dir)); return { status: 2, stdout: '', stderr: '' }; }],
     ['one proof for someone else too', (dirs) => { dirs.forEach((dir) => fs.mkdirSync(dir)); return { status: 0, stdout: JSON.stringify([proof(), proof('S-1-1-0')]), stderr: '' }; }],
     ['a success that made nothing', () => ({ status: 0, stdout: JSON.stringify([proof(), proof()]), stderr: '' })],
     ['a success that left a directory with something in it', (dirs) => {
@@ -196,26 +198,21 @@ test('a batch that is not proved fails and leaves nothing behind', () => {
       return answer;
     }],
   ];
+  const there = (dirs) => dirs.filter((dir) => fs.lstatSync(dir, { throwIfNoEntry: false }) !== undefined);
   for (const [name, answer] of outcomes) {
     let dirs = [];
-    const spawn = (_exe, args) => { dirs = pathsOf(args.at(-1)); assert.equal(dirs.length, 2, name); return answer(dirs); };
+    let before = [];
+    const spawn = (_exe, args) => {
+      dirs = pathsOf(args.at(-1));
+      assert.equal(dirs.length, 2, name);
+      const answered = answer(dirs);
+      before = there(dirs);
+      return answered;
+    };
     assert.throws(() => fixtures.createPrivateBatch(root, 2, { spawn }), /PRIVATE_FIXTURE_BATCH_FAILED/, name);
-    const left = dirs.filter((dir) => fs.existsSync(dir) && fs.lstatSync(dir).isDirectory() && fs.readdirSync(dir).length === 0);
-    assert.deepEqual(left, [], `${name}: empty directories left`);
+    assert.deepEqual(there(dirs), before, name);
     for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test('a batch refused because a name already exists removes nothing: the directory there is not its own', () => {
-  const root = fixtures.createOwnedTempDir('holdem-batch-collision');
-  let theirs;
-  const spawn = (_exe, args) => {
-    [theirs] = pathsOf(args.at(-1));
-    fs.mkdirSync(theirs);
-    return { status: 2, stdout: '', stderr: '' };
-  };
-  assert.throws(() => fixtures.createPrivateBatch(root, 2, { spawn }), /PRIVATE_FIXTURE_BATCH_FAILED/);
-  assert.equal(fs.existsSync(theirs), true);
 });
 
 test('a proved batch is returned with the identity of each directory', () => {
@@ -275,4 +272,16 @@ test('Windows: a directory of a batch has the owner, group and DACL createPrivat
   } finally {
     fs.rmdirSync(product);
   }
+});
+
+test('Windows: the batch script refuses a name that is taken', { skip: process.platform !== 'win32', timeout: 180_000 }, () => {
+  const root = fixtures.createOwnedTempDir('holdem-batch-taken');
+  let theirs;
+  const spawn = (exe, args, options) => {
+    theirs = pathsOf(args.at(-1))[1];
+    fs.mkdirSync(theirs);
+    return spawnSync(exe, args, options);
+  };
+  assert.throws(() => fixtures.createPrivateBatch(root, 2, { spawn }), /PRIVATE_FIXTURE_BATCH_FAILED status=2 /);
+  assert.equal(fs.existsSync(theirs), true);
 });

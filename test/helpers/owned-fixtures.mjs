@@ -100,7 +100,7 @@ function directoryState(entry) {
 export const PRIVATE_BATCH_SIZES = Object.freeze([1, 4, 16]);
 const BATCH_TIMEOUT_MS = 60_000;
 // Taken at import, so a test that later mocks fs or child_process does not reach the pool's own calls.
-const io = { lstat: fs.lstatSync, readdir: fs.readdirSync, rmdir: fs.rmdirSync, rename: fs.renameSync, spawn: spawnSync };
+const io = { lstat: fs.lstatSync, readdir: fs.readdirSync, rename: fs.renameSync, spawn: spawnSync };
 const pools = new Map(); // batch maker -> { ready: [{ dir, dev, ino }], batches }
 
 // What createPrivateDirectory passes to CreateDirectoryW, then the product's ACL reading of every directory made.
@@ -118,7 +118,7 @@ function batchScript(dirs) {
   ].join('; ');
 }
 
-// `count` new private directories directly under `root`, all proved private, or an error and none of them left.
+// `count` new private directories directly under `root`, all proved private, or an error and none of them handed out.
 export function createPrivateBatch(root, count, { spawn = io.spawn } = {}) {
   const dirs = Array.from({ length: count }, () => path.join(root, `ai-holdem-pool-${randomBytes(16).toString('hex')}`));
   const started = performance.now();
@@ -140,11 +140,8 @@ export function createPrivateBatch(root, count, { spawn = io.spawn } = {}) {
       return { dir, dev: stat.dev, ino: stat.ino };
     });
   } catch (error) {
-    // Only the names of this batch, and only empty ones: rmdir removes nothing that holds anything. A child that found
-    // one of the names taken (status 2) leaves them all: rmdir would not tell that directory from one of its own.
-    if (result?.status !== 2) {
-      for (const dir of dirs) { try { io.rmdir(dir); } catch { /* never made, or not ours to remove */ } }
-    }
+    // Nothing is removed here: by its name alone a directory this batch made cannot be told from one that was already
+    // there or took its place. createPrivateDirectory leaves what it made too; at most one batch of empty ones stays.
     throw new Error(`PRIVATE_FIXTURE_BATCH_FAILED ${error.message}`, { cause: error });
   } finally {
     recordProofEvent({
