@@ -258,7 +258,8 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
   svc.fetcher = async (pathname, init) => { count(pathname, init); return fetcher(pathname, init); };
   const headsUp = svc.at;
   // How far the solve is, in the fields a status of three has (tools/lab-service.js threewayStatus); of two, as the harness says it.
-  // (Told to go on, it is given the whole of its time once more: what it may take counts what it had taken as it stood.)
+  // (Told to go on, it is given the whole of its time once more: what it may take counts what it had taken as it stood. The gains are
+  // measured every twentieth iteration and as it ends: tools/lab-solver-job.js. `more` with a stop has to be one that stop has.)
   let stood = 0;
   svc.stand = (iteration, state, more = {}) => {
     const { done } = kept.get(svc.solve.spotId);
@@ -266,8 +267,13 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
     const { stopped = running ? null : 'stopped', ...rest } = more;
     if (running && svc.solve.state !== 'running') stood = svc.solve.elapsedMs ?? 0;
     const limitMs = stood + (svc.streets[svc.solve.spotId] === 'flop' ? 1_800_000 : 300_000);
-    svc.solve = { ...done, solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target: svc.solve.target ?? 300, running, stopped, measuredAt: iteration, elapsedMs: iteration * 1000,
+    const measuredAt = (running ? iteration - (iteration % 20) : iteration) || null;
+    const measured = measuredAt === null ? { gains: null, gainShares: null, maxGainShare: null, converged: null } : { converged: measuredAt === iteration ? (rest.maxGainShare ?? done.maxGainShare) <= 0.005 : null };
+    svc.solve = { ...done, solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target: svc.solve.target ?? 300, running, stopped, measuredAt, ...measured, elapsedMs: iteration * 1000,
       ...(running ? { limitMs } : {}), ...rest };
+    const { target, maxGainShare, elapsedMs } = svc.solve;
+    assert.ok(iteration <= target && (stopped !== 'target' || iteration === target) && (stopped !== 'goal' || maxGainShare <= 0.003) && (stopped !== 'deadline' || elapsedMs >= limitMs),
+      `no solve stands like this: ${JSON.stringify({ iteration, target, stopped, maxGainShare, elapsedMs })}`);
   };
   svc.at = (...args) => (ofSolve(svc) ? svc.stand(...args) : headsUp(...args));
   return svc;
