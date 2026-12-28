@@ -1389,7 +1389,7 @@ test('#364 i11: a fill of the form that fails is reported and made again by the 
   assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['fill failed']);
   assert.ok(pot.children.length > 0 && page.$('f-seated').children.length > 0 && page.$('f-tree').children.length > 0, 'the form is filled');
   // (Its decisions once; and, from a service with the lab's views, its flop decisions once — a list of their own, #445 PR-D.)
-  assert.deepEqual(['', '&street=flop'].map((tail) => page.sent.filter((line) => line.startsWith('GET /api/lab/hand?') && line.endsWith(`hand=1${tail}`)).length), [1, 1], 'the hand is read once');
+  assert.deepEqual(page.sent.filter((line) => line.startsWith('GET /api/lab/hand?')).map((line) => line.split('&hand=1')[1]), ['&ante=1', '&street=flop&ante=1'], 'the hand is read once');
 });
 
 test('#364 i12: a link to the play record that cannot be put up the first time is put up by the next paint, and the played hand of the link is read once', async (t) => {
@@ -1415,7 +1415,7 @@ test('#364 i12: a link to the play record that cannot be put up the first time i
   assert.equal(link.href, `/replay.html#${new URLSearchParams({ token: TOKEN })}`);
   assert.equal(page.shown('tab-mine'), true);
   // (Its decisions once; and, from a service with the lab's views, its flop decisions once — a list of their own, #445 PR-D.)
-  assert.deepEqual(['', '&street=flop'].map((tail) => page.sent.filter((line) => line.startsWith('GET /api/lab/hand?') && line.endsWith(`hand=1${tail}`)).length), [1, 1], 'the hand is read once');
+  assert.deepEqual(page.sent.filter((line) => line.startsWith('GET /api/lab/hand?')).map((line) => line.split('&hand=1')[1]), ['&ante=1', '&street=flop&ante=1'], 'the hand is read once');
 });
 
 test('#364 i11: after a refused authorization the status line keeps saying so, whatever tab is picked, and nothing is asked for', async (t) => {
