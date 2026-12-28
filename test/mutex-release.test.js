@@ -107,8 +107,11 @@ test('#362: only a Windows sharing refusal is waited for — another error, or t
     const started = performance.now();
     await assert.rejects(withNamedLock(root, NAME, () => {}, { hooks }), { code }, `${platform} ${code}`);
     assert.ok(performance.now() - started < 1000, `${platform} ${code} waited`);
-    // Nothing deferred: this process does not take that lock back (it names a live process, as it did before).
-    await assert.rejects(withNamedLock(root, NAME, () => {}, { timeoutMs: 0 }), { code: 'LOCKED' }, `${platform} ${code}`);
+    // Thrown, and yet left for this process to finish (#578): its next acquire takes the lock back as it is. Before, it
+    // was LOCKED for as long as this process lived.
+    assert.equal(fs.readFileSync(path.join(root, NAME, 'pid'), 'utf8'), String(process.pid), `${platform} ${code}`);
+    assert.equal(await withNamedLock(root, NAME, () => 'back', { timeoutMs: 0 }), 'back', `${platform} ${code}`);
+    assert.equal(absent(path.join(root, NAME)), true, `${platform} ${code}`);
   }
 });
 
@@ -280,7 +283,7 @@ test('#362: the left directory without its pid file is never taken back', async 
   assert.equal(fs.readFileSync(path.join(dir, 'foreign'), 'utf8'), 'x');
 });
 
-test('#362: a release left for later keeps the critical section\'s own error, and a lock taken back stays held across the timer\'s turns', async () => {
+test('#362: a release deferred by a sharing refusal keeps the critical section\'s own error, and a lock taken back stays held across the timer\'s turns', async () => {
   const root = createOwnedTempDir('holdem-mutex-release');
   const dir = path.join(root, NAME);
   const unlink = heldUnlink();
@@ -428,6 +431,8 @@ test('#362: a look at the pid file that fails after a refusal leaves the lock fo
   let tries = 0;
   const hooks = { platform: 'win32', unlinkPid() { tries += 1; throw coded(tries === 1 ? 'EBUSY' : 'EIO'); } };
   await assert.rejects(withNamedLock(root, NAME, () => 'done', { hooks }), (error) => error.code === 'EIO');
+  // (left for this process all the same, #578: taken back here, so that no timer goes on with it past this test)
+  assert.equal(await withNamedLock(root, NAME, () => 'back', { timeoutMs: 0 }), 'back');
 });
 
 test('#362: the release of a lock that was taken away meanwhile leaves alone the record of the replacement this process left', async (t) => {
