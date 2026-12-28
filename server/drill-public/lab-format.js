@@ -24,7 +24,7 @@ const STREETS = { flop: '플랍', turn: '턴', river: '리버' };
 const LINES = { xx: '체크-체크', 'bet33-call': '벳 33% - 콜', 'bet75-call': '벳 75% - 콜' };
 const TREES = { minimal: '최소 · 벳 50%, 레이즈 없음', custom: '직접 정한 크기', light: '가벼움 · 벳 50%, 레이즈 1회', standard: '표준 · 벳 33/75%, 레이즈 2회', big: '큰 벳 · 벳 33/75/125%, 레이즈 1회' };
 const REASONS = {
-  street: '플랍 결정은 아직 풀지 않습니다(턴·리버만).',
+  street: '이 목록에서는 턴·리버의 결정만 풉니다.',
   forced: '시간 초과 등으로 자동 처리된 행동이 있는 핸드입니다.',
   multiway: '플랍을 세 명 이상이 본 핸드입니다(헤즈업만 풉니다).',
   'all-in': '더 베팅할 칩이 없는 상황입니다.',
@@ -32,9 +32,12 @@ const REASONS = {
   action: '모델 게임에 없는 행동입니다(콜할 것이 없는데 폴드).',
   limit: '이 스트리트의 레이즈가 모델이 따라가는 한도보다 많습니다.',
   legacy: '이전 규칙 버전으로 기록된 핸드라 풀지 않습니다.',
-  evidence: '기록이 불완전하거나 서로 맞지 않습니다.',
-  ante: '앤티가 있는 핸드는 아직 풀지 않습니다.',
+  evidence: '기록이 불완전하거나 서로 맞지 않거나, 팟·남은 스택·베팅 금액을 모델이 그대로 담지 못하는 핸드입니다.',
+  // (Said by a service from before #587, or one that was not asked for ante hands.)
+  ante: '앤티가 있는 핸드입니다. 이런 핸드를 푸는 학습 서비스인지 확인되지 않아 풀지 않습니다. 이 화면을 새로 고치고, 그래도 같으면 학습 서비스를 다시 시작하세요.',
 };
+/** Why a hand with an ante is not solved where its depth alone rules it out (`depthBb` of its row). A depth just outside is not rounded to one that is covered. */
+const depthReason = (depth) => `스택 깊이 때문에 풀지 않습니다(앤티 때문이 아닙니다). 두 사람 가운데 작은 시작 스택이 ${bb(depth < 25 ? Math.min(depth, 24.99) : Math.max(depth, 250.01))}BB인데, 기준표의 레인지는 25~250BB만 다룹니다.`;
 const INCOMPARABLE = {
   'line-not-reached': '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 견줄 전략이 없습니다.',
   'hand-not-possible': '이 자리에서 가질 수 없는 패입니다(깔린 카드와 겹치거나 상대 레인지와 양립하지 않음).',
@@ -391,12 +394,14 @@ function timeLeft({ elapsedMs, iteration, target, limitMs }) {
 /** What "the solve's distance from equilibrium" means, said next to the number. */
 export const EXPLOITABILITY_NOTE_KO = '균형까지의 거리는 이 풀이 전체(레인지 평균)의 수치입니다. 개별 손패 값의 오차 한계가 아닙니다.';
 
+/** Whether the spot is of a played hand with a big-blind ante (#587): solved with the ranges of a chart that knows none. */
+export const playedAnte = (context) => context.origin === 'replay' && (context.ranges?.projection ?? []).includes('ante');
 /** The spot in one paragraph: who, where, how much, and where the ranges come from. */
 export function spotLines(spec, context) {
   const lines = [];
   const where = context.positions ? `${context.positions[0]}(먼저 행동) 대 ${context.positions[1]}` : '';
   lines.push(`${context.seated}인 · ${potTypeLabel(context.potType)} · ${where} · ${streetLabel(spec.street)}`);
-  lines.push(`시작 팟 ${bb(spec.pot)}BB · 남은 스택 ${bb(spec.stack)}BB · ${context.tree === 'custom' ? customTreeLabel(spec.tree) : treeLabel(context.tree)}`);
+  lines.push(`시작 팟 ${bb(spec.pot)}BB${playedAnte(context) ? '(BB 앤티 포함)' : ''} · 남은 스택 ${bb(spec.stack)}BB · ${context.tree === 'custom' ? customTreeLabel(spec.tree) : treeLabel(context.tree)}`);
   if (Number.isFinite(context.depth)) lines.push(`시작 스택 ${bb(context.depth)}BB${context.depth === 100 ? '' : ' · 레인지는 100BB 기준표 그대로입니다(얕은 스택의 실제 레인지는 다릅니다)'}`);
   if (context.origin === 'preset' && context.lines.length) lines.push(`이전 라인: ${context.lines.map((entry) => `${streetLabel(entry.street)} ${lineLabel(entry.line)}`).join(', ')}`);
   const estimated = '기준표 v3 + 공개 행동 휴리스틱(보정되지 않은 추정)';
@@ -496,6 +501,8 @@ export function prizesLine({ basis, contested }) {
   if (basis === 'unsolvable') return '칩 EV로 푸는 스팟입니다(ICM 아님). 상금 순위가 여럿이지만 이 핸드의 스택으로는 상금 풀이를 만들 수 없어, 아래는 칩 값뿐입니다.';
   return null;
 }
+/** Said with it of a hand with a big-blind ante, before its solve and after. */
+export const LAB_HAND_ANTE_KO = 'BB 앤티를 낸 핸드입니다. 앤티는 팟에 넣어 풀고, 레인지는 앤티 없는 기준표의 것입니다.';
 /** Said in its place while whether the played hand is a tournament's is not known (its flop list was refused). */
 export const LAB_MINE_CHIP_UNKNOWN_KO = '칩 EV로 풀었습니다(ICM 아님). 이 핸드가 토너먼트 핸드인지 아직 확인하지 못했습니다. 토너먼트 핸드라면 상금 가치는 반영하지 않은 값입니다.';
 export const LAB_FLOP_ROW_WAIT_KO = '플랍 결정은 연구실 내용을 보여도 되는지 확인한 뒤에 읽습니다.';
@@ -771,7 +778,7 @@ export function decisionRow(row, bigBlind) {
   const size = (chips) => (bigBlind > 0 ? `${bb(chips / bigBlind)}BB` : `${chips}칩`);
   const amount = row.action === 'raise' ? ` ${size(row.amount)}까지` : row.action === 'call' ? ` ${size(row.amount)}` : '';
   const action = { fold: '폴드', check: '체크', call: '콜', raise: '벳/레이즈' }[row.action] ?? row.action;
-  return { decisionId: row.decisionId, eligible: row.eligible, text: `${streetLabel(row.street)} · ${action}${amount}`, reason: row.eligible ? null : reasonText(row.reason) };
+  return { decisionId: row.decisionId, eligible: row.eligible, text: `${streetLabel(row.street)} · ${action}${amount}`, reason: row.eligible ? null : Number.isFinite(row.depthBb) ? depthReason(row.depthBb) : reasonText(row.reason) };
 }
 
 const GAME_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;

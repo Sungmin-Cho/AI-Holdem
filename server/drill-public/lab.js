@@ -4,7 +4,7 @@
 // it without a document does nothing.
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
-import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_PRIZES_KO, LAB_PRIZE_SPOT_KO, ICM_UNIT_KO, accuracyLine, prizesLine, spotUnit, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
+import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_KO, LAB_HAND_PRIZES_KO, LAB_PRIZE_SPOT_KO, ICM_UNIT_KO, accuracyLine, playedAnte, prizesLine, spotUnit, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
   LAB_FLOP_ELSEWHERE_KO, LAB_FLOP_ESTIMATE_AGAIN_KO, LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STALLED_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSOLVED_KO, flopEstimateLines, limitLabel, parseSizes,
   LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   handEquityLine, labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
@@ -136,7 +136,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     questionClosed: null, recorded: null,
     // Whether the service solves a played tournament hand for the prizes of its game, and how close such a solve is: said with
     // its result, `{ solveId, revision, stopped, exploitabilityShare, converged }`.
-    handPrizes: false, accuracy: null,
+    handPrizes: false, handAnte: false, accuracy: null,
     // The trainer record's trends (see "the trainer record" below): the summary on screen, the period picked.
     history: null, historyPeriod: '7d', historyLoading: false, historyError: null,
     // The ICM calculator and push/fold tabs (see "the push/fold and ICM tabs" below).
@@ -731,6 +731,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       state.an.offered = health.ok && [1, 2].includes(health.capabilities?.labAnalysis);
       // (So is whether it solves a played tournament hand for the prizes of its game: one that does not say so is not asked to.)
       state.handPrizes = health.ok && health.capabilities?.labHandPrizes === 1;
+      // (And whether it takes a hand with a big-blind ante.)
+      state.handAnte = health.ok && health.capabilities?.labHandAnte === 1;
     });
   }
 
@@ -1708,7 +1710,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     emit();
     return enqueue(async () => {
       if (ticket !== listing) return;
-      const list = usable(await ask(`/api/lab/hand?game=${encodeURIComponent(gameId)}&hand=${handNo}`));
+      const list = usable(await ask(`/api/lab/hand?game=${encodeURIComponent(gameId)}&hand=${handNo}${state.handAnte ? '&ante=1' : ''}`));
       // A lost authorization is acted on whoever asked; otherwise another hand asked for meanwhile makes this answer
       // nobody's.
       if (list.code === 'UNAUTHORIZED' || list.code === 'FORBIDDEN') { state.notice = ''; failure(list.code); return; }
@@ -1727,7 +1729,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function flopListNow() {
     const hand = state.hand;
     const gen = flopHandGen;
-    const raw = await ask(`/api/lab/hand?game=${encodeURIComponent(hand.gameId)}&hand=${hand.handNo}&street=flop`);
+    const raw = await ask(`/api/lab/hand?game=${encodeURIComponent(hand.gameId)}&hand=${hand.handNo}&street=flop${state.handAnte ? '&ante=1' : ''}`);
     const list = usable(raw);
     if (list.code === 'DISPOSED') return;
     if (list.code === 'UNAUTHORIZED' || list.code === 'FORBIDDEN' || hidesContent(list.code)) { failure(list.code); return; }
@@ -1754,7 +1756,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       emit();
       const flop = street === 'flop';
       const gen = flopHandGen;
-      const made = usable(await ask('/api/lab/hand-spot', { method: 'POST', body: { gameId: hand.gameId, handNo: hand.handNo, decisionId, tree, ...(flop ? { street: 'flop' } : {}), ...(state.handPrizes ? { prizes: true } : {}) } }));
+      const made = usable(await ask('/api/lab/hand-spot', { method: 'POST', body: { gameId: hand.gameId, handNo: hand.handNo, decisionId, tree, ...(flop ? { street: 'flop' } : {}), ...(state.handPrizes ? { prizes: true } : {}), ...(state.handAnte ? { ante: true } : {}) } }));
       state.notice = '';
       // (A flop decision's spot is said through the gate: one that comes after its list left the screen is not shown.)
       const current = !flop || (gen === flopHandGen && state.mode === 'mine' && !state.veiled && !state.locked);
@@ -4962,7 +4964,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const keeps = state.presets?.trainerLog === true;
     for (const [id, visibleHelp] of [['help-trainer-log', keeps], ['help-trainer-none', !keeps]]) { const node = doc.getElementById(id); if (node) node.hidden = !visibleHelp; }
     // (And what it solves a played tournament hand for.)
-    for (const [id, visibleHelp] of [['help-value-chips', !state.handPrizes], ...['help-value-prizes', 'help-distance-prizes', 'help-gap-prizes', 'help-mine-prizes'].map((name) => [name, state.handPrizes])]) {
+    for (const [id, visibleHelp] of [['help-value-chips', !state.handPrizes], ...['help-value-prizes', 'help-distance-prizes', 'help-gap-prizes', 'help-mine-prizes'].map((name) => [name, state.handPrizes]), ['help-mine-ante', state.handAnte]]) {
       const node = doc.getElementById(id);
       if (node) node.hidden = !visibleHelp;
     }
@@ -5136,6 +5138,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (played) lab.append(el('p', played, 'ui-banner lab-hand-prizes'));
     else if (handKind === true) lab.append(el('p', LAB_MINE_CHIP_ONLY_KO, 'ui-banner lab-chip-only'));
     else if (state.spot.hero && controller.viewsOn() && handKind !== false) lab.append(el('p', LAB_MINE_CHIP_UNKNOWN_KO, 'ui-banner lab-chip-only'));
+    if (state.spot.hero && playedAnte(state.spot.context)) lab.append(el('p', LAB_HAND_ANTE_KO, 'ui-banner lab-hand-ante'));
     const close = controller.accuracy();
     if (close) lab.append(el('p', accuracyLine(close), 'ui-caption lab-accuracy'));
     if (state.spot.hero && state.mineRefused) {
