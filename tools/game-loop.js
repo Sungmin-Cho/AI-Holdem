@@ -154,6 +154,7 @@ import {
   resolveCurrentSession,
 } from '../engine/session-catalog.js';
 import { projectNotices } from './notice-projection.js';
+import { shellQuote } from './shell-quote.js';
 import { SERVER_IDENTITY_CHANGE_TOKENS, absorbedDiagnostic, failureDiagnostic, projectDiagnosticCode } from './diagnostic-codes.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 
@@ -10610,11 +10611,11 @@ function hasLockEvidence(lockHandle) {
 }
 // `committed`: the loop's own attach, so this game stays current and is resumed
 // once the service is stopped (#264); otherwise nothing was created yet.
-function studyRefusal(error, lockHandle, storeDir, { committed = false } = {}) {
+export function studyRefusal(error, lockHandle, storeDir, { committed = false } = {}) {
   if (error?.code !== 'PARENT_IDENTITY_MISMATCH' || !lockHandle || !hasLockEvidence(lockHandle)) return error;
   return codedError(
     'STUDY_SERVICE_INCOMPATIBLE',
-    `실행 중인 학습 서비스가 이 게임 루프의 락을 확인하지 못했습니다. 업그레이드 전에 시작한 서비스라면 \`node tools/study-service.js stop '${storeDir}'\`로 멈춘 뒤 ${committed ? '이 게임을 재개하세요' : '다시 시작하세요'}.`,
+    `실행 중인 학습 서비스가 이 게임 루프의 락을 확인하지 못했습니다. 업그레이드 전에 시작한 서비스라면 \`node tools/study-service.js stop ${shellQuote(storeDir)}\`로 멈춘 뒤 ${committed ? '이 게임을 재개하세요' : '다시 시작하세요'}.`,
     { cause: error },
   );
 }

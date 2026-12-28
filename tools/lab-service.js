@@ -1272,7 +1272,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // A played flop decision's spot (handSpot). It is made like a preset flop spot: refused when its tree is larger than a flop
   // spot of its pot, stack and starting depth may be (its own templates counted, with its line and the size taken), and
   // said with its estimate; whether it fits in memory, the estimate says and its solve decides.
-  async function handSpotFlop({ gameId, handNo, decisionId, tree, prizes }, send) {
+  async function handSpotFlop({ gameId, handNo, decisionId, tree, prizes, ante }, send) {
     let made;
     let spec;
     let digest;
@@ -1283,9 +1283,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       if (!Object.hasOwn(FLOP_TREE_PRESETS, tree)) throw coded('LAB_SPEC_INVALID', 'tree preset');
       const dto = await readHand(gameId, handNo);
       open();
-      try { made = replaySpot(dto.replay, decisionId, chartOf, { tree, streets: FLOP_STREETS }); } catch (error) { throw translate(error); }
+      try { made = replaySpot(dto.replay, decisionId, chartOf, { tree, streets: FLOP_STREETS, ante }); } catch (error) { throw translate(error); }
       if (made.eligible) {
-        ({ spec, context } = await playedFor({ gameId, decisionId, prizes }, dto, made));
+        ({ spec, context } = await playedFor({ gameId, decisionId, prizes, ante }, dto, made));
         try { digest = digestOf(spec); } catch (error) { throw translate(error); }
         kernelSpot = kernelSpotOf(spec);
         const { actions, maxActions, taken } = kernelShape(kernelSpot, made.depthBb);
@@ -1305,7 +1305,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
    * tournament hand's is what the hand was played for (handPrizes). What the game pays may not be there to be read: it is
    * solved in chips then, as it is without `prizes`.
    */
-  async function playedFor({ gameId, decisionId, prizes }, dto, made) {
+  async function playedFor({ gameId, decisionId, prizes, ante }, dto, made) {
     const context = { ...made.context, gameId };
     let terms = null;
     if (prizes && readTerms && dto.game?.mode === 'tournament') {
@@ -1313,7 +1313,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       open();
     }
     if (!terms) return { spec: made.spec, context };
-    const { spec, prizes: said } = handPrizes(dto.replay, decisionId, made, terms.payouts.shares);
+    const { spec, prizes: said } = handPrizes(dto.replay, decisionId, made, terms.payouts.shares, { ante });
     return { spec, context: said ? { ...context, prizes: said } : context };
   }
 
@@ -2195,8 +2195,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       return say([], send, () => { spotFor(spotId); return { estimate: estimateOf(entry, kernelSpot, settings) }; });
     },
 
-    /** The host's postflop decisions of a played hand and whether each can be solved. No chart content. */
-    async hand({ gameId, handNo }) {
+    /**
+     * The host's postflop decisions of a played hand and whether each can be solved. No chart content. `ante`: those of a hand
+     * with a big-blind ante may be (#587); without it every one of them is refused for it.
+     */
+    async hand({ gameId, handNo, ante = false }) {
       open();
       if (!readHand) throw coded('NOT_FOUND');
       const dto = await readHand(gameId, handNo);
@@ -2204,7 +2207,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       // The list is worked out on the listener's thread, one decision at a time, with a turn for everything else
       // between two (#360): a decision costs at most its own ranges and tree.
       const decisions = [];
-      for (const row of replayDecisionRows(dto.replay, chartOf)) {
+      for (const row of replayDecisionRows(dto.replay, chartOf, { ante })) {
         decisions.push(row);
         await yieldTurn();
         open();
@@ -2215,9 +2218,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     /**
      * A played hand's flop decisions, each with whether the lab can solve it (`street=flop`, #445 PR-D): said inside the gate,
      * which was passed as the request came in, with what the hand's replay could not be read for. (The list of its turn and
-     * river decisions is what it always was: `hand`.)
+     * river decisions is what it always was: `hand`.) `ante` as there.
      */
-    async handFlop({ gameId, handNo }, send) {
+    async handFlop({ gameId, handNo, ante = false }, send) {
       open();
       let list;
       try {
@@ -2225,7 +2228,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         const dto = await readHand(gameId, handNo);
         open();
         const decisions = [];
-        for (const row of replayDecisionRows(dto.replay, chartOf, { streets: FLOP_STREETS })) {
+        for (const row of replayDecisionRows(dto.replay, chartOf, { streets: FLOP_STREETS, ante })) {
           if (row.street === 'flop') decisions.push(row);
           await yieldTurn();
           open();
@@ -2241,15 +2244,17 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
      * inside the gate, which was passed as the request came in, in the same order (the tree, the replay, the decision), the
      * hand's replay read in there too. Without it, what it always was: a turn or river decision's, whatever the id says.
      * `prizes`: a tournament hand's is solved for what it was played for, and `context.prizes` says what that is (playedFor).
+     * `ante`: a hand with a big-blind ante is solved too, the ante dead money in its pot and the ranges those of the chart, which
+     * knows none (`context.ranges.projection` names it); without it such a hand is refused for it.
      */
-    async handSpot({ gameId, handNo, decisionId, tree = 'standard', street = null, prizes = false }, send) {
+    async handSpot({ gameId, handNo, decisionId, tree = 'standard', street = null, prizes = false, ante = false }, send) {
       open();
-      if (street === 'flop') return handSpotFlop({ gameId, handNo, decisionId, tree, prizes }, send);
+      if (street === 'flop') return handSpotFlop({ gameId, handNo, decisionId, tree, prizes, ante }, send);
       if (!readHand) throw coded('NOT_FOUND');
       if (!Object.hasOwn(TREE_PRESETS, tree)) throw coded('LAB_SPEC_INVALID', 'tree preset');
       const dto = await readHand(gameId, handNo);
       let made;
-      try { made = replaySpot(dto.replay, decisionId, chartOf, { tree }); } catch (error) { throw translate(error); }
+      try { made = replaySpot(dto.replay, decisionId, chartOf, { tree, ante }); } catch (error) { throw translate(error); }
       if (!made.eligible) {
         // Why a decision cannot be solved says nothing a chart holds.
         const refusal = { eligible: false, reason: made.reason };
@@ -2257,7 +2262,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         send(refusal);
         return refusal;
       }
-      const { spec, context } = await playedFor({ gameId, decisionId, prizes }, dto, made);
+      const { spec, context } = await playedFor({ gameId, decisionId, prizes, ante }, dto, made);
       // Before the gate, as for a preset spot.
       let digest;
       try { digest = digestOf(spec); } catch (error) { throw translate(error); }

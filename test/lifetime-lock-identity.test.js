@@ -609,7 +609,9 @@ test('#256 Linux: a refusal after the commit carries the same code, and the comm
     launchSession({ storeDir: store, ai: 1, port: 0, opponentRuntime: 'policy' }, { resolver: async () => ({ player: null, upper: null, notices: [] }) }),
     // The committed game is kept, so the advice is to resume it (#264).
     (error) => error.code === 'STUDY_SERVICE_INCOMPATIBLE' && error.cause?.code === 'PARENT_IDENTITY_MISMATCH'
-      && /이 게임을 재개하세요/.test(error.message),
+      && /이 게임을 재개하세요/.test(error.message)
+      // #555: the hint names this store.
+      && error.message.includes(`stop '${store}'\``),
   );
   assert.equal(service.read().attaches, 2);
   assert.ok(resolveCurrentSession(store), 'the committed session is kept');

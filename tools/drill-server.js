@@ -302,9 +302,10 @@ const LAB_FIELDS = {
     ante: (value) => value === 'bb', icm: labSpotIcm },
   ['seated', 'potType', 'opener', 'defender', 'street']],
   // (`street: 'flop'`: a flop decision's spot, made inside the gate; without it, what it always was. `prizes: true`: a tournament
-  // hand's is solved for what it was played for, and says so; without it, in chips.)
+  // hand's is solved for what it was played for, and says so; without it, in chips. `ante: true`: a hand with a big-blind ante is
+  // solved too; without it, refused for it.)
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16),
-    street: (value) => value === 'flop', prizes: (value) => value === true }, ['gameId', 'handNo', 'decisionId']],
+    street: (value) => value === 'flop', prizes: (value) => value === true, ante: (value) => value === true }, ['gameId', 'handNo', 'decisionId']],
   // (One range of each player: how many those are, the spot's id says, below.)
   'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length <= 3 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
@@ -433,10 +434,10 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // spots from the form. `solverLab` stays 1: pages of the drill and the replay compare it with 1.
         // `labAnalysis`: the analysis of a finished tournament, #545, whose hands the replay library reads. 2: its losses of prize
         // money are not always those of chips, which the pages of 1 say they are. `labHandPrizes`: a played tournament hand's spot can be
-        // asked for with the prizes, `prizes: true`.)
-        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, labHandPrizes: _ignoredPrizes, ...inherited } = health.capabilities ?? {};
+        // asked for with the prizes, `prizes: true`. `labHandAnte`: so can a hand with a big-blind ante be, `ante: true`, and its lists, `ante=1`.)
+        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, labHandPrizes: _ignoredPrizes, labHandAnte: _ignoredAnte, ...inherited } = health.capabilities ?? {};
         sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, ...(typeof codeVersion === 'string' && /^[0-9a-f]{16}$/.test(codeVersion) ? { studyCodeVersion: codeVersion } : {}), capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}),
-          ...(labOffered && replayEnabled ? { labAnalysis: 2, labHandPrizes: 1 } : {}) } }); return;
+          ...(labOffered && replayEnabled ? { labAnalysis: 2, labHandPrizes: 1, labHandAnte: 1 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
         if (!labOffered) fail('NOT_FOUND');
@@ -494,9 +495,12 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
               if (flop && one('street') !== 'flop') fail('USAGE');
               const handNo = one('hand');
               if (!/^[1-9][0-9]{0,8}$/.test(handNo)) fail('USAGE');
+              // (`ante=1`: whoever asks knows what is to be said of a hand with an ante. Without it one is refused for it, as it was.)
+              const ante = url.searchParams.has('ante');
+              if (ante && one('ante') !== '1') fail('USAGE');
               // A hand's flop decisions are said inside the gate (named: it was passed as the request came in).
-              if (flop) { await labOf().handFlop({ gameId: one('game'), handNo: Number(handNo) }, send); return; }
-              sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo) }) }); return;
+              if (flop) { await labOf().handFlop({ gameId: one('game'), handNo: Number(handNo), ante }, send); return; }
+              sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo), ante }) }); return;
             }
             if (route === 'analysis') { await labOf().analysis(one('game'), send); return; }
             // (Every analysis there is: nothing of it is chosen.)
