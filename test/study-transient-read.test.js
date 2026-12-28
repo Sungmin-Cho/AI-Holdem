@@ -11,6 +11,7 @@ import path from 'node:path';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { studyBudget } from './helpers/platform.js';
 import { openRun } from './helpers/lab-flop-worker.mjs';
+import { pipelined } from './helpers/pipelined.mjs';
 import { CONVERGE_MS, descriptorPath, launch, lockPath, serveChild, service, until, WIN32 } from './helpers/study-service-fixtures.mjs';
 import { acquireOwnedLock, releaseOwnedLock, readOwnedLock } from '../engine/state.js';
 import { createPrivateDirectory } from '../shared/platform-files.js';
@@ -50,11 +51,13 @@ async function serve(t, { settleReads = !WIN32, ...options } = {}) {
   // The descriptor can be read a little before the start that writes it is over, and a refusal then ends the start (it is
   // no moment of a running service). A request is answered only after it.
   assert.equal((await ask('/api/health').done).status, 200, child.stderr());
-  return { ...child, storeDir, training, first, written, ask, lines,
+  const stopped = () => /^STUDY_CHILD_STOPPED .*$/m.exec(child.stderr())?.[0] ?? null;
+  // Waits for what only a service that goes on can do: one that stopped is told of at once, by its own words.
+  const sees = (predicate) => until(() => { if (predicate()) return true; assert.equal(stopped(), null, child.stderr()); return false; });
+  return { ...child, storeDir, training, first, written, ask, lines, stopped, sees,
     refuse: (place, code) => fs.writeFileSync(flag, `${place} ${code}`),
     lift: () => fs.rmSync(flag, { force: true }),
     count: (place) => lines().filter(({ what }) => what === place).length,
-    stopped: () => /^STUDY_CHILD_STOPPED .*$/m.exec(child.stderr())?.[0] ?? null,
     exposures: () => fs.existsSync(path.join(training, 'grid-exposures.json')) };
 }
 
@@ -69,33 +72,33 @@ test('#586: a service whose own files are refused for a moment stays, and answer
   for (const [place, code] of [['read:descriptor', 'EPERM'], ['read:lock', 'EBUSY'], ...(WIN32 ? [['after:descriptor', 'EPERM']] : [])]) {
     it.refuse(place, code);
     const waiting = it.ask('/api/health');
-    await until(() => it.count(place) >= 2);
+    await it.sees(() => it.count(place) >= 2);
     assert.equal(waiting.answer, null, `${place}: answered while its files could not be read`);
     it.lift();
     const { status, body } = await waiting.done;
     assert.deepEqual([status, body?.instanceId], [200, it.first.instanceId], `${place}: ${it.stderr()}`);
     same(place);
   }
-  // The descriptor is gone, or damaged, and writing it anew is refused at its open, at the ACL proof of the new file (on
-  // Windows, the only system that makes one), or after it was cut to nothing.
-  // (The refused proof is made of a new file alone: by the next look the file is there and proved with the others, so once
-  // is all it can be refused.)
+  // The descriptor is gone, or damaged, and writing it anew is refused at its open, at either ACL proof of the new file
+  // (before and after it is written; on Windows, the only system that makes them), or after it was cut to nothing.
+  // (The refused proofs are made of a new file alone: by the next look the file is there and proved with the others, so once
+  // is all each can be refused.)
   const lose = () => fs.unlinkSync(descriptorPath(it.storeDir));
   const damage = () => fs.writeFileSync(descriptorPath(it.storeDir), '{');
-  for (const [place, code, spoil, times] of [['open:descriptor', 'EPERM', lose, 2], ...(WIN32 ? [['proof:descriptor', 'EPERM', lose, 1]] : []), ['write:descriptor', 'EBUSY', damage, 2]]) {
+  for (const [place, code, spoil, times] of [['open:descriptor', 'EPERM', lose, 2], ...(WIN32 ? [['proof:descriptor', 'EPERM', lose, 1], ['proved:descriptor', 'EPERM', lose, 1]] : []), ['write:descriptor', 'EBUSY', damage, 2]]) {
     it.refuse(place, code);
     spoil();
-    await until(() => it.count(place) >= times);
+    await it.sees(() => it.count(place) >= times);
     if (times > 1) assert.equal(it.written(), null, place);
     it.lift();
-    await until(() => it.written() !== null || it.stopped() !== null);
+    await it.sees(() => it.written() !== null);
     assert.equal((await it.ask('/api/health').done).status, 200, `${place}: ${it.stderr()}`);
     same(place);
   }
   // The lab's proof alone, under the drill lock: no answer and no record of what it would have shown until it is made.
   it.refuse('gate:descriptor', 'EPERM');
   const spot = it.ask('/api/lab/spot', { method: 'POST', body: RIVER });
-  await until(() => it.count('gate:descriptor') >= 2);
+  await it.sees(() => it.count('gate:descriptor') >= 2);
   assert.deepEqual([spot.answer, it.exposures()], [null, false], 'a lab answer left, or was recorded, without the proof');
   it.lift();
   assert.equal((await spot.done).status, 200, it.stderr());
@@ -106,7 +109,7 @@ test('#586: a service whose own files are refused for a moment stays, and answer
   const refusedBefore = it.count('gate:descriptor');
   it.refuse('gate:descriptor', 'EPERM');
   const waits = it.ask('/api/lab/spot', { method: 'POST', body: RIVER });
-  await until(() => it.count('gate:descriptor') > refusedBefore);
+  await it.sees(() => it.count('gate:descriptor') > refusedBefore);
   assert.equal(waits.answer, null);
   fs.writeFileSync(path.join(it.training, 'session.next'), JSON.stringify(openRun()), { mode: 0o600 });
   fs.renameSync(path.join(it.training, 'session.next'), path.join(it.training, 'drill-session.json'));
@@ -117,20 +120,24 @@ test('#586: a service whose own files are refused for a moment stays, and answer
   it.lift();
   same('measurement run');
   fs.unlinkSync(path.join(it.training, 'drill-session.json'));
-  // Two that hold the drill lock across a wait, and a stop behind them: neither finds the lock held by the other (the
-  // synchronous wait for it is three seconds, and ends LOCKED), and the stop is heard.
+  // Two that hold the drill lock across a wait, and a stop behind them, heard in one turn while the files are refused: neither
+  // finds the lock held by the other (the synchronous wait for it is three seconds, and ends LOCKED), and the stop is heard.
+  // (Two looks are all this waits for: on Windows one can take a second, and the service gives up after four.)
   const refusals = it.count('read:descriptor');
   it.refuse('read:descriptor', 'EBUSY');
-  const asked = [it.ask('/api/current'), it.ask('/api/current')];
-  await until(() => it.count('read:descriptor') >= refusals + 2);
-  asked.push(it.ask('/internal/shutdown', { method: 'POST', control: true, body: { expectedInstanceId: it.first.instanceId } }));
-  await until(() => it.count('read:descriptor') >= refusals + 5);
-  assert.deepEqual(asked.map(({ answer }) => answer), [null, null, null]);
+  let answers = null;
+  const current = { path: '/api/current', headers: { 'x-drill-token': it.first.drillToken } };
+  const heard = pipelined(it.first.port, [current, current,
+    { method: 'POST', path: '/internal/shutdown', headers: { 'x-study-control': it.first.controlToken }, body: { expectedInstanceId: it.first.instanceId } }])
+    .then((got) => { answers = got; }, (error) => { answers = error; });
+  await it.sees(() => it.count('read:descriptor') >= refusals + 2);
+  assert.equal(answers, null);
   it.lift();
-  const [one, two, stop] = await Promise.all(asked.map(({ done }) => done));
-  assert.deepEqual([one.status, one.body?.code, two, stop.status], [two.status, two.body?.code, one, 200], JSON.stringify([one, two, stop]));
-  assert.notEqual(one.status, null);
-  assert.notEqual(one.body?.code, 'LOCKED');
+  await heard;
+  assert.ok(Array.isArray(answers), `${answers} ${it.stderr()}`);
+  const [one, two, stop] = answers;
+  assert.deepEqual([two, stop.status], [one, 200], JSON.stringify(answers));
+  assert.notEqual(JSON.parse(one.text).code, 'LOCKED');
   const { code, err } = await it.closed;
   assert.match(err, /^STUDY_CHILD_STOPPED shutdown requested /m);
   assert.deepEqual([code, absent(lockPath(it.storeDir)), absent(descriptorPath(it.storeDir))], [0, true, true], err);
@@ -176,7 +183,7 @@ test('#586: a service whose idle time ran out while its files were refused answe
   const it = await serve(t, { idleTimeoutMs });
   it.refuse('read:descriptor', 'EPERM');
   const waiting = it.ask('/internal/nothing', { control: true });
-  await until(() => it.count('read:descriptor') >= 2 && Date.now() - it.lines()[0].at > idleTimeoutMs + 200);
+  await it.sees(() => it.count('read:descriptor') >= 2 && Date.now() - it.lines()[0].at > idleTimeoutMs + 200);
   it.lift();
   // (A request with the control token is no activity: what keeps the service up for it is that it waits.)
   const { status, body } = await waiting.done;
@@ -191,7 +198,7 @@ for (const [name, replace] of [['gone', false], ['another owner\'s', true]]) {
     const it = await serve(t);
     it.refuse('read:lock', 'EBUSY');
     const waiting = it.ask('/api/health');
-    await until(() => it.count('read:lock') >= 2);
+    await it.sees(() => it.count('read:lock') >= 2);
     assert.equal(it.stopped(), null);
     fs.renameSync(lockPath(it.storeDir), path.join(it.training, 'retired.lock.d'));
     const other = replace ? acquireOwnedLock(it.training, 'study.lock.d') : null;
@@ -202,6 +209,22 @@ for (const [name, replace] of [['gone', false], ['another owner\'s', true]]) {
     const [first] = it.lines();
     assert.ok(it.lines().find(({ what }) => what === 'stopped').at - first.at < WAIT_MS, 'it waited on a lock that is not its own');
     assert.notEqual((await waiting.done).status, 200);
+    if (other) assert.equal(readOwnedLock(it.training, 'study.lock.d')?.pid, process.pid, 'the other owner\'s lock was removed');
+  });
+}
+
+for (const [name, replace] of [['gone', false], ['another owner\'s', true]]) {
+  test(`#586: a service whose lock is ${name} does not answer the request that finds it so, and stops at once`, {
+    timeout: BUDGET, skip: WIN32 && 'a lock folder is not moved aside under a running child on Windows; the same code on every system',
+  }, async (t) => {
+    // (Nothing is refused here. The next checkpoint can be a second away, and may still be the one that finds it.)
+    const it = await serve(t, { checkpointMs: 1000 });
+    fs.renameSync(lockPath(it.storeDir), path.join(it.training, 'retired.lock.d'));
+    const other = replace ? acquireOwnedLock(it.training, 'study.lock.d') : null;
+    if (other) t.after(() => { releaseOwnedLock(other); });
+    assert.notEqual((await it.ask('/api/health').done).status, 200, it.stderr());
+    const { err } = await it.closed;
+    assert.match(err, replace ? /^STUDY_CHILD_STOPPED (request|checkpoint) STUDY_DESCRIPTOR_CORRUPT .*own lock status=alive/m : /^STUDY_CHILD_STOPPED (request|checkpoint) STUDY_DESCRIPTOR_CORRUPT .*own lock absent/m);
     if (other) assert.equal(readOwnedLock(it.training, 'study.lock.d')?.pid, process.pid, 'the other owner\'s lock was removed');
   });
 }

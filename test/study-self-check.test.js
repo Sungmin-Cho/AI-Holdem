@@ -11,10 +11,10 @@ const PERIOD = 6000;
 const turns = async (n = 10) => { for (let k = 0; k < n; k += 1) await Promise.resolve(); };
 
 // A service around the check: `file.state` is what its files answer (null: they are read), `cost` how long one look at
-// them takes. `log` holds every look with the clock at its start. The timers never run by themselves: `pass(ms)` moves the
-// clock, running what comes due, at most `limit` timers.
+// them takes, `pause` what goes by at each reading of the clock. `log` holds every look with the clock at its start. The
+// timers never run by themselves: `pass(ms)` moves the clock, running what comes due, at most `limit` timers.
 function service({ platform = 'win32', cost = 0, idleAfter = Infinity } = {}) {
-  const it = { at: 0, cost, file: { state: null }, log: [], stops: [], timers: new Map(), stopping: false, restarting: false, idleAt: idleAfter, judged: 0 };
+  const it = { at: 0, cost, pause: 0, file: { state: null }, log: [], stops: [], timers: new Map(), stopping: false, restarting: false, idleAt: idleAfter, judged: 0 };
   let ids = 0;
   const look = (who) => {
     it.log.push([who, it.at]);
@@ -33,7 +33,7 @@ function service({ platform = 'win32', cost = 0, idleAfter = Infinity } = {}) {
     confirm: () => { if (it.restarting) throw Object.assign(new Error('STUDY_RESTARTING'), { code: 'STUDY_RESTARTING' }); if (it.stopping) throw Object.assign(new Error('stopped'), { code: 'STUDY_DESCRIPTOR_CORRUPT' }); },
     stopping: () => it.stopping,
     delay: (took) => (took === null ? 1000 : PERIOD - took),
-    now: () => it.at,
+    now: () => { const { at } = it; it.at += it.pause; return at; },
     setTimer: (run, ms) => { ids += 1; it.timers.set(ids, { run, due: it.at + ms }); return ids; },
     clearTimer: (id) => { it.timers.delete(id); },
   });
@@ -125,7 +125,9 @@ for (const [platform, survives] of [['win32', true], ['darwin', false], ['linux'
 }
 
 test('#586: files that stay refused stop the service at the first refusal past the wait, whoever met it first and with nobody asking', async () => {
+  assert.deepEqual([SELF_CHECK_WAIT_MS, SELF_CHECK_RETRY_MS], [4000, 100]);
   for (const who of ['checkpoint', 'request', 'lab']) {
+    // (A look every 400 ms: the eleventh is refused right as the wait is over, and is the last.)
     const it = service({ cost: 300 });
     it.check.start();
     it.file.state = refused('EBUSY');
@@ -138,11 +140,16 @@ test('#586: files that stay refused stop the service at the first refusal past t
     assert.equal(it.stops.length, 1, who);
     const [reason, at] = it.stops[0];
     assert.match(reason, /^checkpoint .*fs=EBUSY/, who);
-    assert.ok(at - first >= SELF_CHECK_WAIT_MS && at - first <= SELF_CHECK_WAIT_MS + SELF_CHECK_RETRY_MS + it.cost, `${who}: stopped ${at - first} ms after the first refusal`);
+    assert.equal(at - first, 4000, `${who}: stopped ${at - first} ms after the first refusal`);
     // Until then it kept looking: one look every retry.
     assert.ok(it.looks('checkpoint') >= Math.floor(SELF_CHECK_WAIT_MS / (SELF_CHECK_RETRY_MS + it.cost)), `${who}: ${it.looks('checkpoint')} looks`);
     if (request) assert.equal(request.answer, 'STUDY_DESCRIPTOR_CORRUPT');
-    assert.deepEqual(it.due(), [], 'a stopped service has a timer');
+    // One that comes while it stops is refused as well: there is no checkpoint left to wait for.
+    const late = it.ask('late');
+    await turns();
+    assert.equal(late.answer, 'STUDY_DESCRIPTOR_CORRUPT', `${who}: a late request is left hanging`);
+    assert.throws(() => it.check.proveNow(), { code: 'STUDY_DESCRIPTOR_CORRUPT' });
+    assert.deepEqual([it.due(), it.stops.length], [[], 1], 'a stopped service has a timer');
   }
 });
 
@@ -284,6 +291,20 @@ test('#586: a stop while some wait for a look and others for their turn refuses 
   assert.deepEqual([told.map(({ answer }) => answer), it.due()], [Array(3).fill('STUDY_DESCRIPTOR_CORRUPT'), []]);
 });
 
+test('#586: a process held between two readings of its clock is not given up at its first refusal', async () => {
+  const it = service();
+  it.check.start();
+  it.file.state = refused('EPERM');
+  it.pause = SELF_CHECK_WAIT_MS + 1;
+  const request = it.ask('a');
+  await turns();
+  assert.deepEqual([request.answer, it.stops, it.due().length], [null, [], 1]);
+  it.pause = 0;
+  it.file.state = null;
+  await it.pass(SELF_CHECK_WAIT_MS);
+  assert.deepEqual([request.answer, it.stops], ['answered', []]);
+});
+
 test('#586: an event loop held past the wait still gets one more look before the service is given up', async () => {
   const it = service();
   it.check.start();
@@ -375,7 +396,7 @@ test('#586: a service whose idle time is over when its files are read again answ
   await it.pass(SELF_CHECK_RETRY_MS + SELF_CHECK_PACE_MS);
   assert.deepEqual([request.answer, it.stops], ['answered', []]);
   await it.pass(PERIOD);
-  assert.deepEqual(it.stops.map(([reason]) => reason), ['idle']);
+  assert.deepEqual([it.stops.map(([reason]) => reason), it.due()], [['idle'], []]);
   // One that has its look and waits for its turn is answered first too, when an event loop held long has made both due.
   const late = service({ idleAfter: 0 });
   late.file.state = refused('EPERM');
@@ -394,7 +415,7 @@ test('#586: a service whose idle time is over when its files are read again answ
   assert.throws(() => alone.check.proveNow(), { code: 'LOCKED' });
   alone.file.state = null;
   await alone.pass(SELF_CHECK_RETRY_MS);
-  assert.deepEqual(alone.stops.map(([reason]) => reason), ['idle']);
+  assert.deepEqual([alone.stops.map(([reason]) => reason), alone.due()], [['idle'], []]);
 });
 
 test('#586: the lab\'s proof is never a promise', () => {

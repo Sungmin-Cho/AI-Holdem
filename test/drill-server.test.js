@@ -639,6 +639,11 @@ test('HTTP forged source hash is 409 and preserves the current drill session',as
 // #586: the check before a request can wait now. A client that goes away while it waits is gone for good: the handler ends
 // (its body, not all sent, would never end), and nothing is done in its name. One that is still there is served as ever.
 const START_586 = () => JSON.stringify({ mode: 'free', idempotencyKey: randomUUID() });
+const within = async (promise, what) => {
+  let timer;
+  const late = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error(`${what}: not in ten seconds`)), 10_000); });
+  try { return await Promise.race([promise, late]); } finally { clearTimeout(timer); }
+};
 for (const { name, at, method = 'POST', route = '/api/start', body = null, sent = null } of [
   { name: 'before its body is read', at: 1, sent: '{' },
   { name: 'after its body was read', at: 2, body: START_586() },
@@ -668,14 +673,11 @@ for (const { name, at, method = 'POST', route = '/api/start', body = null, sent 
         headers: { 'x-drill-token': TOKEN_586, ...(length ? { 'content-type': 'application/json', 'content-length': String(length) } : {}) } });
       const status = new Promise((resolve) => { client.on('response', (response) => { response.resume(); resolve(response.statusCode); }); client.on('error', () => resolve(null)); });
       if (sent) client.write(sent); else client.end(body ?? undefined);
-      await waiting;
-      if (!stays) { client.destroy(); await gone; }
+      await within(waiting, 'the request comes in');
+      if (!stays) { client.destroy(); await within(gone, 'its connection closes'); }
       release();
-      let timer;
-      const late = new Promise((resolve) => { timer = setTimeout(resolve, 5000, 'left hanging'); });
-      assert.equal(await Promise.race([ended, late]), 'ended');
-      clearTimeout(timer);
-      assert.equal(await status, stays ? 200 : null);
+      assert.equal(await within(ended, 'the handler ends'), 'ended');
+      assert.equal(await within(status, 'the client hears'), stays ? 200 : null);
       // Everything either of the two routes does leaves something here (the session, the record of a chart shown).
       assert.equal(fs.existsSync(path.join(storeDir, '.training')), stays, stays ? 'nothing was done' : 'something was done for nobody');
     });

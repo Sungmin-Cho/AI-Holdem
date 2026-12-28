@@ -143,7 +143,7 @@ export const LAB_LIMITS = Object.freeze({
   recentEveryMs: 60_000,
   // The drill lock is tried, never waited for; a release that finds it busy (or the service unable to read its own files
   // for a moment, #586) tries again this often, this many times
-  // (three seconds in all, what the drill's own operations wait).
+  // (three seconds of pauses in all, what the drill's own operations wait).
   lockRetryMs: 100,
   lockRetries: 30,
   // A running solve that reports nothing for this long past its own deadline is taken for dead.

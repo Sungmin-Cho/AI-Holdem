@@ -536,7 +536,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           nowhereElse(query);
           nowhereElse(fields.filter(([key, value]) => typeof value !== 'string' || !LAB_FLOP_FIELDS.has(key)));
           // The store's ownership was proved before the request was taken up and is proved again as content leaves (the lab's
-          // gate); between the two only this request's own body is read.
+          // gate): nothing that is read or worked out between the two leaves without that second proof.
           typedBody(body, ...(route === 'spot' && ofPlayers ? LAB_THREEWAY_SPOT : LAB_FIELDS[route]));
           if (route === 'spot-edit' && body.ranges.length !== (namesThreeway(body.spotId) ? 3 : 2)) fail('USAGE');
           if (route === 'node' && body.side === 2 && !namesThreeway(body.solveId)) fail('USAGE');

@@ -54,12 +54,13 @@ export function createSelfCheck({ look, checkpoint, momentary, failed, confirm, 
 
   // Whether a failed look will be made again. When not, the service is ending: it was already, or it is given up here.
   // (The clock is read only when a look has failed, so an event loop held past the wait costs a service that can be read
-  // nothing.)
+  // nothing; and once, so the first refusal is never the last.)
   function again(who, error) {
     if (stopping()) return false;
     if (momentary(error)) {
-      until ??= now() + SELF_CHECK_WAIT_MS;
-      if (now() < until) { schedule(SELF_CHECK_RETRY_MS); return true; }
+      const at = now();
+      until ??= at + SELF_CHECK_WAIT_MS;
+      if (at < until) { schedule(SELF_CHECK_RETRY_MS); return true; }
     }
     failed(who, error);
     return false;

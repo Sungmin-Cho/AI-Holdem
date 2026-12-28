@@ -8,7 +8,6 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import path from 'node:path';
 import { createLabService, LAB_LIMITS, LIMITS_VERSION } from '../tools/lab-service.js';
 import { createPushFoldLab, PUSHFOLD_LIMITS } from '../tools/pushfold-lab-service.js';
@@ -22,6 +21,7 @@ import { estimateKernelBytes } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { flopWorkers, openRun } from './helpers/lab-flop-worker.mjs';
+import { pipelined } from './helpers/pipelined.mjs';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -1125,32 +1125,8 @@ test('whether a solve goes on is decided by the order in which it was asked to g
   await until(async () => (await json('GET', `solve?id=${solveId}`)).solve.iteration === 4);
 });
 
-/** Sends the requests in one write on one connection (HTTP/1.1 pipelining): their bodies end in the same turn of the event loop. Their answers, in order. */
-function pipelined(port, requests) {
-  const answers = (text) => {
-    const out = [];
-    for (let at = 0; ;) {
-      const head = text.indexOf('\r\n\r\n', at);
-      if (head < 0) return out;
-      const lines = text.slice(at, head).split('\r\n');
-      const length = Number(/content-length: *(\d+)/i.exec(lines.join('\n'))?.[1] ?? 0);
-      if (text.length < head + 4 + length) return out;
-      out.push({ status: Number(lines[0].split(' ')[1]), text: text.slice(head + 4, head + 4 + length) });
-      at = head + 4 + length;
-    }
-  };
-  return new Promise((resolve, reject) => {
-    const socket = net.connect(port, '127.0.0.1');
-    let text = '';
-    socket.setEncoding('utf8');
-    socket.on('data', (chunk) => { text += chunk; const got = answers(text); if (got.length === requests.length) { socket.destroy(); resolve(got); } });
-    socket.on('error', reject);
-    socket.write(requests.map(([method, route, body]) => {
-      const data = JSON.stringify(body);
-      return `${method} /api/lab/${route} HTTP/1.1\r\nhost: 127.0.0.1\r\nx-drill-token: ${TOKEN}\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(data)}\r\n\r\n${data}`;
-    }).join(''));
-  });
-}
+/** Lab requests (`[method, route, body]`) whose bodies end in the same turn of the event loop. Their answers, in order. */
+const inOneTurn = (port, requests) => pipelined(port, requests.map(([method, route, body]) => ({ method, path: `/api/lab/${route}`, headers: { 'x-drill-token': TOKEN }, body })));
 
 test('a stop and a request to go on whose bodies end in the same turn are taken in the order they came in', async (t) => {
   for (const order of [['stop', 'more'], ['more', 'stop']]) {
@@ -1165,7 +1141,7 @@ test('a stop and a request to go on whose bodies end in the same turn are taken 
     const requests = { stop: ['POST', 'stop', { solveId }], more: ['POST', 'solve', { spotId, iterations: 4 }] };
     let go;
     release = { wait: new Promise((resolve) => { go = resolve; }) };
-    const answers = pipelined(handle.port, order.map((name) => requests[name]));
+    const answers = inOneTurn(handle.port, order.map((name) => requests[name]));
     await until(() => came === 2, 'both have come in');
     release = null;
     go();
@@ -1194,7 +1170,7 @@ test('#586: of a stop and a request to go on that waited while the service could
     const requests = { stop: ['POST', 'stop', { solveId }], more: ['POST', 'solve', { spotId, iterations: order[0] === 'stop' ? 4 : 1000 }] };
     refusals = 1;
     looks = 0;
-    const statuses = (await pipelined(handle.port, order.map((name) => requests[name]))).map(({ status }) => status);
+    const statuses = (await inOneTurn(handle.port, order.map((name) => requests[name]))).map(({ status }) => status);
     // The one refused look, and the checkpoint's for both.
     assert.deepEqual([statuses, looks], [[200, 200], 2], order.join());
     await sleep(20);
@@ -1223,7 +1199,7 @@ test('a stop and a request to go on that come in while the solve is still starti
     const requests = { stop: ['POST', 'stop', { solveId }], more: ['POST', 'solve', { spotId, iterations: 4 }] };
     let go;
     release = { wait: new Promise((resolve) => { go = resolve; }) };
-    const answers = pipelined(handle.port, order.map((name) => requests[name]));
+    const answers = inOneTurn(handle.port, order.map((name) => requests[name]));
     await until(() => came === 2, 'both have come in');
     release = null;
     go();

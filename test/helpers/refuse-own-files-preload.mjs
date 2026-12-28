@@ -8,6 +8,7 @@
 //   write:descriptor            the write to that descriptor, after it was cut to nothing
 //   proof:descriptor            the stat the Windows ACL proof of a descriptor just written makes first, while it is open for
 //                               writing (shared/platform-files.js arePrivatePaths; no other system makes one)
+//   proved:descriptor           the same stat of the second such proof, made once it was written
 //   after:descriptor            the same stat of the proof that ends a look (tools/study-service.js aclTransaction), once the
 //                               descriptor was read in it; again Windows alone
 //   ask:descriptor              an open for reading of study-service.json that is not in a timer's callback: a request's own
@@ -49,6 +50,8 @@ if (given) {
   const meant = (place, what, forWriting) => (forWriting ? place === `open:${what}` : place === `read:${what}`
     || (place === `ask:${what}` && !inTimer()) || (place === `gate:${what}` && holdsDrillLock()));
   const descriptorFds = new Set();
+  // Whether the descriptor open for writing was written.
+  let wrote = false;
   // Whether the descriptor was read since the last proof.
   let read = false;
   fs.openSync = function openRefused(file, flags, ...rest) {
@@ -59,7 +62,7 @@ if (given) {
       if (now && meant(now.place, what, forWriting)) refuse(now, 'open', file);
     }
     const fd = openSync.call(this, file, flags, ...rest);
-    if (what === 'descriptor') { if (forWriting) descriptorFds.add(fd); else read = true; }
+    if (what === 'descriptor') { if (forWriting) { descriptorFds.add(fd); wrote = false; } else read = true; }
     return fd;
   };
   fs.closeSync = function closeSeen(fd) { descriptorFds.delete(fd); return closeSync.call(this, fd); };
@@ -67,9 +70,10 @@ if (given) {
   fs.lstatSync = function lstatRefused(file, options) {
     if (options === undefined && inside(file) === 'descriptor') {
       const now = asked();
-      const ending = read && descriptorFds.size === 0;
+      const writing = descriptorFds.size > 0;
+      const ending = read && !writing;
       read = false;
-      if (now?.place === (ending ? 'after:descriptor' : descriptorFds.size > 0 ? 'proof:descriptor' : null)) refuse(now, 'lstat', file);
+      if (now?.place === (ending ? 'after:descriptor' : !writing ? null : wrote ? 'proved:descriptor' : 'proof:descriptor')) refuse(now, 'lstat', file);
     }
     return lstatSync.call(this, file, options);
   };
@@ -77,6 +81,7 @@ if (given) {
     if (typeof file === 'number' && descriptorFds.has(file)) {
       const now = asked();
       if (now?.place === 'write:descriptor') refuse(now, 'write', 'the descriptor');
+      wrote = true;
     }
     return writeFileSync.call(this, file, ...rest);
   };
