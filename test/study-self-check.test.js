@@ -79,7 +79,8 @@ test('#586: only a Windows pending deletion or sharing violation is a moment; el
 });
 
 test('#586: a request is admitted with no promise while the files are read, and a checkpoint keeps its own pace', async () => {
-  const it = service();
+  // (From one start to the next, whatever a look takes.)
+  const it = service({ cost: 40 });
   it.check.start();
   assert.deepEqual(it.due(), [1000]);
   assert.equal(it.check.admit(), undefined);
