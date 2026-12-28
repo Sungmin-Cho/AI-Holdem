@@ -83,7 +83,7 @@ test('a solve that ran to the last iteration there may be is an item too', async
 
 test('an end that is not one of a finished solve is no item', async () => {
   const ends = {
-    deadline: { stopped: 'deadline' }, stopped: { stopped: 'stopped' }, failed: { stopped: 'failed' }, running: { running: true }, 'another target': { target: 2000 }, 'another revision': { revision: 100 }, 'measured before': { measuredAt: 100 }, 'never measured': { measuredAt: null, exploitabilityShare: null },
+    deadline: { stopped: 'deadline' }, stopped: { stopped: 'stopped' }, failed: { stopped: 'failed' }, running: { running: true }, 'stopped at the last iteration': { stopped: 'stopped', iteration: 1000, revision: 1000, measuredAt: 1000, exploitabilityShare: 0.0071 }, 'another target': { target: 2000 }, 'another revision': { revision: 100 }, 'measured before': { measuredAt: 100 }, 'never measured': { measuredAt: null, exploitabilityShare: null },
     'the goal said, not reached': { exploitabilityShare: 0.0031 }, 'the goal, as rounded': { exploitabilityShare: 0.0030000001 }, 'the last iteration said at the first': { stopped: 'target', iteration: 20, revision: 20, measuredAt: 20, exploitabilityShare: 0.5 },
     'a gap that is none': { exploitabilityShare: NaN }, 'another tree': { decisions: 1235 }, 'other hands': { hands: [400, 501] }, 'one player': { hands: [400] }, 'prizes, of a spot in chips': { icm: { potValues: [1, 1] } }, 'an iteration no measurement falls on': { iteration: 130, revision: 130, measuredAt: 130 },
   };

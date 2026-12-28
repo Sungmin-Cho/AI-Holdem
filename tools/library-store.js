@@ -68,8 +68,8 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
   const isHash = (hash) => typeof hash === 'string' && HASH.test(hash);
   const isFolder = (folder) => { try { return fsApi.lstatSync(folder).isDirectory(); } catch { return false; } };
 
-  /** The content of a file that is `hash`'s item, whole; throws otherwise. `touch`: it is one that is used now. */
-  function readFile(file, hash, touch) {
+  /** The content of a file that is `hash`'s item, whole; throws otherwise. The file counts as used then. */
+  function readFile(file, hash) {
     const plain = (stat) => stat.isFile() && stat.size <= MOST;
     const before = fsApi.lstatSync(file, { bigint: true });
     if (!plain(before)) throw new Error('not a plain file');
@@ -79,7 +79,7 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
       // Looked at again: where a link cannot be refused, one put there meanwhile was followed. (Not by its device: Windows may name
       // another for a path than for a descriptor.)
       const after = fsApi.lstatSync(file, { bigint: true });
-      if (!plain(stat) || !plain(after) || before.ino !== stat.ino || after.ino !== stat.ino || stat.nlink !== 1n) throw new Error('not a plain file of one name');
+      if (!plain(after) || before.ino !== stat.ino || after.ino !== stat.ino || stat.nlink !== 1n) throw new Error('not a plain file of one name');
       const size = Number(stat.size);
       const bytes = Buffer.alloc(size + 1);
       let length = 0;
@@ -91,7 +91,7 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
       if (length !== size) throw new Error('it changed while it was read');
       const content = open(bytes.subarray(0, size), hash);
       const at = now();
-      if (touch && at - Number(stat.mtimeNs / 1_000_000n) > LIBRARY_STORE.touchMs) {
+      if (at - Number(stat.mtimeNs / 1_000_000n) > LIBRARY_STORE.touchMs) {
         try { fsApi.futimesSync(fd, at / 1000, at / 1000); } catch { /* it is used all the same */ }
       }
       return content;
@@ -99,7 +99,7 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
   }
 
   function read(hash) {
-    try { return isHash(hash) && [...levels, folderOf(hash)].every(isFolder) ? readFile(fileOf(hash), hash, true) : null; } catch { return null; }
+    try { return isHash(hash) && [...levels, folderOf(hash)].every(isFolder) ? readFile(fileOf(hash), hash) : null; } catch { return null; }
   }
 
   /** Puts the bytes in place once; 'gone' when the file was taken away before it could be. */
@@ -114,7 +114,7 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
     try {
       try { for (let at = 0; at < bytes.length;) at += fsApi.writeSync(fd, bytes, at, bytes.length - at); } finally { fsApi.closeSync(fd); }
       // As a reader would find it, before it takes the place of anything.
-      readFile(temporary, hash, false);
+      readFile(temporary, hash);
       fsApi.renameSync(temporary, fileOf(hash));
       return 'done';
     } catch (error) {
@@ -140,10 +140,10 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
     const out = [];
     if (!levels.every(isFolder)) return out;
     for (const folder of fsApi.readdirSync(items)) {
-      if (!/^[0-9a-f]{2}$/.test(folder) || !isFolder(path.join(items, folder))) continue;
+      if (!isFolder(path.join(items, folder))) continue;
       for (const name of fsApi.readdirSync(path.join(items, folder))) {
         const hash = name.slice(0, -4);
-        if (!name.endsWith('.bin') || !isHash(hash) || hash.slice(0, 2) !== folder) continue;
+        if (!isHash(hash) || path.join(items, folder, name) !== fileOf(hash)) continue;
         try { const stat = fsApi.lstatSync(fileOf(hash)); if (stat.isFile()) out.push({ hash, file: fileOf(hash), size: stat.size, at: stat.mtimeMs }); } catch { /* gone meanwhile */ }
       }
     }

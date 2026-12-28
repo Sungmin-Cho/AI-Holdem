@@ -58,18 +58,18 @@ test('an item is written under its address and read back; the same content is th
 test('the folder is one for each platform, whatever the environment says', () => {
   const saved = { ...process.env };
   const said = [];
+  const home = path.resolve(root, 'home');
+  const everywhere = () => ['darwin', 'win32', 'linux'].map((platform) => path.relative(home, libraryDir({ platform, home })).split(path.sep).join('/'));
   try {
     for (const env of [{}, { XDG_CACHE_HOME: path.join(root, 'x'), LOCALAPPDATA: path.join(root, 'l'), HOME: path.join(root, 'h'), USERPROFILE: path.join(root, 'u') }]) {
       for (const key of ['XDG_CACHE_HOME', 'LOCALAPPDATA', 'HOME', 'USERPROFILE']) delete process.env[key];
       Object.assign(process.env, env);
       said.push(libraryDir());
+      assert.deepEqual(everywhere(), ['Library/Caches/ai-holdem/solver/library', 'AppData/Local/ai-holdem/solver/library', '.cache/ai-holdem/solver/library']);
     }
   } finally { for (const key of ['XDG_CACHE_HOME', 'LOCALAPPDATA', 'HOME', 'USERPROFILE']) { delete process.env[key]; if (key in saved) process.env[key] = saved[key]; } }
   assert.equal(said[0], said[1]);
   assert.equal(said[0], path.join(solverCacheDir({ env: {}, home: os.userInfo().homedir }), 'library'));
-  const home = path.resolve(root, 'home');
-  assert.deepEqual(['darwin', 'win32', 'linux'].map((platform) => path.relative(home, libraryDir({ platform, home })).split(path.sep).join('/')),
-    ['Library/Caches/ai-holdem/solver/library', 'AppData/Local/ai-holdem/solver/library', '.cache/ai-holdem/solver/library']);
 });
 
 test('a file that is damaged in any way is no item, is left as it is, and is whole again once the item is written', () => {
@@ -87,14 +87,16 @@ test('a file that is damaged in any way is no item, is left as it is, and is who
   };
   let reads = 0;
   let open = 0;
-  const watched = createLibraryStore({ dir, fsApi: { ...fs, readSync: (...args) => { reads += 1; return fs.readSync(...args); }, openSync: (...args) => { const fd = fs.openSync(...args); open += 1; return fd; }, closeSync: (fd) => { open -= 1; fs.closeSync(fd); } } });
+  let opened = 0;
+  const watched = createLibraryStore({ dir, fsApi: { ...fs, readSync: (...args) => { reads += 1; return fs.readSync(...args); }, openSync: (...args) => { const fd = fs.openSync(...args); open += 1; opened += 1; return fd; }, closeSync: (fd) => { open -= 1; fs.closeSync(fd); } } });
   for (const [name, bytes] of Object.entries(cases)) {
     place(dir, A.hash, bytes);
     const before = picture(dir);
     reads = 0;
+    opened = 0;
     assert.equal(watched.read(A.hash), null, name);
     assert.equal(open, 0, `${name}: closed again`);
-    if (name === 'too large') assert.equal(reads, 0, 'its size alone refuses it');
+    if (name === 'too large') assert.deepEqual([opened, reads], [0, 0], 'its size alone refuses it');
     assert.equal(store.read(A.hash), null, name);
     assert.deepEqual(picture(dir), before, `${name}: a read removes and changes nothing`);
     assert.equal(store.write(A.hash, content), true, name);
@@ -395,6 +397,7 @@ test('what is not named as an item is neither counted nor removed', () => {
   const put = (...names) => { const file = path.join(dir, ...names); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, Buffer.alloc(1000)); fs.utimesSync(file, old, old); };
   put('v1', 'items', '11', `.${'1'.repeat(64)}.abcdef.tmp`);
   put('v1', 'items', '11', 'notes.txt');
+  put('v1', 'items', 'ab', 'abc.bin');
   put('v1', 'items', '22', `${'1'.repeat(64)}.bin`);
   put('v1', 'items', `${'1'.repeat(64)}.bin`);
   put('v1', 'items', 'zz', `${'1'.repeat(64)}.bin`);
@@ -403,6 +406,11 @@ test('what is not named as an item is neither counted nor removed', () => {
   const before = picture(dir);
   assert.equal(store.makeRoom({ keep: new Set(), hash: A.hash, incoming: 10, maxBytes: 10 }), true);
   assert.deepEqual(picture(dir), before);
+  // Beside the item itself the others are still not it: it is counted once.
+  put('v1', 'items', '11', `${'1'.repeat(64)}.bin`);
+  put('v1', 'items', '11', `${'1'.repeat(64)}.txt`);
+  assert.equal(store.makeRoom({ keep: new Set(['1'.repeat(64)]), incoming: 0, maxBytes: 1000 }), true);
+  assert.equal(store.makeRoom({ keep: new Set(['1'.repeat(64)]), incoming: 0, maxBytes: 999 }), false);
 });
 
 test('a file that cannot be removed still counts; one that is gone already does not', () => {
