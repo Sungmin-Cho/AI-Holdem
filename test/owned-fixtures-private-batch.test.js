@@ -80,6 +80,30 @@ test('a pooled directory that changed before it was handed out is refused and no
   }
 });
 
+test('a directory that is not the one of the batch once it has its name is not registered', (t) => {
+  const batch = recordingBatch();
+  const realpath = fs.realpathSync;
+  let dir;
+  t.mock.method(fs, 'realpathSync', (file, ...rest) => {
+    if (!dir && path.basename(String(file)).startsWith('holdem-swapped-')) {
+      dir = String(file);
+      fs.renameSync(dir, `${dir}-moved`);
+      fs.mkdirSync(dir, { mode: 0o700 });
+    }
+    return realpath(file, ...rest);
+  });
+  try {
+    assert.throws(() => fixtures.createOwnedTempDir('holdem-swapped', { createBatch: batch.make }), /changed while it was handed out/);
+    assert.throws(() => fixtures.inspectOwnedTempDir(dir), /not registered/);
+  } finally {
+    t.mock.restoreAll();
+    if (dir) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(`${dir}-moved`, { recursive: true, force: true });
+    }
+  }
+});
+
 // The cleanup runs in the after() hook of the file that used the helper, so it is checked from outside one. A hook
 // that throws does not change the exit status of `node file`, so what it did is read from what it printed.
 const CLEANUP_THREW = /owned fixture cleanup failed/;
@@ -191,6 +215,7 @@ test('a batch that is not proved fails and removes nothing', () => {
     ['complete output from a child that timed out', (dirs) => ({ ...made(dirs), status: null, error: Object.assign(new Error('x'), { code: 'ETIMEDOUT' }) })],
     ['complete output with something on stderr', (dirs) => ({ ...made(dirs), stderr: 'warning' })],
     ['one directory everyone may read', (dirs) => made(dirs, JSON.stringify([proof(), readableByAll()]))],
+    ['the first directory everyone may read', (dirs) => made(dirs, JSON.stringify([readableByAll(), proof()]))],
     ['a success that left a link to a directory', (dirs) => {
       const answer = made([dirs[0]], JSON.stringify([proof(), proof()]));
       fs.mkdirSync(path.join(root, 'elsewhere'), { recursive: true });

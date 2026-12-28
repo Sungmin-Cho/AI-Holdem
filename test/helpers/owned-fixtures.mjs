@@ -184,18 +184,23 @@ function takePooled(prefix, createBatch) {
   const dir = path.join(os.tmpdir(), `${prefix}-${randomBytes(16).toString('hex')}`);
   renameOwned(entry.dir, dir);
   pool.ready.shift();
-  return dir;
+  return { dir, dev: entry.dev, ino: entry.ino };
 }
 
 export function createOwnedTempDir(prefix = 'ai-holdem-test-', { createBatch = process.platform === 'win32' ? createPrivateBatch : null } = {}) {
   if (!/^[a-z0-9][a-z0-9-]{0,48}$/i.test(prefix)) {
     throw new TypeError('owned fixture prefix must be a short safe token');
   }
-  const dir = createBatch ? takePooled(prefix, createBatch) : fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
+  const pooled = createBatch ? takePooled(prefix, createBatch) : null;
+  const dir = pooled ? pooled.dir : fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
   const real = fs.realpathSync(dir);
   const stat = fs.lstatSync(dir, { bigint: true });
   if (path.dirname(real) !== fs.realpathSync(os.tmpdir()) || !stat.isDirectory()) {
     throw new Error('owned fixture was not created directly under the temp root');
+  }
+  // What is registered, and later removed, under this name must be the directory the batch made and proved.
+  if (pooled && (stat.dev !== pooled.dev || stat.ino !== pooled.ino)) {
+    throw new Error('pooled owned fixture changed while it was handed out');
   }
   ownedDirs.push({ dir, real, dev: stat.dev, ino: stat.ino });
   return dir;
