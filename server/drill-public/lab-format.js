@@ -388,14 +388,14 @@ export function solveLine(solve, { stopping = false, untold = false } = {}) {
 }
 
 // How long a solve has taken of what it may take, and how long the iterations left take at the pace of those made: at
-// most, as it ends sooner when it reaches its goal, and is stopped when its time is over.
-function timeLeft({ elapsedMs, iteration, target, limitMs }) {
+// most, as it ends sooner when it reaches its goal, and is stopped when its time is over. (`pace`: words that say so.)
+function timeLeft({ elapsedMs, iteration, target, limitMs }, pace = '') {
   if (!Number.isFinite(elapsedMs)) return '';
   // (Its time is over, and the iteration in hand is not.)
   if (elapsedMs > limitMs) return ` · ${durationLabel(elapsedMs)}`;
   const spent = ` · ${durationLabel(elapsedMs)}/${durationLabel(limitMs)}`;
   if (!(iteration > 0) || !Number.isFinite(target)) return spent;
-  return `${spent} · 길어야 ${durationLabel(Math.min((target - iteration) * (elapsedMs / iteration), limitMs - elapsedMs))} 남음`;
+  return `${spent} · ${pace}길어야 ${durationLabel(Math.min((target - iteration) * (elapsedMs / iteration), limitMs - elapsedMs))} 남음`;
 }
 
 /** What "the solve's distance from equilibrium" means, said next to the number. */
@@ -571,7 +571,7 @@ export function threeEstimateLines(estimate, asked, { icm = false } = {}) {
 function threeSolveLine(solve) {
   const measured = Array.isArray(solve.gainShares) && Number.isFinite(solve.maxGainShare);
   const gap = `플레이어별 최적 대응 이득 ${measured ? `최대 ${solve.icm ? '팟 값의' : '팟의'} ${pct(solve.maxGainShare, 2)}${solve.measuredAt === solve.iteration ? '' : `(반복 ${solve.measuredAt}에서 잰 값)`}` : '측정 전'}`;
-  if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}${Number.isFinite(solve.limitMs) ? timeLeft(solve) : ''}`;
+  if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}${Number.isFinite(solve.limitMs) ? timeLeft(solve, '지금 속도로 ') : ''}`;
   return `${ENDED[solve.stopped] ?? '완료'} · 반복 ${solve.iteration} · ${gap}${solve.converged === false ? ' · 덜 풀림' : ''}`;
 }
 /**

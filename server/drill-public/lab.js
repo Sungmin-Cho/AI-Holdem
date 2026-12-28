@@ -832,8 +832,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // that is still there is read again.
       if (!made.ok) {
         const again = () => build(form);
-        // (Making a spot names none: that the lab is closed is heard as on main.)
-        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current: here, asked: three }, again, three ? onTab : undefined);
+        // (Making a spot names none: that the lab is closed is heard as on main. Why it was refused is said on a tab with the form,
+        // and where the spot on screen may be spoken of: a flop of two is asked for again from a played hand's tab too.)
+        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current: here || current, asked: three }, again, three ? onTab : undefined);
         else {
           refuse(made.code, again);
           // (Why a turn or river spot was refused, as the service said: a tournament spot's stacks or prizes, its depth.)
@@ -1472,7 +1473,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       }
       state.readError = costly.code;
       if (views) viewMissed(key, costly);
-    } finally { if (views) counted(key, -1); }
+    } finally {
+      if (views) counted(key, -1);
+      // (Of three players what is wanted is then what is on screen again, for whatever reads it next: another seat's range, say.)
+      if (!put && isThree() && state.node) flopWanted = { solveId: state.solve.solveId, path: state.path, steps: state.steps, detail: state.detail };
+    }
   }
   /** Opens a node of the solution. `steps` are the labels of the path, for the breadcrumb. */
   const go = (path, steps, detail = null) => selection((latest) => goNow(path, steps, detail, latest), refusalKey(path, detail));
@@ -1486,8 +1491,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // (`seat`: of three players, whose range `opponent` shows. The view is the two of them: another seat's range is another view.)
   function setView(view, seat = 0) {
     if (isFlop() && (view !== state.view || seat !== state.seat)) {
-      // (Of three players the node on screen is the one whose other range is read: not one further on whose read has failed.)
-      if (isThree() && state.node && state.retryContent) flopWanted = { ...flopWanted, path: state.path, steps: state.steps, detail: state.detail };
       Object.assign(state, { view, seat });
       // The other view is a node of its own to be read (the solver may be gone since this one was); one on its way is not it.
       // So is everything else a flop solve said on any tab — a trainer question and its grade, a played decision's comparison
@@ -3388,6 +3391,14 @@ export function mountLab({ doc = document, location = window.location, history =
     threeForm.why.replaceChildren(...why.map((line) => el('p', line)));
     threeForm.why.hidden = why.length === 0;
     threeForm.moved.textContent = first ? '' : moved.join(' ');
+    followDepth();
+  }
+  // The stacks of a tournament of three are the starting stack, whatever it is changed to, until one of them is given.
+  let stacksAt = '100';
+  function followDepth() {
+    const inputs = [...threeForm.stacks.querySelectorAll('input')];
+    if (inputs.every((input) => input.value === stacksAt)) for (const input of inputs) input.value = threeForm.depth.value;
+    stacksAt = threeForm.depth.value;
   }
   // Whether what a list says is one of its choices, and may be picked.
   const offers = (select) => [...select.children].some((choice) => choice.value === select.value && !choice.disabled);
@@ -3474,6 +3485,7 @@ export function mountLab({ doc = document, location = window.location, history =
     // (What was wrong with the stacks and the prizes is said of the form they were read for.)
     $('f-icm-error').hidden = three;
     $('f-three-icm-error').hidden = !three;
+    spotIcm.custom.setAttribute('aria-describedby', three ? 'f-three-icm-error' : 'f-icm-error');
     threeForm.stacks.hidden = !icm || !three;
     $('f-three-depth-label').textContent = icm ? '시작 스택(세 사람 가운데 가장 작은 쪽)' : '시작 스택';
     $('f-street-depth-field').hidden = isFlopForm() || three;
@@ -3556,7 +3568,7 @@ export function mountLab({ doc = document, location = window.location, history =
   // (Going to three players says nothing of an earlier move; what has to be moved then is said.)
   threeForm.players.addEventListener('change', () => { syncForm(); syncSubmit(); threeForm.moved.textContent = ''; if (isThreeForm()) fillTaken(); });
   threeForm.tree.addEventListener('change', fillTaken);
-  threeForm.depth.addEventListener('change', () => { threeForm.moved.textContent = ''; });
+  threeForm.depth.addEventListener('change', () => { threeForm.moved.textContent = ''; followDepth(); });
   form.seated.addEventListener('change', () => { fillPairs(); fillTrios(); if (controller.viewsOn()) fillIcmStacks(); });
   form.random.addEventListener('change', syncForm);
   form.street.addEventListener('change', () => { syncForm(); syncSubmit(); if (isThreeForm()) fillTaken(); });

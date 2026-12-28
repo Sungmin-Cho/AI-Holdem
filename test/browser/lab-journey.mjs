@@ -337,7 +337,8 @@ export async function runLabJourney(outDir) {
     await waitUi(isStrategy, 'the strategy again');
     assert.equal(await descend('/체크/'), true, 'a check of the big blind');
     const below = await waitUi((value) => value.crumbs.length === 2 && isStrategy(value), 'the node after a check');
-    assert.match(below.head, /^CO 차례 · 팟 8BB/);
+    // (The head begins with the board.)
+    assert.match(below.head, / CO 차례 · 팟 8BB$/);
     assert.deepEqual(below.crumbs, ['처음', 'BB 체크']);
     check('three-node-after-an-action', { head: below.head, crumbs: below.crumbs });
 
@@ -345,6 +346,7 @@ export async function runLabJourney(outDir) {
     const help = await three((value) => value.shown.length > 0, 'the help');
     assert.deepEqual(help.shown, ['help-three-solve', 'help-three-gain', 'help-three-value', 'help-three-use', '기록']);
     assert.equal(HEADS_UP.exec(help.said)?.[0] ?? null, null);
+    assert.match(help.said, /칩 스팟의 폴드는 드물게 쓰여도 0이고, 그 뒤에 다른 사람의 결정이 없는 행동은 드물게 쓰여도 값을 냅니다/);
     check('three-help-is-its-own', { shown: help.shown });
 
     await browser(['set', 'viewport', '360', '800']);

@@ -258,11 +258,14 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
   svc.fetcher = async (pathname, init) => { count(pathname, init); return fetcher(pathname, init); };
   const headsUp = svc.at;
   // How far the solve is, in the fields a status of three has (tools/lab-service.js threewayStatus); of two, as the harness says it.
+  // (Told to go on, it is given the whole of its time once more: what it may take counts what it had taken as it stood.)
+  let stood = 0;
   svc.stand = (iteration, state, more = {}) => {
     const { done } = kept.get(svc.solve.spotId);
     const running = state === 'running';
     const { stopped = running ? null : 'stopped', ...rest } = more;
-    const limitMs = svc.solve.street === 'flop' ? 1_800_000 : 300_000;
+    if (running && svc.solve.state !== 'running') stood = svc.solve.elapsedMs ?? 0;
+    const limitMs = stood + (svc.streets[svc.solve.spotId] === 'flop' ? 1_800_000 : 300_000);
     svc.solve = { ...done, solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target: svc.solve.target ?? 300, running, stopped, measuredAt: iteration, elapsedMs: iteration * 1000,
       ...(running ? { limitMs } : {}), ...rest };
   };
