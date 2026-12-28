@@ -278,6 +278,8 @@ test('an address that is none reads nothing and writes nothing', () => {
   assert.equal(store.write(A.hash, { ...content, end: { iterations: 40, gapShare: 9000 } }), false, 'a solve that had not ended');
   assert.equal(store.write(A.hash, { ...content, nodes: undefined }), false);
   assert.equal(picture(dir)?.some(([, what]) => what !== 'folder') ?? false, false, 'no file is left');
+  assert.equal(store.write(A.hash, content), true, 'the same store takes the item at its own address');
+  assert.deepEqual(store.read(A.hash), content);
 });
 
 test('a whole item is not written again; its time moves at most once a day, and only once it was read whole', () => {
@@ -336,6 +338,8 @@ test('what is put in place was read back first: bytes the disk did not keep neve
   assert.equal(createLibraryStore({ dir, fsApi }).write(A.hash, content), false);
   assert.deepEqual(fs.readFileSync(file), GOOD.subarray(0, 200));
   assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
+  assert.equal(createLibraryStore({ dir }).write(A.hash, content), true, 'a disk that keeps what it was given');
+  assert.deepEqual(fs.readFileSync(file), GOOD);
 });
 
 test('a write is done once its file is in place, whatever becomes of it then', () => {
@@ -353,6 +357,7 @@ test('an item removed while it is read is whole or none', () => {
     let done = false;
     const fsApi = { ...fs, [when]: (...args) => { if (!done) { done = true; try { fs.unlinkSync(file); } catch { /* Windows keeps an open one */ } } return fs[when](...args); } };
     const read = createLibraryStore({ dir, fsApi }).read(A.hash);
+    assert.equal(done, true, 'it was removed as it was read');
     if (read !== null) assert.deepEqual(read, content);
     if (when === 'openSync') assert.equal(read, null);
   }
