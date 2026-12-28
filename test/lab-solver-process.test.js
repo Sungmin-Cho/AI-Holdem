@@ -21,11 +21,12 @@ import { createOutbox, SEND_LIMITS } from '../tools/lab-solver-child.js';
 import { CHILD_FLAG, CHILD_PROTOCOL, END_ASKS, PARENT_PIPE, startLabSolver } from '../tools/lab-solver-process.js';
 import { relayChild } from '../tools/lab-solver-relay.js';
 import { presetOptions } from '../training/solver/presets.js';
-import { normalizeSpec, normalizeSpotFields, SOLVED_STREETS } from '../training/solver/spot.js';
+import { normalizeSpec, normalizeSpotFields, prepareSpot, SOLVED_STREETS } from '../training/solver/spot.js';
+import { LOCK_LIMITS } from '../training/solver/locks.js';
 import { childSpawnOptions } from '../shared/child-spawn-options.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { presetSpec } from './helpers/solver-kernel-fixtures.mjs';
-import { HAND_CLASSES } from '../shared/poker-eval.js';
+import { cardStr, HAND_CLASSES } from '../shared/poker-eval.js';
 
 // The lab and the child keep nothing in the event loop: the tests hold it while they wait.
 const holdLoop = setInterval(() => {}, 1000);
@@ -1310,9 +1311,10 @@ test('a child that was never made: the relay ends at once and signals nothing; a
 // A flop solve (#445 PR-B2) takes two requests more than its places: a stop, one at a time however many ask, and another when
 // it was told to go on in between (askToStop; test/lab-flop-service.test.js). Its notices are no more: past `pending` unheard none is sent, and one from its timer
 // waits, as one from progress does, until the last was heard. Its start is smaller: a preset spot's has no line and no
-// observed step; a played hand's (#445 PR-D) has them, on a preset tree and in chips. The largest request is a node with the
-// lab's views asked for besides (#445 PR-D: `extra` and `equity`).
-test('the relay\'s write queue to a child that reads nothing holds at most 5,685 + 8 × (391 + 35) + 35 = 9,128 bytes, a flop\'s two stops (34 each) more', async () => {
+// observed step; a played hand's (#445 PR-D) has them, on a preset tree and in chips. The largest request was a node with the
+// lab's views asked for besides (#445 PR-D: `extra` and `equity`); since #487 PR-C it is a fill (a path and at most 16
+// frequencies, as the route takes them), of a solve with locks or without.
+test('the relay\'s write queue to a child that reads nothing holds at most 5,685 + 8 × (517 + 35) + 35 = 10,136 bytes, a flop\'s two stops (34 each) more', async () => {
   const across = (value) => new Promise((resolve) => {
     const { port1, port2 } = new MessageChannel();
     port2.once('message', (got) => { port1.close(); port2.close(); resolve(got); });
@@ -1338,14 +1340,16 @@ test('the relay\'s write queue to a child that reads nothing holds at most 5,685
     { id, type: 'node', path: path24, side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision, extra: true, equity: true },
     { id, type: 'node', path: Array.from({ length: pathSteps }, () => 'Ah'), side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision, extra: true, equity: true },
     { id, type: 'deal', side: -0, seed: 0xffffffff, revision },
+    { id, type: 'fill', path: path24, frequencies: Array.from({ length: 16 }, () => 0.123456789012345), revision },
+    { id, type: 'fill', path: Array.from({ length: pathSteps }, () => 'Ah'), frequencies: Array.from({ length: 16 }, () => 0.123456789012345), revision },
     { id, type: 'more', target: 1e9, deadlineMs: 1e12 },
     { id, type: 'stop' },
     { id, type: 'status' },
   ].map(frame));
   const notice = await frame({ type: 'threads', active: 64 });
-  assert.deepEqual([start, Math.max(...requests), notice], [5685, 391, 35], 'the largest of each kind, in bytes');
+  assert.deepEqual([start, Math.max(...requests), notice], [5685, 517, 35], 'the largest of each kind, in bytes');
   assert.deepEqual([LAB_LIMITS.pending, LAB_LIMITS.replyMs], [8, 30_000]);
-  assert.equal(5685 + LAB_LIMITS.pending * (391 + 35) + 35, 9128);
+  assert.equal(5685 + LAB_LIMITS.pending * (517 + 35) + 35, 10136);
   // The flop's: its largest start (three cards, the largest tree one may make), and the stops beside its places.
   const { custom } = presetOptions();
   const sizes = Array.from({ length: custom.maxSizes }, (_, k) => 1.2345 + k / 10);
@@ -1360,6 +1364,59 @@ test('the relay\'s write queue to a child that reads nothing holds at most 5,685
   const playedStart = await frame({ id, type: 'start', spec: played, target: 1e9, goal: 0.123456789, deadlineMs: 1e12, workers: 64, active: 64, maxBytes: 2 ** 38 });
   assert.ok(playedStart <= 5685, `${playedStart}`);
   assert.equal(await frame({ id, type: 'stop' }), 34);
+});
+
+// A start with locks set by hand (#487 PR-C, design 2.7 and 4.6): the service sends at most LOCK_LIMITS of them (it refuses
+// more before it sends anything), each number a double at most. The largest, as the relay writes them: every number of
+// the cells' limit in 29 decisions of the light turn, and 64 decisions of the standard turn with as many cells as fit,
+// every number a double that takes the most bytes. So the queue holds at most the largest of them + 8 × (517 + 35) + 35
+// bytes; such a start is one a child, as any start.
+test('a start with locks set by hand is at most 790,000 bytes as the relay writes it; with it the queue holds at most 794,451', async () => {
+  const across = (value) => new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port2.once('message', (got) => { port1.close(); port2.close(); resolve(got); });
+    port1.postMessage(value);
+  });
+  const frame = async (value) => 4 + v8.serialize(await across(value)).length;
+  const id = 2 ** 53 - 1;
+  const worst = 0.123456789012345;
+  const decisions = (spec) => {
+    const prepared = prepareSpot(spec);
+    const out = [];
+    (function visit(node, path) {
+      if (node.type === 'decision') {
+        out.push({ path, rows: node.actions.length, hands: prepared.hands[node.player].c1.length });
+        node.children.forEach((child, a) => visit(child, [...path, a]));
+      } else if (node.type === 'chance') node.children.forEach((child, k) => visit(child, [...path, cardStr(node.cards[k])]));
+    })(prepared.tree.root, []);
+    return out;
+  };
+  const lockOf = ({ path, rows, hands }) => ({ path, strategy: Array.from({ length: rows }, () => Array.from({ length: hands }, () => worst)) });
+  const cellsOf = (locks) => locks.reduce((sum, { strategy }) => sum + strategy.length * strategy[0].length, 0);
+  const start = (spec, locks) => frame({ id, type: 'start', spec, target: 1e9, goal: 0.123456789, deadlineMs: 1e12, workers: 64, active: 64, maxBytes: 2 ** 34, locks });
+  // The light turn: 29 decisions of 2, 3 and 4 actions, every cell there may be.
+  const light = normalizeSpec(presetSpec('turn', 'light'));
+  const wanted = new Map([[1216, 1], [1824, 1], [2168, 12], [2432, 15]]);
+  const edge = [];
+  for (const decision of decisions(light)) {
+    const size = decision.rows * decision.hands;
+    if (wanted.get(size) > 0) { wanted.set(size, wanted.get(size) - 1); edge.push(lockOf(decision)); }
+  }
+  assert.deepEqual([edge.length, cellsOf(edge)], [29, LOCK_LIMITS.cells]);
+  // The standard turn: 64 decisions, the smallest first and the longest paths among them, as many cells as fit.
+  const standard = normalizeSpec(presetSpec('turn', 'standard'));
+  const many = [];
+  let cells = 0;
+  for (const decision of decisions(standard).sort((a, b) => a.rows * a.hands - b.rows * b.hands || b.path.length - a.path.length)) {
+    if (many.length === LOCK_LIMITS.nodes) break;
+    if (cells + decision.rows * decision.hands > LOCK_LIMITS.cells) continue;
+    many.push(lockOf(decision));
+    cells += decision.rows * decision.hands;
+  }
+  assert.ok(many.length >= 60 && cellsOf(many) > 65_000, `${many.length} decisions, ${cellsOf(many)} cells`);
+  const sizes = [await start(light, edge), await start(standard, many)];
+  assert.ok(sizes.every((size) => size <= 790_000), `${sizes}`);
+  assert.equal(790_000 + LAB_LIMITS.pending * (517 + 35) + 35, 794_451);
 });
 
 test('terminate() asks for the child\'s end at most 4 times, then asks nothing and hands out promises of its own; the end seen later settles what was asked', async (t) => {
