@@ -344,7 +344,7 @@ export async function runLabJourney(outDir) {
 
     await evaluate("document.querySelector('.lab-foot details').open = true");
     const help = await three((value) => value.shown.length > 0, 'the help');
-    assert.deepEqual(help.shown, ['help-three-solve', 'help-three-gain', 'help-three-value', 'help-three-use', '기록']);
+    assert.deepEqual(help.shown, ['help-three-solve', 'help-three-gain', 'help-three-value', 'help-three-use', 'help-record']);
     assert.equal(HEADS_UP.exec(help.said)?.[0] ?? null, null);
     assert.match(help.said, /칩 스팟의 폴드는 드물게 쓰여도 0이고, 그 뒤에 다른 사람의 결정이 없는 행동은 드물게 쓰여도 값을 냅니다/);
     check('three-help-is-its-own', { shown: help.shown });
