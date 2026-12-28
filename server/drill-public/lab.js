@@ -160,7 +160,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view, and as the minute of the last "open" ends
   let lastOpen = now();   // when the gate last let something through, conclusively
-  let minuteUp = false;   // whether the minute of that is known to be over
   let deadline = null;    // the timer that covers the content a minute after that
   let needsLook = null;   // a solve an abandoned read found to have moved on: looked at before it is read again
   let dealsWaiting = 0;   // "next question" clicks that have not had their turn: the empty question is theirs to fill
@@ -1814,20 +1813,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // by a timer of its own, so that the minute does not depend on when the next check happens to come round.
   function opened() {
     lastOpen = now();
-    minuteUp = false;
     if (deadline !== null) clearDeadline(deadline);
     if (disposed) return;
     // The timer that is armed is the minute: when it fires, it covers (no clock is asked again).
-    deadline = setDeadline(() => { deadline = null; if (hasContent()) minuteOver(); }, VIEW_LIMIT_MS);
+    deadline = setDeadline(() => { deadline = null; if (hasContent()) { gatePeriod += 1; cover(); } }, VIEW_LIMIT_MS);
   }
-  // An answer that is on its way as the minute ends was given before it did: it does not uncover the page (checkGate), covered
-  // already or not. One to a question asked after that does, however long it takes: a minute is over once.
-  function minuteOver() {
-    if (!minuteUp) { minuteUp = true; gatePeriod += 1; }
-    cover();
-  }
-  // The clock may say that it is over before its timer comes round.
-  const timeUp = () => { if (hasContent() && now() - lastOpen > VIEW_LIMIT_MS) minuteOver(); };
+  // Whether that minute is over by the clock, whose timer may not have come round yet.
+  const minuteOver = () => now() - lastOpen >= VIEW_LIMIT_MS;
   // Whether there is anything on the page the gate has to have let through.
   const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || preHas() || anHas() || state.icm || state.flopHand);
   /**
@@ -1837,14 +1829,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
    * content is covered until one does.
    */
   function checkGate() {
-    timeUp();
+    if (hasContent() && minuteOver()) cover();
     if (gateWaiting) return gateWaiting;
     const run = enqueue(async () => {
       gateWaiting = null;
       if (!hasContent() && !state.veiled && !state.locked) return;
-      // The view this check is for: an answer to a check sent before the page last came back, or before the minute was over, does
-      // not uncover it. (The gate is asked again then, unless it is about to be.)
+      // The view this check is for, and until when its answer counts: one to a check sent before the page last came back, or before
+      // the minute was over and heard after it, does not uncover the page; the gate is asked again. (Both are settled as it is
+      // sent, whatever is heard meanwhile. The answer to a check sent after the minute counts, however late it comes.)
       const period = gatePeriod;
+      const until = minuteOver() ? Infinity : lastOpen + VIEW_LIMIT_MS;
       const gate = usable(await ask(GATE), GATE);
       if (gate.code === 'DISPOSED') return;
       // "Locked", or a failure that says the same (a measurement run is open, the drill's state cannot be read).
@@ -1853,11 +1847,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!gate.ok && serviceLost(gate.code)) failure(gate.code, 'readError');
       const open = gate.ok && gate.locked === false && gate.retry !== true;
       state.gateUnknown = !open;
-      timeUp();
+      const stale = period !== gatePeriod || now() >= until;
       // (Nor does any answer while the page is out of view: nobody would see what it shows.)
       // (A measurement restriction heard on the large-field lane is being applied in the queue behind this check: the cover stays.)
-      if (open && period !== gatePeriod && state.veiled && !away && !restricting) void checkGate();
-      if (!open || period !== gatePeriod || away || restricting) return;
+      if (open && stale && !away && !restricting) void checkGate();
+      if (!open || stale || away || restricting) return;
       opened();
       // The run that locked the page is over: the notice goes (what was on screen then stays gone).
       const wasLocked = state.locked;

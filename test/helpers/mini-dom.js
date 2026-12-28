@@ -102,7 +102,16 @@ export function createMiniDocument() {
   doc.body = new MiniNode(doc, 'body');
   doc.activeElement = doc.body;
   // Elements are found by their `id` property (set it on a node to give it one).
-  doc.getElementById = (id) => { for (const node of doc.body.walk()) if (node.id === id) return node; return null; };
+  // (The first in the order of the document, as `walk` gives them; without a generator, for a page asks this hundreds of times a paint.)
+  const find = (node, id) => {
+    for (const child of node.children) {
+      if (child.isText) continue;
+      const found = child.id === id ? child : find(child, id);
+      if (found) return found;
+    }
+    return null;
+  };
+  doc.getElementById = (id) => find(doc.body, id);
   return doc;
 }
 

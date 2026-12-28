@@ -406,6 +406,65 @@ test('nor one that is heard once the minute is over by the clock, before its tim
   }
 });
 
+test('until when an "open" counts is settled as it is asked for: in whatever order the clock, its timer and another answer come', async (t) => {
+  const orders = (events) => (events.length < 2 ? [events] : events.flatMap((event, k) => orders([...events.slice(0, k), ...events.slice(k + 1)]).map((rest) => [event, ...rest])));
+  // `gate`: the "open" that was asked for ten milliseconds before the minute was over is heard. `timer`: that of the minute comes round
+  // (left out: it has not yet). `field`: an answer of the large-field lane, which passed the gate, is heard.
+  const each = [['gate'], ...orders(['gate', 'timer']), ...orders(['gate', 'field']), ...orders(['gate', 'timer', 'field'])];
+  const wrong = [];
+  let count = 0;
+  for (const street of ['turn', 'flop']) for (const away of [true, false]) for (const run of [true, false]) for (const first of [59_995, 60_000, 60_001, 60_010]) {
+    for (const order of each) {
+      count += 1;
+      let at = 0;
+      let asked = 0;
+      const page = await compared(t, street, playing(street, { answers: { '/api/lab/field-icm': () => ({ ok: true, fieldIcm: null }),
+        // (A page that asks without end hears that a run is open, and stops.)
+        '/api/lab/gate': (body, query, svc, base) => { asked += 1; return asked > 6 ? { ok: false, code: 'GRID_LOCKED' } : base(body, query); } } }), { now: () => at });
+      const { svc, controller } = page;
+      let field = null;
+      let heard = null;
+      if (order.includes('field')) {
+        await controller.setMode('fieldIcm');
+        await page.settled();
+        field = svc.hold('/api/lab/field-icm');
+        heard = controller.icmRun(controller.FIELD_ROUTE, {}, 30_000);
+        await field.reached;
+      }
+      at = 59_990;
+      const old = svc.hold('/api/lab/gate');
+      if (away) { page.hide(); page.back(); } else page.checkGate();
+      await old.reached;
+      // The run opens now: what was answered was answered before it. (The list of the hand's flop decisions would not tell of it.)
+      if (run) { svc.locked = 'GRID_LOCKED'; svc.answers['/api/lab/hand'] = () => ({ ok: false, code: 'LOCKED' }); }
+      const [before, minute] = [asked, page.minutes()];
+      let drawn = 0;
+      let over = false;
+      at = first;
+      for (const event of order) {
+        if (event === 'timer') {
+          at = Math.max(at, 60_000);
+          // (A minute that was begun anew since has a timer of its own, which is not due.)
+          if (page.minutes() === minute) { page.endMinute(); over = true; }
+        }
+        if (event === 'field') { field.go(); await heard; }
+        if (event === 'gate') { [drawn, over] = [page.views.length, over || at >= 60_000]; old.go(); await page.settled(); if (!over) drawn = null; }
+        at += 10;
+      }
+      await page.settled();
+      const again = asked - before;
+      if (field) { await controller.setMode('mine'); await page.settled(); }
+      const what = `${street} ${away ? 'came back' : 'stayed'} ${first} ${order.join(' ')}`;
+      // Heard after the minute, it lets nothing be seen while the run is open; and where none is, the page is open in the end.
+      if (run && drawn !== null && [...page.views.slice(drawn), page.view()].some((frame) => NOTHING_OF_IT.test(frame))) wrong.push(`${what}: seen with a run open`);
+      if (!run && (controller.state.locked || controller.state.veiled || accuracies(page)[0] !== SAID)) wrong.push(`${what}: stayed shut`);
+      if (again > 2) wrong.push(`${what}: asked ${again} times`);
+    }
+  }
+  assert.equal(count, 352);
+  assert.deepEqual(wrong, []);
+});
+
 test('how it ended is of the solve as it stands: one that went on and got no further is read again', async (t) => {
   for (const street of ['turn', 'flop']) {
     const page = await compared(t, street);
