@@ -8,8 +8,8 @@ import { createHash } from 'node:crypto';
 import { startDrillServer } from '../tools/drill-server.js';
 import { writeAnalysis } from '../tools/lab-analysis-store.js';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
-import { leaksOf, notSolved, totalsOf } from '../training/solver/analysis-record.js';
-import { plannedRow, pushedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
+import { leaksOf, totalsOf } from '../training/solver/analysis-record.js';
+import { plannedRow, pushedRow, solvedRow, unsolvedRow } from './helpers/lab-analysis-rows.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
 const TOKEN = 'lab-analyses-token';
@@ -44,14 +44,15 @@ async function serve(t, store, options = {}) {
 test('the records of several games are one sum, whatever their decisions are called, and the largest of one game is not named', async (t) => {
   // The same places in both games: a decision's id tells it apart within its game only.
   const games = [
-    [solvedRow({ at: 1, loss: 0.1, spotKeys: [A] }), solvedRow({ at: 2, loss: 4, outside: true, spotKeys: [C] }), plannedRow({ at: 3 }), notSolved(plannedRow({ at: 4 }), 'deadline')],
+    [solvedRow({ at: 1, loss: 0.1, spotKeys: [A] }), solvedRow({ at: 2, loss: 4, outside: true, spotKeys: [C] }), plannedRow({ at: 3 }), unsolvedRow('deadline', { at: 4 })],
     [solvedRow({ at: 1, loss: 0.2, spotKeys: [A, B] }), pushedRow({ at: 2, loss: 0.7, chosen: 'fold', best: 'allin' }), solvedRow({ at: 3, loss: 0, compared: 1, spotKeys: [D] }), plannedRow({ at: 4, status: 'excluded', reason: 'multiway' })],
   ];
   const store = storeWith(games);
   const call = await serve(t, store);
   const { status, ok, ...answer } = await call('lab/analyses');
   assert.deepEqual([status, ok], [200, true]);
-  assert.deepEqual(Object.keys(answer), ['games', 'summary', 'unread']);
+  assert.deepEqual(Object.keys(answer), ['games', 'summary', 'unread', 'rules']);
+  assert.equal(answer.rules, '2');
   assert.deepEqual(answer.games, [{ gameId: idOf(1), state: 'ok', savedAt: '2026-12-01T00:00:00.000Z' }, { gameId: idOf(2), state: 'ok', savedAt: '2026-12-02T00:00:00.000Z' }]);
   assert.deepEqual(Object.keys(answer.summary), ['totals', 'leaks', 'unreadableHands']);
   assert.deepEqual([answer.summary.unreadableHands, answer.unread], [1, 0]);
@@ -102,7 +103,7 @@ test('a record that cannot be added is told as what it is, and one that is left 
   const store = storeWith([row(), row(), row(), row(), row()]);
   fs.writeFileSync(fileOf(store, 1), '{');
   fs.writeFileSync(fileOf(store, 2), JSON.stringify({ ...JSON.parse(fs.readFileSync(fileOf(store, 2))), rules: '0' }));
-  fs.writeFileSync(fileOf(store, 3), '{"schemaVersion":2}');
+  fs.writeFileSync(fileOf(store, 3), '{"schemaVersion":3}');
   fs.truncateSync(fileOf(store, 4), 8 * 1024 * 1024 + 1);
   const call = await serve(t, store);
   const read = await call('lab/analyses');
@@ -112,7 +113,7 @@ test('a record that cannot be added is told as what it is, and one that is left 
   const none = await call('lab/analyses');
   assert.deepEqual([none.games.map(({ state }) => state), none.summary, none.unread], [['corrupt', 'outdated', 'newer', 'unavailable', 'corrupt'], null, 0]);
   const empty = createOwnedTempDir('lab-analyses');
-  assert.deepEqual(await (await serve(t, empty))('lab/analyses'), { status: 200, ok: true, games: [], summary: null, unread: 0 });
+  assert.deepEqual(await (await serve(t, empty))('lab/analyses'), { status: 200, ok: true, games: [], summary: null, unread: 0, rules: '2' });
   // The bounds are the service's; what they leave is said beside a sum that does not have it.
   const three = storeWith([row(), row(), row()]);
   const bounded = await serve(t, three, { labService: createLabService({ storeDir: three, limits: { ...LAB_LIMITS, analyses: { files: 2, bytes: 1e6 } } }) });
@@ -142,7 +143,7 @@ test('the route has one form, is behind the token, and says nothing while a meas
 test('the health says labAnalysis where the lab and the replay library are, and nowhere else', async (t) => {
   const store = createOwnedTempDir('lab-analyses');
   const health = async (options) => (await (await serve(t, store, options))('health')).capabilities;
-  assert.equal((await health({ health: { capabilities: { labAnalysis: 7 } } })).labAnalysis, 1);
+  assert.equal((await health({ health: { capabilities: { labAnalysis: 7 } } })).labAnalysis, 2);
   for (const options of [{ labEnabled: false }, { replayEnabled: false }, { labEnabled: false, replayEnabled: false }]) {
     assert.equal(Object.hasOwn(await health({ ...options, health: { capabilities: { labAnalysis: 1 } } }), 'labAnalysis'), false, JSON.stringify(options));
   }

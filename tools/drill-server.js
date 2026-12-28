@@ -342,7 +342,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
     readGame: replayEnabled ? async (gameId, { signal }) => {
       const reader = await library();
       return reader.readReportGame(gameId, { budget: { used: 0, limit: reader.reportReadBytes }, signal });
-    } : null }));
+    } : null,
+    readTerms: replayEnabled ? async (gameId) => (await library()).readTournamentTerms(gameId) : null }));
   const handler = async (req, res) => {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -392,10 +393,11 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // The lab is advertised by this handler alone, together with its routes and assets: a value passed in is dropped.
         // (`labViews`: the lab's views of #445 PR-D — what a node says besides, the flop's trainer and played hands, tournament
         // spots from the form. `solverLab` stays 1: pages of the drill and the replay compare it with 1.
-        // `labAnalysis`: the analysis of a finished tournament, #545, whose hands the replay library reads.)
+        // `labAnalysis`: the analysis of a finished tournament, #545, whose hands the replay library reads. 2: its losses of prize
+        // money are not always those of chips, which the pages of 1 say they are.)
         const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, ...inherited } = health.capabilities ?? {};
         sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, ...(typeof codeVersion === 'string' && /^[0-9a-f]{16}$/.test(codeVersion) ? { studyCodeVersion: codeVersion } : {}), capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}),
-          ...(labOffered && replayEnabled ? { labAnalysis: 1 } : {}) } }); return;
+          ...(labOffered && replayEnabled ? { labAnalysis: 2 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
         if (!labOffered) fail('NOT_FOUND');

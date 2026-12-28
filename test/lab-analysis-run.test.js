@@ -4,11 +4,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runAnalysis } from '../tools/lab-analysis.js';
+import { runAnalysis, solvePair } from '../tools/lab-analysis.js';
 import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from '../tools/lab-analysis-store.js';
-import { documentText, notSolved } from '../training/solver/analysis-record.js';
+import { documentText, unanswered } from '../training/solver/analysis-record.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
-import { plannedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
+import { PAID, POSTFLOP, PRIZED, WTA, plannedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
 
 const coded = (code) => Object.assign(new Error(code), { code });
 const GAME = '22222222-2222-4222-8222-222222222222';
@@ -18,22 +18,28 @@ function setting(rows, { solve, commit = () => {} } = {}) {
   const saved = [];
   const steps = [];
   let live = true;
-  const plans = new Map(rows.filter((row) => row.status === 'pending').map((row) => [row.id, { of: row.id }]));
+  const plans = new Map(rows.filter((row) => row.status === 'pending').map((row) => [row.id, planOf({ of: row.id })]));
   let clock = 0;
   const run = runAnalysis({ rows, plans, alive: () => live, now: () => (clock += 5), onStep: (row) => steps.push(nameOf(row)),
-    solve: async (row, plan) => { assert.deepEqual(plan, { of: row.id }); return solve(row); },
+    // (Of one solve each: the plan says whose it is.)
+    solve: async (plan, side) => { assert.deepEqual([plan, side], [planOf({ of: plan.of }), 'chip']); return solve(rows.find((row) => row.id === plan.of)); },
     commit: async (meta) => { await commit(saved.length); saved.push({ ...meta, rows: structuredClone(rows) }); } });
   return { run, saved, steps, end: () => { live = false; } };
 }
+const planOf = (fields) => ({ kind: 'postflop', prizes: WTA, prize: null, chipsBb: 100, ...fields });
+// What a solve that gives a value says of it (analysis-record.js).
+const { prize: _none, ...SOLVED_TO } = POSTFLOP;
+const answered = (gap = 0.1, fields = {}) => ({ cause: null, detail: null, measured: SOLVED_TO, value: { gap, chosen: { kind: 'check', to: null }, best: { kind: 'check', to: null }, compared: 2, actions: 3, frequency: 0.25, outside: false,
+  evBb: { chosen: 1, best: 1 + gap }, spotKeys: ['k'], ...fields } });
 // Four decisions of one hand, called by their places: a, x (nothing to solve), b, c.
 const NAMES = { '1:0': 'a', '1:1': 'x', '1:2': 'b', '1:3': 'c' };
 const nameOf = (row) => (row === null ? null : NAMES[row.id]);
 const three = () => [plannedRow({ at: 0 }), plannedRow({ at: 1, status: 'excluded', reason: 'multiway' }), plannedRow({ at: 2 }), plannedRow({ at: 3 })];
 const statuses = (rows) => rows.map((row) => `${nameOf(row)}:${row.status}`).join(' ');
-const solvedAs = (row) => ({ ...solvedRow({ loss: 0.1 }), id: row.id, at: row.at });
+const solvedAs = (row) => ({ ...solvedRow({ loss: 0.1 }), id: row.id, at: row.at, decisionId: row.decisionId, input: row.input });
 
 test('a run puts the plan on record first, then each decision as it is solved', async () => {
-  const { run, saved, steps } = setting(three(), { solve: (row) => solvedAs(row) });
+  const { run, saved, steps } = setting(three(), { solve: () => answered() });
   assert.deepEqual(await run, { state: 'done', code: null });
   assert.deepEqual(saved.map((at) => statuses(at.rows)), ['a:pending x:excluded b:pending c:pending', 'a:solved x:excluded b:pending c:pending',
     'a:solved x:excluded b:solved c:pending', 'a:solved x:excluded b:solved c:solved']);
@@ -44,24 +50,24 @@ test('a run puts the plan on record first, then each decision as it is solved', 
 test('a decision that is settled as another one is put on record is not solved once more', async () => {
   const rows = three();
   // (Another listener of the store solved `b` in the meantime: the commit that finds it says so in the rows.)
-  const { run, saved, steps } = setting(rows, { solve: (row) => solvedAs(row), commit: (nth) => { if (nth === 1) rows[2] = { ...solvedAs(rows[2]), frequency: 1 }; } });
+  const { run, saved, steps } = setting(rows, { solve: () => answered(), commit: (nth) => { if (nth === 1) rows[2] = { ...solvedAs(rows[2]), frequency: 1 }; } });
   assert.deepEqual(await run, { state: 'done', code: null });
   assert.deepEqual([steps, saved.length, rows[2].frequency], [['a', 'c', null], 3, 1]);
 });
 
 test('a decision that fails is not solved and the next one comes; a solver that cannot be ended ends the run', async () => {
   const rows = three();
-  const one = setting(rows, { solve: (row) => { if (nameOf(row) === 'b') throw coded('LAB_FAILED'); return notSolved(row, 'deadline'); } });
+  const one = setting(rows, { solve: (row) => { if (nameOf(row) === 'b') throw coded('LAB_FAILED'); return unanswered('deadline'); } });
   assert.deepEqual(await one.run, { state: 'done', code: null });
   assert.deepEqual(rows.map((row) => [nameOf(row), row.cause]), [['a', 'deadline'], ['x', null], ['b', 'failed'], ['c', 'deadline']]);
   const again = three();
-  const two = setting(again, { solve: (row) => { if (nameOf(row) === 'b') throw coded('LAB_STUCK'); return notSolved(row, 'deadline'); } });
+  const two = setting(again, { solve: (row) => { if (nameOf(row) === 'b') throw coded('LAB_STUCK'); return unanswered('deadline'); } });
   assert.deepEqual(await two.run, { state: 'failed', code: 'LAB_STUCK' });
   assert.equal(statuses(again), 'a:not-solved x:excluded b:pending c:pending');
   // So does the gate that does not let it be solved.
   for (const code of ['GRID_LOCKED', 'STUDY_BUSY']) {
     const kept = three();
-    const shut = setting(kept, { solve: (row) => { if (nameOf(row) === 'b') throw coded(code); return notSolved(row, 'deadline'); } });
+    const shut = setting(kept, { solve: (row) => { if (nameOf(row) === 'b') throw coded(code); return unanswered('deadline'); } });
     assert.deepEqual(await shut.run, { state: 'stopped', code });
     assert.equal(statuses(kept), 'a:not-solved x:excluded b:pending c:pending');
     assert.equal(shut.saved.length, 2);
@@ -71,7 +77,7 @@ test('a decision that fails is not solved and the next one comes; a solver that 
 test('what the gate refuses is not kept: the decision is as it was, and the run says why it stopped', async () => {
   for (const [code, state] of [['GRID_LOCKED', 'stopped'], ['STUDY_BUSY', 'stopped'], ['LAB_ANALYSIS_UNWRITTEN', 'failed'], ['SOMETHING_ELSE', 'failed']]) {
     const rows = three();
-    const { run, saved } = setting(rows, { solve: (row) => solvedAs(row), commit: (n) => { if (n === 2) throw coded(code); } });
+    const { run, saved } = setting(rows, { solve: () => answered(), commit: (n) => { if (n === 2) throw coded(code); } });
     assert.deepEqual(await run, { state, code: code === 'SOMETHING_ELSE' ? 'LAB_FAILED' : code });
     assert.equal(saved.length, 2);
     assert.equal(statuses(rows), 'a:solved x:excluded b:pending c:pending');
@@ -85,16 +91,64 @@ test('what the gate refuses is not kept: the decision is as it was, and the run 
 
 test('a run that is no longer the service\'s writes nothing more, wherever it was', async () => {
   const rows = three();
-  const during = setting(rows, { solve: (row) => { if (nameOf(row) === 'b') during.end(); return solvedAs(row); } });
+  const during = setting(rows, { solve: (row) => { if (nameOf(row) === 'b') during.end(); return answered(); } });
   assert.equal(await during.run, null);
   assert.equal(during.saved.length, 2);
   assert.equal(statuses(rows), 'a:solved x:excluded b:pending c:pending');
   const failing = setting(three(), { solve: () => { failing.end(); throw coded('LAB_NOT_FOUND'); } });
   assert.equal(await failing.run, null);
   assert.equal(failing.saved.length, 1);
-  const saving = setting(three(), { solve: (row) => row, commit: (n) => { if (n === 1) { saving.end(); throw coded('LAB_NOT_FOUND'); } } });
+  const saving = setting(three(), { solve: () => answered(), commit: (n) => { if (n === 1) { saving.end(); throw coded('LAB_NOT_FOUND'); } } });
   assert.equal(await saving.run, null);
   assert.equal(saving.saved.length, 1);
+});
+
+// ---- a decision's two solves ---------------------------------------------------------------------------------------
+
+const PRIZE = Object.freeze({ spec: 'the spot with its prizes' });
+const priced = planOf({ spec: 'the spot', prizes: PAID, prize: PRIZE });
+const pair = async (answers, { plan = priced, over = () => false } = {}) => {
+  const asked = [];
+  const row = plannedRow({ at: 0, prizes: plan.prizes });
+  const made = await solvePair(row, plan, { alive: () => !over(asked.length), solve: async (one, side) => { asked.push([side, one.spec]); const answer = answers[side]; if (answer instanceof Error) throw answer; return answer; } });
+  return { asked: asked.map(([side, spec]) => `${side}: ${spec}`), made, row };
+};
+
+test('a decision is solved in chips, then for the prizes, and its row says what both came to', async () => {
+  const { asked, made } = await pair({ chip: answered(0.3), prize: { ...answered(0.5), measured: PRIZED.postflop } });
+  assert.deepEqual(asked, ['chip: the spot', 'prize: the spot with its prizes']);
+  assert.deepEqual([made.status, made.side, made.value.lossBb, made.value.lossPool, made.measured.prize], ['solved', null, { chip: 0.3, prize: 0.2 }, 20_000_000, PRIZED.postflop]);
+  // Where prize money is a share of the chips there is one solve.
+  const alone = await pair({ chip: answered(0.3) }, { plan: planOf({ spec: 'the spot' }) });
+  assert.deepEqual([alone.asked, alone.made.value.lossBb], [['chip: the spot'], { chip: 0.3, prize: 0.3 }]);
+});
+
+test('without a value in chips the prizes are not solved; without one for the prizes there is none, and what broke is named', async () => {
+  const rough = { ...unanswered('memory'), cause: 'accuracy', measured: { ...SOLVED_TO, exploitability: 0.02 } };
+  const rarely = { ...rough, cause: null, detail: 'line-not-reached' };
+  for (const answer of [rough, rarely, unanswered('deadline'), unanswered('memory'), coded('LAB_FAILED'), new TypeError('anything')]) {
+    const failed = answer instanceof Error;
+    const first = await pair({ chip: answer, prize: answered() });
+    assert.deepEqual(first.asked, ['chip: the spot']);
+    assert.deepEqual([first.made.side, first.made.cause, first.made.value, first.made.measured === null], ['chip', failed ? 'failed' : answer.cause, null, failed || answer.measured === null]);
+    const second = await pair({ chip: answered(), prize: answer });
+    assert.deepEqual(second.asked.length, 2);
+    assert.deepEqual([second.made.side, second.made.cause, second.made.value, second.made.measured.exploitability], ['prize', failed ? 'failed' : answer.cause, null, SOLVED_TO.exploitability]);
+    assert.deepEqual(second.made.measured.prize, failed || answer.measured === null ? null : answer.measured);
+  }
+});
+
+test('what ends a run is thrown from either solve, and a run that is over starts no second one', async () => {
+  for (const code of ['GRID_LOCKED', 'STUDY_BUSY', 'LAB_STUCK']) {
+    await assert.rejects(pair({ chip: coded(code) }), { code });
+    await assert.rejects(pair({ chip: answered(), prize: coded(code) }), { code });
+  }
+  // Stopped or replaced while the first one was solved, or while the second one was: whatever they throw is not the decision's.
+  await assert.rejects(pair({ chip: coded('LAB_NOT_FOUND') }, { over: (asked) => asked === 1 }), { code: 'LAB_NOT_FOUND' });
+  await assert.rejects(pair({ chip: answered(), prize: coded('LAB_NOT_FOUND') }, { over: (asked) => asked === 2 }), { code: 'LAB_NOT_FOUND' });
+  const { asked, made, row } = await pair({ chip: answered(), prize: answered() }, { over: (count) => count === 1 });
+  assert.deepEqual(asked, ['chip: the spot']);
+  assert.equal(made, row, 'and the decision is as it was');
 });
 
 // ---- on disk ---------------------------------------------------------------------------------------------------------
@@ -119,7 +173,7 @@ test('a record is read back as it was written, whole or not at all', () => {
   for (const text of ['', '{', '[]', '{"schemaVersion":1}', '\ufffe']) { fs.writeFileSync(file, text); assert.deepEqual(readAnalysis(root, GAME), { state: 'corrupt', doc: null }, text); }
   fs.writeFileSync(file, Buffer.from([0x7b, 0xff, 0x7d]));
   assert.equal(readAnalysis(root, GAME).state, 'corrupt');
-  fs.writeFileSync(file, '{"schemaVersion":2}');
+  fs.writeFileSync(file, '{"schemaVersion":3}');
   assert.deepEqual(readAnalysis(root, GAME), { state: 'newer', doc: null });
 });
 
@@ -154,7 +208,7 @@ test('the records of every game are read in the order of their names, as far as 
     }
     return root;
   };
-  const text = (n, extra = {}) => JSON.stringify({ ...JSON.parse(documentText({ ...DOC, gameId: idOf(n), decisions: [solvedRow({ loss: 0.1 })] })), ...extra });
+  const text = (n, extra = {}) => JSON.stringify({ ...JSON.parse(documentText({ ...DOC, gameId: idOf(n), decisions: [solvedRow({ at: 1, loss: 0.1 })] })), ...extra });
   const told = async (root, limits) => { const { read, unread } = await readAnalyses(root, limits); return [read.map(({ gameId, state }) => `${Number(gameId.slice(0, 8))} ${state}`), unread]; };
   assert.deepEqual({ ...ANALYSES_LIMITS }, { files: 200, bytes: 64 * 1024 * 1024 });
   // No folder, and one with nothing of ours in it.
@@ -165,7 +219,7 @@ test('the records of every game are read in the order of their names, as far as 
   assert.deepEqual(await told(rootWith([['notes.txt', 'x'], [`.${idOf(1)}.json.77.1.tmp`, 'x'], [`${idOf(1)}.json.bak`, 'x'], [`${idOf(1).replace('4333', '1333')}.json`, 'x']])), [[], 0]);
   // Whatever one of them is, the next is read.
   const OVER = 8 * 1024 * 1024 + 1;
-  const every = rootWith([[`${idOf(5)}.json`, text(5)], [`${idOf(1)}.json`, '{'], [`${idOf(2)}.json`, OVER], [`${idOf(3)}.json`, text(3, { rules: '0' })], [`${idOf(4)}.json`, '{"schemaVersion":2}']]);
+  const every = rootWith([[`${idOf(5)}.json`, text(5)], [`${idOf(1)}.json`, '{'], [`${idOf(2)}.json`, OVER], [`${idOf(3)}.json`, text(3, { rules: '0' })], [`${idOf(4)}.json`, '{"schemaVersion":3}']]);
   assert.deepEqual(await told(every), [['1 corrupt', '2 unavailable', '3 outdated', '4 newer', '5 ok'], 0]);
   assert.equal((await readAnalyses(every)).read[4].doc.decisions.length, 1);
   assert.equal((await readAnalyses(every)).read[2].doc, null, 'of other rules: nothing of it is used');
