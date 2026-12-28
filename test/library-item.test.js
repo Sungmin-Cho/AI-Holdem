@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalJson, hashCanonical } from '../shared/decision-observation.js';
+import { HAND_CLASSES } from '../shared/poker-eval.js';
 import { labChart } from '../tools/drill-cli.js';
 import { bundleItems, bundleOf, configOf, configSpot } from '../training/solver/library/grid.js';
 import { LIBRARY_LIMITS, SOLVE, decodeItem, encodeItem, flopLines, gapUnits, itemHash, itemSpec, makeItem } from '../training/solver/library/item.js';
@@ -96,6 +97,13 @@ test('a content is read back as it was written, in whole numbers, without a -0',
 
 test('the gap is never said smaller than it was, and is at the goal exactly when it was', () => {
   for (const [share, units] of [[0, 0], [0.003, 3000], [0.005, 5000], [0.0050004, 5001], [0.0029999, 3000], [0.0030000001, 3001], [0.00233, 2330], [0.000001, 1], [1e-9, 1]]) assert.equal(gapUnits(share), units, String(share));
+  // The numbers next to a whole number of millionths, where a product of doubles falls on the wrong side of it (446 times below, 358 above).
+  const double = new Float64Array(1);
+  const bits = new BigInt64Array(double.buffer);
+  const beside = (share, by) => { double[0] = share; bits[0] += by; return double[0]; };
+  for (let whole = 1; whole < 20_000; whole += 1) {
+    assert.deepEqual([beside(whole / 1e6, -1n), whole / 1e6, beside(whole / 1e6, 1n)].map(gapUnits), [whole, whole, whole + 1]);
+  }
   let state = 7;
   for (let k = 0; k < 20_000; k += 1) {
     state = (state * 48271) % 2147483647;
@@ -109,7 +117,9 @@ test('the gap is never said smaller than it was, and is at the goal exactly when
 
 test('an answer that is not of the decision it was asked about is refused', () => {
   const lines = flopLines(LIGHT.spec.spot);
-  const refused = (change) => { const answers = structuredClone(madeUpAnswers(LIGHT)); change(answers); assert.throws(() => makeItem(LIGHT.spec, { iterations: 120, gapShare: 0.002 }, answers), { code: 'LIBRARY_ANSWER_INVALID' }, String(change)); };
+  const end = { iterations: 120, gapShare: 0.002 };
+  const refused = (change, item = LIGHT, options = {}) => { const answers = structuredClone(madeUpAnswers(item, options)); change(answers); assert.throws(() => makeItem(item.spec, end, answers), { code: 'LIBRARY_ANSWER_INVALID' }, String(change)); };
+  for (const none of [null, undefined, {}, []]) assert.throws(() => makeItem(LIGHT.spec, end, none), { code: 'LIBRARY_ANSWER_INVALID' });
   refused((a) => { a.pop(); });
   refused((a) => { a.push(a[0]); });
   refused((a) => { a[1] = null; });
@@ -128,6 +138,7 @@ test('an answer that is not of the decision it was asked about is refused', () =
   refused((a) => { a[1].node.lineShare /= 2; });
   refused((a) => { a[1].extra = undefined; });
   refused((a) => { a[1].extra.classes.pop(); });
+  refused((a) => { a[1].extra.classes.push(a[1].extra.classes[0]); });
   refused((a) => { a[1].extra.classes.reverse(); });
   refused((a) => { a[1].node.classes[0].cls = 'XX'; });
   refused((a) => { a[1].node.classes[0].freq.pop(); });
@@ -135,7 +146,13 @@ test('an answer that is not of the decision it was asked about is refused', () =
   refused((a) => { a[1].node.classes[0].ev[0] = undefined; });
   refused((a) => { a[1].node.overall = null; });
   assert.ok(lines.length > 2);
-  assert.ok(makeItem(LIGHT.spec, { iterations: 120, gapShare: 0.002 }, madeUpAnswers(LIGHT)));
+  assert.ok(makeItem(LIGHT.spec, end, madeUpAnswers(LIGHT)));
+  // A decision too seldom to be shown says so, and nothing more.
+  const seldom = { mix: (line, at) => (at === 0 ? [0.9995, 0.0005] : null) };
+  const rare = madeUpAnswers(ITEM, seldom).findLastIndex(({ node }) => node.overall === null);
+  assert.ok(makeItem(ITEM.spec, end, madeUpAnswers(ITEM, seldom)));
+  refused((a) => { a[rare].node.reached = true; }, ITEM, seldom);
+  refused((a) => { a[rare].node.classes = a[0].node.classes; }, ITEM, seldom);
 });
 
 test('a solve that had not ended is no item: it ends at the goal, or at the last iteration there may be', () => {
@@ -146,6 +163,10 @@ test('a solve that had not ended is no item: it ends at the goal, or at the last
     assert.equal(taken(at(iterations, gap)), false, `${iterations} ${gap}`);
   }
   for (const end of [null, {}, { iterations: 120 }, { iterations: 120, gapShare: 1, more: 1 }]) refusedOf(ITEM, (content) => { content.end = end; });
+  // Nor is one made of it.
+  const made = (iterations, gapShare) => makeItem(ITEM.spec, { iterations, gapShare }, madeUpAnswers(ITEM));
+  assert.deepEqual([made(120, 0.003), made(1000, 0.0031)].map(({ end }) => end), [{ iterations: 120, gapShare: 3000 }, { iterations: 1000, gapShare: 3100 }]);
+  for (const [iterations, share] of [[40, 0.0030000001], [980, 0.0031], [0, 0], [130, 0.001], [1020, 0.001], [undefined, 0.001], [120, undefined]]) assert.throws(() => made(iterations, share), { code: 'LIBRARY_ANSWER_INVALID' }, `${iterations} ${share}`);
 });
 
 test('how often each decision comes up follows from the one above it, within what rounding leaves', () => {
@@ -165,6 +186,13 @@ test('how often each decision comes up follows from the one above it, within wha
   refusedOf(ITEM, (content) => { content.nodes[1][0] = 1_000_001; });
   refusedOf(ITEM, (content) => { content.nodes[1][0] = -1; });
   refusedOf(ITEM, (content) => { content.nodes[1][0] += 0.5; });
+  // Even by the least there is: a decision always led to comes up exactly as often as the one above it.
+  const at = lines.findIndex(({ from }) => from > 0);
+  const always = madeUpItem(ITEM, { mix: (line, k) => (k === 0 ? [0.5, 0.5] : k === lines[at].from ? lines[k].actions.map((_, action) => (action === lines[at].by ? 1 : 0)) : null) });
+  assert.deepEqual([always.nodes[lines[at].from][0], always.nodes[at][0]], [500_000, 500_000]);
+  assert.equal(taken(always), true);
+  always.nodes[at][0] += 1;
+  assert.equal(taken(always), false);
 });
 
 test('a decision that comes up in less than a thousandth shows no mix, one that comes up more often does', () => {
@@ -176,6 +204,13 @@ test('a decision that comes up in less than a thousandth shows no mix, one that 
   const shown = structuredClone(rare);
   shown.nodes[1] = [shown.nodes[1][0], [5000, 5000], [[0, 1_000_000, 1, [5000, 5000], [1, 1]]]];
   assert.throws(() => decodeItem(bytesOf(shown), ITEM.hash), INVALID);
+  // The last decision has none below it that its mix could be held to: it is refused for how seldom it comes up alone.
+  const lone = madeUpItem(ITEM, { mix: (line, at) => (at === 0 ? [0.9995, 0.0005] : null) });
+  const last = lone.nodes.length - 1;
+  assert.ok(flopLines(ITEM.spec.spot)[last].from === 0);
+  assert.deepEqual(lone.nodes[last], [500, null, []]);
+  lone.nodes[last] = [500, [5000, 5000], [[0, 1_000_000, 1, [5000, 5000], [1, 1]]]];
+  assert.throws(() => decodeItem(bytesOf(lone), ITEM.hash), INVALID);
   const often = structuredClone(seldom(0.01));
   often.nodes[1] = [often.nodes[1][0], null, []];
   assert.throws(() => decodeItem(bytesOf(often), ITEM.hash), INVALID);
@@ -219,6 +254,25 @@ test('what is at an address is that item: another spot, another spelling, or a s
   // At the address its own spec has, but not as this version writes one.
   for (const change of [(spec) => { spec.schema = 2; }, (spec) => { spec.kind = 'turn'; }, (spec) => { spec.solve.rules = 2; }, (spec) => { spec.solve.goal = 0.01; }, (spec) => { spec.more = 1; }, (spec) => { spec.source.kind = 'preflop'; },
     (spec) => { spec.spot.board.reverse(); spec.spot.board.push('2c'); }, (spec) => { spec.spot.ranges[0].AA = 7; }, (spec) => { delete spec.spot; }, (spec) => { spec.spot.pot = 1e9; }]) refusedOf(ITEM, (item) => { change(item.spec); }, String(change));
+});
+
+test('a content larger than any may be is refused, though everything it says is as it should be', () => {
+  // The largest tree a spot may have, and a line for each of the first `most` classes, as long as one can be.
+  const { spot, source } = presetItem({ tree: 'standard', depth: 100 }).spec;
+  const spec = itemSpec({ spec: { ...spot, tree: { ...spot.tree, bet: [0.1, 0.3, 0.6], raise: [0.5, 1], maxRaises: 3 } }, source });
+  const item = { spec, hash: itemHash(spec) };
+  const lines = flopLines(spec.spot);
+  const filled = (most) => {
+    const content = madeUpItem(item, { mix: ({ actions }) => actions.map(() => 1 / actions.length) });
+    content.nodes.forEach((node, at) => { if (node[1] !== null) node[2] = HAND_CLASSES.slice(0, most).map((_, cls) => [cls, 1_000_000, -1_000_000_000, lines[at].actions.map(() => 10_000), lines[at].actions.map(() => -1_000_000_000)]); });
+    return encodeItem(content);
+  };
+  const fits = filled(100);
+  assert.ok(fits.length < LIBRARY_LIMITS.contentBytes);
+  assert.equal(decodeItem(fits, item.hash).nodes.length, lines.length);
+  const large = filled(169);
+  assert.ok(large.length > LIBRARY_LIMITS.contentBytes);
+  assert.throws(() => decodeItem(large, item.hash), INVALID);
 });
 
 test('bytes made up to do harm are refused, soon, whatever they are', () => {

@@ -127,7 +127,6 @@ function nodeOf(answer, line, board) {
  */
 export function makeItem(spec, end, answers) {
   const lines = flopLines(spec.spot);
-  if (!Array.isArray(answers) || answers.length !== lines.length) throw wrong('an answer for every decision');
   let content;
   try {
     content = { spec, end: { iterations: end.iterations, gapShare: gapUnits(end.gapShare) }, nodes: answers.map((answer, i) => nodeOf(answer, lines[i], spec.spot.board)) };
