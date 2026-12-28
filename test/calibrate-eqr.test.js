@@ -507,13 +507,18 @@ test('E3: the sums of every flop: what each hand of a player meets of the other\
   }
 });
 
-test('E13: the validation is added up over the flops the calibration did not take, and a flop drawn twice is solved once; so is the reserve, without those of the validation', async (t) => {
-  const { out, from, go, second, fitted, checked, commit, table } = measurement(t, (p) => (p === 0 ? 0.42 : 0.58));
+test('E13: the validation is added up over the flops the calibration did not take, and a flop drawn twice is solved once; so is the reserve, without those of the validation, to its verdict', async (t) => {
+  // (the plan of the repository names no four-bet pots: the tool's own are measured)
+  const { fourbet: _none, ...plan } = PLAN;
+  const { out, from, go, second, fitted, checked, commit, table } = measurement(t, (p) => (p === 0 ? 0.42 : 0.58), { plan });
   await second();
   await fitted('p3', 'p2');
   checked('p3');
   await go('open', 'validation');
   commit();
+  assert.deepEqual(read(out, 'opening-validation.json').fourbet.map(({ situation }) => situation), FOURBET.map(situationName));
+  // (their game is one of four seats: as far as its solve, or the table of three-seat all-ins this machine may not have)
+  await assert.rejects(go('ranges', 'fourbet'), (error) => { assert.ok(error.message === STARTED.message || error.constructor.name === 'PushFoldLabError', error.stack); return true; });
   const { hash } = table('p3');
   const validation = writeRanges(out, 'validation', PLAN.validation, { id: 'v2-p3', hash });
   await go('sums', 'validation');
@@ -545,6 +550,10 @@ test('E13: the validation is added up over the flops the calibration did not tak
   assert.equal(solved.length, different);
   assert.match(lines[0], new RegExp(`^reserve: 8 flops, ${different} to solve$`));
   assert.ok(validation.length === 2 && fs.existsSync(from));
+  await go('verdict', 'reserve');
+  const judged = read(out, 'reserve', 'validation.json');
+  assert.deepEqual([judged.pass, judged.verdict.rows.length], ['reserve', 1]);
+  assert.deepEqual(verdictOf(judged, table('p3'), plan, { population }), judged.verdict);
 });
 
 /** Every module of the repository a file reads, itself among them, by its imports and by what it starts as a worker. */
@@ -750,9 +759,24 @@ test('F13: the one form.json that was ruled on goes on, though it says not to: i
   await go('open', 'validation');
   const record = read(out, 'opening-validation.json');
   assert.deepEqual([record.form, record.ruled], [ruledOlder.form, ruledOlder]);
-  // the tool's own ruling is of one file, by its whole digest
-  assert.match(RULED.form, /^[0-9a-f]{64}$/);
-  assert.match(RULED.failed, /8\.4 points.*limit is 5/);
+});
+
+test('F13: the ruling the tool has is of the form.json that is kept, which says not to go on and why; with it the measurement goes on without being told to', async (t) => {
+  const kept = (name) => new URL(`../training/preflop-solver/eqr-v2-${name}.json`, import.meta.url);
+  const text = fs.readFileSync(kept('form'), 'utf8');
+  const form = JSON.parse(text);
+  assert.deepEqual([RULED.form, RULED.code], [createHash('sha256').update(text).digest('hex'), form.code]);
+  assert.equal(form.halves, createHash('sha256').update(fs.readFileSync(kept('halves'))).digest('hex'));
+  assert.deepEqual([form.taken, form.proceed, form.conditions, form.why], ['O3', false, [true, true, true, false], ['the bias is above its limits']]);
+  assert.equal(form.plan, loadPlan().sha);
+  assert.match(RULED.failed, new RegExp(`${(100 * form.bias.beyond).toFixed(1).replace('.', '\\.')} points.*the limit is 5`));
+  // nothing is given here but the folder: the plan, the ruling and the rest are the tool's own. (The next thing that is asked for is the ranges, which are not there.)
+  const out = folder(t);
+  fs.mkdirSync(path.join(out, 'p2'));
+  for (const name of ['form', 'halves']) fs.copyFileSync(kept(name), path.join(out, 'p2', `${name}.json`));
+  await assert.rejects(main(['fit', '--out', out, '--pass', 'p2'], { log: quiet }), /ENOENT.*ranges\.json/);
+  fs.writeFileSync(path.join(out, 'p2', 'form.json'), text.replace('"proceed":false', '"proceed":false '));
+  await assert.rejects(main(['fit', '--out', out, '--pass', 'p2'], { log: quiet }), /by other code/);
 });
 
 test('F13: the second pass\'s table is no candidate; the third\'s is, when it does well on its own data and its ranges stand still; the fourth\'s, once, when they do not', async (t) => {
@@ -881,6 +905,9 @@ test('F13: without the record of its opening in this copy of the code, or with a
   assert.deepEqual(fourbetOf(stored, table('p3'), PLAN, { population }), numbers_, 'told again from the whole numbers that are kept');
   assert.throws(() => verdictOf(stored, table('p3'), PLAN, { population }), /another table/, 'and no verdict can be made of it');
   assert.throws(() => fourbetOf({ ...stored, pass: 'validation' }, table('p3'), PLAN, { population }), /another table/);
+  const bent_ = structuredClone(table('p3').definition);
+  bent_.effects[0].ip[7] += 1;
+  assert.throws(() => fourbetOf(stored, buildEqrTable(bent_), PLAN, { population }), /another table/, 'nor of another candidate');
   assert.throws(() => fourbetOf({ ...stored, situations: [...stored.situations].reverse() }, table('p3'), PLAN, { population }), /not the planned situation/);
   // with the record in the copy another is not made, even where the folder has none
   fs.rmSync(path.join(out, 'opening-validation.json'));
