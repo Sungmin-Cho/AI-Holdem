@@ -11,7 +11,7 @@ import { labChart } from '../tools/drill-cli.js';
 import { decisionRow, reasonText } from '../server/drill-public/lab-format.js';
 import { createReplayLibrary } from '../tools/replay-library.js';
 import { handInput, planDecision } from '../training/solver/analysis-plan.js';
-import { replayDecisions } from '../training/solver/from-replay.js';
+import { replayDecisionRows, replayDecisions, replaySpot } from '../training/solver/from-replay.js';
 import { specDigest } from '../training/solver/spot.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { GAME, gameOf } from './helpers/lab-analysis-game.mjs';
@@ -100,13 +100,21 @@ test('a big blind that cannot pay its whole ante is all in: the hand is read, an
   assert.deepEqual([...new Set(rowsOf(await it.lists()).map((row) => row.reason))], ['ante']);
 });
 
-test('an ante hand whose big blind has less left than is solved is refused for what is left, and the page does not call its record broken alone', async (t) => {
+test('an ante hand with chips that the model cannot tell apart is refused as one without an ante is, and the page does not call its record broken alone', async (t) => {
   // Blinds of 100 and 200, 20,000 each: before the flop 500 and the ante of 200, on the flop 19,299 of the big blind's 19,300.
   const game = await playScriptedHands(newStore(), { aiCount: 2, startStack: 20_000, blinds0: [100, 200], ante: 100, hands: [{ ...HAND,
     script: { preflop: { BTN: [['raise', 500]], BB: [['call']] }, flop: { BB: [['raise', 19_299]], BTN: [['call']] } } }] });
   const it = await lab(t, game);
   assert.deepEqual(rowsOf(await it.lists({ ante: true })).map((row) => [row.street, row.reason]), [['flop', null], ['turn', 'evidence'], ['river', 'evidence']]);
-  assert.match(reasonText('evidence'), /남은 스택이 푸는 범위 밖/);
+  // Blinds of 20,000 and 40,000, 1,000,000 each: a bet of 859,999 and one chip more, all in, which the model has as one size. (Ten
+  // chips more it can tell.)
+  for (const [bet, reason] of [[859_999, 'evidence'], [859_990, null]]) {
+    const raised = await playScriptedHands(newStore(), { aiCount: 2, startStack: 1_000_000, blinds0: [20_000, 40_000], ante: 100, hands: [{ ...HAND, hero: 'BB',
+      script: { preflop: { BTN: [['raise', 100_000]], BB: [['call']] }, flop: { BB: [['check'], ['raise', 860_000]], BTN: [['raise', bet], ['call']] } } }] });
+    const list = await (await lab(t, raised)).lists({ ante: true });
+    assert.deepEqual(list.flop.decisions.map((row) => row.reason), [null, reason], `${bet}`);
+  }
+  assert.match(reasonText('evidence'), /^기록이 불완전하거나 서로 맞지 않거나, 팟·남은 스택·베팅 금액을 모델이 그대로 담지 못하는/);
 });
 
 test('without being asked for with it an ante hand is refused as it was, listed or solved', async (t) => {
@@ -220,6 +228,18 @@ test('the cards of another seat change nothing of what is listed, said or solved
   }
   assert.ok(said[0].spots.every((one) => one.eligible));
   assert.deepEqual(said[0], said[1]);
+});
+
+test('a hand outside the depths of the chart is refused without a look at the chart, with an ante or without', async () => {
+  // (A chart that cannot be read is no reason to refuse it otherwise, nor to stop an analysis at it.)
+  const broken = () => { throw Object.assign(new Error('read'), { code: 'EIO' }); };
+  for (const ante of [null, 100]) {
+    const { replays: [replay] } = await playScriptedHands(newStore(), { aiCount: 3, startStack: 1000, ante, payouts: 'sng-50-30-20', hands: [{ ...HAND, script: { preflop: HAND.script.preflop } }] });
+    for (const row of [...replayDecisionRows(replay, broken, { ante: true })].filter((one) => one.street !== 'flop')) {
+      assert.deepEqual([row.reason, row.depthBb], ['no-preflop-range', ante === null ? undefined : 20]);
+      assert.equal(replaySpot(replay, row.decisionId, broken, { ante: true }).reason, 'no-preflop-range');
+    }
+  }
 });
 
 test('whoever reads the rows without asking for ante hands has them as they were, and asking changes no row of a hand without one', async () => {

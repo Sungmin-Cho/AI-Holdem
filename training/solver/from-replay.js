@@ -371,14 +371,14 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
 
   const situation = preflopLine(prefix, dealt.length, bb);
   if (!situation || ![situation.openerId, situation.defenderId].every((pid) => sawFlop.includes(pid))) return refuse('no-preflop-range');
-  const charted = preflopSituation(situation, chartOf);
-  if (!charted) return refuse('no-preflop-range');
-  // The chart has the line and its sizes: what is left to keep the hand without a range is how deep the two were. (Said as it is:
-  // rounded, a chip less than the chart begins at would read as where it begins.)
+  // The chart has the line and its sizes (every situation of `preflopLine` is one of its own): what is left to keep the hand without
+  // a range is how deep the two were. (Said as it is: rounded, a chip less than the chart begins at would read as where it begins.)
   const depth = Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb;
   if (!within(depth, V3_BANDS.deepProjected)) return { ...refuse('no-preflop-range'), ...(prefix.rulesVersion === 3 ? { depthBb: depth } : {}) };
   // (The chart is of a game without an ante, whatever this one's was.)
   const projected = [...(within(depth, V3_BANDS.deepExact) ? [] : ['depth']), ...(prefix.rulesVersion === 3 ? ['ante'] : []), ...situation.projected];
+  const charted = preflopSituation(situation, chartOf);
+  if (!charted) return refuse('no-preflop-range');
 
   // Out of position: whichever of the two acted first on the flop.
   const ids = prefix.actions[flopAt].playerId === HOST_ID ? [HOST_ID, villainId] : [villainId, HOST_ID];
@@ -496,7 +496,7 @@ export function replayDecisions(replay, chartOf, options) {
 
 /**
  * The rows of `replayDecisions`, one at a time. `streets`: those whose decisions may be eligible (REPLAY_STREETS). `ante`: a hand
- * with a big-blind ante is taken too, and a row of one that its depth alone rules out says that depth (`depthBb`).
+ * with a big-blind ante is taken too, and a row of one that only its depth leaves without a range says that depth (`depthBb`).
  */
 export function* replayDecisionRows(replay, chartOf, { trace = null, streets = REPLAY_STREETS, ante = false } = {}) {
   if (!isObject(replay) || !Array.isArray(replay.actions)) return;
