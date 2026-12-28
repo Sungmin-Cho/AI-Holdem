@@ -11,6 +11,9 @@
 //        by at most 0.001 BB per seat, through three-seat ends with a main pot only and with a side pot that are reached.
 //   B12  6 seats, 40 BB, ante 100: the big blind's answer to the button's open with EQR v1 (position 0.10) and with
 //        v1-pos015 (0.15), recorded.
+//   B9 ICM (#498 PR-B2b, DESIGN §13.10) the same table with the prizes sng-50-30-20: the 16-term ICM solve's average
+//        strategy evaluated exact and with 16 terms; the decomposition errors of the five ordering families and S; the
+//        clipping list lengths of every one of EQR v1's 42 keys in both model representations, against CLIP_CELLS_MAX.
 //   B11  RSS of the run phase with one worker and with five (actual worker counts, fresh processes): the growth stays
 //        below the estimate's growth plus a copy of the arrays on shared memory in each extra worker. A coarse check
 //        that catches a copy only while the copy is resident; the main guard is the shared-input check of the runner
@@ -32,10 +35,16 @@ import { disjointTripleCount } from '../training/pushfold/allin-tables.js';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
 import { createPreflopWorkerSolver } from '../tools/lab-solver-preflop.js';
 import { performanceCores } from '../tools/solver-resources.js';
-import { TRIPLE_FILE, realIndependent } from './helpers/preflop-real.mjs';
-import { independentModel } from '../training/preflop-solver/model.js';
+import {
+  TRIPLE_FILE, realIndependent, realModel, realTables,
+} from './helpers/preflop-real.mjs';
+import { independentModel, jointModel, orderRowsOf } from '../training/preflop-solver/model.js';
+import {
+  CLIP_CELLS_MAX, FAMILIES, clipLists, decomposeIcm, familyEntry, flopKeyOf, flopShares,
+} from '../training/preflop-solver/icm-prep.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
-import { independentInput } from './helpers/preflop-sources.mjs';
+import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
+import { icmSpec, icmUtility, syntheticEqr } from './helpers/preflop-icm.mjs';
 
 const skip = TRIPLE_FILE ? false : 'set PF_ALLIN3_FILE to the built three-way table to run this check';
 const CASE = fileURLToPath(new URL('./helpers/preflop-real-case.mjs', import.meta.url));
@@ -401,4 +410,182 @@ test('B12: the big blind\'s answer to the button\'s open with the position coeff
     });
   }
   t.diagnostic(JSON.stringify(rows));
+});
+
+/**
+ * B9's ICM report (#498 PR-B2b, DESIGN §13.5, §13.10): for each ordering family (A1, A2, A3, A4, T1) the error of its
+ * decomposed matrices against P2's ordering rows read by familyEntry (owner class a, row class b, column class c), as
+ * decompositionReport reads S and Q: the RMS over every live cell weighted by m_a m_b m_c, the worst owner class by its
+ * RMS over the cells that can be dealt (weighted by their disjoint deals), the largest error over the dealt cells and over
+ * every cell, each with its cell. And the same for S, from the same factors (the chip solve's S family).
+ */
+export function icmDecompositionReport(model, rows, F, { deals = disjointTripleCount, classNames = HAND_CLASSES } = {}) {
+  const C = model.classes;
+  const { r } = F;
+  const live = (c) => model.m[c] > 0;
+  const names = (...cls) => cls.map((c) => classNames[c]);
+  const at = (a, b, c) => (a * C + b) * C + c;
+  const families = [];
+  let next = 0;
+  FAMILIES.forEach((family, f) => {
+    const symmetric = family === 'A4' || family === 'T1';
+    const L = F.icm.mats[next];
+    const R = symmetric ? L : F.icm.mats[next + 1];
+    next += symmetric ? 1 : 2;
+    families.push({
+      family, L, R, vals: F.icm.vals[f], exact: (a, b, c) => familyEntry(rows, C, family, a, b, c),
+    });
+  });
+  families.push({
+    family: 'S', L: F.U, R: F.U, vals: F.lam, exact: (a, b, c) => 0.5 * (model.S[at(a, b, c)] + model.S[at(a, c, b)]),
+  });
+  const errors = {};
+  for (const { family, L, R, vals, exact } of families) {
+    let num = 0;
+    let den = 0;
+    const worst = {
+      classRms: 0, classAt: null, dealt: 0, dealtAt: null, all: 0, allAt: null,
+    };
+    for (let a = 0; a < C; a += 1) {
+      if (!live(a)) continue;
+      let numA = 0;
+      let denA = 0;
+      for (let b = 0; b < C; b += 1) {
+        if (!live(b)) continue;
+        for (let c = 0; c < C; c += 1) {
+          if (!live(c)) continue;
+          let approx = 0;
+          for (let h = 0; h < r; h += 1) approx += vals[a * r + h] * L[(b * C + a) * r + h] * R[(c * C + a) * r + h];
+          const d = Math.abs(approx - exact(a, b, c));
+          const w = model.m[a] * model.m[b] * model.m[c];
+          num += w * d * d;
+          den += w;
+          if (d > worst.all) Object.assign(worst, { all: d, allAt: names(a, b, c) });
+          const dealt = deals(a, b, c);
+          if (dealt > 0) {
+            numA += dealt * d * d;
+            denA += dealt;
+            if (d > worst.dealt) Object.assign(worst, { dealt: d, dealtAt: names(a, b, c) });
+          }
+        }
+      }
+      if (denA > 0 && Math.sqrt(numA / denA) > worst.classRms) Object.assign(worst, { classRms: Math.sqrt(numA / denA), classAt: classNames[a] });
+    }
+    errors[family] = { rms: Math.sqrt(num / den), ...worst };
+  }
+  return errors;
+}
+
+/**
+ * The clipping list length of every key of a three-seat flop end under the spec's EQR table (DESIGN §13.4.6): for every
+ * pot type, band and order of the three positions, the key and the number of cells of positive weight whose additive
+ * share is below 0 for some seat, read as clipLists reads them (independent: the symmetrized S; joint3: WS_k / W).
+ */
+export function clipLengths(model, tables) {
+  const C = model.classes;
+  const independent = model.kind === 'independent';
+  const at = (a, b, c) => (a * C + b) * C + c;
+  const sym = (a, b, c) => 0.5 * (model.S[at(a, b, c)] + model.S[at(a, c, b)]);
+  const sh = new Float64Array(3);
+  const out = new Float64Array(3);
+  const lengths = new Map();
+  const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  for (let potType = 0; potType < 4; potType += 1) {
+    for (let band = 0; band < 7; band += 1) {
+      for (const rels of orders) {
+        const key = flopKeyOf(tables, { potType, band, rels });
+        if (lengths.has(key)) continue;
+        const R = rels.map((rel) => {
+          const start = ((((3 - 2) * 4 + potType) * 7 + band) * 3 + rel) * C;
+          return tables.eqr.R.subarray(start, start + C);
+        });
+        let count = 0;
+        for (let a = 0; a < C; a += 1) {
+          for (let b = 0; b < C; b += 1) {
+            for (let c = 0; c < C; c += 1) {
+              const cell = at(a, b, c);
+              const w = independent ? model.m[a] * model.m[b] * model.m[c] : model.W3[cell];
+              if (!(w > 0)) continue;
+              const e0 = independent ? sym(a, b, c) : model.WS[0][cell] / w;
+              const e1 = independent ? sym(b, a, c) : model.WS[1][cell] / w;
+              const e2 = independent ? sym(c, a, b) : model.WS[2][cell] / w;
+              if (flopShares(e0, e1, e2, R[0][a], R[1][b], R[2][c], sh, out)) count += 1;
+            }
+          }
+        }
+        lengths.set(key, count);
+      }
+    }
+  }
+  return lengths;
+}
+
+test('B9 ICM report: every family exact at full rank, S as the chip report; the clipping lengths are the lists a solve makes', () => {
+  const Cs = 5;
+  const snapshot = modelSnapshot(p2IndependentModel(independentInput(Cs, 41, { marginal: [1, 0, 2, 3, 1] })));
+  const model = independentModel(snapshot, null, { icm: true });
+  const classNames = ['A', 'B', 'C', 'D', 'E'];
+  const deals = (a, b, c) => ((a + 2 * b + c) % 4 === 0 ? 0 : 1 + ((a + b + c) % 3));
+  // four classes are dealt, so four terms are every term
+  const full = icmDecompositionReport(model, orderRowsOf(model), decomposeIcm(model, orderRowsOf(model), { rank: 4, S: true, orders: true }), { deals, classNames });
+  assert.deepEqual(Object.keys(full), [...FAMILIES, 'S']);
+  for (const [family, e] of Object.entries(full)) assert.ok(e.rms < 1e-12 && e.all < 1e-12 && e.dealt < 1e-12 && e.classRms < 1e-12, `${family}: ${JSON.stringify(e)}`);
+  // two terms: S's error is the chip report's (the same family, the same decomposition), and every family errs
+  const two = icmDecompositionReport(model, orderRowsOf(model), decomposeIcm(model, orderRowsOf(model), { rank: 2, S: true, orders: true }), { deals, classNames });
+  const chip = decompositionReport(independentModel(snapshot), [], { rank: 2, deals, classNames });
+  for (const name of ['rms', 'classRms', 'dealt', 'all']) assert.ok(Math.abs(two.S[name] - chip.errors.S[name]) < 1e-12, `S ${name}: ${two.S[name]} against ${chip.errors.S[name]}`);
+  assert.deepEqual([two.S.classAt, two.S.dealtAt, two.S.allAt], [chip.errors.S.classAt, chip.errors.S.dealtAt, chip.errors.S.allAt]);
+  for (const family of FAMILIES) assert.ok(two[family].rms > 1e-9, `${family} at two terms`);
+  // the clipping lengths of the keys a tree reaches are the lists its solve makes, both model representations
+  const Ct = 3;
+  const tiltedSnap = modelSnapshot(p2IndependentModel(independentInput(Ct, 13, { tilt: 30 })));
+  const four = icmSpec({ stacks: [1500, 1700, 1500, 1500], prizes: [5000, 3000, 2000], eqr: syntheticEqr(Ct, 4, { clip: true }) });
+  const three = icmSpec({ stacks: [1500, 2200, 1800], prizes: [5000, 3000, 2000], eqr: syntheticEqr(Ct, 5, { clip: true }) });
+  for (const [{ spec, tables }, built] of [[four, independentModel(tiltedSnap, null, { icm: true })], [three, jointModel(3, syntheticBundle(Ct, 29, { tilt: 30 }))]]) {
+    const lists = clipLists(buildTree(spec, tables), tables, built);
+    const lengths = clipLengths(built, tables);
+    assert.ok(lists.keys.some((list) => list.count > 0), `${built.kind}: lists that clip`);
+    for (const list of lists.keys) assert.equal(lengths.get(list.key), list.count, `${built.kind} ${list.key}`);
+  }
+});
+
+test('B9 ICM: 6 seats 15 BB ante 100% sng-50-30-20, the 16-term ICM solve evaluated exact and with 16 terms; the family errors; every clipping list within its bound', { skip }, async (t) => {
+  const modelOf = realIndependent(realTables(), { icm: true });
+  const { spec, tables } = resolveSpec({
+    schema: 1, seats: 6, stacks: new Array(6).fill(1500), ante: 100, gainTarget: 0.01, utility: icmUtility([5000, 3000, 2000]),
+  });
+  const solved = await solveReal(modelOf, spec, tables);
+  const model = modelOf(false);
+  const exact = evaluateProfile(spec, tables, model, solved.result.strategy, { exact: true });
+  const terms = evaluateProfile(spec, tables, model, solved.result.strategy, { exact: false, rank: 16 });
+  const gap = Math.max(...exact.ev.map((v, s) => Math.abs(v - terms.ev[s])));
+  const rows = orderRowsOf(model);
+  const errors = icmDecompositionReport(model, rows, decomposeIcm(model, rows, { rank: 16, S: true, orders: true }));
+  // the lists of both model representations (the joint model's shares are its Float64 rows; the chip model's W and WS
+  // are the ICM model's)
+  const independentLengths = clipLengths(model, tables);
+  const jointLengths = clipLengths(realModel(3), tables);
+  const longest = (lengths) => Math.max(...lengths.values());
+  t.diagnostic(JSON.stringify({
+    iterations: solved.progress.iterations,
+    converged: solved.progress.converged,
+    gains: solved.progress.gains,
+    evExact: exact.ev,
+    ev16: terms.ev,
+    gap,
+    icmClip: solved.result.icmClip,
+    errors,
+    clip: {
+      keys: independentLengths.size,
+      independent: { longest: longest(independentLengths), lengths: [...independentLengths] },
+      joint3: { longest: longest(jointLengths), lengths: [...jointLengths] },
+      max: CLIP_CELLS_MAX,
+    },
+  }));
+  assert.equal(independentLengths.size, 42, 'EQR v1: the band and the positions');
+  assert.ok(longest(independentLengths) <= CLIP_CELLS_MAX && longest(jointLengths) <= CLIP_CELLS_MAX, 'every list within its bound');
+  assert.ok(gap <= 0.001, `the EVs differ by ${gap} prize-equivalent BB`);
+  for (const label of ['icm-outcome-v1', 'independent-seats', 'triple-table-sampled', 'three-way-rank-16', 'eqr-three-additive']) {
+    assert.ok(solved.result.abstraction.includes(label), `${label} in ${solved.result.abstraction}`);
+  }
 });

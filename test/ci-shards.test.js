@@ -101,7 +101,8 @@ test('#206 named partitions reserve headroom for Windows recovery', () => {
     'solver-hot-workers.test.js', 'solver-kernel-hot.test.js',
     'lab-solver-threeway.test.js', 'lab-threeway-job.test.js', 'lab-threeway-service.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-presets.test.js', 'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
-    'solver-threeway-terminals.test.js']);
+    'solver-threeway-terminals.test.js',
+    'lab-preflop-service.test.js']);
   assert.deepEqual(NAMED['study-a'], ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'game-loop-publish-rejection.test.js', 'lab-solver-policy.test.js']);
   assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'study-lock-permission.test.js']);
   assert.deepEqual(NAMED['study-c'], ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'lab-solver-process.test.js',

@@ -19,11 +19,18 @@
 // A unit is the subtree after the second seat enters voluntarily (anything but a fold or a check). Its outside slots
 // are the places outside it that its computation writes to (DESIGN §4.2): the two entrants' previous edges, the root
 // vector of a seat whose first decision is inside it, and the root scalar V0 of a seat that never decides and is
-// forced to fold or wins without a decision there.
+// forced to fold or wins without a decision there. Under an ICM spec (#498 PR-B2b, DESIGN §13.4.1) an end state also
+// writes the value of every seat that folded before it to that seat's last edge (its fold, or its last decision before a
+// forced fold) or to its root scalar V0: a unit's outside slots then also hold the root-part edges of the seats that
+// folded before the unit. The slots are not hashed: on the same caps the tree hash is the same for chip EV and ICM, and
+// `icm` tells them apart in the tree object (`utility`). The caps are hashed, and six seats in prize money take other caps
+// (icm-v1, caps.js) than chip EV, so their trees and hashes differ.
 import { BB, SB, TREE_VERSION, checkTables } from './spec.js';
 import { capAt } from './caps.js';
 import { canonicalJson, sha256Hex } from './identity.js';
 import { internal } from './errors.js';
+
+const CHIP_UTILITY = Object.freeze({ kind: 'chip' });
 
 /** Seats in the postflop order (first to act first): small blind, big blind, then seat 0, 1, ...; heads-up BB first. */
 export function postflopOrder(n) {
@@ -261,7 +268,8 @@ export function buildTree(spec, tables) {
   }
   for (const t of terminals) if (t.unit >= 0) units[t.unit].terminals.push(t.index);
   forced.forEach((f, i) => { if (f.unit >= 0) units[f.unit].forced.push(i); });
-  for (const unit of units) unit.outside = outsideSlots(unit, { nodes, terminals, forced, edgeUnit });
+  const icm = spec.utility?.kind === 'icm';
+  for (const unit of units) unit.outside = outsideSlots(unit, { nodes, terminals, forced, edgeUnit, icm });
 
   const hash = sha256Hex(canonicalJson({
     version: TREE_VERSION,
@@ -280,6 +288,8 @@ export function buildTree(spec, tables) {
     version: TREE_VERSION,
     seats: n,
     shape: spec.tree.shape,
+    // (not hashed) the utility its end states are valued in: chip EV, or the spec's ICM utility
+    utility: icm ? spec.utility : CHIP_UTILITY,
     stacks: Object.freeze([...stacks]),
     posted: Object.freeze(posted),
     live: Object.freeze(live),
@@ -302,9 +312,10 @@ export function buildTree(spec, tables) {
 
 /**
  * The outside slots of a unit, in (kind, destination) order, after checking that every write of the unit lands
- * inside it or in one of them (PREFLOP_INTERNAL otherwise).
+ * inside it or in one of them (PREFLOP_INTERNAL otherwise). `icm`: its end states also write the seats that folded
+ * before them, to an edge of the root part (never another unit's) or to a root scalar.
  */
-function outsideSlots(unit, { nodes, terminals, forced, edgeUnit }) {
+function outsideSlots(unit, { nodes, terminals, forced, edgeUnit, icm = false }) {
   const edgeSlots = new Set();
   const rootVectors = new Set();
   const rootScalars = new Set();
@@ -322,9 +333,15 @@ function outsideSlots(unit, { nodes, terminals, forced, edgeUnit }) {
     const node = nodes[index];
     write(node.prev, node.seat, false);
   }
+  const writeFolded = (edge, seat) => {
+    if (edge >= 0 && edgeUnit[edge] !== unit.index && edgeUnit[edge] !== -1) throw internal(`unit "${unit.key}" writes a folded seat's value to edge ${edge} of another unit`);
+    if (edge >= 0 && edgeUnit[edge] !== unit.index) edgeSlots.add(edge);
+    else if (edge < 0) rootScalars.add(seat);
+  };
   for (const index of unit.terminals) {
     const t = terminals[index];
     for (const seat of t.inSeats) write(t.lasts[seat], seat, true);
+    if (icm) for (let seat = 0; seat < t.lasts.length; seat += 1) if ((t.inMask & (1 << seat)) === 0) writeFolded(t.lasts[seat], seat);
   }
   for (const index of unit.forced) {
     const f = forced[index];

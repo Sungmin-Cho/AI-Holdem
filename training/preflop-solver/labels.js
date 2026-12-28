@@ -1,6 +1,7 @@
 // The simplification labels of a result (DESIGN §4.7), pure. They are made from what was solved: the model, the mode,
 // the tables, and the kinds of end states the parts computed; never from the spec alone.
 import { TREE_VERSION } from './versions.js';
+import { ICM_OUTCOME } from './icm-ends.js';
 
 /**
  * The kinds of end states in `ends` ([{ kind: 'allin' | 'flop' | 'fold', k: seats in the pot }]) for a model `mode`:
@@ -37,13 +38,15 @@ export function joinUsage(list) {
 
 /**
  * The labels, in the order of the table in DESIGN §4.7. `descriptor`: { seats, shape, caps (values), mode, sampledTriple,
- * exact, rank, eqr: { id, status } | null }.
+ * exact, rank, eqr: { id, status } | null, utility?: 'icm' }. An ICM result names its outcome model first (#498 PR-B2b,
+ * DESIGN §13.8: the screen puts the direction of its flop-end bias beside it); the other labels keep the chip conditions.
  */
 export function abstractionOf(descriptor, usage) {
   const {
-    seats, shape, caps, mode, sampledTriple, exact, rank, eqr,
+    seats, shape, caps, mode, sampledTriple, exact, rank, eqr, utility,
   } = descriptor;
   const labels = [];
+  if (utility === 'icm') labels.push(ICM_OUTCOME);
   if (shape === 'full') labels.push(`tree-v${TREE_VERSION}`);
   if (caps.some((cap) => cap < seats)) labels.push(`caps-${caps.join('')}`);
   if (mode === 'independent') labels.push('independent-seats');

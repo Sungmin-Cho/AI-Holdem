@@ -139,8 +139,9 @@ const LAB_REASONS = Object.freeze({
     depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [],
     // Three players: who or which line makes no three, stacks that differ too much, and what is not made of their solve.
     'threeway-line': [], 'side-pot': [], 'threeway-trainer': [], 'threeway-views': [] }),
-  // (#498 PR-B1) what a preflop solve does not take yet, and a finished result that is no longer held or cached
-  PREFLOP_UNSUPPORTED: Object.freeze({ stacks: [], payouts: [] }),
+  // (#498 PR-B1) what a preflop solve does not take, and a finished result that is no longer held or cached. 'stacks' and 'payouts'
+  // are said by a service of before PR-B2a and PR-B2b only; 'icm-flat' (PR-B2b) is prizes that pay every seat the same.
+  PREFLOP_UNSUPPORTED: Object.freeze({ stacks: [], payouts: [], 'icm-flat': [] }),
   LAB_NOT_FOUND: Object.freeze({ gone: [] }),
   // (#487 PR-C) the solve locks set by hand were to be made from is no longer as the request saw it
   LAB_STALE: Object.freeze({ 'lock-basis': [] }),

@@ -106,7 +106,13 @@ export const NAMED = {
     // be about 28.9 / 34.2 | 29.9 / 35.7 with these in it.
     'lab-solver-threeway.test.js', 'lab-threeway-job.test.js', 'lab-threeway-service.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-presets.test.js', 'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
-    'solver-threeway-terminals.test.js'],
+    'solver-threeway-terminals.test.js',
+    // lab-preflop-service (#498 PR-B2b: the preflop lab's service in prize money, admissions and real solve children) grew to
+    // 1.7 / 1.3 min on Windows Node 20 / 22 and 1.4 / 1.1 on Linux in its PR's run 52105376608. Hashed, it was in Windows rest,
+    // which ran its tests 34.8 / 33.7 min there (main's push run 52098761977: 30.8 / 31.2). Pinned in recovery, the lowest
+    // Windows max of the #550 table (29.2; on Linux services, 26.2): 29.9 / 23.4 with it in the PR's run 52133846867, before the
+    // hot loops' files came here (with them and without it, 30.3 / 32.1 over the seven runs named at loop).
+    'lab-preflop-service.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land. lab-service was hashed into
   // study-b (2.5 min on Windows). lab-solver-process (#445): the solver child's relay and lifetime with real processes,
   // 1.7 / 1.8 min on Windows Node 20 / 22 and 1.4 / 1.5 on Linux in its PR's run 50255218647 (attempt 1, in study-a).
