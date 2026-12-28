@@ -15,7 +15,6 @@ import { createPrivateDirectory, isPrivatePath, windowsPowerShellEnvironment } f
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HELPER = pathToFileURL(path.join(HERE, 'helpers', 'owned-fixtures.mjs')).href;
-const HEX = /-[0-9a-f]{32}$/;
 const identity = (dir) => {
   const stat = fs.lstatSync(dir, { bigint: true });
   return `${stat.dev}:${stat.ino}`;
@@ -25,9 +24,11 @@ const childOfTmp = (dir) => path.dirname(fs.realpathSync(dir)) === fs.realpathSy
 // A batch maker that needs no PowerShell: plain directories directly under the root it is given.
 function recordingBatch() {
   const counts = [];
+  const roots = new Set();
   const made = new Set();
   const make = (root, count) => {
     counts.push(count);
+    roots.add(root);
     return Array.from({ length: count }, () => {
       const dir = path.join(root, `owned-fake-pool-${randomBytes(16).toString('hex')}`);
       fs.mkdirSync(dir, { mode: 0o700 });
@@ -36,17 +37,17 @@ function recordingBatch() {
       return { dir, dev: stat.dev, ino: stat.ino };
     });
   };
-  return { counts, made, make };
+  return { counts, roots, made, make };
 }
 
 test('a pooled directory is one of the batch renamed: requested prefix, direct child of the temp root, empty, owned', () => {
   const batch = recordingBatch();
   const dirs = Array.from({ length: 22 }, () => fixtures.createOwnedTempDir('holdem-pooled', { createBatch: batch.make }));
   assert.deepEqual(batch.counts, [1, 4, 16, 16], 'first one alone, then 4, then 16 at a time');
+  assert.deepEqual([...batch.roots], [os.tmpdir()]);
   assert.equal(new Set(dirs).size, 22);
   for (const dir of dirs) {
-    assert.match(path.basename(dir), /^holdem-pooled-/);
-    assert.match(path.basename(dir), HEX);
+    assert.match(path.basename(dir), /^holdem-pooled-[0-9a-f]{32}$/);
     assert.equal(childOfTmp(dir), true);
     assert.deepEqual(fs.readdirSync(dir), []);
     assert.ok(batch.made.has(identity(dir)), 'the rename kept the directory the batch made');
@@ -77,6 +78,36 @@ test('a pooled directory that changed before it was handed out is refused and no
       fs.rmdirSync(next);
       fs.renameSync(`${next}-moved`, next);
     } else fs.rmSync(path.join(next, 'x'));
+  }
+});
+
+test('a pooled directory whose device or file identity is not the recorded one is refused', () => {
+  for (const [index, field] of ['dev', 'ino'].entries()) {
+    const batch = recordingBatch();
+    const real = [];
+    const make = (root, count) => batch.make(root, count).map((entry) => {
+      real.push(entry.dir);
+      return { ...entry, [field]: entry[field] + 1n };
+    });
+    assert.throws(() => fixtures.createOwnedTempDir(`holdem-identity-${index}`, { createBatch: make }),
+      /changed before it was handed out/, field);
+    // Removed here: the cleanup would take a directory with another identity than recorded for a replacement.
+    for (const dir of real) fs.rmdirSync(dir);
+  }
+});
+
+test('a rename that is refused is thrown to the caller', { skip: process.platform === 'win32' }, () => {
+  const locked = fixtures.createOwnedTempDir('holdem-locked');
+  const batch = recordingBatch();
+  const make = (_root, count) => {
+    const entries = batch.make(locked, count);
+    fs.chmodSync(locked, 0o500);
+    return entries;
+  };
+  try {
+    assert.throws(() => fixtures.createOwnedTempDir('holdem-refused', { createBatch: make }), { code: 'EACCES' });
+  } finally {
+    fs.chmodSync(locked, 0o700);
   }
 });
 
@@ -205,6 +236,7 @@ test('a batch that is not proved fails and removes nothing', () => {
     ['output that is not the proofs', (dirs) => { dirs.forEach((dir) => fs.mkdirSync(dir)); return { status: 0, stdout: 'nope', stderr: '' }; }],
     ['a proof short', (dirs) => { dirs.forEach((dir) => fs.mkdirSync(dir)); return { status: 0, stdout: JSON.stringify([proof()]), stderr: '' }; }],
     ['the second name was already taken', (dirs) => { dirs.forEach((dir) => fs.mkdirSync(dir)); return { status: 2, stdout: '', stderr: '' }; }],
+    ['a proof too many', (dirs) => made(dirs, JSON.stringify([proof(), proof(), proof()]))],
     ['one proof for someone else too', (dirs) => { dirs.forEach((dir) => fs.mkdirSync(dir)); return { status: 0, stdout: JSON.stringify([proof(), proof('S-1-1-0')]), stderr: '' }; }],
     ['a success that made nothing', () => ({ status: 0, stdout: JSON.stringify([proof(), proof()]), stderr: '' })],
     ['a success that left a directory with something in it', (dirs) => {
@@ -243,7 +275,10 @@ test('a batch that is not proved fails and removes nothing', () => {
 test('a proved batch is returned with the identity of each directory', () => {
   const root = fixtures.createOwnedTempDir('holdem-batch-ok');
   let dirs = [];
-  const spawn = (_exe, args) => {
+  const spawn = (exe, args, options) => {
+    assert.equal(path.basename(exe.replaceAll('\\', '/')), 'powershell.exe');
+    assert.deepEqual(args.slice(0, -1), ['-NoProfile', '-NonInteractive', '-Command']);
+    assert.deepEqual(options, { env: windowsPowerShellEnvironment(), encoding: 'utf8', timeout: 60_000, maxBuffer: 1024 * 1024, windowsHide: true });
     dirs = pathsOf(args.at(-1));
     dirs.forEach((dir) => fs.mkdirSync(dir));
     return { status: 0, stdout: `﻿${JSON.stringify([proof(), proof(), proof()])}`, stderr: '' };
