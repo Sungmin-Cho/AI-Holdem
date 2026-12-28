@@ -112,6 +112,8 @@ test('#384: a new game whose running study service refuses its loop shows the up
         { resolver: async () => ({ player: null, upper: null, notices: [] }), onReserve: () => { reserved = true; } })
         .then(() => null, (e) => e);
       t.mock.restoreAll();
+      // #555: the hint names this store, not the loop lock or anything near it.
+      if (error?.code === 'STUDY_SERVICE_INCOMPATIBLE') assert.ok(error.message.includes(`stop '${store}'\``), error.message);
       // The answer as the client names it in the error's message (`status=… code=…`), where it does.
       const detail = /status=\S+ code=\S+/.exec(String(error?.message))?.[0] ?? null;
       seen.push([label, error?.code, error?.cause?.code ?? null, /study-service\.js stop/.test(String(error?.message)), detail, service.read().attaches,

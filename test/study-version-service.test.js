@@ -233,7 +233,8 @@ test('#446: `open` and `npm run study` say a stale service on stderr, once, and 
     const lines = result.stderr.split('\n').filter(Boolean);
     assert.equal(lines.length, 1, result.stderr);
     assert.match(lines[0], /^study-service restart-needed: /);
-    assert.ok(lines[0].includes(stale.storeDir));
+    // #555: the command names exactly this store, not a path that merely contains it.
+    assert.ok(lines[0].endsWith(`: node tools/study-service.js stop '${stale.storeDir}' and open it again`), lines[0]);
   }
   assert.equal(readDescriptor(stale.storeDir).instanceId, stale.handle.instanceId, 'the same service all along');
   for (const quiet of [await launch(t), await launch(t, { testOptions: { codeVersion: false } })]) {

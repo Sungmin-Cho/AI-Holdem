@@ -13,6 +13,7 @@ import { restartGuard } from './drill-cli.js';
 import { studyCodeVersion, studyVersionState, STUDY_CODE_VERSION } from './study-code-version.js';
 import { lstatExact, fstatExact, plainIdOf } from '../shared/exact-stat.js';
 import { boundedNetworkCall } from './bounded-network-call.js';
+import { shellQuote } from './shell-quote.js';
 
 const SELF = fileURLToPath(import.meta.url);
 const LOCK = 'study.lock.d';
@@ -1674,7 +1675,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
 export function studyRestartNotice(handle, store, root) {
   if (studyVersionState(handle?.serviceCodeVersion, root) !== 'stale') return null;
   return `study-service restart-needed: the running study service loaded code that differs from the code on disk now; `
-    + `stop it with: node tools/study-service.js stop '${store}' and open it again`;
+    + `stop it with: node tools/study-service.js stop ${shellQuote(store)} and open it again`;
 }
 async function runStudyCommand(verb, store) {
   if (verb === 'open') {
