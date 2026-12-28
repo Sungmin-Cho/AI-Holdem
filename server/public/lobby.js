@@ -24,8 +24,6 @@ if (remoteHost && !sessionStorage.getItem(HOST_TOKEN_KEY)) {
 }
 if (remoteHost) reloadWhenRestored();
 let appliedDefaults = false;
-// The user has chosen an ante on this page: the setup of the first answer then leaves it as it is.
-let anteChosen = false;
 let rejoinFor = null;
 let snapshot = null,
   busy = false,
@@ -393,12 +391,12 @@ async function refresh() {
     }
     // #498: a new tournament starts with the big-blind ante. This is the only place that says so. lobby.html keeps "none" and
     // a setup without the key still means no ante, so a tournament that was handed over (a prefill) keeps the ante it had or
-    // had not. A cash setup has none to say: a tournament chosen after it is a new one.
-    if (!anteChosen) {
-      const fresh = defaults.mode !== "tournament";
-      form.elements.ante.value = fresh || defaults.ante === "bb" ? "bb" : "off";
-      form.elements.anteBbPercent.value = String((fresh ? undefined : defaults.anteBbPercent) ?? 100);
-    }
+    // had not. A cash setup has none to say: a tournament chosen after it is a new one. (The control was held until now, so
+    // no choice of the user's is overwritten: see where it is disabled, below.)
+    const fresh = defaults.mode !== "tournament";
+    form.elements.ante.value = fresh || defaults.ante === "bb" ? "bb" : "off";
+    form.elements.anteBbPercent.value = String((fresh ? undefined : defaults.anteBbPercent) ?? 100);
+    form.elements.ante.disabled = false;
     if (defaults.levelEvery !== undefined) form.elements.levelMode.value = "hands";
     else if (defaults.levelMinutes !== undefined) form.elements.levelMode.value = "time";
     if (defaults.mode === "cash-training" && defaults.stack !== undefined) {
@@ -1029,8 +1027,9 @@ const outOfReference = (setup) => setup.mode === "tournament"
   && (setup.ante === "bb" || (setup.payouts !== undefined && setup.payouts !== "winner-take-all" && !(Array.isArray(setup.payouts) && setup.payouts.length === 1)));
 const PAYOUT_LABELS = { "sng-50-30-20": "50 / 30 / 20%", "mtt-ft-9": "파이널 테이블 9자리" };
 function tournamentRulesText(setup) {
-  // A tournament without an ante says so: the ante is what a new one starts with.
-  const ante = setup.ante === "bb" ? ` · BB 앤티${setup.anteBbPercent === 100 ? "" : ` ${setup.anteBbPercent}%`}` : setup.mode === "tournament" ? " · 앤티 없음" : "";
+  // A tournament without an ante says so: the ante is what a new one starts with. (Before the first answer nothing is known of it.)
+  const none = setup.mode === "tournament" && !form.elements.ante.disabled ? " · 앤티 없음" : "";
+  const ante = setup.ante === "bb" ? ` · BB 앤티${setup.anteBbPercent === 100 ? "" : ` ${setup.anteBbPercent}%`}` : none;
   const payouts = Array.isArray(setup.payouts) ? `${setup.payouts.map((share) => share / 100).join(" / ")}%` : PAYOUT_LABELS[setup.payouts];
   return `${ante}${payouts ? ` · 상금 ${payouts}` : ""}`;
 }
@@ -1117,7 +1116,9 @@ function markFieldError(error) {
   return inputs[0];
 }
 form.addEventListener('input',updateSetupSummary);
-for (const type of ['input','change']) form.addEventListener(type,(event)=>{if(['ante','anteBbPercent'].includes(event.target?.name)) anteChosen=true;});
+// The ante is held until the first answer says what a tournament starts with (nothing can be started before it either): choosing
+// again what a select already shows fires no event, so a choice made earlier could not be told from none.
+form.elements.ante.disabled=true;
 { const help=$('ante-default-help'); if(help) help.textContent='새 토너먼트의 기본은 BB 앤티(BB의 100%)입니다. '; }
 $("training-preset").onclick = applyTrainingPreset;
 form.onsubmit = (e) => {

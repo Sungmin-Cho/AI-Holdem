@@ -218,9 +218,11 @@ test('U6: a room opened, resized or closed repaints the seats and the settings t
 test('U5: the setup the server keeps as its default fills the ante and the payouts in, a custom list as percents', () => {
   const fill = (defaults) => {
     const page = lobby();
-    Object.assign(page.context, { defaults, appliedDefaults: false, anteChosen: false });
+    Object.assign(page.context, { snapshot: { ...page.context.snapshot, defaultSetup: defaults }, appliedDefaults: false });
     page.form.elements.mode = [];
-    vm.runInContext(between('for (const [key, value] of Object.entries(defaults))', 'appliedDefaults = true;'), page.context);
+    // (the whole block that puts the server's default setup on the form)
+    vm.runInContext(between('if (!appliedDefaults && snapshot.defaultSetup) {', '\n  render();\n}\nconst BOOT_ORDER'), page.context);
+    assert.equal(page.context.appliedDefaults, true);
     return page;
   };
   const custom = fill({ mode: 'tournament', ante: 'bb', anteBbPercent: 40, payouts: [6550, 3450] });

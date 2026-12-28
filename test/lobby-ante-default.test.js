@@ -51,13 +51,13 @@ function formOf() {
  * `choose(field, value)` are the user's (their events reach the form's handlers), `submit()` gives the setup the start command
  * carries, or null when the form refuses it.
  */
-function page({ room = null, script = source } = {}) {
+function page({ room = null, script = source, markup = html } = {}) {
   const { fields, mode } = formOf();
   const nodes = new Map();
   const messages = {};
   const $ = (id) => {
     if (id === 'ai-count') return fields.aiCount;
-    if (!nodes.has(id) && !html.includes(` id="${id}"`)) return null;
+    if (!nodes.has(id) && !markup.includes(` id="${id}"`)) return null;
     if (!nodes.has(id)) nodes.set(id, { id, hidden: false, disabled: false, textContent: '', value: id === 'total-seats' ? '6' : '', dataset: {}, setAttribute() {} });
     return nodes.get(id);
   };
@@ -71,11 +71,11 @@ function page({ room = null, script = source } = {}) {
     get(name) {
       if (name === 'mode') return mode.find((radio) => radio.checked)?.value ?? null;
       const field = fields[name];
-      return !field ? null : field.type === 'checkbox' ? (field.checked ? 'on' : null) : field.value;
+      return !field || field.disabled ? null : field.type === 'checkbox' ? (field.checked ? 'on' : null) : field.value;
     }
     has(name) { return this.get(name) !== null; }
   }
-  const context = { $, form, FormData, Option: class {}, snapshot: { state: 'lobby', room }, appliedDefaults: false, anteChosen: false, normalizeSetup, formatAmount, validationShown: false, commands: [],
+  const context = { $, form, FormData, Option: class {}, snapshot: { state: 'lobby', room }, appliedDefaults: false, normalizeSetup, formatAmount, validationShown: false, commands: [],
     document: { querySelectorAll: () => [], createElement: () => ({ remove() {} }) },
     OPPONENT_HELP: {}, PACE_LABELS: { normal: '보통' }, paintSeatDots() {}, showError() {}, confirm(run) { run(); }, command(kind, setup) { context.commands.push(setup); } };
   const cut = (from, to) => { const start = script.indexOf(from); const end = script.indexOf(to, start); assert.ok(start >= 0 && end > start, `${from} … ${to}`); return script.slice(start, end); };
@@ -84,18 +84,32 @@ function page({ room = null, script = source } = {}) {
   vm.runInContext(cut('form.onchange = ', 'const OPPONENT_HELP'), context);
   vm.runInContext(cut('function setupFromForm()', '$("review").onclick').replace('const FIELD_ERRORS', 'var FIELD_ERRORS'), context);
   const apply = cut('if (!appliedDefaults && snapshot.defaultSetup) {', '\n  render();\n}\nconst BOOT_ORDER');
+  // (The `onchange` property was set before the listeners were added, so it hears a change first.)
   const fire = (target) => {
     for (const type of ['input', 'change']) {
-      for (const [kind, run] of listeners) if (kind === type) run({ type, target });
       if (type === 'change') form.onchange({ type, target });
+      for (const [kind, run] of listeners) if (kind === type) run({ type, target });
     }
   };
   form.onchange();
   const self = {
     $, fields, context, messages,
     answer(defaults) { context.snapshot = { ...context.snapshot, defaultSetup: defaults }; vm.runInContext(apply, context); return self; },
-    pick(value) { for (const radio of mode) radio.checked = radio.value === value; fire(mode.find((radio) => radio.value === value)); return self; },
-    choose(name, value) { fields[name].value = String(value); fire(fields[name]); return self; },
+    pick(value) {
+      const radio = mode.find((one) => one.value === value);
+      if (radio.checked) return self; // (choosing the one that is chosen says nothing)
+      for (const one of mode) one.checked = one === radio;
+      fire(radio);
+      return self;
+    },
+    choose(name, value) {
+      const field = fields[name];
+      assert.ok(!field.disabled, `${name} can be changed`);
+      if (field.type === 'select-one' && field.value === String(value)) return self; // (choosing what a select already shows fires no event)
+      field.value = String(value);
+      fire(field);
+      return self;
+    },
     ante: () => [fields.ante.value, fields.anteBbPercent.value],
     submit() { context.commands.length = 0; form.onsubmit({ preventDefault() {} }); return context.commands.length ? plain(context.commands[0]) : null; },
     summary: () => $('setup-summary').textContent,
@@ -133,11 +147,18 @@ test('L1: lobby.html itself says no ante, so a page whose script only copies the
   }`;
   for (const blinds of ['25/50', '30/50']) {
     const lobby = page();
+    lobby.fields.ante.disabled = false; // (that script did not hold the control)
     Object.assign(lobby.context, { defaults: tournament({ blinds }) });
     vm.runInContext(copy, lobby.context);
     lobby.pick('tournament');
-    assert.deepEqual(anteOf(lobby.submit()), NONE, blinds);
+    const sent = lobby.submit();
+    assert.ok(sent, `${blinds}: the form takes it`);
+    assert.deepEqual(anteOf(sent), NONE, blinds);
   }
+  // The other mix: this script on a page without the place for its sentence still works, and has the default.
+  const older = page({ markup: html.replace('<span id="ante-default-help"></span>', '') });
+  assert.equal(older.$('ante-default-help'), null);
+  assert.deepEqual(anteOf(older.answer(FIRST()).pick('tournament').submit()), ['bb', 100]);
 });
 
 test('L3: a tournament the server hands over keeps the ante it says, and has none when it says nothing', () => {
@@ -161,7 +182,9 @@ test('L3b: a stored tournament without the key switches the ante off, whatever t
   lobby.fields.ante.value = 'bb'; // (no event: not the user's choice)
   lobby.answer(tournament());
   assert.equal(lobby.fields.ante.value, 'off');
-  assert.deepEqual(anteOf(lobby.submit()), NONE);
+  const sent = lobby.submit();
+  assert.ok(sent);
+  assert.deepEqual(anteOf(sent), NONE);
 });
 
 test('L4: an ante the user switched off stays off through the modes and the training preset', () => {
@@ -170,23 +193,33 @@ test('L4: an ante the user switched off stays off through the modes and the trai
   lobby.choose('ante', 'off').pick('cash-training');
   lobby.context.applyTrainingPreset();
   lobby.pick('tournament');
-  assert.deepEqual(anteOf(lobby.submit()), NONE);
+  const sent = lobby.submit();
+  assert.ok(sent);
+  assert.deepEqual(anteOf(sent), NONE);
   assert.match(lobby.summary(), / · 앤티 없음/);
 });
 
-test('L5: an ante chosen before the first answer is the user\'s, and an untouched one is the setup\'s', () => {
+test('L5: the ante is held until the first answer says what a tournament starts with, and is the user\'s from then on', () => {
   const forty = tournament({ ante: 'bb', anteBbPercent: 40 });
-  const cases = [
-    ['on and off again, a 40% tournament comes', (lobby) => lobby.choose('ante', 'bb').choose('ante', 'off'), forty, NONE, ['off', '100']],
-    ['on at 70%, a 40% tournament comes', (lobby) => lobby.choose('ante', 'bb').choose('anteBbPercent', 70), forty, ['bb', 70], ['bb', '70']],
-    ['on and off again, the first default comes', (lobby) => lobby.choose('ante', 'bb').choose('ante', 'off'), FIRST(), NONE, ['off', '100']],
-    ['untouched, the first default comes', (lobby) => lobby, FIRST(), ['bb', 100], ['bb', '100']],
-    ['untouched, a 40% tournament comes', (lobby) => lobby, forty, ['bb', 40], ['bb', '40']],
-  ];
-  for (const [name, touch, defaults, wanted, controls] of cases) {
-    const lobby = touch(page().pick('tournament')).answer(defaults).pick('tournament');
-    assert.deepEqual(lobby.ante(), controls, name);
-    assert.deepEqual(anteOf(lobby.submit()), wanted, name);
+  for (const [name, defaults, wanted] of [['the first default', FIRST(), ['bb', 100]], ['a 40% tournament', forty, ['bb', 40]], ['a tournament without the key', tournament(), NONE]]) {
+    const lobby = page().pick('tournament');
+    // Nothing can be chosen, or started, and nothing is said of an ante yet: no choice is there to be lost.
+    assert.equal(lobby.fields.ante.disabled, true, name);
+    assert.equal(lobby.$('ante-percent-field').hidden, true, name);
+    assert.doesNotMatch(lobby.summary(), /앤티/, name);
+    lobby.answer(defaults).pick('tournament');
+    assert.equal(lobby.fields.ante.disabled, false, name);
+    const sent = lobby.submit();
+    assert.ok(sent, name);
+    assert.deepEqual(anteOf(sent), wanted, name);
+  }
+  assert.match(html, /<button id="start"[^>]* disabled /, 'nothing can be started before the first answer');
+  // A later answer, with another default besides, changes no choice made since.
+  for (const [name, choice, wanted] of [['off', (lobby) => lobby.choose('ante', 'off'), NONE], ['70%', (lobby) => lobby.choose('anteBbPercent', 70), ['bb', 70]]]) {
+    const lobby = choice(page().answer(FIRST()).pick('tournament')).choose('hints', 'on').answer(forty);
+    const sent = lobby.submit();
+    assert.ok(sent, name);
+    assert.deepEqual(anteOf(sent), wanted, name);
   }
 });
 
@@ -245,6 +278,7 @@ test('the summary does not promise hints an ante or prize game has none of', () 
   };
   assert.match(line({}), /행동 전 힌트 켬\(이 게임에는 나오지 않음\)/);
   assert.match(line({ ante: 'off', payouts: 'sng-50-30-20' }), /행동 전 힌트 켬\(이 게임에는 나오지 않음\)/);
+  assert.match(line({ ante: 'off', payouts: 'custom', payoutShares: '65, 35' }), /행동 전 힌트 켬\(이 게임에는 나오지 않음\)/);
   for (const [over, mode] of [[{ ante: 'off' }, 'tournament'], [{ ante: 'off', payouts: 'custom', payoutShares: '100' }, 'tournament'], [{}, 'cash-training']]) {
     assert.match(line(over, mode), /행동 전 힌트 켬(?!\()/, JSON.stringify([over, mode]));
   }
@@ -300,10 +334,13 @@ for (const [name, over, ante, rules] of [
     await succeeds(manager, started);
     await succeeds(manager, command(manager, 'pause'));
     const first = engineOf(root);
+    let written = null;
     const same = (state, label) => {
       assert.deepEqual([state.config.ante ?? null, state.hand?.rulesVersion], [ante, rules], label);
       const stored = storedOf(root);
       assert.deepEqual([stored.ante, stored.anteBbPercent, stored.blinds], [setup.ante, setup.anteBbPercent, setup.blinds], `${label}: the stored setup`);
+      written ??= stored;
+      assert.deepEqual(stored, written, `${label}: the whole stored setup`);
     };
     same(first, 'the start');
     const game = manager.snapshot().gameId;
