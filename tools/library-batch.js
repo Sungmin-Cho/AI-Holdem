@@ -16,7 +16,8 @@ const over = (state, code) => Object.assign(new Error(code), { over: { state, co
  *   store        tools/library-store.js
  *   place        admit(spot)    { fits, workers, maxBytes, needed, limit, decisions, hands }; throws when the spot cannot be prepared
  *                free()         whether nothing of the user's is in the place, or waits for it (from the moment it is asked for)
- *                settle()       resolves with a ticket once every child that left the place is known to have ended; rejects when that cannot be told
+ *                settle()       ends what has left the place, as it is called, while the place is free. Resolves with a ticket once every child of
+ *                               it is known to have ended; rejects when that cannot be told
  *                take(ticket)   { worker, release() } with a child just made, or null when the place is not free, or something was asked for since
  *                               the ticket. Throws when no child could be made. release() ends the child: resolves once it is known to
  *                               have ended, rejects when that cannot be told
@@ -57,12 +58,6 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
     });
     goOn();
   }
-  /** Waits until nothing is in the way. */
-  async function clear() {
-    for (let why = obstacle(); why !== null; why = obstacle()) await rest(why);
-    state = 'running';
-    waiting = null;
-  }
   function fail() {
     if (!codeSame()) throw over('stopped', 'CODE_CHANGED');
     failed += 1;
@@ -94,7 +89,10 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
   /** One item, until it is there, was passed over, or failed. */
   async function bring(item) {
     for (;;) {
-      await clear();
+      const why = obstacle();
+      if (why !== null) { await rest(why); continue; }
+      state = 'running';
+      waiting = null;
       if (store.read(item.hash) !== null) { done += 1; return; }
       let admitted;
       try { admitted = place.admit(item.spec.spot); } catch { fail(); return; }
@@ -103,6 +101,7 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
         skipped.set(item.config, { config: item.config, items: count + 1, needed: Math.max(needed, admitted.needed), limit: admitted.limit });
         return;
       }
+      // (Nothing was waited for since the place was looked at: what is ended now is what had left it, and nothing of a request that came since.)
       let ticket;
       try { ticket = await place.settle(); } catch { throw over('failed', 'STUCK'); }
       // From here to the start nothing is waited for: no request, game or run can come between.
@@ -117,7 +116,7 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
       const result = await attempt(item, admitted, held.worker);
       try { await held.release(); } catch { throw over('failed', 'STUCK'); }
       goOn();
-      if (result.ended) continue; // for what it gave way to, clear() waits
+      if (result.ended) continue; // what it gave way to is waited for there
       if (result.failed) { fail(); return; }
       if (!codeSame()) throw over('stopped', 'CODE_CHANGED');
       if (!store.makeRoom({ keep, hash: item.hash, incoming: fileBytes(result.content) })) throw over('failed', 'FULL');
@@ -132,8 +131,9 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
   }
   async function run() {
     if (!store.makeRoom({ keep, incoming: 0 })) throw over('failed', 'FULL');
-    for (; next < items.length; next += 1) {
+    while (next < items.length) {
       await bring(items[next]);
+      next += 1;
       // (Hundreds may be there already: the service answers between them.)
       await new Promise((resolve) => { setImmediate(resolve); });
       goOn();

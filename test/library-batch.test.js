@@ -5,7 +5,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { startLibraryBatch } from '../tools/library-batch.js';
+import { BATCH_LIMITS, startLibraryBatch } from '../tools/library-batch.js';
 import { createLibraryStore } from '../tools/library-store.js';
 import { admitFlop } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
@@ -41,7 +41,7 @@ function bench({ count = 3, items = itemsOf(count), have = [], look = {}, on = {
   const place = {
     admit(spec) { note('admit', items.findIndex((item) => item.spec.spot === spec)); const fits = world.fits(items.findIndex((item) => item.spec.spot === spec)); return { fits, workers: 5, maxBytes: 1e9, needed: 4.5e9, limit: 3.2e9, decisions: 1, hands: [1, 1] }; },
     free: () => world.free,
-    async settle() { note('settle'); await world.settling?.promise; ticket += 1; return ticket; },
+    async settle() { note('settle'); assert.equal(world.free, true, 'what it ends is nothing of the user\'s'); await world.settling?.promise; ticket += 1; return ticket; },
     take(given) {
       if (!world.free || given !== ticket || world.asked) { world.asked = false; note('refused'); return null; }
       if (world.noThread) throw new Error('no thread could be had');
@@ -63,7 +63,7 @@ function bench({ count = 3, items = itemsOf(count), have = [], look = {}, on = {
     measuring: () => { note('measuring'); return world.measuring; },
     store: {
       read(hash) { note('read', number(hash)); return files.get(hash) ?? null; },
-      makeRoom({ keep, hash, incoming }) { assert.equal(keep.size, items.length); note('room', hash === undefined ? undefined : number(hash)); if (hash !== undefined) assert.ok(incoming > 0); return world.room; },
+      makeRoom({ keep, hash, incoming }) { assert.equal(keep.size, items.length); note('room', hash === undefined ? undefined : number(hash)); if (hash === undefined) assert.equal(incoming, 0); else assert.ok(incoming > 0); return world.room; },
       write(hash, content) { note('write', number(hash)); if (world.disk) files.set(hash, content); return world.disk; },
     },
     solve(worker, { spec, admitted, signal }) {
@@ -203,6 +203,23 @@ test('what comes while the place is made sure of keeps the child from being made
   }
 });
 
+test('a request that comes in the very step after the place was looked at finds nothing of its own ended', async () => {
+  // As it is started, and as it comes back from waiting: the place is free as it is looked at, and taken before anything waited for goes on.
+  for (const game of [false, true]) {
+    let looks = 0;
+    const world = { game, get free() { looks += 1; if (looks === 1) queueMicrotask(() => { this.taken = true; }); return !this.taken; } };
+    const settled = [];
+    const b = startLibraryBatch({ items: itemsOf(1), clock: { now: () => 0, after: (ms, run) => { setImmediate(run); return () => {}; } }, playing: () => world.game, measuring: () => 'clear', codeSame: () => true,
+      store: { read: () => null, makeRoom: () => true, write: () => true }, solve: async () => ({ content: CONTENT }),
+      place: { free: () => world.free, admit: () => ({ fits: true, workers: 1, maxBytes: 1, needed: 1, limit: 1, decisions: 1, hands: [1, 1] }), settle: async () => { settled.push(world.taken === true); return 1; }, take: () => null } });
+    world.game = false;
+    await turns(5);
+    assert.deepEqual(settled, [false]);
+    assert.equal(b.status().waiting, 'place');
+    await b.stop();
+  }
+});
+
 test('a measurement run is looked for once more in the step that starts the child', async () => {
   for (const said of ['open', 'unknown']) {
     const b = bench({ on: { start: (world) => { world.measuring = said; } } });
@@ -223,6 +240,12 @@ test('a failure is counted and the next item is solved; three in a row end the b
   assert.deepEqual(told(b), { state: 'failed', code: 'SOLVER', waiting: null, done: 1, failed: 5 });
   assert.deepEqual(b.did('write'), ['write 2']);
   assert.equal(b.children(), 0);
+  // An item that was there already says nothing about this machine: the count goes on over it.
+  const over = bench({ count: 6, have: [1, 3] });
+  for (let k = 0; k < 3; k += 1) { await turns(); over.solving().resolve({ failed: 'SOLVER_INTERNAL' }); }
+  await over.batch.ended;
+  assert.deepEqual(told(over), { state: 'failed', code: 'SOLVER', waiting: null, done: 2, failed: 3 });
+  assert.deepEqual(over.did('start'), ['start 0', 'start 2', 'start 4']);
   // One or two are told with the end of the batch.
   const one = bench({ count: 2 });
   await turns(); one.solving().resolve({ failed: 'SOLVER_INTERNAL' });
@@ -380,20 +403,33 @@ test('an item that was solved is kept, though a game, a request or a measurement
 });
 
 test('how long is left: by the reference machine at first, by this one once three items were solved; waiting is no work', async () => {
-  const b = bench({ count: 6, have: [0], look: { fits: (k) => k !== 1 } });
+  const b = bench({ count: 7, have: [0], look: { fits: (k) => k !== 1 } });
   await turns();
   const left = () => { const { leftMs, basis } = b.batch.status(); return [leftMs, basis]; };
-  assert.deepEqual(left(), [40_000, 'reference'], 'four of ten seconds each: one is there, one does not fit');
+  assert.deepEqual(left(), [50_000, 'reference'], 'five of ten seconds each: one is there, one does not fit');
   await b.pass(5000); b.solving().resolve({ content: CONTENT }); await turns();
-  assert.deepEqual(left(), [30_000, 'reference']);
+  assert.deepEqual(left(), [40_000, 'reference']);
   b.world.game = true; await b.pass(60_000); b.world.game = false; await b.pass(2000);
   await b.pass(5000); b.solving().resolve({ content: CONTENT }); await turns();
-  assert.deepEqual(left(), [20_000, 'reference']);
-  await b.pass(5000); b.solving().resolve({ content: CONTENT }); await turns();
-  assert.deepEqual(left(), [5000, 'measured'], 'three took five seconds each');
+  assert.deepEqual(left(), [30_000, 'reference']);
+  await b.pass(5002); b.solving().resolve({ content: CONTENT }); await turns();
+  assert.deepEqual(left(), [10_001, 'measured'], 'three took 15,002 ms: two more take 10,001.3');
+  await b.pass(5001); b.solving().resolve({ content: CONTENT }); await turns();
+  assert.deepEqual(left(), [5001, 'measured'], 'four took 20,003 ms: one more takes 5,000.75');
   b.solving().resolve({ content: CONTENT });
   await b.batch.ended;
   assert.equal(left()[0], 0);
+});
+
+test('stopped between two items, nothing is left of the one before', async () => {
+  const b = bench({ count: 2, have: [0, 1] });
+  while (b.batch.status().done < 1) await Promise.resolve();
+  const { state, done, leftMs } = await b.batch.stop();
+  assert.deepEqual([state, done, leftMs], ['stopped', 1, 10_000]);
+});
+
+test('the batch looks around every two seconds, and three failures in a row end it', () => {
+  assert.deepEqual(BATCH_LIMITS, { lookMs: 2000, failures: 3, basisAfter: 3 });
 });
 
 test('what is told of a batch names no flop and no value', async () => {
