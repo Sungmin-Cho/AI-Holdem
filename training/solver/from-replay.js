@@ -44,9 +44,11 @@ export const FLOP_STREETS = Object.freeze(['flop']);
 //   evidence          the record is incomplete or does not add up
 //   ante              the hand was played with a big-blind ante (rules v3, issue 406) and the caller did not ask for one
 //
-// Whoever asks for ante hands (`{ ante: true }`, #545 PR-C: the tournament analysis) has them replayed with the ante the big
-// blind paid as dead money: it is in the pot and in nobody's bet. The ranges stay the chart's, which knows no ante; the
-// spot's context says so (`projection` names 'ante'). The hand may then be a reduced one, without the ledger of its end.
+// Whoever asks for ante hands (`{ ante: true }`: the tournament analysis, #545 PR-C, and the lab's hand tab, #587) has them
+// replayed with the ante the big blind paid as dead money: it is in the pot and in nobody's bet. The ranges stay the chart's,
+// which knows no ante; the spot's context says so (`projection` names 'ante'). The hand may then be a reduced one, without the
+// ledger of its end. Where the depth of its stacks alone rules an ante hand out (`no-preflop-range`), that depth is said with it,
+// `depthBb`, for it is not the ante that does. (A two-handed table has no range at any depth: nothing is said of its own.)
 export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence', 'ante']);
 const STREETS = Object.freeze(['preflop', 'flop', 'turn', 'river']);
 export const ACTION_KEYS = Object.freeze(['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId', 'forced']);
@@ -367,9 +369,10 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
   if (!(pot >= SPOT_LIMITS.minPotBb && pot <= SPOT_LIMITS.maxPotBb && stack >= SPOT_LIMITS.minStackBb && stack <= SPOT_LIMITS.maxStackBb)) return refuse('evidence');
 
   const situation = preflopLine(prefix, dealt.length, bb);
-  if (!situation || ![situation.openerId, situation.defenderId].every((pid) => sawFlop.includes(pid))) return refuse('no-preflop-range');
   const depth = Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb;
-  if (!within(depth, V3_BANDS.deepProjected)) return refuse('no-preflop-range');
+  const charts = within(depth, V3_BANDS.deepProjected);
+  if (!charts && prefix.rulesVersion === 3 && dealt.length > 2) return { ...refuse('no-preflop-range'), depthBb: round4(depth) };
+  if (!situation || ![situation.openerId, situation.defenderId].every((pid) => sawFlop.includes(pid)) || !charts) return refuse('no-preflop-range');
   // (The chart is of a game without an ante, whatever this one's was.)
   const projected = [...(within(depth, V3_BANDS.deepExact) ? [] : ['depth']), ...(prefix.rulesVersion === 3 ? ['ante'] : []), ...situation.projected];
   const charted = preflopSituation(situation, chartOf);
@@ -489,8 +492,11 @@ export function replayDecisions(replay, chartOf, options) {
   return [...replayDecisionRows(replay, chartOf, options)];
 }
 
-/** The rows of `replayDecisions`, one at a time. `streets`: those whose decisions may be eligible (REPLAY_STREETS). */
-export function* replayDecisionRows(replay, chartOf, { trace = null, streets = REPLAY_STREETS } = {}) {
+/**
+ * The rows of `replayDecisions`, one at a time. `streets`: those whose decisions may be eligible (REPLAY_STREETS). `ante`: a hand
+ * with a big-blind ante is taken too, and a row of one that its depth alone rules out says that depth (`depthBb`).
+ */
+export function* replayDecisionRows(replay, chartOf, { trace = null, streets = REPLAY_STREETS, ante = false } = {}) {
   if (!isObject(replay) || !Array.isArray(replay.actions)) return;
   const memo = new Map();
   const host = replay.actions.filter((action) => isObject(action) && action.playerId === HOST_ID && typeof action.decisionId === 'string');
@@ -502,17 +508,18 @@ export function* replayDecisionRows(replay, chartOf, { trace = null, streets = R
   let last = null;
   for (let k = host.length - 1; k >= 0 && !last; k -= 1) {
     if (uses.get(host[k].decisionId) !== 1 || !STREETS.includes(host[k].street)) continue;
-    last = replayPrefix(replay, host[k].decisionId);
+    last = replayPrefix(replay, host[k].decisionId, { ante });
   }
-  if (last) memo.set('chips', { upTo: last.at, ...replayRows({ ...last, board: Array.isArray(replay.board) ? [...replay.board] : last.board }, trace) });
+  if (last) memo.set('chips', { upTo: last.at, ...replayRows({ ...last, board: Array.isArray(replay.board) ? [...replay.board] : last.board }, trace, ante) });
   for (const action of replay.actions) {
     if (!isObject(action) || action.playerId !== HOST_ID || typeof action.decisionId !== 'string') continue;
     if (!['flop', 'turn', 'river'].includes(action.street)) continue;
     // A decision id the host used more than once is refused as replayPrefix would refuse it, without its scan.
     let result = refuse('evidence');
-    if (uses.get(action.decisionId) === 1) try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace, streets); } catch { /* refused */ }
+    if (uses.get(action.decisionId) === 1) try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace, streets, ante); } catch { /* refused */ }
     yield { decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
-      eligible: result.eligible, reason: result.eligible ? null : result.reason };
+      eligible: result.eligible, reason: result.eligible ? null : result.reason,
+      ...(!result.eligible && result.depthBb !== undefined ? { depthBb: result.depthBb } : {}) };
   }
 }
 
