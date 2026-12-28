@@ -39,7 +39,7 @@ const measuring = (store) => fs.writeFileSync(path.join(store, '.training', 'dri
 
 test('a finished tournament of the store is analysed over HTTP: started, followed, read, told as it ended', async (t) => {
   const { gameId, call, over, storeDir } = await serve(t);
-  assert.deepEqual(await call('GET', `analysis?game=${gameId}`), { status: 200, ok: true, analysis: null, summary: null, run: null });
+  assert.deepEqual(await call('GET', `analysis?game=${gameId}`), { status: 200, ok: true, analysis: null, summary: null, terms: null, rules: '2', run: null });
   const started = await call('POST', 'analysis-start', { gameId });
   assert.equal(started.status, 200);
   assert.deepEqual(Object.keys(started.run), ['id', 'gameId', 'state', 'code', 'done', 'total', 'current']);
@@ -61,7 +61,7 @@ test('a start whose lock could not be let go once it was answered is a start: th
   const gate = async (...args) => { const answer = await labGate(...args); if (left > 0) { left -= 1; if (left === 0) throw Object.assign(new Error('the lock stays'), { code: 'EIO' }); } return answer; };
   const { gameId, call, over } = await serve(t, { server: (storeDir) => {
     const library = createReplayLibrary(storeDir);
-    return { labService: createLabService({ storeDir, gate, readGame: (game, { signal }) => library.readReportGame(game, { budget: { used: 0, limit: library.reportReadBytes }, signal }) }) };
+    return { labService: createLabService({ storeDir, gate, readGame: (game, { signal }) => library.readReportGame(game, { budget: { used: 0, limit: library.reportReadBytes }, signal }), readTerms: (game) => library.readTournamentTerms(game) }) };
   } });
   // The route looks at the gate as the request comes; the run is made in the start's own third hold.
   left = 4;
@@ -108,7 +108,7 @@ test('a stop that comes while a measurement run is open is told so and is done a
   const silent = () => { const thread = Object.assign(new EventEmitter(), { terminated: 0, postMessage() {}, unref() {}, terminate() { thread.terminated += 1; return Promise.resolve(); } }); threads.push(thread); return thread; };
   const { gameId, call, storeDir } = await serve(t, { server: (store) => {
     const library = createReplayLibrary(store);
-    return { labService: createLabService({ storeDir: store, makeAnalysisThread: silent, readGame: (game, { signal }) => library.readReportGame(game, { budget: { used: 0, limit: library.reportReadBytes }, signal }) }) };
+    return { labService: createLabService({ storeDir: store, makeAnalysisThread: silent, readGame: (game, { signal }) => library.readReportGame(game, { budget: { used: 0, limit: library.reportReadBytes }, signal }), readTerms: (game) => library.readTournamentTerms(game) }) };
   } });
   const { run } = await call('POST', 'analysis-start', { gameId });
   for (let k = 0; threads.length === 0; k += 1) { assert.ok(k < 3000, 'the solve begins'); await sleep(10); }

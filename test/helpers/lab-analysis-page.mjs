@@ -5,19 +5,30 @@ import { leaksOf, totalsOf } from '../../training/solver/analysis-record.js';
 import { PRESETS, open, service } from './lab-page-harness.mjs';
 
 export const GAMES = ['11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333'];
+export const SNG_50_30_20 = Object.freeze([5000, 3000, 2000]);
 export const gameRow = (gameId, extra = {}) => ({ gameId, savedAt: '2026-12-20T10:00:00.000Z', mode: 'tournament', status: 'completed', seatCount: 6, completedHandCount: 40, unavailableCode: null, ...extra });
 /** What the service says of a game with these rows on record (its rows without what only the service uses). */
-export function recordOf(gameId, rows, { unreadableHands = 0 } = {}) {
+export function recordOf(gameId, rows, { unreadableHands = 0, terms = null } = {}) {
   const decisions = rows.map(({ input: _input, value, ...row }) => { if (value === null) return { ...row, value }; const { spotKeys: _keys, ...shown } = value; return { ...row, value: shown }; });
-  return { analysis: { gameId, outdated: false, meta: { savedAt: '2026-12-21T10:00:00.000Z' }, game: { seats: 6, hands: 40, unreadableHands }, decisions }, summary: { totals: totalsOf(rows), leaks: leaksOf(rows) } };
+  return { analysis: { gameId, outdated: false, meta: { savedAt: '2026-12-21T10:00:00.000Z' }, game: { seats: 6, hands: 40, unreadableHands }, decisions }, summary: { totals: totalsOf(rows), leaks: leaksOf(rows) }, terms, rules: '2' };
+}
+/** A record's answer, or that of all of them, as a service of before the prizes gives it (#545 PR-A, PR-B): of winner-take-all rows. */
+export function beforePrizes({ terms: _terms, rules: _rules, ...answer }) {
+  const { totals: { lossPool: _pool, by: _by, anteRanges: _ante, ...totals }, leaks: { pressure: _pressure, ...leaks }, ...summary } = answer.summary;
+  const old = ({ prizes: _prizes, side: _side, shown: { paid: _paid, anteBb: _anteBb, ...shown }, measured, value, ...row }) => {
+    if (measured !== null) { const { prize: _prize, ...rest } = measured; measured = rest; }
+    if (value !== null) { const { prize: _prize, lossPool: _lossPool, ...rest } = value; value = { ...rest, prizeBasis: 'winner-take-all' }; }
+    return { ...row, shown, measured, value };
+  };
+  return { ...answer, ...(answer.analysis ? { analysis: { ...answer.analysis, decisions: answer.analysis.decisions.map(old) } } : {}), summary: { ...summary, totals, leaks } };
 }
 /** What it says of all of them: a sum, and what is there of each game. */
 export function allOf(rows, games, { unread = 0, unreadableHands = 0 } = {}) {
   const leaks = Object.fromEntries(Object.entries(leaksOf(rows)).map(([axis, cells]) => [axis, cells.map(({ largest: _largest, ...cell }) => cell)]));
-  return { games: games.map((game) => ({ savedAt: '2026-12-21T10:00:00.000Z', state: 'ok', ...game })), summary: { totals: totalsOf(rows), leaks, unreadableHands }, unread };
+  return { games: games.map((game) => ({ savedAt: '2026-12-21T10:00:00.000Z', state: 'ok', ...game })), summary: { totals: totalsOf(rows), leaks, unreadableHands }, unread, rules: '2' };
 }
 
-export function analysisService({ presets = PRESETS, capabilities = { labAnalysis: 1 }, answers = {} } = {}) {
+export function analysisService({ presets = PRESETS, capabilities = { labAnalysis: 2 }, answers = {} } = {}) {
   const no = (code, extra = {}) => ({ ok: false, code, ...extra });
   const gated = (answer) => (body, query, svc, base) => (svc.locked ? no(svc.locked) : answer(body, query, svc, base));
   let runs = 0;
@@ -40,7 +51,7 @@ export function analysisService({ presets = PRESETS, capabilities = { labAnalysi
       return s.locked ? no(s.locked) : an.run?.id === body.solveId ? { ok: true, run: an.run } : no('LAB_NOT_FOUND');
     },
     '/api/lab/analysis-run': gated((_body, query, { an }) => (an.run?.id === query.get('id') ? { ok: true, run: an.run } : no('LAB_NOT_FOUND'))),
-    '/api/lab/analysis': gated((_body, query, { an }) => ({ ok: true, ...(an.records[query.get('game')] ?? { analysis: null, summary: null }), run: an.run?.gameId === query.get('game') ? an.run : null })),
+    '/api/lab/analysis': gated((_body, query, { an }) => ({ ok: true, ...(an.records[query.get('game')] ?? { analysis: null, summary: null, terms: null, rules: '2' }), run: an.run?.gameId === query.get('game') ? an.run : null })),
     '/api/lab/analyses': gated((_body, _query, { an }) => ({ ok: true, ...an.all })),
     ...answers,
   } });

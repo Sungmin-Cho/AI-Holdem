@@ -3,12 +3,11 @@
 // what comes off when, is test/lab-analysis-controller.test.js.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ANALYSIS_BOUNDS_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO, ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO,
-  LAB_HONESTY_KO, analysisGameLabel } from '../server/drill-public/lab-format.js';
-import { notSolved } from '../training/solver/analysis-record.js';
-import { GAMES, allOf, analysisService, analysisTab, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
+import { ANALYSIS_ANTE_RANGES_KO, ANALYSIS_BOUNDS_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO, ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO,
+  ANALYSIS_UNIT_KO, LAB_HONESTY_KO, analysisDecisionView, analysisGameLabel, analysisOutcome, analysisReasonRows, analysisSummaryView } from '../server/drill-public/lab-format.js';
+import { GAMES, SNG_50_30_20, allOf, analysisService, analysisTab, beforePrizes, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
 import { HTML, TOKEN, open } from './helpers/lab-page-harness.mjs';
-import { plannedRow, pushedRow, solvedRow } from './helpers/lab-analysis-rows.mjs';
+import { ICM, LINEAR, notSolved, plannedRow, pushedRow, solvedRow, unsolvedRow } from './helpers/lab-analysis-rows.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 import { startDrillServer } from '../tools/drill-server.js';
@@ -56,12 +55,12 @@ test('a game’s record: how many of all decisions have a value, both losses, wh
   const page = await reading(t, rows, { record: recordOf(A, rows, { unreadableHands: 3 }) });
   const view = page.view();
   for (const text of [ANALYSIS_SOURCE_KO, '전체 8개 결정 가운데 지원 4개', '견줄 행동이 없던 결정은 1개입니다', '칩 EV 손실 1.75BB · $EV 손실 1.75BB', '레인지 밖 가상 비교 1개는 합계에 넣지 않았습니다', '시한 안에 풀지 못함', '읽지 못한 핸드 3개',
-    ANALYSIS_NO_VALUE_KO, '풀이기가 다루는 스택 깊이나 팟 크기 밖: 2개', '플랍을 세 명 이상이 봄: 1개', ANALYSIS_SMALL_KO, ANALYSIS_ROUNDED_KO, ...ANALYSIS_BOUNDS_KO]) assert.ok(view.includes(text), text);
+    ANALYSIS_NO_VALUE_KO, '프리플랍에서 5~25BB 밖인 좌석이 있음(더 깊은 판의 프리플랍 풀이는 아직 분석에 잇지 않음), 또는 플랍부터의 스택·팟이 푸는 범위 밖: 2개', '플랍을 세 명 이상이 봄: 1개', ANALYSIS_SMALL_KO, ANALYSIS_ROUNDED_KO, ...ANALYSIS_BOUNDS_KO]) assert.ok(view.includes(text), text);
   assert.doesNotMatch(view, /올인 에퀴티 표/, 'nothing is said of a table no decision wants');
-  // The six axes, one at a time; the largest decision of a cell opens it.
+  // The seven axes, one at a time; the largest decision of a cell opens it.
   assert.deepEqual(cells(page).slice(1), [['프리플랍', '1', '칩 EV 손실 0.5BB · $EV 손실 0.5BB', '핸드 2 · 0.5BB'], ['턴', '1', '칩 EV 손실 1.25BB · $EV 손실 1.25BB', '핸드 1 · 1.25BB']]);
   const axes = buttons(page).filter((b) => b.dataset.labCell?.startsWith('an:axis:'));
-  assert.equal(axes.length, 6);
+  assert.equal(axes.length, 7);
   for (const axis of axes.map((b) => b.dataset.labCell.slice('an:axis:'.length))) {
     press(page, `axis:${axis}`);
     assert.deepEqual(buttons(page).filter((b) => b.getAttribute('aria-pressed') === 'true').map((b) => b.dataset.labCell), [`an:axis:${axis}`]);
@@ -79,7 +78,7 @@ test('the decisions: the largest loss first, those outside the sum after them an
   assert.doesNotMatch(rowsOf(page)[3].textContent, /0BB/, 'nothing to compare it to is not a loss of nothing');
   press(page, 'valueless');
   assert.deepEqual(rowsOf(page).map((b) => b.dataset.labCell).slice(4), ['an:row:4:1', 'an:row:6:1']);
-  assert.match(rowsOf(page)[4].textContent, /앤티/);
+  assert.match(rowsOf(page)[4].textContent, /앤티를 BB의 100%로 정하지 않은 게임/);
   press(page, 'valueless');
   assert.equal(rowsOf(page).length, 4);
 });
@@ -192,7 +191,7 @@ test('every record as one sum: which games are in it and which are not, no singl
   for (const text of ['전체 3개 결정 가운데 지원 2개', '칩 EV 손실 1.75BB', ANALYSIS_SMALL_KO, ANALYSIS_ROUNDED_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_SOURCE_KO, ...ANALYSIS_BOUNDS_KO]) assert.ok(page.view().includes(text), text);
   assert.match(page.view(), /2개/);
   assert.equal(rowsOf(page).length, 0);
-  assert.equal(cells(page)[0].includes('가장 큰 결정'), false);
+  assert.equal(cells(page)[0].some((head) => head.includes('가장 큰 결정')), false);
   press(page, `game:${B}`);
   await page.settled();
   assert.deepEqual(svc.asked(), ['analyses', `analysis?game=${B}`]);
@@ -204,6 +203,74 @@ test('every record as one sum: which games are in it and which are not, no singl
   await page.settled();
   assert.match(page.view(), /합칠 수 있는 기록이 없습니다/);
   assert.doesNotMatch(page.view(), /BB/);
+});
+
+test('a tournament of several prizes: what was played for and won, both units, what each solve says, and the limits of what is on screen', async (t) => {
+  const rows = [solvedRow({ hand: 1, at: 1, prizes: ICM, loss: 0.2, prize: 0.9, best: 'bet', seats: 4, paid: 3, second: { best: 'bet' } }), pushedRow({ hand: 2, at: 1, prizes: LINEAR, loss: 1.5, prize: 0.3, best: 'allin', seats: 2, paid: 3 }),
+    unsolvedRow('deadline', { hand: 3, at: 1, side: 'prize', projected: ['ante'], anteBb: 1 })];
+  const terms = { shares: [...SNG_50_30_20], result: { place: 2, placeTo: 2, share: 0.3 } };
+  const page = await reading(t, rows, { record: recordOf(A, rows, { terms }) });
+  const view = page.view();
+  for (const text of ['칩 EV 손실 1.7BB · $EV 손실 1.2BB · 전체 상금의 1.20%.', '상금: 1위부터 50% · 30% · 20%. 실제 결과: 2위, 전체 상금의 30%.', ANALYSIS_UNIT_KO, '$EV 풀이를 따로 한 결정 1개는', ANALYSIS_ANTE_RANGES_KO]) assert.ok(view.includes(text), text);
+  assert.doesNotMatch(view, /승자 독식이라/);
+  // The largest loss of prize money first, though it lost fewer chips.
+  assert.deepEqual(rowsOf(page).map((b) => b.dataset.labCell), ['an:row:1:1', 'an:row:2:1']);
+  assert.equal(cells(page)[0].at(-1), '$EV 손실이 가장 큰 결정');
+  press(page, 'axis:pressure');
+  assert.deepEqual(cells(page).slice(1).map(([name, count]) => [name, count]), [['버블', '1'], ['상금권', '1']]);
+  press(page, 'row:1:1');
+  assert.match(page.view(), /\$EV: 고른 행동 체크 → 값이 가장 높은 행동 벳\. 손실 0\.9BB/);
+  press(page, 'valueless');
+  press(page, 'row:3:1');
+  assert.match(page.view(), /BB 앤티 1BB/);
+  assert.match(page.view(), /\$EV 풀이: 시한 안에 끝나지 않아 값을 내지 않았습니다/);
+  // Of several games: the limits are those of what is in the sum, and no one game's result is there.
+  const svc = analysisService();
+  const winner = [solvedRow({ hand: 5, at: 1, loss: 1, best: 'bet' })];
+  svc.an.all = allOf([...rows, ...winner], [{ gameId: A }, { gameId: B }]);
+  const merged = await analysisTab(t, { svc });
+  merged.$('an-all').click();
+  await merged.settled();
+  for (const text of ['전체 상금의 비율은 토너먼트마다', ANALYSIS_UNIT_KO, '$EV 풀이를 따로 한 결정 1개는']) assert.ok(merged.view().includes(text), text);
+  assert.doesNotMatch(merged.view(), /실제 결과|앤티 없는 기준표|승자 독식이라/);
+});
+
+test('a service of before the prizes, whose answers name no rules: the page says of them what it said then, and makes up nothing', async (t) => {
+  const rows = [solvedRow({ hand: 1, at: 1, loss: 1.25, best: 'bet', board: ['Qs', '7h', '2d', '3c'] }), pushedRow({ hand: 2, at: 1, loss: 0, chosen: 'fold', best: 'allin' }), excluded('ante', { hand: 3, at: 1 }), excluded('payouts', { hand: 4, at: 1 }), notSolved(plannedRow({ hand: 5, at: 1 }), 'deadline')];
+  const svc = analysisService({ capabilities: { labAnalysis: 1 } });
+  svc.an.all = beforePrizes(allOf(rows, [{ gameId: A }]));
+  const page = await reading(t, rows, { svc, record: beforePrizes(recordOf(A, rows)) });
+  const checked = (view) => {
+    for (const text of ['칩 EV 손실 1.25BB · $EV 손실 1.25BB (승자 독식이라 두 값이 같습니다).', '앤티가 있는 핸드: 1개', '여러 순위에 상금이 있는 토너먼트: 1개', ...ANALYSIS_BOUNDS_KO]) assert.ok(view.includes(text), text);
+    assert.doesNotMatch(view, /전체 상금의|실제 결과|상금까지|100%로 정하지 않은|undefined|NaN|\$EV 풀이/);
+  };
+  checked(page.view());
+  assert.equal(buttons(page).filter((b) => b.dataset.labCell?.startsWith('an:axis:')).length, 6);
+  assert.deepEqual(cells(page).slice(1).map((row) => row.at(-1)), ['핸드 2 · 0.001BB 미만', '핸드 1 · 1.25BB']);
+  press(page, 'valueless');
+  for (const id of ['1:1', '2:1', '3:1', '5:1']) { press(page, `row:${id}`); checked(page.view()); }
+  page.$('an-all').click();
+  await page.settled();
+  checked(page.view());
+  // (A page left at the axis of the prizes when the service was put back: these sums have none, and are shown by the first there is.)
+  const kept = await reading(t, rows);
+  press(kept, 'axis:pressure');
+  assert.equal(cells(kept)[0][0], '상금까지');
+  kept.svc.an.records[A] = beforePrizes(recordOf(A, rows));
+  kept.$('an-read').click();
+  await kept.settled();
+  checked(kept.view());
+  assert.deepEqual([cells(kept)[0][0], cells(kept).length > 1], ['거리', true]);
+});
+
+test('what the service says is read for what it is by the words alone: a page that was loaded before the prizes gets the words of both', () => {
+  // The page and its words are two files, read as they are asked for: over an update the one can be of before and the other of after.
+  const rows = [solvedRow({ hand: 1, at: 1, loss: 1.25, best: 'bet' }), excluded('ante', { hand: 3, at: 1 })];
+  const { summary: { totals }, analysis: { decisions } } = beforePrizes(recordOf(A, rows));
+  assert.match(analysisSummaryView({ totals }).loss, /칩 EV 손실 1\.25BB · \$EV 손실 1\.25BB \(승자 독식이라 두 값이 같습니다\)\.$/);
+  assert.deepEqual(analysisReasonRows(totals).map(({ label }) => label), ['앤티가 있는 핸드']);
+  assert.deepEqual(decisions.map((row) => analysisOutcome(row)), ['칩 EV 손실 1.25BB · $EV 손실 1.25BB', '앤티가 있는 핸드']);
+  assert.match(analysisDecisionView(decisions[1]).result[0], /^값 없음 — 앤티가 있는 핸드\.$/);
 });
 
 test('a link of the play record chooses its tournament on the tab: nothing is read, nothing is started, and a game the list does not hold has an entry', async (t) => {

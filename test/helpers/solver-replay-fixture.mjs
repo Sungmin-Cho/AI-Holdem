@@ -44,12 +44,13 @@ function arrangeDeck(state, { holes = {}, board = [] }) {
  *     script  { [street]: { [position]: [[action, amount], ...] } }; a position with nothing
  *             scripted folds before the flop and checks (or folds to a bet) after it;
  *             the action 'force' lets the engine act for the seat (a timed-out turn)
+ *   ante (percent of the big blind) and payouts (a preset's name) make it a tournament
  * Returns { storeDir, gameId, replays, records, positions } with one entry per hand.
  */
-export async function playScriptedHands(storeDir, { aiCount = 5, startStack = 5000, blinds0, stacks = null, hands }) {
+export async function playScriptedHands(storeDir, { aiCount = 5, startStack = 5000, blinds0, stacks = null, ante = null, payouts = null, hands }) {
   const prepared = prepareSession(storeDir);
   // A cash game tops every stack up between hands; uneven stacks need a tournament (with a level that never ends).
-  let state = createGame({ aiCount, ...(stacks ? { mode: 'tournament', levelEvery: 1000 } : { mode: 'cash-training', levelEvery: null, handLimit: hands.length }),
+  let state = createGame({ aiCount, ...(ante === null ? {} : { ante: { format: 'bb', bbPercent: ante } }), ...(payouts === null ? {} : { payouts }), ...(stacks || ante !== null || payouts !== null ? { mode: 'tournament', levelEvery: 1000 } : { mode: 'cash-training', levelEvery: null, handLimit: hands.length }),
     replayReveal: 'all', showdownPolicy: 'open', button: 0, startStack, ...(blinds0 ? { blinds0 } : {}) });
   const records = [];
   const positions = [];
