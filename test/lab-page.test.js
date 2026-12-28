@@ -628,7 +628,7 @@ test('#363 the trainer record on the page: its card on the trainer tab with or w
 });
 
 test('#363 an older service that keeps no record: no card, and the answer is graded by the old route', async (t) => {
-  const page = await open(t, { faults: [{ match: (p) => p === '/api/lab/presets', answer: (body) => { const { trainerLog: _kept, ...older } = body; return older; } }] });
+  const page = await open(t, { faults: [{ match: (p) => p.split('?')[0] === '/api/lab/presets', answer: (body) => { const { trainerLog: _kept, ...older } = body; return older; } }] });
   const choices = () => [...(page.$('lab-view').querySelectorAll('.lab-choices')[0]?.querySelectorAll('button') ?? [])];
   page.click('tab-trainer');
   await page.settled();
@@ -909,7 +909,7 @@ test('#363 t6: a refused authorization takes a trainer grade, a question\'s fina
 
 test('#363 t7: a refusal heard while the page is first painted after the presets (the trainer tab picked meanwhile) leaves no record card on the page', async (t) => {
   const presets = deferred();
-  const page = await open(t, { faults: [{ match: (p) => p === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
+  const page = await open(t, { faults: [{ match: (p) => p.split('?')[0] === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
   page.click('tab-trainer');
   // Heard as the paint made once the form is filled (the one after the presets) puts the record's card into the view;
   // the paints that follow fail (so none of them clears what that paint goes on to put in).
@@ -1372,7 +1372,7 @@ test('#364 i11: a fill of the form that fails is reported and made again by the 
       turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } };
   const game = await playScriptedHands(storeDir, { hands: [played] });
   const presets = deferred();
-  const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1`, faults: [{ match: (p) => p === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
+  const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1`, faults: [{ match: (p) => p.split('?')[0] === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
   // The pot type's options cannot be put in the first time.
   const pot = page.$('f-pot');
   const own = pot.replaceChildren;
@@ -1380,7 +1380,7 @@ test('#364 i11: a fill of the form that fails is reported and made again by the 
   pot.replaceChildren = function failing(...nodes) { if (fails > 0) { fails -= 1; throw new Error('fill failed'); } return own.apply(this, nodes); };
   // The paint that opens the hand (before its read is sent) is the next one: the form is filled when the read goes out.
   const filledAtRead = [];
-  page.faults.push({ match: (p) => { if (p.startsWith('/api/lab/hand?') && !p.includes('street=')) filledAtRead.push(fails === 0 && pot.children.length > 0); return false; }, keep: true });
+  page.faults.push({ match: (p) => { if (p.startsWith('/api/lab/hand?') && !/[&](street|ranges)=/.test(p)) filledAtRead.push(fails === 0 && pot.children.length > 0); return false; }, keep: true });
   presets.resolve();
   await until(() => page.listed(1), 'hand 1 is listed');
   assert.deepEqual(filledAtRead, [true], 'the form is filled by the paint after the one that failed');
@@ -1388,8 +1388,9 @@ test('#364 i11: a fill of the form that fails is reported and made again by the 
   delete pot.replaceChildren;
   assert.deepEqual(page.paintErrors.splice(0).map((error) => error.message), ['fill failed']);
   assert.ok(pot.children.length > 0 && page.$('f-seated').children.length > 0 && page.$('f-tree').children.length > 0, 'the form is filled');
-  // (Its decisions once; and, from a service with the lab's views, its flop decisions once — a list of their own, #445 PR-D.)
-  assert.deepEqual(page.sent.filter((line) => line.startsWith('GET /api/lab/hand?')).map((line) => line.split('&hand=1')[1]), ['&ante=1', '&street=flop&ante=1'], 'the hand is read once');
+  // (Its decisions once; and, each a list of its own: from a service with the lab's views its flop decisions once (#445 PR-D), from one that has a
+  // preflop solve's ranges the decisions they may be asked for once (#498 PR-C3).)
+  assert.deepEqual(page.sent.filter((line) => line.startsWith('GET /api/lab/hand?')).map((line) => line.split('&hand=1')[1]).sort(), ['&ante=1', '&ranges=preflop', '&street=flop&ante=1'], 'the hand is read once');
 });
 
 test('#364 i12: a link to the play record that cannot be put up the first time is put up by the next paint, and the played hand of the link is read once', async (t) => {
@@ -1400,11 +1401,11 @@ test('#364 i12: a link to the play record that cannot be put up the first time i
       turn: { BB: [['check'], ['call']], BTN: [['raise', 333]] }, river: { BB: [['check']], BTN: [['check']] } } };
   const game = await playScriptedHands(storeDir, { hands: [played] });
   const presets = deferred();
-  const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1`, faults: [{ match: (p) => p === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
+  const page = await open(t, { storeDir, search: `?game=${game.gameId}&hand=1`, faults: [{ match: (p) => p.split('?')[0] === '/api/lab/presets', holdAnswer: presets.promise }], waitPresets: false });
   const link = page.$('to-replay');
   const restore = failWrites(link, 'hidden', 1);
   const shownAtRead = [];
-  page.faults.push({ match: (p) => { if (p.startsWith('/api/lab/hand?') && !p.includes('street=')) shownAtRead.push(link.hidden === false); return false; }, keep: true });
+  page.faults.push({ match: (p) => { if (p.startsWith('/api/lab/hand?') && !/[&](street|ranges)=/.test(p)) shownAtRead.push(link.hidden === false); return false; }, keep: true });
   presets.resolve();
   await until(() => page.listed(1), 'hand 1 is listed');
   await bounded(page.settled(), 'the queue is through');
@@ -1414,8 +1415,9 @@ test('#364 i12: a link to the play record that cannot be put up the first time i
   assert.equal(link.hidden, false);
   assert.equal(link.href, `/replay.html#${new URLSearchParams({ token: TOKEN })}`);
   assert.equal(page.shown('tab-mine'), true);
-  // (Its decisions once; and, from a service with the lab's views, its flop decisions once — a list of their own, #445 PR-D.)
-  assert.deepEqual(page.sent.filter((line) => line.startsWith('GET /api/lab/hand?')).map((line) => line.split('&hand=1')[1]), ['&ante=1', '&street=flop&ante=1'], 'the hand is read once');
+  // (Its decisions once; and, each a list of its own: from a service with the lab's views its flop decisions once (#445 PR-D), from one that has a
+  // preflop solve's ranges the decisions they may be asked for once (#498 PR-C3).)
+  assert.deepEqual(page.sent.filter((line) => line.startsWith('GET /api/lab/hand?')).map((line) => line.split('&hand=1')[1]).sort(), ['&ante=1', '&ranges=preflop', '&street=flop&ante=1'], 'the hand is read once');
 });
 
 test('#364 i11: after a refused authorization the status line keeps saying so, whatever tab is picked, and nothing is asked for', async (t) => {
@@ -1888,7 +1890,7 @@ test('#487 a bot\'s decision says how its raises were moved; a second spot again
 });
 
 test('#487 a service that offers no bots: the field for one is not on the form on any street, and a solve names none', async (t) => {
-  const page = await open(t, { faults: [{ match: (p) => p === '/api/lab/presets', answer: (body) => { const { exploit: _none, ...older } = body; return older; } }] });
+  const page = await open(t, { faults: [{ match: (p) => p.split('?')[0] === '/api/lab/presets', answer: (body) => { const { exploit: _none, ...older } = body; return older; } }] });
   assert.equal(Object.hasOwn(page.controller.state.presets, 'exploit'), false);
   for (const street of ['turn', 'river']) {
     page.$('f-street').value = street;

@@ -140,6 +140,9 @@ const LAB_REASONS = Object.freeze({
     'equity-cost': ['needed', 'limit'],
     // A tournament spot's inputs (training/solver/presets.js, spot.js).
     depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [],
+    // A finished preflop solve that is no source of ranges (#498 PR-C3): solved in prize money, stopped at its iteration limit, not at a flop end
+    // of two seats, or limped to a line with a bet.
+    'preflop-icm': [], 'preflop-unconverged': [], 'preflop-end': [], 'preflop-line': [],
     // Three players: who or which line makes no three, stacks that differ too much, and what is not made of their solve.
     'threeway-line': [], 'side-pot': [], 'threeway-trainer': [], 'threeway-views': [] }),
   // (#498 PR-B1) what a preflop solve does not take, and a finished result that is no longer held or cached. 'stacks' and 'payouts'
@@ -286,7 +289,8 @@ const LAB_FIELDS = {
   // A preflop solve (#498 PR-B1): the shape here, what it means in the service (training/preflop-solver/request.js).
   'preflop-solve': [{ seats: (value) => Number.isInteger(value) && value >= 2 && value <= 9, stacksBb: labStacks, anteBbPercent: wholeNumber,
     payouts: labPayouts, replace: anySolveId }, ['seats', 'stacksBb', 'anteBbPercent', 'payouts']],
-  'preflop-node': [{ id: isPreflopId, node: (value) => Number.isInteger(value) && value >= 0 && value < 100_000 }, ['id', 'node']],
+  // (`ends`: with the flop end each action leads to, #498 PR-C3.)
+  'preflop-node': [{ id: isPreflopId, node: (value) => Number.isInteger(value) && value >= 0 && value < 100_000, ends: (value) => value === true }, ['id', 'node']],
   'preflop-stop': [{ id: isPreflopId }, ['id']],
   // Large-field ICM and the game simulation (#472): shapes and sizes only; what the numbers mean is the modules' to say.
   'field-icm': [{ players: wholeNumber, totalChips: plainNumber, table: labObject, prizes: (value) => Array.isArray(value) && value.length <= 10000 && value.every(plainNumber),
@@ -304,8 +308,10 @@ const LAB_FIELDS = {
   // (`street: 'flop'`: a flop decision's spot, made inside the gate; without it, what it always was. `prizes: true`: a tournament
   // hand's is solved for what it was played for, and says so; without it, in chips. `ante: true`: a hand with a big-blind ante is
   // solved too; without it, refused for it.)
+  // (`ranges: 'preflop'`: with the ranges of a finished preflop solve of the hand's own game, #498 PR-C3. Such a spot is solved in
+  // chips alone, and a hand's ante is part of its game: neither `prizes` nor `ante` goes with it.)
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16),
-    street: (value) => value === 'flop', prizes: (value) => value === true, ante: (value) => value === true }, ['gameId', 'handNo', 'decisionId']],
+    street: (value) => value === 'flop', prizes: (value) => value === true, ante: (value) => value === true, ranges: (value) => value === 'preflop' }, ['gameId', 'handNo', 'decisionId']],
   // (One range of each player: how many those are, the spot's id says, below.)
   'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length <= 3 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
@@ -334,6 +340,17 @@ const LAB_FIELDS = {
   // The periods of the trainer record's trends (tools/lab-trainer-log.js TRAINER_PERIODS; a test holds the two equal).
   'trainer-history': [{ period: (value) => ['7d', '30d', 'all'].includes(value) }, ['period']],
 };
+// A preset spot whose ranges come from a finished preflop solve (#498 PR-C3): the solve and one of its flop ends instead of the seats, the depth,
+// the ante and the prizes, which are the solve's. A body without `preflop` is the one above, as it always was.
+const labPreflopEnd = (value) => labObject(value) && Object.keys(value).sort().join() === 'history,id' && isPreflopId(value.id)
+  && string(400)(value.history) && /^\d[a-z]\d*( \d[a-z]\d*)*$/.test(value.history);
+const LAB_SOLVED_SPOT = (({ street, flopLine, turnLine, board, tree }) => [{ preflop: labPreflopEnd, street, flopLine, turnLine, board, tree }, ['preflop', 'street']])(LAB_FIELDS.spot[0]);
+const labFieldsOf = (route, body) => (route === 'spot' && Object.hasOwn(body, 'preflop') ? LAB_SOLVED_SPOT : LAB_FIELDS[route]);
+// Whether a request asks for the ranges of a finished preflop solve. All it is told is of that solve, or of which game a hand was, whatever the
+// street: it passes the gate as it comes in and is answered in there, as one about a flop is. (That is all it has of a flop's: a turn or river
+// decision's spot has a turn's or river's id and is solved as one.)
+const asksSolve = (route, fields) => (route === 'spot' && fields.some(([key]) => key === 'preflop'))
+  || ((route === 'hand' || route === 'hand-spot') && fields.some(([key, value]) => key === 'ranges' && value === 'preflop'));
 // A spot of three players (#521): the big blind calls besides the one who raised and the one who called, so nobody is a
 // defender. Its tree is one of the lab's, by its name; tree and depth are always said, for whether it is solved depends on them.
 const { defender: _defender, ...THREEWAY_SHARED } = LAB_FIELDS.spot[0];
@@ -455,7 +472,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // request says which spot or solve it is about, or whose place it asks for; anywhere else it is a form no route has,
         // refused before anything is done.
         const query = [...url.searchParams];
-        const named = LAB_ANALYSIS_ROUTES.has(route) || saysFlop(query);
+        const named = LAB_ANALYSIS_ROUTES.has(route) || saysFlop(query) || (req.method === 'GET' && asksSolve(route, query));
         send.flop = named;
         const tell = (payload) => { if (!send.flop) send(payload); };
         const nowhereElse = (fields) => { if (saysFlop(fields)) fail('USAGE'); };
@@ -477,7 +494,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
             nowhereElse(route === 'solve' || route === 'analysis-run' ? query.filter(([key]) => key !== 'id')
               : route === 'hand' ? query.filter(([key, value]) => !(key === 'street' && value === 'flop')) : query);
             const one = (key) => (url.searchParams.getAll(key).length === 1 ? url.searchParams.get(key) : fail('USAGE'));
-            if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets() }); return; }
+            // (`solvedRanges=1`: a page that would take a spot's ranges from a finished preflop solve asks whether this service does. Any other value asks nothing.)
+            if (route === 'presets') { sendJson(res, 200, { ok: true, ...labOf().presets({ solvedRanges: url.searchParams.get('solvedRanges') === '1' }) }); return; }
             if (route === 'gate') { sendJson(res, 200, { ok: true, ...await labOf().gate() }); return; }
             if (route === 'solve') {
               const id = one('id');
@@ -504,6 +522,12 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
               // (`ante=1`: whoever asks knows what is to be said of a hand with an ante. Without it one is refused for it, as it was.)
               const ante = url.searchParams.has('ante');
               if (ante && one('ante') !== '1') fail('USAGE');
+              // Every decision that may be asked for with a preflop solve's ranges, of whatever street (#498 PR-C3): inside the gate too. (A hand with an
+              // ante is of a game solved with it: there is nothing to ask for.)
+              if (asksSolve(route, query)) {
+                if (flop || ante || one('ranges') !== 'preflop') fail('USAGE');
+                await labOf().handSolved({ gameId: one('game'), handNo: Number(handNo) }, send); return;
+              }
               // A hand's flop decisions are said inside the gate (named: it was passed as the request came in).
               if (flop) { await labOf().handFlop({ gameId: one('game'), handNo: Number(handNo), ante }, send); return; }
               sendJson(res, 200, { ok: true, ...await labOf().hand({ gameId: one('game'), handNo: Number(handNo), ante }) }); return;
@@ -526,7 +550,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           const read = await readJson(req, res); if (read === undefined) return;
           const fields = read !== null && typeof read === 'object' ? Object.entries(read) : [['', read]];
           // A trainer answer names a question only: which solve it is an answer to, the lab says (one that is closing too).
-          send.flop = named || saysFlop(fields) || (route === 'answer' && lab?.answersFlop?.() === true);
+          send.flop = named || saysFlop(fields) || asksSolve(route, fields) || (route === 'answer' && lab?.answersFlop?.() === true);
           // How many players a spot is to have is said by one of three alone, and what it is told is said as of a flop: whatever is
           // said of it, before it is looked at. (Another route's `players` are not those of a spot.)
           const ofPlayers = (route === 'spot' || route === 'spot-edit') && fields.some(([key]) => key === 'players');
@@ -537,7 +561,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           nowhereElse(fields.filter(([key, value]) => typeof value !== 'string' || !LAB_FLOP_FIELDS.has(key)));
           // The store's ownership was proved before the request was taken up and is proved again as content leaves (the lab's
           // gate): nothing that is read or worked out between the two leaves without that second proof.
-          typedBody(body, ...(route === 'spot' && ofPlayers ? LAB_THREEWAY_SPOT : LAB_FIELDS[route]));
+          typedBody(body, ...(route === 'spot' && ofPlayers ? LAB_THREEWAY_SPOT : labFieldsOf(route, body)));
+          // What a hand was played for, or that its ante is taken, is no part of asking for a spot with a preflop solve's ranges.
+          if (route === 'hand-spot' && body.ranges !== undefined && (body.prizes !== undefined || body.ante !== undefined)) fail('USAGE');
           if (route === 'spot-edit' && body.ranges.length !== (namesThreeway(body.spotId) ? 3 : 2)) fail('USAGE');
           if (route === 'node' && body.side === 2 && !namesThreeway(body.solveId)) fail('USAGE');
           // Three players' values are told of the revision the caller saw, and of no other.

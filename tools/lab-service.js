@@ -15,8 +15,8 @@ import { randomBytes, randomInt } from 'node:crypto';
 import { isDeepStrictEqual, types } from 'node:util';
 import { labChart, labGate } from './drill-cli.js';
 import { normalizeSpec, prepareSpot, SOLVED_STREETS, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
-import { FLOP_TREE_PRESETS, presetOptions, presetSpot, TREE_PRESETS } from '../training/solver/presets.js';
-import { FLOP_STREETS, replayDecisionRows, replaySpot } from '../training/solver/from-replay.js';
+import { FLOP_TREE_PRESETS, presetOptions, presetSpot, solvedPresetSpot, TREE_PRESETS } from '../training/solver/presets.js';
+import { FLOP_STREETS, REPLAY_STREETS, replayDecisionRows, replaySpot } from '../training/solver/from-replay.js';
 import { BOARD_CARDS } from '../training/solver/tree.js';
 import { admitFlop, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopShape, kernelShape, perIterationMs } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
@@ -24,7 +24,7 @@ import { CONVERGED_SHARE, DISPLAY_BANDS, nodeAt, SOLUTION_LIMITS } from '../trai
 import { pairMass } from '../training/solver/cfr.js';
 import { checkBlocking, FILL_SUM, LOCK_LIMITS, lockDigest } from '../training/solver/locks.js';
 import { checkPolicyCalls, EXPLOIT_POLICY_IDS, exploitRequestHash, policyCalls, replayOf, seedPlan } from '../training/solver/exploit.js';
-import { admitThreeway, THREEWAY_DEADLINES, threewayMostEnds } from '../training/solver/threeway-limits.js';
+import { admitThreeway, THREEWAY_DEADLINES, THREEWAY_TAKES, threewayMostEnds } from '../training/solver/threeway-limits.js';
 import { editedThreewayContext, threewayPresetOptions, threewayPresetSpot } from '../training/solver/threeway-presets.js';
 import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
@@ -51,6 +51,8 @@ import { preflopEstimator } from '../training/preflop-solver/footprint.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
 import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
+import { resultEnds, solvedOrigin, solvedPresetSource } from '../training/preflop-solver/solved-ends.js';
+import { buildTree } from '../training/preflop-solver/tree.js';
 import { readCachedResult, writeCachedResult } from './preflop-cache.js';
 import { ANALYSIS_LIMITS, ANALYSIS_RULES, counts, leaksOf, mergeRows, postflopAnswer, postflopCause, pushFoldAnswer, totalsOf, unanswered } from '../training/solver/analysis-record.js';
 import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from './lab-analysis-store.js';
@@ -203,6 +205,8 @@ export const icmReservedBytes = (cfrBytes) => Math.max(cfrBytes, PUSHFOLD_WORKER
 const SOLVER_CODES = Object.freeze({
   SOLVER_SPEC_INVALID: 'LAB_SPEC_INVALID', SOLVER_LINE_INVALID: 'LAB_SPEC_INVALID', SOLVER_PATH_INVALID: 'LAB_SPEC_INVALID',
   SOLVER_RANGE_EMPTY: 'LAB_RANGE_EMPTY', SOLVER_TOO_LARGE: 'LAB_TOO_LARGE',
+  // (a finished preflop result that is not of its request's tree, #498 PR-C3: a fault of ours)
+  PREFLOP_INTERNAL: 'LAB_FAILED',
 });
 const RANKS = '23456789TJQKA';
 const SUITS = 'shdc';
@@ -693,11 +697,31 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       perIterationMs: flop ? perIterationMs(cells, count, spec.utility === undefined ? 'chip' : 'icm') : null };
   }
 
-  const editable = (entry) => entry.hero === null && entry.context?.origin === 'preset' && entry.defaults !== null;
+  // (`solved`, #498 PR-C3: a preset spot whose ranges come from a finished preflop solve. An edit of it keeps saying so.)
+  // A preset spot as it is made, whatever its ranges come from: its normal form, its digest (made before the gate: a spot whose digest cannot be made
+  // is refused before any chart view is recorded for it), and of a flop's, made only when the lab solves its tree, what a solve of it is made on.
+  function presetParts(made) {
+    const spec = normalizeSpec(made.spec);
+    const digest = digestOf(spec);
+    if (spec.street !== 'flop') return { made, spec, digest, kernelSpot: null };
+    const { depth } = made.context;
+    const { actions, maxActions, taken } = flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth });
+    if (!taken) throw reasoned('LAB_TOO_LARGE', 'shape', { actions, maxActions, depth });
+    return { made, spec, digest, kernelSpot: kernelSpotOf(spec) };
+  }
+  // It is kept, and this is what is said of it (inside the gate).
+  function presetSaid({ made, spec, digest, kernelSpot }) {
+    const estimate = kernelSpot === null ? {} : { estimate: estimateOf({ spec, context: made.context }, kernelSpot, settingsOf(true, {})) };
+    return { spotId: keep({ spec, digest, context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }), spec: handed(spec), context: handed(made.context), ...estimate };
+  }
+
+  const editable = (entry) => entry.hero === null && (entry.context?.origin === 'preset' || entry.context?.origin === 'solved') && entry.defaults !== null;
   // Whether the trainer record can say what a question was about: a spot of no played hand, of 100 big blinds, with no
   // ante and in chips. A row has no field for the rest (tools/lab-trainer-log.js trainerRow), so another spot's questions
   // are graded (`grade`) and not recorded: they carry no id (#445; the record of them is the page's next step).
-  const recordable = (entry) => entry.hero === null && entry.spec.utility === undefined && entry.context?.ante === undefined
+  // (Nor of one whose ranges are not the chart's: `charted`.)
+  const charted = (entry) => entry.context?.origin === 'preset';
+  const recordable = (entry) => entry.hero === null && charted(entry) && entry.spec.utility === undefined && entry.context?.ante === undefined
     && entry.context?.depth === undefined;
   /**
    * What a solve against a bot asks of the solver, counted before the live solve is touched (design 3.7): a preset spot of
@@ -732,7 +756,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // The answers kept apart (tools/lab-trainer-log.js APART_KIND, #445 PR-D): those to a question of a flop spot or of a
   // tournament spot, of no played hand. (A turn or river spot in chips of another depth or with an ante is graded and not
   // recorded, as before.)
-  const recordableApart = (entry) => entry.hero === null && (entry.spec.street === 'flop' || entry.spec.utility !== undefined);
+  const recordableApart = (entry) => entry.hero === null && charted(entry) && (entry.spec.street === 'flop' || entry.spec.utility !== undefined);
 
   function randomBoard(count) {
     const cards = [];
@@ -1272,10 +1296,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     return payload;
   }
 
-  // A played flop decision's spot (handSpot). It is made like a preset flop spot: refused when its tree is larger than a flop
-  // spot of its pot, stack and starting depth may be (its own templates counted, with its line and the size taken), and
-  // said with its estimate; whether it fits in memory, the estimate says and its solve decides.
-  async function handSpotFlop({ gameId, handNo, decisionId, tree, prizes, ante }, send) {
+  // A played decision's spot of which everything is said inside the gate (handSpot): a flop decision's, and one of any street with the ranges
+  // of a finished preflop solve (`preflop`; else the chart's; #498 PR-C3). A flop spot is made like a preset
+  // one: refused when its tree is larger than a flop spot of its pot, stack and starting depth may be (its own templates counted, with its line
+  // and the size taken), and said with its estimate; whether it fits in memory, the estimate says and its solve decides.
+  async function handSpotInside({ gameId, handNo, decisionId, tree, prizes = false, ante = false, flop = true, preflop = false }, send) {
     let made;
     let spec;
     let digest;
@@ -1283,24 +1308,29 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     let context;
     try {
       if (!readHand) throw coded('NOT_FOUND');
-      if (!Object.hasOwn(FLOP_TREE_PRESETS, tree)) throw coded('LAB_SPEC_INVALID', 'tree preset');
+      if (!Object.hasOwn(flop ? FLOP_TREE_PRESETS : TREE_PRESETS, tree)) throw coded('LAB_SPEC_INVALID', 'tree preset');
+      const solved = preflop ? preflopSolves() : null;
       const dto = await readHand(gameId, handNo);
       open();
-      try { made = replaySpot(dto.replay, decisionId, chartOf, { tree, streets: FLOP_STREETS, ante }); } catch (error) { throw translate(error); }
+      try { made = replaySpot(dto.replay, decisionId, chartOf, { tree, streets: flop ? FLOP_STREETS : REPLAY_STREETS, ante, solved }); } catch (error) { throw translate(error); }
       if (made.eligible) {
+        // (With a solve's ranges it is solved in chips, and an ante is part of the game that was solved: neither is said of one.)
         ({ spec, context } = await playedFor({ gameId, decisionId, prizes, ante }, dto, made));
         try { digest = digestOf(spec); } catch (error) { throw translate(error); }
-        kernelSpot = kernelSpotOf(spec);
-        const { actions, maxActions, taken } = kernelShape(kernelSpot, made.depthBb);
-        if (!taken) throw reasoned('LAB_TOO_LARGE', 'shape', { actions, maxActions, depth: made.depthBb });
+        if (flop) {
+          kernelSpot = kernelSpotOf(spec);
+          const { actions, maxActions, taken } = kernelShape(kernelSpot, made.depthBb);
+          if (!taken) throw reasoned('LAB_TOO_LARGE', 'shape', { actions, maxActions, depth: made.depthBb });
+        }
       }
     } catch (error) { return refuse(send, error); }
     // Why a decision cannot be solved says nothing a chart holds.
-    if (!made.eligible) return say([], send, () => ({ eligible: false, reason: made.reason }));
+    // (With no finished solve of the hand's game, which game that is: the body of the start that solves it.)
+    if (!made.eligible) return say([], send, () => ({ eligible: false, reason: made.reason, ...(made.preflop === undefined ? {} : { preflop: { seats: 2, ...made.preflop, payouts: null } }) }));
     return say(made.spotKeys, send, () => {
-      const estimate = estimateOf({ spec, context }, kernelSpot, settingsOf(true, {}));
+      const estimate = flop ? { estimate: estimateOf({ spec, context }, kernelSpot, settingsOf(true, {})) } : {};
       return { eligible: true, spotId: keep({ spec, digest, context, hero: made.hero, spotKeys: made.spotKeys }),
-        spec: handed(spec), context: handed(context), hero: handed(made.hero), estimate };
+        spec: handed(spec), context: handed(context), hero: handed(made.hero), ...estimate };
     });
   }
   /**
@@ -1851,6 +1881,59 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       throw error;
     }
   }
+  // ---- a finished solve as where a postflop spot's ranges come from (#498 PR-C3, DESIGN §14.4): chip EV, solved to its gain target
+  // (The tree of a result is made once and kept as long as the result is.)
+  const preEnds = new WeakMap();
+  /** A finished result with its request, its spec's tables and the ends of its tree (solved-ends.js `held`). `request`: a lab request as read. */
+  function heldOf(request, result) {
+    const { spec, tables } = labSpecOf(request, { pins: committedPins(), gainTarget });
+    let ends = preEnds.get(result);
+    if (ends === undefined) { ends = resultEnds({ spec, tables }, result); preEnds.set(result, ends); }
+    return { request, result, tables, ends };
+  }
+  // The record of a solve that is done, of that id. (One that runs is not ready; a stopped one has no result; a failed one is told as it
+  // failed: whoever else solved the same spec since, nothing of it is this one's.)
+  function doneRecord(solveId) {
+    const record = preRecords.get(solveId);
+    if (!record) throw coded(pre?.solveId === solveId ? 'LAB_NOT_READY' : 'LAB_NOT_FOUND', 'no finished solve of that id');
+    if (record.state !== 'done') throw coded(record.state === 'failed' ? record.code ?? 'LAB_FAILED' : 'LAB_NOT_FOUND', 'the solve has no result');
+    return record;
+  }
+  function resultOfRecord(record) {
+    const result = finishedResult(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
+    if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
+    return result;
+  }
+  /** The finished solves of two-seat games, as a played hand asks for them (training/solver/from-replay.js `solved`). None is started. */
+  function preflopSolves() {
+    const parsedOf = ({ stacksBb, anteBbPercent }) => preflopParsed({ seats: 2, stacksBb, anteBbPercent, payouts: null });
+    return {
+      treeOf(game) { const { spec, tables } = parsedOf(game); return buildTree(spec, tables); },
+      find(game) {
+        const { request, hash, identity } = parsedOf(game);
+        const result = finishedResult(hash, identity, 2, undefined);
+        if (result === null) return null;
+        if (result.converged !== true) return { reason: 'preflop-unconverged' };
+        const held = heldOf(request, result);
+        return { reachOf: held.ends.reachOf, originOf: (history) => solvedOrigin(held, history) };
+      },
+    };
+  }
+  /** A preset spot from an end of a finished solve (`spot` with `preflop`). All of it is said inside the gate, whatever its street: a refusal is of the result. */
+  async function spotOfSolve(input, send) {
+    let parts;
+    try {
+      const record = doneRecord(input.preflop.id);
+      if (record.request.prizes !== undefined) throw reasoned('LAB_SPEC_INVALID', 'preflop-icm');
+      const source = solvedPresetSource(heldOf(record.request, resultOfRecord(record)), input.preflop.history);
+      if (source.reason !== undefined) throw reasoned('LAB_SPEC_INVALID', source.reason);
+      parts = presetParts(solvedPresetSpot({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, source));
+      // (A range that the whole board leaves no hand of is refused before a spot is kept, as an edited one is; a flop's was prepared above.)
+      if (parts.spec.street !== 'flop') prepareSpot(parts.spec);
+    } catch (error) { return refuse(send, error); }
+    return say([], send, () => presetSaid(parts));
+  }
+
   // A finished result of the request, as a record of a new id (nothing is solved, nothing live is looked at), or null. `limitMs`: null
   // for a hit that took nothing; a start that took the place says the deadline it had (#498 PR-B2b review r5).
   function finishedRecord(parsed, limitMs = null) {
@@ -2011,8 +2094,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
 
   // ---- the surface ------------------------------------------------------------------------------------------
   return {
-    /** What the page needs to offer choices and to word its notices; no chart content. */
-    presets() {
+    /**
+     * What the page needs to offer choices and to word its notices; no chart content. `solvedRanges`: the page asks whether a spot's ranges may come from
+     * a finished preflop solve (#498 PR-C3): said only to who asks.
+     */
+    presets({ solvedRanges = false } = {}) {
       open();
       // (`labViews`: this service answers the lab's views, the flop's trainer and played flop decisions, and tournament spots from
       // the form — #445 PR-D. A page asks for none of it of a service that does not say so.)
@@ -2042,10 +2128,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         // The bots a turn or river solve may be asked against (#487): personas of the catalog, by name.
         exploit: { policies: [...EXPLOIT_POLICY_IDS] },
         // Spots of three players (#521): what one may be made of, and how long its solve may last. A service without it makes none.
-        threeway: { ...threewayPresetOptions(), deadlineMs: { ...THREEWAY_DEADLINES } },
+        threeway: { ...threewayPresetOptions(), deadlineMs: { ...THREEWAY_DEADLINES }, takes: THREEWAY_TAKES },
         // The preflop tab (#498 PR-B1): what a request may name and how long a solve may take. A service without it has no tab.
         preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: LAB_STACK_BB.min, max: LAB_STACK_BB.max }, ante: { min: LAB_ANTE_PERCENT.min, max: LAB_ANTE_PERCENT.max },
-          deadlines: { headsUp: preLimits.deadlineMs.headsUp, more: preLimits.deadlineMs.more, graceMs: preLimits.graceMs } } };
+          deadlines: { headsUp: preLimits.deadlineMs.headsUp, more: preLimits.deadlineMs.more, graceMs: preLimits.graceMs } },
+        ...(solvedRanges ? { solvedRanges: 1 } : {}) };
     },
 
     /** Whether lab content may be shown right now. Writes nothing. */
@@ -2067,36 +2154,17 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     async spot(input, send) {
       open();
       if (input.players !== undefined) return threewaySpot(input, send);
+      // (`preflop: { id, history }`, #498 PR-C3: its ranges come from that end of a finished preflop solve, and no chart is read.)
+      if (input.preflop !== undefined) return spotOfSolve(input, send);
       const flop = input.street === 'flop';
-      let made;
-      let spec;
-      let digest;
-      let kernelSpot;
+      let parts;
       try {
-        made = preset({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf);
-        spec = normalizeSpec(made.spec);
-        // Before the gate: a spot whose digest cannot be made is refused before any chart view is recorded for it.
-        digest = digestOf(spec);
-        if (flop) {
-          const { depth } = made.context;
-          const { actions, maxActions, taken } = flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth });
-          if (!taken) throw reasoned('LAB_TOO_LARGE', 'shape', { actions, maxActions, depth });
-          kernelSpot = kernelSpotOf(spec);
-        }
+        parts = presetParts(preset({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf));
       } catch (error) { if (flop) return refuse(send, error); throw translate(error); }
-      if (flop) {
-        return say(made.spotKeys, send, () => {
-          const estimate = estimateOf({ spec, context: made.context }, kernelSpot, settingsOf(true, {}));
-          return { spotId: keep({ spec, digest, context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
-            spec: handed(spec), context: handed(made.context), estimate };
-        });
-      }
+      const { spotKeys } = parts.made;
+      if (flop) return say(spotKeys, send, () => presetSaid(parts));
       let payload;
-      await release(made.spotKeys, handing(send, () => {
-        payload = { spotId: keep({ spec, digest, context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
-          spec: handed(spec), context: handed(made.context) };
-        send(payload);
-      }));
+      await release(spotKeys, handing(send, () => { payload = presetSaid(parts); send(payload); }));
       return payload;
     },
 
@@ -2244,6 +2312,30 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     },
 
     /**
+     * A played hand's flop, turn and river decisions, each with whether it may be asked for with the ranges of a finished preflop solve (`ranges=preflop`,
+     * #498 PR-C3): a two-seat table's, with or without an ante. Whether there is such a solve is not looked at (the request for a
+     * decision without one is answered `preflop-unsolved`). Said inside the gate, as `handFlop`. A larger table has none: `table: 'more'`.
+     */
+    async handSolved({ gameId, handNo }, send) {
+      open();
+      let list;
+      try {
+        if (!readHand) throw coded('NOT_FOUND');
+        const dto = await readHand(gameId, handNo);
+        open();
+        const more = Object.keys(dto.replay?.startStacks ?? {}).length > 2;
+        const decisions = [];
+        if (!more) for (const row of replayDecisionRows(dto.replay, chartOf, { streets: [...FLOP_STREETS, ...REPLAY_STREETS], solved: { treeOf: preflopSolves().treeOf } })) {
+          decisions.push(row);
+          await yieldTurn();
+          open();
+        }
+        list = { gameId, handNo, bigBlind: Number.isInteger(dto.replay?.blinds?.[1]) ? dto.replay.blinds[1] : null, decisions, tournament: dto.game?.mode === 'tournament', ...(more ? { table: 'more' } : {}) };
+      } catch (error) { return refuse(send, error); }
+      return say([], send, () => list);
+    },
+
+    /**
      * The spot of one played decision, or why there is none. `street: 'flop'` asks for a flop decision's (#445 PR-D): said
      * inside the gate, which was passed as the request came in, in the same order (the tree, the replay, the decision), the
      * hand's replay read in there too. Without it, what it always was: a turn or river decision's, whatever the id says.
@@ -2251,9 +2343,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
      * `ante`: a hand with a big-blind ante is solved too, the ante dead money in its pot and the ranges those of the chart, which
      * knows none (`context.ranges.projection` names it); without it such a hand is refused for it.
      */
-    async handSpot({ gameId, handNo, decisionId, tree = 'standard', street = null, prizes = false, ante = false }, send) {
+    async handSpot({ gameId, handNo, decisionId, tree = 'standard', street = null, prizes = false, ante = false, ranges = null }, send) {
       open();
-      if (street === 'flop') return handSpotFlop({ gameId, handNo, decisionId, tree, prizes, ante }, send);
+      // (`ranges: 'preflop'`, #498 PR-C3: with the ranges of a finished preflop solve of the hand's own game, in chips.)
+      if (ranges === 'preflop') return handSpotInside({ gameId, handNo, decisionId, tree, flop: street === 'flop', preflop: true }, send);
+      if (street === 'flop') return handSpotInside({ gameId, handNo, decisionId, tree, prizes, ante }, send);
       if (!readHand) throw coded('NOT_FOUND');
       if (!Object.hasOwn(TREE_PRESETS, tree)) throw coded('LAB_SPEC_INVALID', 'tree preset');
       const dto = await readHand(gameId, handNo);
@@ -2744,18 +2838,15 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     },
 
     /** One decision node of a finished preflop result (content: through the gate). */
-    async preflopNode({ id: solveId, node }, send) {
+    async preflopNode({ id: solveId, node, ends = false }, send) {
       open();
-      const record = preRecords.get(solveId);
-      if (!record) throw coded(pre?.solveId === solveId ? 'LAB_NOT_READY' : 'LAB_NOT_FOUND', 'no finished solve of that id');
-      // (A stopped solve has no result; a failed one is told as it failed.)
-      if (record.state !== 'done') throw coded(record.state === 'failed' ? record.code ?? 'LAB_FAILED' : 'LAB_NOT_FOUND', 'the solve has no result');
-      const result = finishedResult(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
-      if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
+      const record = doneRecord(solveId);
+      const result = resultOfRecord(record);
       let view;
-      try { view = nodeOf(result, node, record.request.seats); } catch (error) {
+      // (`ends`, #498 PR-C3: each action says the flop end it leads to besides.)
+      try { view = nodeOf(result, node, record.request.seats, ends ? { endOf: heldOf(record.request, result).ends.endOf } : {}); } catch (error) {
         if (error instanceof RangeError) throw coded('LAB_SPEC_INVALID', 'no such node');
-        throw error;
+        throw translate(error);
       }
       const payload = { node: view };
       await release([], handing(send, () => send(payload)));
