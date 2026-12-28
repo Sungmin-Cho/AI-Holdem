@@ -25,14 +25,14 @@ const absent = (file) => { try { fs.lstatSync(file); return false; } catch (erro
 
 // A child serving a new store. `refuse(place, code)` begins refusals and `lift()` ends them; `count(place)` is how many
 // there were.
-async function serve(t, { settleReads = !WIN32, idleTimeoutMs } = {}) {
+async function serve(t, { settleReads = !WIN32, ...options } = {}) {
   const storeDir = createOwnedTempDir('holdem-study-moment');
   const training = path.join(storeDir, '.training');
   createPrivateDirectory(training);
   const control = createOwnedTempDir('holdem-study-moment-control');
   const flag = path.join(control, 'refuse');
   const log = path.join(control, 'refusals.log');
-  const child = serveChild(t, storeDir, { checkpointMs: 200, ...(idleTimeoutMs ? { idleTimeoutMs } : {}), ...(settleReads ? { settleReads: true } : {}) }, {
+  const child = serveChild(t, storeDir, { checkpointMs: 200, ...options, ...(settleReads ? { settleReads: true } : {}) }, {
     execArgv: ['--import', PRELOAD], env: { ...process.env, HOLDEM_TEST_OWN_FILES: JSON.stringify({ training, flag, log }) },
   });
   const written = () => { try { return JSON.parse(fs.readFileSync(descriptorPath(storeDir), 'utf8')); } catch { return null; } };
@@ -147,16 +147,22 @@ test('#586: a service whose own lock stays refused stops by itself, with nobody 
   assert.deepEqual([code, absent(lockPath(it.storeDir)), absent(descriptorPath(it.storeDir))], [0, true, true], err);
 });
 
-test('#586: a request that waits for a service that gives up is refused, not left hanging', {
+test('#586: a request that waits for a service that gives up is refused as the stop begins, not left hanging', {
   timeout: BUDGET, skip: WIN32 && 'the same code on every system, and one more service start on Windows',
 }, async (t) => {
-  const it = await serve(t);
+  // The stop is held before it closes the listener: what the request hears is the service's own refusal, not a connection
+  // cut at the end of the stop.
+  const held = path.join(createOwnedTempDir('holdem-study-moment-stop'), 'go');
+  const it = await serve(t, { disposeHoldFile: held });
+  t.after(() => fs.writeFileSync(held, ''));
   it.refuse('read:descriptor', 'EPERM');
   const waiting = it.ask('/api/health');
-  await until(() => it.stopped() !== null, GIVES_UP_MS);
+  await until(() => waiting.answer !== null, GIVES_UP_MS);
+  assert.deepEqual([waiting.answer.status, waiting.answer.body?.code], [500, 'STUDY_DESCRIPTOR_CORRUPT'], it.stderr());
+  await until(() => it.stopped() !== null);
+  assert.equal(it.child.exitCode, null);
   it.lift();
-  const { status } = await waiting.done;
-  assert.notEqual(status, 200);
+  fs.writeFileSync(held, '');
   assert.equal((await it.closed).code, 0);
 });
 

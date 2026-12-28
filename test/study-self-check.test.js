@@ -160,7 +160,6 @@ test('#586: requests that come while the files are refused do not look, nor put 
   assert.equal(it.looks('look'), 1);
   await it.pass(60_000);
   assert.ok(it.stops[0][1] - 550 <= SELF_CHECK_WAIT_MS + SELF_CHECK_RETRY_MS + it.cost, `stopped at ${it.stops[0][1]}`);
-  await Promise.all(told.map(({ done }) => done));
   assert.deepEqual([...new Set(told.map(({ answer }) => answer))], ['STUDY_DESCRIPTOR_CORRUPT']);
 });
 
