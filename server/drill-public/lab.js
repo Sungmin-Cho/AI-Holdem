@@ -1818,8 +1818,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // The timer that is armed is the minute: when it fires, it covers (no clock is asked again).
     deadline = setDeadline(() => { deadline = null; if (hasContent()) { gatePeriod += 1; cover(); } }, VIEW_LIMIT_MS);
   }
-  // Whether that minute is over by the clock, whose timer may not have come round yet: now, or as something was asked for (`at`).
-  const minuteOver = (at = now()) => at > lastOpen + VIEW_LIMIT_MS;
+  // Whether that minute is over by the clock, whose timer may not have come round yet.
+  const minuteOver = () => now() >= lastOpen + VIEW_LIMIT_MS;
   // Whether there is anything on the page the gate has to have let through.
   const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || preHas() || anHas() || state.icm || state.flopHand);
   /**
@@ -1831,15 +1831,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function checkGate() {
     if (hasContent() && minuteOver()) cover();
     if (gateWaiting) return gateWaiting;
-    const asked = now();
     const run = enqueue(async () => {
       gateWaiting = null;
       if (!hasContent() && !state.veiled && !state.locked) return;
-      // The view this check is for, and until when its answer counts: one to a check sent before the page last came back, or asked for
-      // before the minute was over and heard after it, does not uncover the page; the gate is asked again. (Both are settled before it
-      // is sent, whatever is heard meanwhile. One asked for after the minute counts for a minute from then, its time in the queue included.)
+      // The view this check is for, and until when its answer counts: one to a check sent before the page last came back, or before
+      // the minute was over and heard after it, does not uncover the page; the gate is asked again. (Both are settled as it is
+      // sent, whatever is heard meanwhile. The answer to a check sent after the minute counts for a minute from then.)
       const period = gatePeriod;
-      const until = (minuteOver(asked) ? asked : lastOpen) + VIEW_LIMIT_MS;
+      const until = (minuteOver() ? now() : lastOpen) + VIEW_LIMIT_MS;
       const gate = usable(await ask(GATE), GATE);
       if (gate.code === 'DISPOSED') return;
       // "Locked", or a failure that says the same (a measurement run is open, the drill's state cannot be read).
@@ -1848,7 +1847,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!gate.ok && serviceLost(gate.code)) failure(gate.code, 'readError');
       const open = gate.ok && gate.locked === false && gate.retry !== true;
       state.gateUnknown = !open;
-      const stale = period !== gatePeriod || now() > until;
+      const stale = period !== gatePeriod || now() >= until;
       // (Nor does any answer while the page is out of view: nobody would see what it shows.)
       // (A measurement restriction heard on the large-field lane is being applied in the queue behind this check: the cover stays.)
       // (One that says nothing for certain keeps nothing on screen: what is there goes as its minute does, by the clock too.)

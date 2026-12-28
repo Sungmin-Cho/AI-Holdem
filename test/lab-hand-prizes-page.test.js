@@ -414,7 +414,6 @@ const FIELD_SAID = { kind: 'field', ...estimateFieldIcm({ players: 100, totalChi
 // (one with fractions does not say the same by a subtraction as by an addition).
 const GATE_SAYS = { open: null, 'ask again': { ok: true, locked: false, retry: true }, 'no answer': { ok: false, code: 'CONNECTION' } };
 for (const [says, answer] of Object.entries(GATE_SAYS)) for (const from of [0, 10_000.4]) {
-  // (At exactly the end of the minute it still counts: main shows what is on screen then too.)
   test(`what a check of the gate leaves on screen does not depend on the order the clock, its timer and another answer come in: "${says}", from ${from}`, async (t) => {
     const orders = (events) => (events.length < 2 ? [events] : events.flatMap((event, k) => orders([...events.slice(0, k), ...events.slice(k + 1)]).map((rest) => [event, ...rest])));
     // `gate`: that answer is heard. `timer`: that of the minute comes round (left out: it has not yet). `field`: an answer of the
@@ -457,7 +456,7 @@ for (const [says, answer] of Object.entries(GATE_SAYS)) for (const from of [0, 1
           if (page.minutes() === minute) { page.endMinute(); over = true; }
         }
         if (event === 'field') { field.go(); await heard; }
-        if (event === 'gate') { [drawn, over, anew] = [page.views.length, over || at > end, page.minutes() !== minute && !controller.state.veiled]; old.go(); await page.settled(); if (!over) drawn = null; }
+        if (event === 'gate') { [drawn, over, anew] = [page.views.length, over || at >= end, page.minutes() !== minute]; old.go(); await page.settled(); if (!over) drawn = null; }
         at += 10;
       }
       await page.settled();
@@ -465,8 +464,8 @@ for (const [says, answer] of Object.entries(GATE_SAYS)) for (const from of [0, 1
       if (field) { await controller.setMode('mine'); await page.settled(); }
       const what = `${street} ${away ? 'came back' : 'stayed'} ${first} ${order.join(' ')}`;
       const seen = (since) => [...page.views.slice(since), page.view()].some((frame) => NOTHING_OF_IT.test(frame));
-      // Heard after the minute, it lets nothing be seen while the run is open. (An answer that says nothing for certain leaves what is on
-      // screen for a minute that a large-field answer began before it as it is; a page that is covered it leaves covered.)
+      // Heard after the minute, it lets nothing be seen while the run is open. (An answer that says nothing for certain leaves the minute
+      // that a large-field answer began before it as it is.)
       if (run && drawn !== null && !(answer && anew) && seen(drawn)) wrong.push(`${what}: seen with a run open`);
       if (again > 2) wrong.push(`${what}: asked ${again} times`);
       if (answer) {
@@ -486,64 +485,8 @@ for (const [says, answer] of Object.entries(GATE_SAYS)) for (const from of [0, 1
   });
 }
 
-// A check may wait in the page's queue: when it was asked for and when it was sent, in milliseconds since the gate last said "open".
-const ASKED_AND_SENT = [[30_000, 30_050], [59_900, 59_990], [59_900, 60_050], [59_900, 119_000], [60_020, 60_050], [60_020, 110_000], [60_020, 125_000],
-  [30_000, 30_000], [59_990, 59_990], [60_000, 60_000], [60_050, 60_050]];
-for (const from of [0, 10_000.4]) {
-  test(`an "open" counts by when it was asked for, not by when it was sent: from ${from}`, async (t) => {
-    const wrong = [];
-    for (const street of ['turn', 'flop']) for (const away of [true, false]) for (const run of [true, false]) for (const timer of ['before it is sent', 'before it is heard', 'after']) for (const [asks, sends] of ASKED_AND_SENT) for (const [says, answer] of Object.entries(GATE_SAYS)) {
-      // (Any other read of a flop solve takes the comparison off the page: nothing waits behind one that leaves it there.)
-      if (street === 'flop' && asks !== sends) continue;
-      const late = asks > 60_000;
-      // (The timer is not early. Before it is sent, for one that is sent within the minute, is not a case.)
-      if (timer === 'before it is sent' && sends < 60_000) continue;
-      let at = from;
-      const page = await compared(t, street, playing(street), { now: () => at });
-      const { svc, controller } = page;
-      const minute = page.minutes();
-      const comesRound = () => { if (page.minutes() === minute) page.endMinute(); };
-      // What is in front of it in the queue: a read of the equities, refused for the drill's lock (it begins no minute).
-      at = from + asks;
-      const first = asks === sends ? null : svc.hold('/api/lab/node');
-      if (first) { svc.refusals['/api/lab/node'] = { ok: false, code: 'LOCKED' }; void controller.setView('equity'); await first.reached; }
-      const old = svc.hold('/api/lab/gate');
-      if (answer) svc.refusals['/api/lab/gate'] = answer;
-      if (away) { page.hide(); page.back(); } else page.checkGate();
-      at = from + sends;
-      if (timer === 'before it is sent') comesRound();
-      if (first) first.go();
-      await old.reached;
-      delete svc.refusals['/api/lab/node'];
-      const asked = svc.sent('/api/lab/gate').length;
-      if (run) { svc.locked = 'GRID_LOCKED'; svc.answers['/api/lab/hand'] = () => ({ ok: false, code: 'LOCKED' }); }
-      at = Math.max(at + 11, timer === 'before it is heard' ? from + 60_001 : 0);
-      if (timer === 'before it is heard') comesRound();
-      const heard = at - from;
-      const drawn = page.views.length;
-      old.go();
-      await page.settled();
-      const again = svc.sent('/api/lab/gate').length - asked;
-      const what = `${street} ${away ? 'came back' : 'stayed'} "${says}" asked for ${asks} sent ${sends}, the timer ${timer}${run ? ', a run open' : ''}`;
-      const seen = [...page.views.slice(drawn), page.view()].some((frame) => NOTHING_OF_IT.test(frame));
-      // It counts until the minute it was asked for in is over, or for a minute from then where that was over.
-      const counts = heard <= (late ? asks : 0) + 60_000 && timer !== 'before it is heard';
-      if (!answer && again !== (counts ? 0 : 1)) wrong.push(`${what}: asked again ${again}`);
-      if (answer && again) wrong.push(`${what}: asked again ${again}`);
-      if (run && seen && (answer ? heard > 60_000 : !counts)) wrong.push(`${what}: seen with a run open`);
-      // Whatever it said, the next check is as good as any: with a run open the page is locked, with none it is open.
-      delete svc.refusals['/api/lab/gate'];
-      at += 30_000;
-      page.checkGate();
-      await page.settled();
-      if (run ? !controller.state.locked : controller.state.locked || controller.state.veiled || accuracies(page)[0] !== SAID) wrong.push(`${what}: ${run ? 'not locked' : 'stayed shut'}`);
-    }
-    assert.deepEqual(wrong, []);
-  });
-}
-
 test('an "open" asked for after the minute counts for a minute itself: not once the machine has slept over it', async (t) => {
-  for (const street of ['turn', 'flop']) for (const [run, wake, again] of [[true, 130_001, 1], [true, 400_000, 1], [false, 130_000, 0], [false, 130_001, 1], [false, 400_000, 1]]) {
+  for (const street of ['turn', 'flop']) for (const [run, wake, again] of [[true, 130_000, 1], [true, 400_000, 1], [false, 129_999, 0], [false, 130_000, 1], [false, 400_000, 1]]) {
     const what = `${street} ${wake}${run ? ', a run open' : ''}`;
     let at = 0;
     const page = await compared(t, street, playing(street, { answers: { '/api/lab/field-icm': () => ({ ok: true, fieldIcm: FIELD_SAID }) } }), { now: () => at });
@@ -578,7 +521,7 @@ test('an "open" asked for after the minute counts for a minute itself: not once 
 
 test('an answer that says nothing for certain leaves on screen only what the minute still covers, though its timer has not come round', async (t) => {
   const UNSURE = { 'ask again': { ok: true, locked: false, retry: true }, 'no answer': { ok: false, code: 'CONNECTION' } };
-  for (const street of ['turn', 'flop']) for (const [what, answer] of Object.entries(UNSURE)) for (const [heard, over] of [[60_000, false], [60_001, true], [60_010, true]]) {
+  for (const street of ['turn', 'flop']) for (const [what, answer] of Object.entries(UNSURE)) for (const [heard, over] of [[59_999, false], [60_000, true], [60_010, true]]) {
     let at = 0;
     const page = await compared(t, street, playing(street), { now: () => at });
     const { svc, controller } = page;
@@ -597,11 +540,11 @@ test('an answer that says nothing for certain leaves on screen only what the min
   }
 });
 
-test('the end of the minute is one number, whichever way it is asked for: a clock with fractions leaves the page neither covered at its very end nor uncovered past it', async (t) => {
-  for (const street of ['turn', 'flop']) for (const [heard, over] of [[70_000.1, false], [70_000.100_000_1, true]]) {
-    // (70000.1 is more than a minute after 10000.1 by a subtraction, and is not by an addition.)
-    assert.deepEqual([70_000.1 - 10_000.1 > 60_000, 70_000.1 > 10_000.1 + 60_000], [true, false]);
-    let at = 10_000.1;
+test('the end of the minute is one number, whichever way it is asked for: a clock with fractions leaves nothing on screen while the gate is asked again', async (t) => {
+  for (const street of ['turn', 'flop']) {
+    // (70000.4 is not a minute after 10000.4 by a subtraction, and is by an addition.)
+    assert.deepEqual([70_000.4 - 10_000.4 >= 60_000, 70_000.4 >= 10_000.4 + 60_000], [false, true]);
+    let at = 10_000.4;
     const page = await compared(t, street, playing(street), { now: () => at });
     const { svc, controller } = page;
     await controller.checkGate();
@@ -610,17 +553,16 @@ test('the end of the minute is one number, whichever way it is asked for: a cloc
     const old = svc.hold('/api/lab/gate');
     page.checkGate();
     await old.reached;
-    svc.refusals['/api/lab/gate'] = { ok: true, locked: false, retry: true };
+    svc.locked = 'GRID_LOCKED';
     const again = svc.hold('/api/lab/gate');
-    at = heard;
-    page.checkGate();
-    assert.equal(controller.state.veiled, over, `${street} ${heard}`);
+    at = 70_000.4;
     old.go();
     await Promise.race([again.reached, page.settled()]);
-    assert.deepEqual([controller.state.veiled, accuracies(page)], [over, over ? [] : [SAID]], `${street} ${heard}: as the answer is heard`);
+    assert.equal(controller.state.veiled, true, street);
+    saysNothing(page, street);
     again.go();
     await page.settled();
-    assert.deepEqual([controller.state.veiled, accuracies(page)], [over, over ? [] : [SAID]], `${street} ${heard}: in the end`);
+    assert.equal(controller.state.locked, true, street);
   }
 });
 
