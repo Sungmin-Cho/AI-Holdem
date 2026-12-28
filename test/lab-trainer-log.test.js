@@ -232,7 +232,7 @@ test('#363 a row is an allow-listed projection: the spot\'s kind, its versions, 
     context: { origin: 'preset', seated: 6, potType: 'srp', opener: 'BTN', positions: ['BB', 'BTN'], tree: 'standard', lines: [{ street: 'flop', line: 'xx', extra: 1 }, { street: 'turn', line: 'bet33-call' }], ranges: { projection: [] } },
     spotKeys: keys,
   };
-  const grade = { comparable: true, action: 1, frequency: 0.4, outside: false, alternatives: 3, gapShare: 0.0101, exact: { gapShare: 0.010_049 },
+  const grade = { comparable: true, action: 1, frequency: 0.4, outside: false, alternatives: 3, gapShare: 0.0101, exact: { gapShare: 0.010_049, gap: 0.123_456 },
     node: { actions: [{ kind: 'check' }, { kind: 'bet' }, { kind: 'allin' }], hand: { freq: [0.6, 0.4, 0] }, strategy: 'never stored' } };
   const made = trainerRow({ at: '2026-12-01T10:00:00.000Z', entry, question: { street: 'river', side: 1, hand: ['As', 'Kd'], depth: 0, path: [0] }, grade,
     status: { exploitabilityShare: 0.002, iteration: 300, running: false }, chartOf: labChart });

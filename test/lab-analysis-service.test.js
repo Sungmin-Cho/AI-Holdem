@@ -5,8 +5,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { EventEmitter } from 'node:events';
-import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
+import { LAB_LIMITS } from '../tools/lab-service.js';
 import { labChart, labGate, withDrillLock } from '../tools/drill-cli.js';
 import { admitLab } from '../tools/lab-solver-job.js';
 import { startLabSolver } from '../tools/lab-solver-process.js';
@@ -14,7 +13,9 @@ import { TRIPLE_FILE } from '../tools/pushfold-tables.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 import { documentState } from '../training/solver/analysis-record.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { FOLD, GAME, PUSH, SRP, gameOf, pushed, scripted } from './helpers/lab-analysis-game.mjs';
+import { FOLD, GAME, ICM_PUSH as THREE, PUSH, SRP, gameOf, pushed, scripted } from './helpers/lab-analysis-game.mjs';
+import { pushedRow } from './helpers/lab-analysis-rows.mjs';
+import { DONE, FILE, codeOf, lab, measured, measuring, readJson, recorded, sleep, states, stub, thread, training, until } from './helpers/lab-analysis-service.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { sourceSnapshot } from './helpers/replay-library-fixture.mjs';
 
@@ -25,76 +26,9 @@ after(() => clearInterval(holdLoop));
 const MIB = 1024 * 1024;
 const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Qs', '8d', '3c', '7h', '2s'], tree: 'light' };
 const KEYS = ['6max-100bb-bb-vs-btn-open-v3', '6max-100bb-btn-rfi-v3'];
-const FILE = `.training/solver/analysis/v1/${GAME}.json`;
-const training = (store, name) => path.join(store, '.training', name);
-const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const ledgerKeys = (store) => (fs.existsSync(training(store, 'grid-exposure-log.json')) ? readJson(training(store, 'grid-exposure-log.json')).rows.map((row) => row.spotKey) : []);
-const recorded = (store) => readJson(path.join(store, FILE));
-const states = (rows) => rows.map((row) => `${row.id} ${row.status}${row.reason ? ` ${row.reason}` : ''}${row.cause ? ` ${row.cause}` : ''}`);
-const codeOf = async (promise) => { try { await promise; return null; } catch (error) { return error.code ?? String(error); } };
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const collector = () => { const sent = []; return { sent, send: (payload) => sent.push(payload) }; };
-const until = async (test, what) => { for (let k = 0; !test(); k += 1) { assert.ok(k < 3000, what); await sleep(10); } };
-// A measurement run that is open, and none.
-const measuring = (store) => { fs.mkdirSync(path.join(store, '.training'), { recursive: true });
-  fs.writeFileSync(training(store, 'drill-session.json'), JSON.stringify({ sessionId: '11111111-1111-4111-8111-111111111111', mode: 'assessment', queue: [{}], index: 0, answers: [], pending: null })); };
-const measured = (store) => fs.rmSync(training(store, 'drill-session.json'));
-
-const DONE = Object.freeze({ iteration: 120, revision: 3, running: false, stopped: 'goal', exploitabilityShare: 0.0025 });
-/** A solver that is told what to say: it is over at once, or when `finish` is called (`hold`). */
-function stub({ hold = false, dies = false, quiet = null, status = DONE, event = 'done', terminates = true, gap = 0.25 } = {}) {
-  const worker = new EventEmitter();
-  worker.posted = [];
-  worker.terminated = 0;
-  const tell = (message) => worker.emit('message', message);
-  worker.finish = () => tell({ event, status });
-  // (`quiet`: what it is asked and does not answer until it is told to, `answer`.)
-  worker.postMessage = (message) => { worker.posted.push(message); if (message.type === quiet) worker.answer = () => answered(message); else answered(message); };
-  const answered = (message) => {
-    if (message.type === 'start') queueMicrotask(() => { tell({ id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } }); if (!hold) setImmediate(worker.finish); });
-    if (message.type === 'grade' && dies) queueMicrotask(() => tell({ event: 'failed', status }));
-    if (message.type === 'grade') queueMicrotask(() => tell({ id: message.id, ok: true, result: { status, grade: { comparable: true, gap, action: message.action, bestAction: 1, alternatives: 3, frequency: 0.25, best: 2, outside: false,
-      node: { actions: [{ kind: 'check', to: null }, { kind: 'bet', to: 3 }, { kind: 'bet', to: 9 }], hand: { ev: [2 - gap, 2, 2 - gap], range: 'SECRET' } } } } }));
-  };
-  worker.terminate = () => { worker.terminated += 1; return terminates ? Promise.resolve() : Promise.reject(new Error('it stays')); };
-  worker.unref = () => {};
-  return worker;
-}
-
-/** A push/fold thread that is told what to do: it is over at once unless it `hangs`, and answers unless it is `mute`. */
-function thread({ starts = true, breaks = false, dies = false, hangs = false, mute = false, terminates = true } = {}) {
-  const worker = new EventEmitter();
-  worker.terminated = 0;
-  worker.asked = [];
-  worker.postMessage = ({ id, type }) => queueMicrotask(() => {
-    worker.asked.push(type);
-    if (type === 'start') {
-      worker.emit('message', starts ? { id, ok: true, result: { progress: { phase: 'running' } } } : { id, ok: false, code: 'LAB_FAILED', message: 'no' });
-      if (starts && !hangs) setImmediate(() => worker.emit('message', breaks ? { event: 'failed' } : { event: 'done', progress: { phase: 'done' }, result: {} }));
-    }
-    if (type === 'grid' && dies) worker.emit('message', { event: 'failed' });
-    if (type === 'grid' && !mute) worker.emit('message', { id, ok: true, result: { grid: { accurate: true, refused: null, lossBb: 0.5, marginBb: 0.5, best: 1, compared: 2, frequency: 0.1, maxGainBb: 0.005, iterations: 50,
-      model: { kind: 'exact', maxIn: 2, tables: { pair: 'a'.repeat(64) } } } } });
-  });
-  worker.stays = !terminates;
-  worker.terminate = () => { worker.terminated += 1; return worker.stays ? Promise.reject(new Error('it stays')) : Promise.resolve(); };
-  worker.unref = () => {};
-  return worker;
-}
-
 let srp = null;
-/** A lab with a game to analyse. `solvers`: how each solver made is to behave, in turn (the last one again and again). */
-async function lab(t, { hands = null, meta = {}, solvers = [{}], store = createOwnedTempDir('lab-analysis-service'), ...options } = {}) {
-  srp ??= (await scripted([SRP]))[0];
-  const game = gameOf(hands ?? [srp], meta);
-  const workers = [];
-  const service = createLabService({ storeDir: store, readGame: async () => structuredClone(game), threads: () => 2, memory: () => 2 ** 40,
-    createWorker: () => { const worker = stub(solvers[Math.min(workers.length, solvers.length - 1)]); workers.push(worker); return worker; }, ...options });
-  t.after(() => service.dispose());
-  const start = async (extra = {}) => (await service.analysisStart({ gameId: GAME, ...extra }, () => {})).run;
-  const over = async (run) => { let last = run; for (let k = 0; last.state === 'running'; k += 1) { assert.ok(k < 6000, 'the run ends'); await sleep(10); ({ run: last } = await service.analysisRun(run.id, () => {})); } return last; };
-  return { store, service, workers, game, start, over };
-}
 
 test('a tournament is solved decision by decision with the lab\'s own solvers, and the record holds values and no ranges', async (t) => {
   // Room for a river and no more: a decision whose solve does not fit has no value, and the next one comes.
@@ -381,7 +315,6 @@ test('the time of a run\'s solves is counted once, however often it is written',
   assert.ok(more >= 0 && more <= performance.now() - from + 3, `${more}`);
 });
 
-const THREE = { stacks: { BTN: 1000, SB: 1500, BB: 2000 }, hero: 'BTN', script: { BTN: 1e9, SB: 'fold', BB: 'fold' }, seats: 3, blinds0: [50, 100] };
 test('what another listener solved with the three-seat table is not undone by one that began without it', async (t) => {
   srp ??= (await scripted([SRP]))[0];
   const pushFoldTablesDir = createOwnedTempDir('lab-analysis-tables');
@@ -392,8 +325,8 @@ test('what another listener solved with the three-seat table is not undone by on
   const wanting = doc.decisions.at(-1);
   assert.deepEqual([wanting.id, wanting.status, wanting.reason], ['2:0', 'excluded', 'table-missing']);
   const solved = { ...wanting, status: 'solved', reason: null,
-    measured: { model: { kind: 'table-triple', maxIn: 3, tables: { triple: 'b'.repeat(64) } }, maxGainBb: 0.005, iterations: 50, stacks: { played: [1000, 1500, 2000], bb: 100, solved: [1000, 1500, 2000], rounded: false, tied: false } },
-    value: { lossBb: { chip: 0.4, prize: 0.4 }, prizeBasis: 'winner-take-all', chosen: { kind: 'allin', to: null }, best: { kind: 'fold', to: null }, compared: 2, actions: 2, frequency: 0.1, outside: false, marginBb: -0.4 } };
+    measured: { prize: null, model: { kind: 'table-triple', maxIn: 3, tables: { triple: 'b'.repeat(64) } }, maxGainBb: 0.005, iterations: 50, stacks: { played: [1000, 1500, 2000], bb: 100, solved: [1000, 1500, 2000], rounded: false, tied: false } },
+    value: { ...pushedRow({ loss: 0.4, chosen: 'allin', best: 'fold' }).value, marginBb: -0.4 } };
   const other = { ...doc, decisions: [...doc.decisions.slice(0, -1), solved] };
   assert.equal(documentState(other, GAME), 'ok');
   fs.writeFileSync(path.join(made.store, FILE), JSON.stringify(other));
@@ -411,7 +344,7 @@ test('what a run says is done is on record, though its plan has more than that',
   const { store, service, start, over } = await lab(t, { hands: [srp, pushed(THREE)], pushFoldTablesDir });
   assert.equal((await over(await start())).done, 5);
   // The last decision was left open, or failed, in a run that had the table. This one has none and excludes it, which is not on record yet.
-  for (const left of [{ status: 'pending', reason: null }, { status: 'not-solved', reason: null, cause: 'failed' }]) {
+  for (const left of [{ status: 'pending', reason: null }, { status: 'not-solved', reason: null, cause: 'failed', side: 'chip' }]) {
     const doc = recorded(store);
     const open = { ...doc, decisions: [...doc.decisions.slice(0, -1), { ...doc.decisions.at(-1), ...left }] };
     assert.equal(documentState(open, GAME), 'ok');
@@ -802,12 +735,12 @@ test('an analysis without a postflop value records no chart view', async (t) => 
   const { analysis } = await service.analysis(GAME, () => {});
   assert.deepEqual(states(analysis.decisions), ['1:0 solved']);
   assert.deepEqual(ledgerKeys(store), []);
-  assert.deepEqual(await service.analysis('44444444-4444-4444-8444-444444444444', () => {}), { analysis: null, summary: null, run: null });
+  assert.deepEqual(await service.analysis('44444444-4444-4444-8444-444444444444', () => {}), { analysis: null, summary: null, terms: null, rules: '2', run: null });
 });
 
 test('what cannot be analysed is refused before anything is ended or written', async (t) => {
   for (const [what, options, code] of [['a cash game', { meta: { mode: 'cash-training' } }, 'LAB_ANALYSIS_UNSUPPORTED'], ['one still played', { meta: { status: 'running' } }, 'LAB_ANALYSIS_UNSUPPORTED'],
-    ['no library', { readGame: null }, 'NOT_FOUND']]) {
+    ['no library', { readGame: null }, 'NOT_FOUND'], ['one whose prizes nobody reads', { readTerms: null }, 'NOT_FOUND'], ['one that was played for none', { terms: null }, 'LAB_ANALYSIS_UNSUPPORTED']]) {
     const { store, start } = await lab(t, options);
     assert.equal(await codeOf(start()), code, what);
     assert.equal(fs.existsSync(path.join(store, '.training', 'solver')), false, what);
@@ -817,11 +750,11 @@ test('what cannot be analysed is refused before anything is ended or written', a
   const run = await start();
   await until(() => workers.length === 1, 'the solve begins');
   const write = (doc) => fs.writeFileSync(path.join(store, FILE), typeof doc === 'string' ? doc : JSON.stringify(doc));
-  write({ ...recorded(store), schemaVersion: 2 });
+  write({ ...recorded(store), schemaVersion: 3 });
   assert.equal(await codeOf(start({ replace: run.id })), 'LAB_ANALYSIS_NEWER');
   assert.equal(await codeOf(service.analysis(GAME, () => {})), 'LAB_ANALYSIS_NEWER');
   assert.equal(workers[0].terminated, 0);
-  assert.equal(recorded(store).schemaVersion, 2, 'a later format is left alone');
+  assert.equal(recorded(store).schemaVersion, 3, 'a later format is left alone');
   // A tournament of more decisions than a record holds is refused as well, whatever is there goes on.
   const long = await lab(t, { solvers: [{ hold: true }], hands: Array(500).fill(srp) });
   const going = await long.start();
