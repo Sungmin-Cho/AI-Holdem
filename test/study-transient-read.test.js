@@ -47,6 +47,9 @@ async function serve(t, { settleReads = !WIN32, ...options } = {}) {
       .then((answer) => { asked.answer = answer; return answer; });
     return asked;
   };
+  // The descriptor can be read a little before the start that writes it is over, and a refusal then ends the start (it is
+  // no moment of a running service). A request is answered only after it.
+  assert.equal((await ask('/api/health').done).status, 200, child.stderr());
   return { ...child, storeDir, training, first, written, ask, lines,
     refuse: (place, code) => fs.writeFileSync(flag, `${place} ${code}`),
     lift: () => fs.rmSync(flag, { force: true }),
