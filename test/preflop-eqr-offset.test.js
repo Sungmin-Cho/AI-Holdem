@@ -138,6 +138,13 @@ test('F11: a fit whose whole numbers read the order of the situations is an erro
   assert.notDeepEqual(there, back);
   for (const list_ of [some, [...some].reverse()]) assert.throws(() => effectsOfForm(pair, list_, 'O1'), /reads the order of the situations/);
   assert.deepEqual(effectsOfForm(pair, some.slice(1), 'O1'), fitOffset(pair, some.slice(1), 'O1').effects);
+  // one number of the player out of position alone, of the second class, of the second effect
+  const two = { classes: 2, W: new Float64Array(4).fill(0.25), E: new Float64Array(4).fill(0.5), combos: Float64Array.of(0.5, 0.5) };
+  const four = [[7669, 2331], [9803, 197], [8981, 1019], [4357, 5643]].map((row) => ({ potType: 1, side: 1, band: 3, seats: 2, ranges: [[1, 1], [1, 1]], reach: [[1, 1], [1, 1]], shares: [row.map((x) => x / 1e4), [0.5, 0.5]] }));
+  const [one, other] = [four, [...four].reverse()].map((list_) => fitOffset(two, list_, 'O2').effects);
+  assert.deepEqual([one[0], one[1].ip, one[1].oop[0]], [other[0], other[1].ip, other[1].oop[0]]);
+  assert.notEqual(one[1].oop[1], other[1].oop[1]);
+  for (const list_ of [four, [...four].reverse()]) assert.throws(() => effectsOfForm(two, list_, 'O2'), /reads the order of the situations/);
 });
 
 // ---------------------------------------------------------------- the fit

@@ -40,7 +40,8 @@ const LINES = { 2: { limped: '0l 1k', raised: '0r250 1c', '3bet': '0r250 1r750 0
 const at = (seats, bb, cell, index, extra = {}) => ({ seats, bb, ante: 100, history: LINES[seats][cell.split('/')[0]], cell, group: seats === 2 ? '2IP' : '3IP', why: 'most reached', index, boards: 8, ...extra });
 const PLAN = Object.freeze({
   sha: 'a plan of the test',
-  calibration: ['limped/b4', 'raised/b3', '3bet/b3', '4bet/b2'].flatMap((cell) => [at(2, 25, cell, 0), at(6, 25, cell, 1, { boards: 4 })]),
+  // (two of raised/b3 and 3IP: a validation's situation of both is read by the first's curve)
+  calibration: [...['limped/b4', 'raised/b3', '3bet/b3', '4bet/b2'].flatMap((cell) => [at(2, 25, cell, 0), at(6, 25, cell, 1, { boards: 4 })]), at(6, 40, 'raised/b3', 3, { boards: 4 })],
   validation: [at(2, 30, 'raised/b3', 0, { group: '3IP' }), at(4, 30, 'raised/b3', 1, { group: '2OOP' })], // (a group the calibration has in the cell, though not first; one it has not)
   reserve: [at(2, 50, 'raised/b3', 0)],
 });
@@ -169,7 +170,7 @@ test('E13: from solved flops to the table and the verdict; what the validation m
   assert.equal(fs.readFileSync(file, 'utf8'), tableText);
   // Each draw is read by the candidate's curve of the same cell and group, or by the first of the cell: worked out again here, and by no other curve is it the same.
   const { curves } = read(out, 'p3', 'curves.json');
-  assert.deepEqual(curves.map(({ cell, group }) => `${cell} ${group}`).slice(2, 4), ['raised/b3 2IP', 'raised/b3 3IP']);
+  assert.deepEqual([2, 3, 8].map((k) => `${curves[k].cell} ${curves[k].group}`), ['raised/b3 2IP', 'raised/b3 3IP', 'raised/b3 3IP']);
   const written = read(out, 'validation', 'ranges.json').situations;
   const added_ = read(out, 'validation', 'sums.json');
   const numbers = (text) => { const raw = Buffer.from(text, 'base64'); return new Float64Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length)); };
@@ -303,10 +304,10 @@ test('E13: stopped and gone on with is the same table; a file half written, or o
   for (const { out, table } of [one_, two_]) writeRanges(out, 'p3', PLAN.calibration, { id: 'v2-p2', hash: table('p2').hash });
   await one_.go('flops', 'p3');
   const before_ = fs.readdirSync(path.join(parts, 'flops'));
-  assert.equal(before_.length, 48);
+  assert.equal(before_.length, 52);
   // no second to spare: nothing is started; then a solve that fails after three; then the rest
   const none = [];
-  assert.equal(await two_.go('flops', 'p3', { solveFlop: standIn(truth, none) }, '--seconds', '1'), 48);
+  assert.equal(await two_.go('flops', 'p3', { solveFlop: standIn(truth, none) }, '--seconds', '1'), 52);
   assert.equal(none.length, 0);
   let left = 3;
   await assert.rejects(two_.go('flops', 'p3', { solveFlop: async (one) => { if (left === 0) throw new Error('the machine went to sleep'); left -= 1; return standIn(truth)(one); } }), /went to sleep/);
@@ -316,7 +317,7 @@ test('E13: stopped and gone on with is the same table; a file half written, or o
   fs.renameSync(path.join(parts, 'flops', solved[0]), path.join(parts, 'flops', `${solved[0]}.1234.tmp`));
   const rest = [];
   await two_.go('flops', 'p3', { solveFlop: standIn(truth, rest) });
-  assert.equal(rest.length, 46);
+  assert.equal(rest.length, 50);
   for (const { go } of [one_, two_]) { await go('sums', 'p3'); await go('fit', 'p3'); }
   assert.equal(fs.readFileSync(path.join(parts, 'p3', 'table.json'), 'utf8'), fs.readFileSync(path.join(whole, 'p3', 'table.json'), 'utf8'));
 
@@ -346,7 +347,7 @@ test('E13: stopped and gone on with is the same table; a file half written, or o
   assert.equal(read(whole, 'p3', 'table.json').source.code, measureCode());
   // ranges another table was solved with: of a pass of the calibration too
   fs.writeFileSync(path.join(parts, 'p3', 'ranges.json'), JSON.stringify({ ...ranges, eqr: { id: 'v2-p2', hash: 'another' } }));
-  for (const command of ['flops', 'sums', 'fit', 'trees']) await assert.rejects(two_.go(command, 'p3', { solveFlop: standIn(truth, asked) }), /the ranges of p3 were not solved with v2-p2 as it is/, command);
+  for (const command of ['flops', 'sums', 'fit']) await assert.rejects(two_.go(command, 'p3', { solveFlop: standIn(truth, asked) }), /the ranges of p3 were not solved with v2-p2 as it is/, command);
   assert.equal(asked.length, 0);
   // ranges of another plan
   fs.writeFileSync(path.join(parts, 'p3', 'ranges.json'), JSON.stringify({ ...ranges, plan: 'another' }));
@@ -708,7 +709,7 @@ test('F13: a form that may not go on opens no pass, however often it is asked', 
 });
 
 test('F13: the second pass\'s table is no candidate; the third\'s is, when it does well on its own data and its ranges stand still; the fourth\'s, once, when they do not', async (t) => {
-  const { out, go, second, fitted, checked, table } = measurement(t, near);
+  const { out, go, second, fitted, checked, table, commit } = measurement(t, near);
   await second();
   for (const pass of ['check', 'p4']) await refused(go('ranges', pass), /no table of p3 yet/);
   for (const pass of ['validation', 'reserve']) { await refused(go('open', pass), /no table of p3 yet/); await refused(go('ranges', pass), /is not opened in this copy/); }
@@ -771,6 +772,16 @@ test('F13: the second pass\'s table is no candidate; the third\'s is, when it do
   await go('open', 'validation');
   assert.equal(read(out, 'opening-validation.json').candidate, releaseHash(table('p4')));
   assert.equal(read(out, 'opening-validation.json').of, 'p4');
+  // and it is the fourth's table, and its curves, that the validation is of from then on
+  commit();
+  await assert.rejects(go('ranges', 'validation'), STARTED);
+  writeRanges(out, 'validation', PLAN.validation, { id: 'v2-p3', hash: table('p3').hash });
+  for (const command of ['flops', 'sums', 'verdict']) await assert.rejects(go(command, 'validation'), /the ranges of validation were not solved with v2-p4 as it is/, command);
+  writeRanges(out, 'validation', PLAN.validation, { id: 'v2-p4', hash: table('p4').hash });
+  for (const command of ['flops', 'sums', 'verdict']) await go(command, 'validation');
+  const { candidate } = read(out, 'validation', 'validation.json');
+  assert.deepEqual(candidate, { id: 'v2-p4', hash: table('p4').hash, release: releaseHash(table('p4')) });
+  assert.notEqual(candidate.hash, table('p3').hash);
 });
 
 test('F13: without the record of its opening in this copy of the code, or with another, no command of a validation does anything', async (t) => {
@@ -844,19 +855,27 @@ test('E13: the passes from the preflop solves on: the fourth from the check that
   await refused(solved('p4', 9), /not of the table of p3/);
 });
 
-test('two situations on another tree, of the candidate\'s pass: four flops of each, and how far the shares move', async (t) => {
+test('two situations on another tree, of the pass the validation was opened for: four flops of each, and how far the shares move', async (t) => {
   const plan = { ...PLAN, calibration: ['limped/b4', 'raised/b3', '3bet/b2', '4bet/b2'].flatMap((cell) => [at(2, 25, cell, 0), at(6, 25, cell, 1)]) };
-  const { out, go, second, fitted } = measurement(t, near, { plan });
-  await second();
-  await refused(go('trees', 'p2'), /of the pass the candidate was fitted to/);
-  await fitted('p3', 'p2');
+  const { out, go, second, fitted, checked, commit, table } = measurement(t, near, { plan });
   const trees = [];
   // (the standard tree gives the first player more, by the class and by the flop)
   const more = (c, flop) => 0.02 + 0.03 * (scatter(c, 8) - 0.5) + 0.01 * (flop.charCodeAt(0) % 3);
   const solver = async (one) => { trees.push(one.task.tree.bet.length); return standIn((p, c, flop) => 0.5 + (p === 0 ? 1 : -1) * (one.task.tree.bet.length > 1 ? more(c, flop) : 0))(one); };
-  // (once there is a fourth pass its ranges are the ones; the light tree's flops are there already, by another stand-in, and are solved again by this one)
+  const none = async (pass, why) => { await refused(go('trees', pass, { solveFlop: solver }), why); assert.deepEqual(trees, [], 'nothing was solved for it'); };
+  await second();
+  await none('p2', /of p3 or p4/);
+  // the ranges of a pass alone are no candidate, nor is a table no validation was opened for
+  writeRanges(out, 'p3', plan.calibration, { id: 'v2-p2', hash: table('p2').hash }, measureCode(), plan);
+  await none('p3', /is not opened in this copy/);
+  await fitted('p3', 'p2');
+  await none('p3', /is not opened in this copy/);
   await fitted('p4', 'p3');
-  await refused(go('trees', 'p3'), /of the pass the candidate was fitted to/);
+  checked('p4');
+  await go('open', 'validation');
+  commit();
+  // (it was opened for the fourth's; the light tree's flops are there already, by another stand-in, and are solved again by this one)
+  await none('p3', /the pass whose table the validation was opened for/);
   fs.rmSync(path.join(out, 'flops'), { recursive: true });
   await go('trees', 'p4', { solveFlop: solver });
   assert.deepEqual([trees.filter((n) => n === 1).length, trees.filter((n) => n > 1).length], [8, 8]);

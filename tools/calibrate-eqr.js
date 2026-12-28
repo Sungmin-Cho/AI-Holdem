@@ -8,9 +8,10 @@
 //   node tools/calibrate-eqr.js flops   --out DIR --pass P [--seconds N] [--only TEXT]
 //   node tools/calibrate-eqr.js sums    --out DIR --pass P          what the curve needs of every flop, on --threads threads
 //   node tools/calibrate-eqr.js fit     --out DIR --pass p2|p3|p4   DIR/P/measured.json, curves.json and, last, table.json
-//   node tools/calibrate-eqr.js trees   --out DIR --pass p3|p4 [--seconds N]   DIR/P/trees.json: two situations on the standard tree as well
 //   node tools/calibrate-eqr.js open    --out DIR --pass validation|reserve    DIR/opening-P.json, which is committed as eqr-v2-opening.json
 //   node tools/calibrate-eqr.js verdict --out DIR --pass validation|reserve    DIR/P/validation.json
+//   node tools/calibrate-eqr.js trees   --out DIR --pass p3|p4 [--seconds N]   DIR/P/trees.json: two situations of the pass the validation was opened
+//                                                                   for, on the standard tree as well
 //
 //   passes: p2, p3, p4 (calibration), check (the calibration's ranges on the candidate), validation, reserve
 //   --tables: the folder that holds allin3-v1.bin (default: the solver cache)    --threads: the workers of a solve (default 5)
@@ -661,7 +662,9 @@ export function reportOf(stored, table, verdict) {
 const TREE_CELLS = Object.freeze(['4bet/b2', '3bet/b2']);
 /** The first situation of the two small cells, each on four of its flops, solved on the standard tree too, and how far its class shares move: a limit that is told, not a rule. */
 async function otherTree({ out, pass, seconds, threads, log, seams }) {
-  if (pass !== candidateOf(out)) throw usage('the trees are of the pass the candidate was fitted to');
+  if (pass !== 'p3' && pass !== 'p4') throw usage('the trees are of p3 or p4');
+  openedFor(out, 'validation', seams);
+  if (pass !== candidateOf(out)) throw usage('the trees are of the pass whose table the validation was opened for');
   const ranges = rangesOf(out, pass, seams);
   const chosen = TREE_CELLS.map((cell) => ranges.situations.find((one) => one.cell === cell)).map((situation) => ({ situation, flops: situation.flops.length === 8 ? situation.flops.filter(({ k }) => k % 2 === 0) : situation.flops }));
   const wanted = (tree) => chosen.flatMap(({ situation, flops }) => flops.map(({ k, name }) => ({ situation, k, ...flopTask(situation, name, tree) })));
