@@ -274,6 +274,7 @@ test('during a measurement run everything said of three is the same bytes, on a 
         ['POST', 'deal', { solveId, revision: 20 }], ['POST', 'deal', { solveId }], ['POST', 'grade', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: 20 }], ['POST', 'answer', { questionId: absent, action: 0 }],
         ['POST', 'estimate', { spotId }], ['POST', 'spot-ranges', { spotId }], ['POST', 'spot-edit', { spotId, ranges: FEW }], ['POST', 'spot-edit', { spotId, ranges: [{ AA: 2 }] }], ['POST', 'spot', input], ['POST', 'spot', { ...input, depth: 0 }],
         ['POST', 'solve', { spotId: other, replace: solveId, iterations: 1 }], ['POST', 'pushfold-solve', { seats: 2, stacksBb: [10, 10], ante: false, payouts: null, replace: solveId }],
+        ['POST', 'preflop-solve', { seats: 2, stacksBb: [20, 20], anteBbPercent: 0, payouts: null, replace: solveId }], ['POST', 'preflop-solve', { seats: 3, stacksBb: [20, 20, 20], anteBbPercent: 0, payouts: [5000, 3000, 2000], replace: solveId }],
         ['POST', 'hand-spot', { gameId: solveId, handNo: 1, decisionId: 'd1' }], ['POST', 'stop', { solveId }], ['POST', 'stop', { solveId: absent }], ['GET', `solve?id=${solveId}`],
       ];
       // Another solve that this one keeps from starting hears which it is, and of what street: nothing it found.
@@ -293,6 +294,22 @@ test('during a measurement run everything said of three is the same bytes, on a 
     assert.equal(answered[1], answered[0]);
     assert.equal(answered[2], answered[0]);
   }
+});
+
+test('a preflop solve takes the place of a solve of three only when it names it, and is told of it only which it is', async (t) => {
+  const { json, few, solved, made } = await served(t, { preflopCacheDir: fs.mkdtempSync(path.join(stores, 'cache-')) });
+  const spotId = await few();
+  const { solveId } = await solved(spotId);
+  const start = { seats: 2, stacksBb: [20, 20], anteBbPercent: 0, payouts: null };
+  for (const named of [{}, { replace: `threeway-${'e'.repeat(24)}` }]) {
+    assert.deepEqual(await json('POST', 'preflop-solve', { ...start, ...named }), { status: 409, ok: false, code: 'LAB_OCCUPIED', solve: { solveId, spotId, street: 'river' } }, JSON.stringify(named));
+  }
+  assert.deepEqual([made.length, made[0].terminated], [1, false]);
+  const { status, preflop } = await json('POST', 'preflop-solve', { ...start, replace: solveId });
+  assert.equal(status, 200);
+  assert.match(preflop.solveId, /^preflop-[0-9a-f]{24}$/);
+  assert.deepEqual([made.length, made[0].terminated, made[1].types()], [2, true, ['preflopStart']]);
+  assert.deepEqual(await json('GET', `solve?id=${solveId}`), { status: 404, ok: false, code: 'LAB_NOT_FOUND' });
 });
 
 test('every word about three is written while the drill lock is held, a refusal too', async (t) => {
