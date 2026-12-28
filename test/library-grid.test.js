@@ -63,8 +63,18 @@ test('the bundles: what each holds, and how long and how large it was on the ref
   assert.equal(bundleOf('base').configs.length, 15);
   assert.ok(bundleOf('base').configs.every((id) => configOf(id).icm === null && configOf(id).tree === 'light'));
   assert.deepEqual(configOf('btn-bb-srp-40-light-icm').icm, { stacks: [40, 40, 40, 40, 40, 40], payouts: [5000, 3000, 2000] });
+  // What was measured on the reference machine: seconds and GiB of one flop.
+  assert.deepEqual(CONFIGS.map(({ id, reference: { seconds, gib } }) => `${id} ${seconds} ${gib}`), [
+    'btn-bb-srp-10-light 6.7 0.9', 'btn-bb-srp-20-light 36.3 2', 'btn-bb-srp-40-light 62.7 3.6', 'btn-bb-srp-100-light 68 4.7',
+    'sb-bb-srp-20-light 37.1 1.9', 'sb-bb-srp-40-light 53.8 3.4', 'sb-bb-srp-100-light 72.2 4.5', 'btn-bb-3bp-20-light 1.1 0.4',
+    'btn-bb-3bp-40-light 5.9 0.7', 'btn-bb-3bp-60-light 22.3 1.5', 'btn-bb-3bp-100-light 49.1 2.5', 'co-btn-3bp-20-light 0.7 0.3',
+    'co-btn-3bp-40-light 3.5 0.5', 'co-btn-3bp-60-light 14.3 0.8', 'co-btn-3bp-100-light 23.3 1', 'btn-bb-srp-20-light-icm 124.1 2',
+    'btn-bb-srp-40-light-icm 283 3.6', 'btn-bb-srp-20-standard 130.1 5.6', 'sb-bb-srp-20-standard 126.5 5.8',
+  ]);
   const told = Object.fromEntries(BUNDLES.map((bundle) => { const { items, hours, gib } = bundleReference(bundle); return [bundle.id, [items, ...hours.map((x) => Math.round(x * 10) / 10), gib]]; }));
   assert.deepEqual(told, { base: [735, 5.6, 7.2, 4.7], 'icm-20': [49, 1.5, 1.9, 2], 'icm-40': [49, 3.5, 4.4, 3.6], 'standard-20': [98, 3.1, 4, 5.8], 'base-95': [690, 5.3, 6.7, 4.7] });
+  assert.deepEqual(bundleReference(bundleOf('icm-20')).hours, [0.9, 1.15].map((share) => share * 124.1 * 49 / 3600));
+  assert.ok([BUNDLES, BUNDLES[0], BUNDLES[0].configs, CONFIGS, CONFIGS[0], CONFIGS[0].reference, configOf('btn-bb-srp-40-light-icm').icm.stacks].every(Object.isFrozen), 'they are everybody\'s');
   assert.equal(bundleOf('nothing'), null);
   assert.equal(configOf('nothing'), null);
 });
@@ -96,6 +106,8 @@ test('a configuration is the lab\'s own preset spot on that flop, one the lab wo
     assert.deepEqual(spec, preset.spec);
     assert.deepEqual(source, { kind: 'chart', ...labChart(preset.spotKeys[0]).source, spotKeys: preset.spotKeys });
     assert.deepEqual(spotKeys, preset.spotKeys);
+    // The first of its charts, the one of whoever raised.
+    assert.equal(configSpot(config, 'Tc8d3c', (key) => ({ ...labChart(key), source: { id: key } })).source.id, spotKeys[0]);
     assert.equal(flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth }).taken, true, config.id);
   }
 });

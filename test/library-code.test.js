@@ -76,6 +76,21 @@ test('a file written after the start but before the watch was made is noticed: t
   }
 });
 
+test('a file written in the very moment the service started is taken for one written since', () => {
+  const { watch, at } = program();
+  const latest = Math.max(...['service.js', 'child.js', 'shared.js', 'only-service.js', 'only-child.js'].flatMap((name) => { const { mtimeNs, ctimeNs } = fs.statSync(at(name), { bigint: true }); return [Number(mtimeNs) / 1e6, Number(ctimeNs) / 1e6]; }));
+  assert.deepEqual([watch({ startedAt: latest }).same(), watch({ startedAt: latest + 1 }).same()], [false, true]);
+});
+
+test('unless it is told, a service started when its process did: not when the watch was made', () => {
+  const { dir } = program();
+  for (const [ms, same] of [[-1, true], [1, false]]) {
+    const at = BigInt(Math.round(performance.timeOrigin + ms)) * 1_000_000n;
+    const fsApi = { ...fs, statSync: (file, options) => Object.assign(fs.statSync(file, options), { mtimeNs: at, ctimeNs: at }) };
+    assert.equal(createCodeWatch({ root: dir, entries: ['service.js', 'child.js'], fsApi }).same(), same, String(ms));
+  }
+});
+
 test('each record of a file is looked at, and its text when every record is the same', () => {
   for (const field of ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']) {
     const { watch } = program();

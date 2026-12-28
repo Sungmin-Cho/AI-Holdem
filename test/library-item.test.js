@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { canonicalJson, hashCanonical } from '../shared/decision-observation.js';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
 import { labChart } from '../tools/drill-cli.js';
-import { bundleItems, bundleOf, configOf, configSpot } from '../training/solver/library/grid.js';
+import { lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { CONFIGS, bundleItems, bundleOf, configOf, configSpot } from '../training/solver/library/grid.js';
 import { LIBRARY_LIMITS, SOLVE, decodeItem, encodeItem, flopLines, gapUnits, itemHash, itemSpec, makeItem } from '../training/solver/library/item.js';
 import { madeUpAnswers, madeUpItem, presetItem } from './helpers/library-item.mjs';
 
@@ -52,7 +53,8 @@ test('an item is a flop of two players whose ranges a chart gives', () => {
   assert.throws(() => itemSpec({ spec: { ...spec, kind: 'threeway' }, source }));
   assert.throws(() => itemSpec({ spec: { ...spec, ranges: [...spec.ranges, spec.ranges[0]] }, source }));
   for (const bad of [null, {}, { ...source, kind: 'preflop' }, { ...source, more: 1 }, { ...source, contentSha256: 'ABC' }, { ...source, spotKeys: [] }, { ...source, spotKeys: ['a', 'b', 'c', 'd'] },
-    { ...source, spotKeys: [''] }, { ...source, id: 'x'.repeat(201) }, { ...source, version: 3 }]) assert.throws(() => itemSpec({ spec, source: bad }), { code: 'LIBRARY_SPEC_INVALID' }, JSON.stringify(bad));
+    { ...source, spotKeys: [''] }, { ...source, spotKeys: ['a', 7] }, { ...source, id: 'x'.repeat(201) }, { ...source, id: '' }, { ...source, version: 3 }]) assert.throws(() => itemSpec({ spec, source: bad }), { code: 'LIBRARY_SPEC_INVALID' }, JSON.stringify(bad));
+  for (const good of [{ ...source, id: 'x'.repeat(200), version: '3' }, { ...source, spotKeys: ['a', 'b', 'c'] }]) assert.deepEqual(itemSpec({ spec, source: good }).source, good);
 });
 
 test('the decisions of a flop: each below the action that leads to it, in the order of the actions', () => {
@@ -69,6 +71,21 @@ test('the decisions of a flop: each below the action that leads to it, in the or
     assert.ok(at === 1 || lines[at - 1].path.join() < line.path.join() || line.path.length > lines[at - 1].path.length, 'depth first');
   });
   assert.equal(new Set(lines.map(({ path }) => path.join())).size, lines.length);
+});
+
+test('the decisions of every configuration are those of the tree the kernel solves and answers from', () => {
+  for (const config of CONFIGS) {
+    const { spot } = itemSpec(configSpot(config, 'Tc8d3c', labChart));
+    const met = [];
+    const walk = (node, path) => {
+      if (node.type !== 'decision') return;
+      const { player, pot, toCall, commit, base, actions, children } = node;
+      met.push({ path, player, pot, toCall, commit, base, actions });
+      children.forEach((child, action) => walk(child, [...path, action]));
+    };
+    walk(lazyTree(prepareKernelSpot(spot, { maxBytes: Infinity })).root, []);
+    assert.deepEqual(flopLines(spot).map(({ from, by, ...line }) => line), met, config.id);
+  }
 });
 
 test('a content is read back as it was written, in whole numbers, without a -0', () => {
@@ -96,7 +113,7 @@ test('a content is read back as it was written, in whole numbers, without a -0',
 });
 
 test('the gap is never said smaller than it was, and is at the goal exactly when it was', () => {
-  for (const [share, units] of [[0, 0], [0.003, 3000], [0.005, 5000], [0.0050004, 5001], [0.0029999, 3000], [0.0030000001, 3001], [0.00233, 2330], [0.000001, 1], [1e-9, 1]]) assert.equal(gapUnits(share), units, String(share));
+  for (const [share, units] of [[0, 0], [0.003, 3000], [0.005, 5000], [0.0050004, 5001], [0.0029999, 3000], [0.0030000001, 3001], [0.00233, 2330], [0.000001, 1], [1e-9, 1], [1e6, 1e12]]) assert.equal(gapUnits(share), units, String(share));
   // The numbers next to a whole number of millionths, where a product of doubles falls on the wrong side of it (446 times below, 358 above).
   const double = new Float64Array(1);
   const bits = new BigInt64Array(double.buffer);
@@ -162,6 +179,9 @@ test('a solve that had not ended is no item: it ends at the goal, or at the last
   for (const [iterations, gap] of [[40, 3001], [980, 3001], [0, 0], [10, 0], [130, 100], [1020, 100], [2000, 3001], [-20, 100], [120, -1], [120, 0.5], [120, null], [null, 100], ['120', 100], [1e300, 1]]) {
     assert.equal(taken(at(iterations, gap)), false, `${iterations} ${gap}`);
   }
+  // Measured every twenty iterations, so ended at no other.
+  const ends = Array.from({ length: 1101 }, (_, iterations) => iterations).filter((iterations) => taken(at(iterations, 2800)));
+  assert.deepEqual(ends, Array.from({ length: 50 }, (_, k) => 20 * (k + 1)));
   for (const end of [null, {}, { iterations: 120 }, { iterations: 120, gapShare: 1, more: 1 }]) refusedOf(ITEM, (content) => { content.end = end; });
   // Nor is one made of it.
   const made = (iterations, gapShare) => makeItem(ITEM.spec, { iterations, gapShare }, madeUpAnswers(ITEM));
@@ -230,14 +250,14 @@ test('every number is a whole one in its range, every list as long as the tree s
   for (const change of [
     (node) => { node.push(1); }, (node) => { node.pop(); }, (node) => { node[1] = []; }, (node) => { node[1].push(0); }, (node) => { node[1][0] = 10_001; }, (node) => { node[1][0] = -1; }, (node) => { node[1][0] = 0.5; }, (node) => { node[1][0] = null; },
     (node) => { node[2] = null; }, (node) => { node[2] = {}; }, (node) => { node[2] = []; }, (node, row) => { row.push(1); }, (node, row) => { row.length = 4; }, (node) => { node[2][0] = null; },
-    (node, row) => { row[0] = -1; }, (node, row) => { row[0] = 169; }, (node, row) => { row[0] = 1; }, (node) => { node[2].reverse(); }, (node, row) => { row[0] = 0.5; }, (node, row) => { row[1] = 1_000_001; }, (node, row) => { row[1] = null; },
+    (node, row) => { row[0] = -1; }, (node, row) => { row[0] = 169; }, (node, row) => { row[0] = 1; }, (node) => { node[2].reverse(); }, (node) => { node[2].at(-1)[0] = 169; }, (node, row) => { row[0] = 0.5; }, (node, row) => { row[1] = 1_000_001; }, (node, row) => { row[1] = null; },
     (node, row) => { row[2] = 1.5; }, (node, row) => { row[2] = 1_000_000_001; }, (node, row) => { row[2] = -1_000_000_001; }, (node, row) => { row[2] = '1'; }, (node, row) => { row[3].pop(); }, (node, row) => { row[3][0] = 10_001; }, (node, row) => { row[3][0] = null; },
     (node, row) => { row[4].push(1); }, (node, row) => { row[4][0] = 1_000_000_001; }, (node, row) => { row[4][0] = false; }, (node, row, content) => { content.nodes.pop(); }, (node, row, content) => { content.nodes.push(content.nodes[1]); },
     (node, row, content) => { content.nodes = {}; }, (node, row, content) => { content.more = 1; }, (node, row, content) => { delete content.end; }, (node, row, content) => { content.nodes[1] = null; },
   ]) refusedOf(ITEM, at(change), String(change));
   // What lies at the ends of the ranges is taken, and so is a value that is missing, wherever it is: nobody but a new solve
   // could tell them from others.
-  for (const change of [(node, row) => { row[2] = 1_000_000_000; row[4][0] = -1_000_000_000; }, (node) => { for (const row of node[2]) { row[2] = null; row[4] = row[4].map(() => null); row[1] = 0; } }]) {
+  for (const change of [(node, row) => { row[2] = 1_000_000_000; row[4][0] = -1_000_000_000; node[2].at(-1)[0] = 168; }, (node) => { for (const row of node[2]) { row[2] = null; row[4] = row[4].map(() => null); row[1] = 0; } }]) {
     const content = changed(ITEM, at(change));
     assert.deepEqual(decodeItem(bytesOf(content), ITEM.hash), content);
   }
@@ -273,6 +293,9 @@ test('a content larger than any may be is refused, though everything it says is 
   const large = filled(169);
   assert.ok(large.length > LIBRARY_LIMITS.contentBytes);
   assert.throws(() => decodeItem(large, item.hash), INVALID);
+  // How large that is: a MiB is still looked at, and a byte more is not.
+  assert.throws(() => decodeItem(new Uint8Array(1_048_576), item.hash), { ...INVALID, message: 'what it says' });
+  assert.throws(() => decodeItem(new Uint8Array(1_048_577), item.hash), { ...INVALID, message: 'its size' });
 });
 
 test('bytes made up to do harm are refused, soon, whatever they are', () => {

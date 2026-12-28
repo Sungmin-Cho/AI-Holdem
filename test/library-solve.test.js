@@ -2,8 +2,8 @@
 // that is not of that solve. A child that says what it likes (`scripted`), and the child's own job in this process (flopWorkers).
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
-import { SOLVE_LIMITS, solveItem } from '../tools/library-solve.js';
+import { EventEmitter, getEventListeners } from 'node:events';
+import { SOLVE_LIMITS, solveItem, systemClock } from '../tools/library-solve.js';
 import { icmModel } from '../training/solver/icm-table.js';
 import { admitFlop } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
@@ -81,9 +81,15 @@ test('a solve that ran to the last iteration there may be is an item too', async
   assert.deepEqual(content.end, { iterations: 1000, gapShare: 7100 });
 });
 
+test('a solve that ended just at the goal is one', async () => {
+  const { content } = await solve(scripted(ITEM, { end: endOf(ITEM, { exploitabilityShare: 0.003 }) }));
+  assert.deepEqual(content.end, { iterations: 120, gapShare: 3000 });
+});
+
 test('an end that is not one of a finished solve is no item', async () => {
   const ends = {
-    deadline: { stopped: 'deadline' }, stopped: { stopped: 'stopped' }, failed: { stopped: 'failed' }, running: { running: true }, 'stopped at the last iteration': { stopped: 'stopped', iteration: 1000, revision: 1000, measuredAt: 1000, exploitabilityShare: 0.0071 }, 'another target': { target: 2000 }, 'another revision': { revision: 100 }, 'measured before': { measuredAt: 100 }, 'never measured': { measuredAt: null, exploitabilityShare: null },
+    deadline: { stopped: 'deadline' }, stopped: { stopped: 'stopped' }, failed: { stopped: 'failed' }, running: { running: true }, ...Object.fromEntries(['stopped', 'deadline', 'failed', 'goal', null, undefined].map((stopped) => [`${stopped} at the last iteration`, { stopped, iteration: 1000, revision: 1000, measuredAt: 1000, exploitabilityShare: 0.0071 }])),
+    'another target': { target: 2000 }, 'another revision': { revision: 100 }, 'measured before': { measuredAt: 100 }, 'never measured': { measuredAt: null, exploitabilityShare: null },
     'the goal said, not reached': { exploitabilityShare: 0.0031 }, 'the goal, as rounded': { exploitabilityShare: 0.0030000001 }, 'the last iteration said at the first': { stopped: 'target', iteration: 20, revision: 20, measuredAt: 20, exploitabilityShare: 0.5 },
     'a gap that is none': { exploitabilityShare: NaN }, 'another tree': { decisions: 1235 }, 'other hands': { hands: [400, 501] }, 'one player': { hands: [400] }, 'prizes, of a spot in chips': { icm: { potValues: [1, 1] } }, 'an iteration no measurement falls on': { iteration: 130, revision: 130, measuredAt: 130 },
   };
@@ -126,6 +132,19 @@ test('a refusal, a failure, a death or a trouble of the child ends it at once', 
   const unposted = scripted(ITEM);
   unposted.postMessage = () => { throw new Error('the port is closed'); };
   assert.deepEqual(Object.keys(await solve(unposted)), ['failed']);
+});
+
+test('once it is over nothing listens to the child or the signal any more, but for a trouble told late', async () => {
+  const gives = { item: {}, refusal: { on: (message, _, worker) => { worker.say({ id: message.id, ok: false, code: 'SOLVER_TOO_LARGE', notices: 0 }); return true; } }, death: { on: (message, _, worker) => { worker.emit('exit', 1); return true; } } };
+  for (const [name, options] of Object.entries(gives)) {
+    const worker = scripted(ITEM, options);
+    const { signal } = new AbortController();
+    const solving = solve(worker, ITEM, { signal });
+    const listening = () => [...['message', 'exit', 'error'].map((event) => worker.listenerCount(event)), getEventListeners(signal, 'abort').length];
+    assert.deepEqual(listening(), [1, 1, 1, 1], name);
+    await solving;
+    assert.deepEqual(listening(), [0, 0, 1, 0], name);
+  }
 });
 
 test('a child that says nothing is given up: ten minutes for an answer, the deadline and five for the solve', async () => {
@@ -195,6 +214,24 @@ test('ended between an answer and what is made of it: nothing more is asked, nor
   }
 });
 
+test('the clock of a service: what is asked for runs once, when it was asked for, unless it was taken back', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ran = [];
+  systemClock.after(2000, () => ran.push('two'));
+  systemClock.after(600_000, () => ran.push('ten minutes'));
+  systemClock.after(1000, () => ran.push('taken back'))();
+  t.mock.timers.tick(1999);
+  assert.deepEqual(ran, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(ran, ['two']);
+  t.mock.timers.tick(597_999);
+  assert.deepEqual(ran, ['two']);
+  t.mock.timers.tick(1);
+  assert.deepEqual(ran, ['two', 'ten minutes']);
+  const [before, said, after] = [performance.now(), systemClock.now(), performance.now()];
+  assert.ok(before <= said && said <= after, 'milliseconds');
+});
+
 // ---- the child's own job ------------------------------------------------------------------------------------------
 
 const admitted = (item, { threads = 1, limit = 4 * 1024 ** 3 } = {}) => {
@@ -214,11 +251,15 @@ async function byJob(item, options = {}) {
 
 test('a spot solved by the child\'s own job is an item, and the decisions are those of the spot that was solved', async () => {
   const item = presetItem({ potType: '3bp', tree: 'light', depth: 20 });
-  const { content, engine } = await byJob(item);
-  assert.equal(engine, 'wasm');
+  const { content, engine, threads } = await byJob(item);
+  assert.deepEqual([engine, threads], ['wasm', 1]);
   assert.equal(content.nodes.length, flopLines(item.spec.spot).length);
   assert.ok(content.end.gapShare <= 3000 && content.end.iterations % 20 === 0);
   assert.deepEqual(decodeItem(encodeItem(content), item.hash), content);
+  // On as many threads as were admitted, and the same whatever their number.
+  const two = await byJob(item, { threads: 2 });
+  assert.equal(two.threads, 2);
+  assert.deepEqual(two.content, content);
   // The job of another spot of the same shape: what tells them apart is that a child is asked for one spot only. Its counts do
   // where they differ.
   const other = presetItem({ potType: '3bp', tree: 'light', depth: 20, board: ['Kc', 'Kd', '4h'] });
