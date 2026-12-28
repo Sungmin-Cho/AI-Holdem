@@ -19,6 +19,7 @@ import { CONVERGED_SHARE } from '../training/solver/solution.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { flopWorkers, openRun } from './helpers/lab-flop-worker.mjs';
 import { GAME, SRP, gameOf, scripted } from './helpers/lab-analysis-game.mjs';
+import { TERMS } from './helpers/lab-analysis-service.mjs';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -967,7 +968,7 @@ test('a solve of two takes the place of one of three that it names, and the othe
 
 test('a solve of three and the analysis of a tournament have the one place between them: each takes it from the other it names, once that one is gone', async (t) => {
   const game = gameOf(await scripted([SRP]));
-  const { json, few, solved, over, made } = await served(t, { readGame: async () => structuredClone(game), limits: { ...LAB_LIMITS, terminateMs: 50 } });
+  const { json, few, solved, over, made } = await served(t, { readGame: async () => structuredClone(game), readTerms: async () => structuredClone(TERMS), limits: { ...LAB_LIMITS, terminateMs: 50 } });
   const spotId = await few();
   const three = await solved(spotId);
   assert.deepEqual(await json('POST', 'analysis-start', { gameId: GAME }), { status: 409, ok: false, code: 'LAB_OCCUPIED', solve: { solveId: three.solveId, spotId, street: 'river' } });
