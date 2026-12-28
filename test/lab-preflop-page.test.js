@@ -144,7 +144,7 @@ test('the service of this change offers the tab; the same presets without it (a 
   const service = createLabService({ storeDir: createOwnedTempDir('lab-preflop-page') });
   t.after(() => service.dispose());
   const presets = { ok: true, ...service.presets() };
-  assert.deepEqual(Object.keys(presets.preflop).sort(), ['ante', 'deadlines', 'seats', 'stacksBb']);
+  assert.deepEqual(Object.keys(presets.preflop).sort(), ['ante', 'deadlines', 'eqr', 'seats', 'stacksBb']);
   const page = await open(t, { presets });
   assert.equal(page.$('tab-preflop').hidden, false);
   const { preflop, ...before } = presets;

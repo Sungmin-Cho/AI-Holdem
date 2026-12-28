@@ -13,10 +13,10 @@ import { LAB_CHIP_EV_KO, LAB_HONESTY_KO, LAB_MINE_CHIP_ONLY_KO, LAB_SOLVED_HONES
 import { HAND_CLASSES } from '../shared/poker-eval.js';
 
 const ID = `preflop-${'a'.repeat(24)}`;
-const CAPABLE = { ...PRESETS, labViews: 1, solvedRanges: 1, preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: 15, max: 100 }, ante: { min: 10, max: 100 }, deadlines: { headsUp: 60_000, more: 480_000, graceMs: 60_000 } } };
-const BODY = { seats: 2, stacksBb: [40, 38.5], anteBbPercent: 100, payouts: null };
-const LABELS = ['tree-v2', 'eqr-v1-uncalibrated'];
-const RANGES = { source: 'preflop-solver', method: 'coach', specHash: 'f'.repeat(64), seats: 2, stacksBb: [40, 38.5], anteBbPercent: 100, history: '0r300 1c', eqr: { id: 'v1', status: 'uncalibrated' }, abstraction: LABELS, projection: ['open-size'], depthBb: 38.5, heroOutside: false,
+const CAPABLE = { ...PRESETS, labViews: 1, solvedRanges: 1, preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: 15, max: 100 }, ante: { min: 10, max: 100 }, deadlines: { headsUp: 60_000, more: 480_000, graceMs: 60_000 }, eqr: ['v1', 'v2'] } };
+const BODY = { seats: 2, stacksBb: [40, 38.5], anteBbPercent: 100, payouts: null, eqr: 'v2' };
+const LABELS = ['tree-v2', 'eqr-v2-calibrated', 'flop-bands-filled'];
+const RANGES = { source: 'preflop-solver', method: 'coach', specHash: 'f'.repeat(64), seats: 2, stacksBb: [40, 38.5], anteBbPercent: 100, history: '0r300 1c', eqr: { id: 'v2', status: 'calibrated' }, abstraction: LABELS, projection: ['open-size'], depthBb: 38.5, heroOutside: false,
   played: { blind: 100, stacks: [{ position: 'SB', chips: 4000, solved: 40 }, { position: 'BB', chips: 3850, solved: 38.5 }], raises: [{ name: 'open-size', chips: 340, solved: 3 }], pot: { chips: 780, solved: 7 }, behind: { chips: 3410, solved: 34.5 } } };
 const classes = Object.fromEntries(HAND_CLASSES.map((cls) => [cls, { mass: 0.5, strategy: [0.2, 0.3, 0.5], value: 0.1 }]));
 // (what the lab's views read besides a node, as test/lab-views-page.test.js scripts it)
@@ -43,7 +43,7 @@ function solvedService({ presets = CAPABLE, answers = {} } = {}) {
     },
     '/api/lab/hand-spot': (body) => {
       if (svc.locked) return { ok: false, code: svc.locked };
-      if (pre.unsolved) return { ok: true, eligible: false, reason: 'preflop-unsolved', preflop: BODY };
+      if (pre.unsolved) return { ok: true, eligible: false, reason: 'preflop-unsolved', preflop: { ...BODY, eqr: body.eqr ?? 'v1' } };
       svc.spot = { spotId: `solved-${body.decisionId}`, street: body.street ?? 'turn' };
       svc.streets[svc.spot.spotId] = svc.spot.street;
       const flop = body.street === 'flop';
@@ -127,7 +127,7 @@ test('S7: a decision whose game has no solve: said so in its row, its game solve
   assert.match(page.$('flop-hand-panel').textContent, /아래 목록에서는 프리플랍 풀이의 레인지로/);
   pressIn(solvedBox(page), '턴');
   await page.settled();
-  assert.deepEqual(svc.sent('/api/lab/hand-spot').map(({ body }) => body), [{ gameId: GAME, handNo: 7, decisionId: 'd-turn', tree: 'light', ranges: 'preflop' }]);
+  assert.deepEqual(svc.sent('/api/lab/hand-spot').map(({ body }) => body), [{ gameId: GAME, handNo: 7, decisionId: 'd-turn', tree: 'light', ranges: 'preflop', eqr: 'v2' }]);
   assert.ok(solvedBox(page).textContent.includes(reasonText('preflop-unsolved')));
   assert.equal(svc.sent('/api/lab/preflop-solve').length, 0, 'the page starts nothing on its own');
   // the form says something else: it is not what is sent
@@ -159,7 +159,7 @@ test('S7: a decision whose game has no solve: said so in its row, its game solve
   const other = await open(t, { svc: again.svc, search: HAND });
   pressIn(solvedBox(other), '플랍');
   await other.settled();
-  assert.deepEqual(again.svc.sent('/api/lab/hand-spot')[0].body, { gameId: GAME, handNo: 7, decisionId: 'd-flop', tree: 'light', street: 'flop', ranges: 'preflop' });
+  assert.deepEqual(again.svc.sent('/api/lab/hand-spot')[0].body, { gameId: GAME, handNo: 7, decisionId: 'd-flop', tree: 'light', street: 'flop', ranges: 'preflop', eqr: 'v2' });
   assert.equal(again.svc.sent('/api/lab/solve', 'POST').length, 0, 'a flop shows first what it takes');
   assert.match(other.estimate(), /메모리/);
 });
@@ -288,7 +288,7 @@ test('S9: where a service solves tournament hands for their prizes, one with a s
   pressIn(solvedBox(page), '턴');
   await page.settled();
   await solves(page);
-  assert.deepEqual(Object.keys(svc.sent('/api/lab/hand-spot')[0].body).sort(), ['decisionId', 'gameId', 'handNo', 'ranges', 'tree']);
+  assert.deepEqual(Object.keys(svc.sent('/api/lab/hand-spot')[0].body).sort(), ['decisionId', 'eqr', 'gameId', 'handNo', 'ranges', 'tree']);
   assert.ok(page.view().includes(LAB_MINE_CHIP_ONLY_KO), page.view().slice(0, 600));
   assert.match(page.$('help-post-mine').textContent, /토너먼트 핸드도 칩 EV로 풉니다/);
   assert.doesNotMatch(page.$('help-post-mine').textContent, /그 게임의 상금으로 풉니다/);

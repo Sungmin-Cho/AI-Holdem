@@ -4,6 +4,7 @@
 // finds its cell of the 13x13 grid.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EQR_V2_FOUND } from '../server/drill-public/lab-format.js';
 import { PREFLOP_CLAIM_KO, PREFLOP_GONE_KO, PREFLOP_HONESTY_KO, PREFLOP_ICM_CLAIM_KO, PREFLOP_ICM_FLAT_KO, PREFLOP_UNSUPPORTED_KO, abstractionLine, preflopActionLabel, preflopCells,
   preflopDetail, preflopError, preflopHistoryLine, preflopPositions, preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView, preflopUnits } from '../server/drill-public/lab-format.js';
 import { PREFLOP_ORDERS_V3 } from '../shared/preflop-key.js';
@@ -325,4 +326,49 @@ test('B2b caps: a six-seat result in prize money whose caps keep three seats at 
   // said once over every label of the result
   const said = six.abstraction.map((label) => abstractionLine(label, six)).join(' ');
   assert.equal(said.split('ICM 6인은').length - 1, 1, said);
+});
+
+// ---------------------------------------------------------------- the calibrated table (#498 PR-C2, DESIGN §14.3.8)
+test('C2: what a result on table v2 says of its flop ends: where the numbers come from, how far off they were, what they cannot say', () => {
+  const line = abstractionLine('eqr-v2-calibrated');
+  for (const said of [/표 v2/, /헤즈업 플랍 풀이/, /칩 EV/, /작은 트리/, /같은 스택의 판/, /상황 24개/, /추정했습니다|구별되지 않았습니다/, /팟보다 많이 가져가는 강한 패/, /실제보다 낮게/]) assert.match(line, said);
+  // the numbers are the validation's, and v1's is said to be v1's
+  const { situations, v2, v1 } = EQR_V2_FOUND;
+  assert.ok(line.includes(`상황 ${situations}개`) && line.includes(`v1은 약 ${v1.points}%p`));
+  if (v2.kind !== 'unresolved') assert.ok(line.includes(`RMS ${v2.kind === 'about' ? '약 ' : ''}${v2.points}%p`));
+  assert.doesNotMatch(line, /보정 전|정답|GTO/);
+  assert.doesNotMatch(line, /ICM/);
+  // in prize money: that the fit was in chips
+  const icm = { utility: { kind: 'icm', prizes: [6000, 4000], outcome: 'icm-outcome-v1' }, seats: 2, abstraction: [] };
+  assert.match(abstractionLine('eqr-v2-calibrated', icm), /맞춘 풀이는 칩 EV이고 ICM으로 맞추지 않았습니다/);
+  // v1 is said as it was
+  assert.equal(abstractionLine('eqr-v1-uncalibrated'), '플랍까지 간 끝의 실현 에퀴티(EQR)는 표 v1의 값이고, 보정 전입니다.');
+});
+
+test('C2: what of table v2 was not measured is said by labels of their own: a filled band, three seats carried over', () => {
+  assert.match(abstractionLine('flop-bands-filled'), /재지 않은 SPR 구간/);
+  const three = abstractionLine('three-seat-realization-carried');
+  for (const said of [/헤즈업에서 옮긴 값/, /3인 플랍으로 검증하지 않았습니다/, /덧셈 정규화/, /−0\.024보다 작아지지는 않습니다/]) assert.match(three, said);
+  assert.doesNotMatch(three, /0\.057|0\.0084|표 v1/, 'nothing that was measured of v1');
+  // with prizes: cut at 0, how much of the reached mass that was, and what a decomposed solve keeps
+  const icm = (abstraction, clippedShare) => ({ utility: { kind: 'icm', prizes: [5000, 3000, 2000], outcome: 'icm-outcome-v1' }, seats: 4, abstraction, icmClip: { clippedShare } });
+  const cut = abstractionLine('three-seat-realization-carried', icm(['three-way-rank-16'], 0.0123));
+  for (const said of [/헤즈업에서 옮긴 값/, /0에서 잘라 다시 나눕니다/, /1\.23%/, /분해한 선형 부분의 오차/]) assert.match(cut, said);
+  assert.doesNotMatch(abstractionLine('three-seat-realization-carried', icm([], 0)), /분해한/);
+  // (the names do not read as a table's: `eqr-<id>-<status>`)
+  for (const label of ['flop-bands-filled', 'three-seat-realization-carried']) assert.doesNotMatch(label, /^eqr-(.+)-([a-z]+)$/);
+});
+
+test('C2: the EVs that were compared on table v1 say so on a result of v2, and are worded as they were on one of v1', () => {
+  const labels = (eqr) => ['tree-v2', 'caps-3322', 'independent-seats', 'three-way-rank-16', eqr];
+  const said = (eqr, utility) => labels(eqr).map((label) => abstractionLine(label, { seats: 6, abstraction: labels(eqr), utility }));
+  const prizes = { kind: 'icm', prizes: [5000, 3000, 2000], outcome: 'icm-outcome-v1' };
+  for (const utility of [{ kind: 'chip' }, prizes]) {
+    const [old, now] = [said('eqr-v1-uncalibrated', utility), said('eqr-v2-calibrated', utility)];
+    assert.ok(old.every((line) => !line.includes('로 잰 값)')));
+    assert.match(now[1], /최대 0\.032BB 달라졌습니다\(그 시제품의 보정 전 EQR로 잰 값\)\(블라인드의/);
+    if (utility === prizes) assert.match(now[3], /최대 0\.00015 상금 등가 BB\(보정 전 EQR 표 v1로 잰 값\)였습니다/); else assert.equal(now[3], old[3], 'shares alone: no table is in them');
+    // every figure of EV in the sentences of a v2 result is attributed
+    for (const line of now.slice(0, 4)) if (/EV/.test(line) && /\d(BB| 상금 등가 BB)/.test(line) && /최대/.test(line)) assert.match(line, /보정 전 EQR( 표 v1)?로 잰 값/);
+  }
 });

@@ -46,7 +46,7 @@ import { createIcmSlot, ICM_LIMITS } from './lab-icm-slot.js';
 import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
 import { APART_KIND, apartRow, appendTrainerRow, countApart, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
-import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_EQR, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
 import { preflopEstimator } from '../training/preflop-solver/footprint.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
@@ -1294,10 +1294,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   }
 
   // A played decision's spot of which everything is said inside the gate (handSpot): a flop decision's, and one of any street with the ranges
-  // of a finished preflop solve (`preflop`; else the chart's; #498 PR-C3). A flop spot is made like a preset
+  // of a finished preflop solve (`eqr`, the solve's EQR table, or null for the chart's ranges; #498 PR-C3). A flop spot is made like a preset
   // one: refused when its tree is larger than a flop spot of its pot, stack and starting depth may be (its own templates counted, with its line
   // and the size taken), and said with its estimate; whether it fits in memory, the estimate says and its solve decides.
-  async function handSpotInside({ gameId, handNo, decisionId, tree, prizes = false, ante = false, flop = true, preflop = false }, send) {
+  async function handSpotInside({ gameId, handNo, decisionId, tree, prizes = false, ante = false, flop = true, eqr = null }, send) {
     let made;
     let spec;
     let digest;
@@ -1306,7 +1306,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     try {
       if (!readHand) throw coded('NOT_FOUND');
       if (!Object.hasOwn(flop ? FLOP_TREE_PRESETS : TREE_PRESETS, tree)) throw coded('LAB_SPEC_INVALID', 'tree preset');
-      const solved = preflop ? preflopSolves() : null;
+      const solved = eqr === null ? null : preflopSolves(eqr);
       const dto = await readHand(gameId, handNo);
       open();
       try { made = replaySpot(dto.replay, decisionId, chartOf, { tree, streets: flop ? FLOP_STREETS : REPLAY_STREETS, ante, solved }); } catch (error) { throw translate(error); }
@@ -1323,7 +1323,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     } catch (error) { return refuse(send, error); }
     // Why a decision cannot be solved says nothing a chart holds.
     // (With no finished solve of the hand's game, which game that is: the body of the start that solves it.)
-    if (!made.eligible) return say([], send, () => ({ eligible: false, reason: made.reason, ...(made.preflop === undefined ? {} : { preflop: { seats: 2, ...made.preflop, payouts: null } }) }));
+    if (!made.eligible) return say([], send, () => ({ eligible: false, reason: made.reason, ...(made.preflop === undefined ? {} : { preflop: { seats: 2, ...made.preflop, payouts: null, eqr } }) }));
     return say(made.spotKeys, send, () => {
       const estimate = flop ? { estimate: estimateOf({ spec, context }, kernelSpot, settingsOf(true, {})) } : {};
       return { eligible: true, spotId: keep({ spec, digest, context, hero: made.hero, spotKeys: made.spotKeys }),
@@ -1900,9 +1900,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
     return result;
   }
-  /** The finished solves of two-seat games, as a played hand asks for them (training/solver/from-replay.js `solved`). None is started. */
-  function preflopSolves() {
-    const parsedOf = ({ stacksBb, anteBbPercent }) => preflopParsed({ seats: 2, stacksBb, anteBbPercent, payouts: null });
+  /** The finished solves of two-seat games with the EQR table named, as a played hand asks for them (training/solver/from-replay.js `solved`). None is started. */
+  function preflopSolves(eqr) {
+    if (!LAB_EQR.includes(eqr)) throw coded('LAB_SPEC_INVALID', 'eqr');
+    const parsedOf = ({ stacksBb, anteBbPercent }) => preflopParsed({ seats: 2, stacksBb, anteBbPercent, payouts: null, eqr });
     return {
       treeOf(game) { const { spec, tables } = parsedOf(game); return buildTree(spec, tables); },
       find(game) {
@@ -2052,8 +2053,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     entry.watchdog.unref?.();
     // The start goes first: the child picks its job by its first message (tools/lab-solver-child.js). The utility only for a solve in
     // prize money (#498 PR-B2b, DESIGN §13.2): a chip start is B2a's message, the same bytes.
-    const { seats, stacks, ante } = parsed.request;
-    const request = { seats, stacks: [...stacks], ante, gainTarget, ...(parsed.utility === undefined ? {} : { utility: parsed.utility }) };
+    // (the EQR table only for a request that names another than v1, #498 PR-C2: a child of files that know no other solves v1's)
+    const { seats, stacks, ante, eqr } = parsed.request;
+    const request = { seats, stacks: [...stacks], ante, gainTarget, ...(parsed.utility === undefined ? {} : { utility: parsed.utility }), ...(eqr === undefined ? {} : { eqr }) };
     ask(entry, 'preflopStart', { request, specHash: parsed.hash, tables, deadlineMs,
       workers: admitted.threads, active: entry.active, maxBytes: admitted.allowance })
       .then(() => { if (pre === entry && entry.state === 'starting') entry.state = 'running'; }, () => { void endPreflop(entry, 'failed', failedAs(entry, 'LAB_FAILED')); });
@@ -2127,7 +2129,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         threeway: { ...threewayPresetOptions(), deadlineMs: { ...THREEWAY_DEADLINES } },
         // The preflop tab (#498 PR-B1): what a request may name and how long a solve may take. A service without it has no tab.
         preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: LAB_STACK_BB.min, max: LAB_STACK_BB.max }, ante: { min: LAB_ANTE_PERCENT.min, max: LAB_ANTE_PERCENT.max },
-          deadlines: { headsUp: preLimits.deadlineMs.headsUp, more: preLimits.deadlineMs.more, graceMs: preLimits.graceMs } },
+          deadlines: { headsUp: preLimits.deadlineMs.headsUp, more: preLimits.deadlineMs.more, graceMs: preLimits.graceMs },
+          // the EQR tables a request may name (#498 PR-C2): a page names one only to a service that lists it, and only if it can say what it is
+          eqr: [...LAB_EQR] },
         ...(solvedRanges ? { solvedRanges: 1 } : {}) };
     },
 
@@ -2309,8 +2313,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
 
     /**
      * A played hand's flop, turn and river decisions, each with whether it may be asked for with the ranges of a finished preflop solve (`ranges=preflop`,
-     * #498 PR-C3): a two-seat table's, with or without an ante. Whether there is such a solve is not looked at (the request for a
-     * decision without one is answered `preflop-unsolved`). Said inside the gate, as `handFlop`. A larger table has none: `table: 'more'`.
+     * #498 PR-C3): a two-seat table's, with or without an ante. Whether there is such a solve is not looked at (which EQR table, the request for a
+     * decision says; one without a solve is answered `preflop-unsolved`). Said inside the gate, as `handFlop`. A larger table has none: `table: 'more'`.
      */
     async handSolved({ gameId, handNo }, send) {
       open();
@@ -2321,7 +2325,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         open();
         const more = Object.keys(dto.replay?.startStacks ?? {}).length > 2;
         const decisions = [];
-        if (!more) for (const row of replayDecisionRows(dto.replay, chartOf, { streets: [...FLOP_STREETS, ...REPLAY_STREETS], solved: { treeOf: preflopSolves().treeOf } })) {
+        if (!more) for (const row of replayDecisionRows(dto.replay, chartOf, { streets: [...FLOP_STREETS, ...REPLAY_STREETS], solved: { treeOf: preflopSolves('v1').treeOf } })) {
           decisions.push(row);
           await yieldTurn();
           open();
@@ -2339,10 +2343,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
      * `ante`: a hand with a big-blind ante is solved too, the ante dead money in its pot and the ranges those of the chart, which
      * knows none (`context.ranges.projection` names it); without it such a hand is refused for it.
      */
-    async handSpot({ gameId, handNo, decisionId, tree = 'standard', street = null, prizes = false, ante = false, ranges = null }, send) {
+    async handSpot({ gameId, handNo, decisionId, tree = 'standard', street = null, prizes = false, ante = false, ranges = null, eqr = 'v1' }, send) {
       open();
-      // (`ranges: 'preflop'`, #498 PR-C3: with the ranges of a finished preflop solve of the hand's own game, in chips.)
-      if (ranges === 'preflop') return handSpotInside({ gameId, handNo, decisionId, tree, flop: street === 'flop', preflop: true }, send);
+      // (`ranges: 'preflop'`, #498 PR-C3: with the ranges of a finished preflop solve of the hand's own game, in chips; `eqr` its table.)
+      if (ranges === 'preflop') return handSpotInside({ gameId, handNo, decisionId, tree, flop: street === 'flop', eqr }, send);
       if (street === 'flop') return handSpotInside({ gameId, handNo, decisionId, tree, prizes, ante }, send);
       if (!readHand) throw coded('NOT_FOUND');
       if (!Object.hasOwn(TREE_PRESETS, tree)) throw coded('LAB_SPEC_INVALID', 'tree preset');
@@ -2778,7 +2782,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     // finished result leave through the gate with no spot keys: a measurement run that is open locks them (GRID_LOCKED).
 
     /**
-     * Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts, replace }` (DESIGN §11.4). A request whose result is held
+     * Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts, eqr?, replace }` (DESIGN §11.4; `eqr`: §14.3.8). A request whose result is held
      * or in the cache is answered with a record of it, done, and nothing live is looked at; a live solve of the same spec is that
      * solve. (The result is looked for again once the start has its turn, and once the place is cleared: #498 PR-B2b reviews r4, r5.) Otherwise its tables are checked, then what it is let have, then the tables are read, and only then is the place cleared
      * (when `replace` names what holds it). Nothing waits for the child.

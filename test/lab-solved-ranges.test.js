@@ -184,11 +184,12 @@ test('S7: a hand of a two-seat table with an ante: its decisions are listed as o
   // the lists there were refuse the same hand as ever
   assert.ok((await json('GET', `hand?game=${game.gameId}&hand=1`)).decisions.every(({ reason }) => reason === 'ante' || reason === 'street'));
   const wanted = { seats: 2, stacksBb: [40, 40], anteBbPercent: 100, payouts: null };
-  for (const street of ['flop', 'turn', 'river']) {
-    assert.deepEqual(await json('POST', 'hand-spot', askFor(game, street)), { status: 200, ok: true, eligible: false, reason: 'preflop-unsolved', preflop: wanted }, street);
+  for (const street of ['flop', 'turn', 'river']) for (const eqr of ['v1', 'v2']) {
+    assert.deepEqual(await json('POST', 'hand-spot', askFor(game, street, { eqr })), { status: 200, ok: true, eligible: false, reason: 'preflop-unsolved', preflop: { ...wanted, eqr } }, `${street} ${eqr}`);
   }
   assert.equal(it.made.length, 0, 'the lab starts no solve on its own');
   const unsolved = await json('POST', 'hand-spot', askFor(game, 'turn'));
+  assert.deepEqual(unsolved.preflop, { ...wanted, eqr: 'v1' }, 'no table named: v1\'s');
   // the body as it was given
   const started = await json('POST', 'preflop-solve', unsolved.preflop);
   assert.equal(started.status, 200, JSON.stringify(started));
@@ -203,6 +204,8 @@ test('S7: a hand of a two-seat table with an ante: its decisions are listed as o
     assert.deepEqual([ranges.source, ranges.history, ranges.eqr.id, ranges.projection, ranges.depthBb], ['preflop-solver', '0r300 1c', 'v1', [], 40]);
     assert.deepEqual([ranges.played.blind, ranges.played.pot, ranges.played.behind], [50, { chips: 350, solved: 7 }, { chips: 1800, solved: 36 }]);
   }
+  // of the other table there is still none
+  assert.equal((await json('POST', 'hand-spot', askFor(game, 'turn', { eqr: 'v2' }))).reason, 'preflop-unsolved');
   // the turn decision is solved as any turn decision
   const turn = await json('POST', 'hand-spot', askFor(game, 'turn'));
   const solving = await json('POST', 'solve', { spotId: turn.spotId, iterations: 3 });
@@ -258,15 +261,14 @@ test('S7: a tournament hand with a solve\'s ranges is solved in chips, whatever 
   }
 });
 
-test('S7: a solve of the same game in prize money is not that game\'s; one that stopped at its limit is no source; one back from the disk is; the shape\'s limit is its own refusal', async (t) => {
+test('S7: a solve of the same game in prize money or of the other table is not that game\'s; one that stopped at its limit is no source; one back from the disk is; the shape\'s limit is its own refusal', async (t) => {
   const game = await duel();
   const it = await served(t, { readHand: readerOf(game) });
   const { json, cache } = it;
   writeCrafted(cache, { ...HU, payouts: [6000, 4000] });
+  writeCrafted(cache, { ...HU, eqr: 'v2' }, { converged: false });
   assert.equal((await json('POST', 'hand-spot', askFor(game, 'turn'))).reason, 'preflop-unsolved');
-  const limited = await served(t, { readHand: readerOf(game) });
-  writeCrafted(limited.cache, HU, { converged: false });
-  assert.deepEqual(await limited.json('POST', 'hand-spot', askFor(game, 'turn')), { status: 200, ok: true, eligible: false, reason: 'preflop-unconverged' });
+  assert.deepEqual(await json('POST', 'hand-spot', askFor(game, 'turn', { eqr: 'v2' })), { status: 200, ok: true, eligible: false, reason: 'preflop-unconverged' });
   writeCrafted(cache, HU, { chance: even });
   assert.equal((await json('POST', 'hand-spot', askFor(game, 'turn'))).eligible, true);
   // (pushed out of what is held by two others, it is read again; and with the disk's copy gone too there is none)
@@ -281,12 +283,11 @@ test('S7: a solve of the same game in prize money is not that game\'s; one that 
   writeCrafted(other.cache, { ...HU, stacksBb: [100, 100] }, { chance: even });
   const large = await other.json('POST', 'hand-spot', askFor(deep, 'flop', { tree: 'standard' }));
   assert.deepEqual([large.status, large.code, large.reason, large.depth], [413, 'LAB_TOO_LARGE', 'shape', 100]);
-  for (const [body, code] of [[askFor(deep, 'turn', { tree: 'huge' }), 'LAB_SPEC_INVALID'], [askFor(deep, 'turn', { tree: 'minimal' }), 'LAB_SPEC_INVALID'], [{ ...askFor(deep, 'turn'), ranges: 'chart' }, 'USAGE'],
-    [askFor(deep, 'turn', { eqr: 'v1' }), 'USAGE']]) assert.equal((await other.json('POST', 'hand-spot', body)).code, code, JSON.stringify(body));
+  for (const [body, code] of [[askFor(deep, 'turn', { tree: 'huge' }), 'LAB_SPEC_INVALID'], [askFor(deep, 'turn', { tree: 'minimal' }), 'LAB_SPEC_INVALID'], [askFor(deep, 'turn', { eqr: 'v9' }), 'LAB_SPEC_INVALID'], [{ ...askFor(deep, 'turn'), ranges: 'chart' }, 'USAGE'],
+    [{ ...askFor(deep, 'turn'), ranges: undefined, eqr: 'v1' }, 'USAGE']]) assert.equal((await other.json('POST', 'hand-spot', body)).code, code, JSON.stringify(body));
   // the big blind never calls in the solve: it has no range to be there with
-  const folds = await served(t, { readHand: readerOf(deep) });
-  writeCrafted(folds.cache, { ...HU, stacksBb: [100, 100] }, { chance: (node, i) => (node.history === '0r300' && node.actions[i] === 'c' ? 0 : 1) });
-  for (const street of ['flop', 'turn']) assert.deepEqual(await folds.json('POST', 'hand-spot', askFor(deep, street)), { status: 400, ok: false, code: 'LAB_RANGE_EMPTY' });
+  writeCrafted(other.cache, { ...HU, stacksBb: [100, 100], eqr: 'v2' }, { chance: (node, i) => (node.history === '0r300' && node.actions[i] === 'c' ? 0 : 1) });
+  for (const street of ['flop', 'turn']) assert.deepEqual(await other.json('POST', 'hand-spot', askFor(deep, street, { eqr: 'v2' })), { status: 400, ok: false, code: 'LAB_RANGE_EMPTY' });
 });
 
 test('S5: a table of more seats has no such list; a hand of two dealt in at a larger table has one; other seats\' cards and what came later change nothing', async (t) => {

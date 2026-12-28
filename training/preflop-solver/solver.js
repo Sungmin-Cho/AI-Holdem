@@ -13,7 +13,7 @@ import { specHash } from './identity.js';
 import {
   createCore, planSplit, runSync, sameThreadTransport,
 } from './split.js';
-import { abstractionOf, joinUsage, usageOfEnds } from './labels.js';
+import { abstractionOf, joinUsage, tableMarks, usageOfEnds } from './labels.js';
 import { gatherArrays } from './result.js';
 import {
   KERNEL_VERSION, LOWRANK_ICM_VERSION, LOWRANK_TERMS, LOWRANK_VERSION, RESULT_SCHEMA,
@@ -125,7 +125,9 @@ export function prepareSolve(spec, tables, model, {
     sampledTriple: model.sampledTriple === true,
     exact: exact === true,
     rank,
-    eqr: tables.eqr === null ? null : { id: tables.eqr.id, status: tables.eqr.status },
+    eqr: tables.eqr === null ? null : {
+      id: tables.eqr.id, status: tables.eqr.status, ...tableMarks(tables.eqr, tree.terminals.filter((t) => t.kind === 'flop').map((t) => endState(tree, t).flop)),
+    },
     ...(icm ? { utility: 'icm' } : {}),
   };
   const usage = usageOfEnds(tree.terminals.map((t) => ({ kind: t.kind, k: t.inSeats.length })), model.kind);

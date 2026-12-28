@@ -3,9 +3,10 @@
 // its first message is a `preflopStart` (tools/lab-solver-child.js) and loads it then; a child of a postflop solve never
 // loads it. Like the postflop job it reads and writes no file and answers only what the service asks:
 //
-//   preflopStart { request: { seats, stacks, ante, gainTarget, utility? }, specHash, tables: { pair: { bytes, sha256 },
+//   preflopStart { request: { seats, stacks, ante, gainTarget, utility?, eqr? }, specHash, tables: { pair: { bytes, sha256 },
 //                  triple? }, deadlineMs, workers, active, maxBytes }
-//                  (utility: the ICM spec utility of a request with prizes, #498 PR-B2b; none for chip EV)
+//                  (utility: the ICM spec utility of a request with prizes, #498 PR-B2b; none for chip EV. eqr: the EQR table the request
+//                  names, #498 PR-C2; none is v1, so a service that knows no other gets the solve it hashed)
 //                → { status } once the solve is prepared; a second one: LAB_BUSY
 //   result       → { bytes } (the result's encoding) once the solve is done; before: LAB_NOT_READY. Once that answer
 //                  was written, `measured` (below) is said once
@@ -112,6 +113,7 @@ export function createPreflopJob({
       const { spec, tables: resolved } = resolveSpec({
         schema: SPEC_SCHEMA, seats: request.seats, stacks: request.stacks, ante: request.ante, gainTarget: request.gainTarget,
         ...(request.utility === undefined ? {} : { utility: request.utility }),
+        ...(request.eqr === undefined ? {} : { eqr: request.eqr }),
       });
       state.maxIterations = spec.maxIterations;
       const icm = spec.utility?.kind === 'icm';

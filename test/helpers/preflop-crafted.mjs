@@ -22,7 +22,7 @@ export const uneven = (node, i, c) => 1 + ((c * 7 + i * 5 + node.history.length 
 export const even = () => 1;
 
 /**
- * A result of the lab request `body` (`{ seats, stacksBb, anteBbPercent, payouts }`), not solved: `chance(node, action, class)` are the weights of
+ * A result of the lab request `body` (`{ seats, stacksBb, anteBbPercent, payouts, eqr? }`), not solved: `chance(node, action, class)` are the weights of
  * a class's actions. `change(result)` last. Returns { bytes, hash }.
  */
 export function craftedResult(body, { chance = uneven, converged = true, abstraction = null, gainTarget = 0.009, change = null } = {}) {

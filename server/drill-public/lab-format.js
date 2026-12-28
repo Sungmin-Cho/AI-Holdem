@@ -1560,6 +1560,17 @@ function icmSixCapsLine(digits) {
   return from === undefined ? '' : ` ICM 6인은 칩 EV 6인(단계마다 3명)과 달리 ${from}부터 두 좌석까지만 팟에 남깁니다. 세 좌석이 남는 끝은 ICM 계산이 무거워 풀이 시간을 맞추려고 줄였고, 이 상한이 ICM 값을 얼마나 바꾸는지는 재지 않았습니다.`;
 }
 
+// (#498 PR-C2, DESIGN §14.3.8) The EQR table this file has the sentences of: what the page asks the service for (lab.js).
+export const LAB_EQR_TABLE = 'v2';
+// What the validation of table v2 found (training/preflop-solver/eqr-v2-validation.json; a test reads the numbers there): over how many situations,
+// and the error of a class's share, of the table and of v1, as toldError tells it (percentage points).
+export const EQR_V2_FOUND = Object.freeze({ situations: 24, v2: Object.freeze({ kind: 'about', points: 0 }), v1: Object.freeze({ kind: 'about', points: 0 }) });
+function eqrV2Line(icm) {
+  const { situations, v2, v1 } = EQR_V2_FOUND;
+  const size = v2.kind === 'about' ? `RMS 약 ${v2.points}%p로 추정했습니다` : v2.kind === 'at-most' ? `RMS ${v2.points}%p 이하로 추정했습니다` : '잡음과 구별되지 않았습니다';
+  return `플랍까지 간 끝의 실현 에퀴티(EQR)는 표 v2의 값입니다. 이 연구실의 헤즈업 플랍 풀이(칩 EV, 벳 50%·레이즈 60% 한 번·올인만 있는 작은 트리)에 맞춘 값이고, 같은 스택의 판에서 골라 따로 둔 상황 ${situations}개에서 손패 분류별 팟 몫이 그 풀이와 다른 정도를 ${size}(보정하지 않은 표 v1은 약 ${v1.points}%p). 팟보다 많이 가져가는 강한 패는 팟 전체까지만 나타내므로 실제보다 낮게 봅니다.${icm ? ' 맞춘 풀이는 칩 EV이고 ICM으로 맞추지 않았습니다.' : ''}`;
+}
+
 /**
  * The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. `summary`, the
  * result's: some labels say more of a result in prize money (#498 PR-B2b, DESIGN §13.8); without it a label is said as for chip EV.
@@ -1567,13 +1578,15 @@ function icmSixCapsLine(digits) {
 export function abstractionLine(label, summary = null) {
   // (`labels.map(abstractionLine)` passes an index here: not a summary of a result in prize money, so the chip sentences)
   const icm = preflopUnits(summary).icm;
+  // (#498 PR-C2: the EVs that some sentences compare were measured on table v1; a result of another table says so of them)
+  const onV1 = (Array.isArray(summary?.abstraction) ? summary.abstraction : []).includes('eqr-v2-calibrated') ? '(보정 전 EQR 표 v1로 잰 값)' : '';
   if (label === 'tree-v1') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나(크기 표 v1), 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 뒤에는 레이즈가 없습니다. 올인을 콜한 뒤 남은 칩은 쓰지 않고 바로 쇼다운합니다.';
   // (#498 PR-B2a, DESIGN §12.3: the mixed end of a stack per seat, and its limit by an example; the sentence of v1 stays for an old
   // service's result)
   if (label === 'tree-v2') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나(크기 표 v1), 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 레이즈 뒤에는 레이즈가 없습니다. 짧은 스택이 콜로 올인한 뒤에도 남은 좌석은 레이즈할 수 있고, 팟에 두 좌석 이상이 남은 채 한 좌석이라도 칩을 다 넣고 베팅이 끝나면 남은 좌석도 더 걸지 않고 바로 쇼다운합니다. 예를 들어 100·100·100·15BB(앤티 100%)에서 두 좌석이 30.36BB씩 넣은 뒤 15BB인 BB가 콜로 올인해 베팅이 끝나면, 두 좌석은 69.64BB씩 남긴 채 쇼다운합니다.';
   const caps = /^caps-([0-9]+)$/.exec(label);
   // (DESIGN §7, J4: what the caps change, as the prototype before the design measured it, and what it did not measure)
-  if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다. 설계 전 시제품에서 3벳부터 2명으로 줄이면 상한 3과 견줘 블라인드 밖 좌석의 EV가 6인 100BB에서 최대 0.018BB, 9인 100BB에서 최대 0.032BB 달라졌습니다(블라인드의 차이와 상한 3 자체의 효과는 재지 않았습니다).${icm && summary?.seats === 6 ? icmSixCapsLine(caps[1]) : ''}`;
+  if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다. 설계 전 시제품에서 3벳부터 2명으로 줄이면 상한 3과 견줘 블라인드 밖 좌석의 EV가 6인 100BB에서 최대 0.018BB, 9인 100BB에서 최대 0.032BB 달라졌습니다${onV1 && '(그 시제품의 보정 전 EQR로 잰 값)'}(블라인드의 차이와 상한 3 자체의 효과는 재지 않았습니다).${icm && summary?.seats === 6 ? icmSixCapsLine(caps[1]) : ''}`;
   if (label === 'independent-seats') return '좌석 사이의 카드 제거를 무시한 독립 좌석 근사입니다.';
   if (label === 'triple-table-sampled') return '3인 쇼다운 확률은 표본으로 만든 표에서 옵니다(몬테카를로 잡음 RMS 0.45%p). 3인 테이블에서는 한 좌석이 접은 뒤 두 좌석의 올인도 이 표에서 옵니다. 4인 이상에서 두 좌석만 남은 올인은 정확한 2인 표의 값입니다.';
   const rank = /^three-way-rank-([0-9]+)$/.exec(label);
@@ -1584,7 +1597,7 @@ export function abstractionLine(label, summary = null) {
   // the product model and the committed tables, against the same tables evaluated without decomposition — not the chip errors of
   // the shares and their minimum; (implementation review r2) the largest error of one cell over the cells that can be dealt and over
   // every cell, since the independent-seat model weights cells whose hands share a card too)
-  if (rank && icm) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.${rank[1] === '16' ? ' ICM에서는 3인 올인의 순위 확률을 순서 가족 다섯(A1~A4·T1)으로, 3인 플랍 끝의 실현 몫이 쓰는 3인 쇼다운 몫을 S로 분해하며, 그 오차(실측, 6인 15BB 앤티 100%·상금 50/30/20): 가족과 S 각각의 무게 RMS는 0.07%p~0.68%p, 클래스별 RMS 최악 0.76%p(22), 딜할 수 있는 칸 하나에서 최대 15.8%p(독립 좌석 모델이 무게를 주는, 함께 딜할 수 없는 칸까지 넣으면 36.3%p)이고, 같은 전략을 분해하지 않고 같은 표로 평가한 EV와의 차는 최대 0.00015 상금 등가 BB였습니다.' : ''}`;
+  if (rank && icm) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.${rank[1] === '16' ? ' ICM에서는 3인 올인의 순위 확률을 순서 가족 다섯(A1~A4·T1)으로, 3인 플랍 끝의 실현 몫이 쓰는 3인 쇼다운 몫을 S로 분해하며, 그 오차(실측, 6인 15BB 앤티 100%·상금 50/30/20): 가족과 S 각각의 무게 RMS는 0.07%p~0.68%p, 클래스별 RMS 최악 0.76%p(22), 딜할 수 있는 칸 하나에서 최대 15.8%p(독립 좌석 모델이 무게를 주는, 함께 딜할 수 없는 칸까지 넣으면 36.3%p)이고, 같은 전략을 분해하지 않고 같은 표로 평가한 EV와의 차는 최대 0.00015 상금 등가 BB' + onV1 + '였습니다.' : ''}`;
   if (rank) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.${rank[1] === '16' ? ' 그 오차(PR-A 실측): 3인 주 팟 몫은 무게 RMS 0.67%p, 클래스별 RMS 최악 0.76%p(22), 딜할 수 있는 칸 하나에서 최대 15.44%p, 사이드 팟 몫은 무게 RMS 0.40%p, 클래스별 RMS 최악 0.42%p(22), 칸 하나에서 최대 2.61%p입니다. 분해한 몫의 최소는 주 팟 0.0088, 사이드 팟 0.029로 0보다 작지 않습니다.' : ''}`;
   // (DESIGN §7: the folded hand's cards are taken out through the weights alone, not through the pair's equity)
   if (label === 'three-seat-flop-pair-equity') return '3인 테이블에서 한 좌석이 접은 플랍 끝의 에퀴티는 남은 두 좌석의 2인 표 값입니다(접은 패의 카드 제거는 무게에만 반영합니다).';
@@ -1595,6 +1608,15 @@ export function abstractionLine(label, summary = null) {
     return `3인 실현 몫은 덧셈 정규화라 드물게 0보다 작고, ICM에서는 그 몫을 0에서 잘라 다시 나눕니다. 이 풀이에서 잘린 칸의 도달 비율: ${clipShareLabel(summary.icmClip)}.${decomposed ? ' (보정은 정확한 몫으로 만들고, 분해한 선형 부분의 오차는 남습니다.)' : ''}`;
   }
   if (label === 'eqr-three-additive') return '3인 실현 에퀴티(EQR)는 덧셈 정규화로 맞췄습니다(몫이 드물게 0보다 조금 작습니다. 정확한 에퀴티에서 표 v1의 최소는 −0.057, PR-A가 잰 6인 15BB 앤티 100% 풀이의 3인 플랍 끝에서 분해한 몫의 최소는 −0.0084입니다).';
+  // (#498 PR-C2: table v2, what of it was not measured, and its three-seat rows. With prizes a share below 0 is cut at 0 as with v1.)
+  if (label === 'eqr-v2-calibrated') return eqrV2Line(icm);
+  if (label === 'flop-bands-filled') return '이 판의 일부 플랍 끝은 재지 않은 SPR 구간이라, 같은 종류의 팟에서 잰 가장 가까운 구간의 값에서 옮겼습니다.';
+  if (label === 'three-seat-realization-carried') {
+    const carried = '3인 플랍의 실현 몫은 헤즈업에서 옮긴 값이고 3인 플랍으로 검증하지 않았습니다. 덧셈 정규화라 드물게 0보다 조금 작을 수 있습니다(정확한 에퀴티에서 −0.024보다 작아지지는 않습니다).';
+    if (!icm) return carried;
+    const decomposed = (summary.abstraction ?? []).some((other) => /^three-way-rank-/.test(other));
+    return `${carried} ICM에서는 그 몫을 0에서 잘라 다시 나눕니다. 이 풀이에서 잘린 칸의 도달 비율: ${clipShareLabel(summary.icmClip)}.${decomposed ? ' (보정은 정확한 몫으로 만들고, 분해한 선형 부분의 오차는 남습니다.)' : ''}`;
+  }
   const eqr = /^eqr-(.+)-([a-z]+)$/.exec(label);
   if (eqr) return `플랍까지 간 끝의 실현 에퀴티(EQR)는 표 ${eqr[1]}의 값이고, ${eqr[2] === 'uncalibrated' ? '보정 전' : eqr[2]}입니다.`;
   if (label === 'icm-outcome-v1') return icmOutcomeLine(summary);
