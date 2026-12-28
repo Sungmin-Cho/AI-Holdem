@@ -378,7 +378,8 @@ async function refresh() {
     const defaults = snapshot.defaultSetup;
     for (const [key, value] of Object.entries(defaults)) {
       const field = form.elements.namedItem(key);
-      if (!field) continue;
+      // (the ante is set below, not copied)
+      if (!field || key === "ante" || key === "anteBbPercent") continue;
       if (key === "mode") {
         for (const radio of field) radio.checked = radio.value === value;
       } else if (field.type === "checkbox") field.checked = value;
@@ -390,6 +391,15 @@ async function refresh() {
         field.value = String(value);
       }
     }
+    // #498: a new tournament starts with the big-blind ante. This is the only place that says so. lobby.html keeps "none" and
+    // a setup without the key still means no ante, so a tournament that was handed over (a prefill) keeps the ante it had or
+    // had not. A cash setup has none to say: a tournament chosen after it is a new one. (Both controls were held until now,
+    // so no choice of the user's is overwritten: see where they are disabled, below.)
+    const fresh = defaults.mode !== "tournament";
+    form.elements.ante.value = fresh || defaults.ante === "bb" ? "bb" : "off";
+    form.elements.anteBbPercent.value = String((fresh ? undefined : defaults.anteBbPercent) ?? 100);
+    form.elements.ante.disabled = false;
+    form.elements.anteBbPercent.disabled = false;
     if (defaults.levelEvery !== undefined) form.elements.levelMode.value = "hands";
     else if (defaults.levelMinutes !== undefined) form.elements.levelMode.value = "time";
     if (defaults.mode === "cash-training" && defaults.stack !== undefined) {
@@ -1015,9 +1025,14 @@ function paintTrainingProgress(progress) {
   $("training-progress").textContent = line;
   $("training-progress").hidden = !line;
 }
+// Whether a setup is a tournament whose decisions the reference chart does not cover: an ante, or prizes below first place.
+const outOfReference = (setup) => setup.mode === "tournament"
+  && (setup.ante === "bb" || (setup.payouts !== undefined && setup.payouts !== "winner-take-all" && !(Array.isArray(setup.payouts) && setup.payouts.length === 1)));
 const PAYOUT_LABELS = { "sng-50-30-20": "50 / 30 / 20%", "mtt-ft-9": "파이널 테이블 9자리" };
 function tournamentRulesText(setup) {
-  const ante = setup.ante === "bb" ? ` · BB 앤티${setup.anteBbPercent === 100 ? "" : ` ${setup.anteBbPercent}%`}` : "";
+  // A tournament without an ante says so: the ante is what a new one starts with. (Before the first answer nothing is known of it.)
+  const none = setup.mode === "tournament" && !form.elements.ante.disabled ? " · 앤티 없음" : "";
+  const ante = setup.ante === "bb" ? ` · BB 앤티${setup.anteBbPercent === 100 ? "" : ` ${setup.anteBbPercent}%`}` : none;
   const payouts = Array.isArray(setup.payouts) ? `${setup.payouts.map((share) => share / 100).join(" / ")}%` : PAYOUT_LABELS[setup.payouts];
   return `${ante}${payouts ? ` · 상금 ${payouts}` : ""}`;
 }
@@ -1035,12 +1050,26 @@ function updateSetupSummary() {
     const amount=formatAmount(setup.stack??setup.stackBb*bb,bb);
     const rules=tournamentRulesText(setup);
     $('setup-summary').textContent=`${setup.mode==='cash-training'?'캐시 트레이닝':'토너먼트'} · ${{policy:'로컬 정책',llm:'LLM',jev:'JEV'}[setup.opponentRuntime]} · 총 ${setup.aiCount+1}명 · ${amount.primary} / ${amount.secondary} · ${setup.blinds} 칩${setup.hands?` · ${setup.hands}핸드`:''}${rules}`;
-    $('setup-assistance').textContent=[setup.dealBias!=='off'?'유리한 딜 · 평가 제외':null,setup.hints==='on'?'행동 전 힌트 켬':null,setup.showdownPolicy==='open'?'쇼다운 모두 공개':null,setup.replayReveal==='all'?'복기 카드 모두 공개':null].filter(Boolean).join(' · ');
+    $('setup-assistance').textContent=[setup.dealBias!=='off'?'유리한 딜 · 평가 제외':null,setup.hints==='on'?`행동 전 힌트 켬${outOfReference(setup)?'(이 게임에는 나오지 않음)':''}`:null,setup.showdownPolicy==='open'?'쇼다운 모두 공개':null,setup.replayReveal==='all'?'복기 카드 모두 공개':null].filter(Boolean).join(' · ');
     const levels=setup.levelMinutes?` · 레벨당 ${setup.levelMinutes}분`:setup.levelEvery?` · ${setup.levelEvery}핸드마다 레벨업`:'';
     $('details-value').textContent=`${setup.blinds} · ${amount.primary}${setup.hands?` · ${setup.hands}핸드`:''}${levels}${rules} · ${PACE_LABELS[setup.pace] ?? ''} · 결과 ${setup.resultHoldSec ? `${setup.resultHoldSec}초` : '대기 없음'}`;
     if (validationShown) markFieldError(null);
     if ($('error').dataset.kind === 'setup') { $('error').textContent=''; $('error').dataset.kind=''; }
-  } catch(e) {if (validationShown) markFieldError(e);$('setup-summary').textContent=`설정 확인 필요 · ${FIELD_ERRORS[e.field] ?? '입력값을 확인하세요.'}`;$('details-value').textContent='설정 확인 필요';$('setup-assistance').textContent='유효한 설정을 입력하면 시작 전 요약을 확인할 수 있습니다.';}
+  } catch(e) {if (validationShown) markFieldError(e);$('setup-summary').textContent=`설정 확인 필요 · ${fieldErrorText(e.field) ?? '입력값을 확인하세요.'}`;$('details-value').textContent='설정 확인 필요';$('setup-assistance').textContent='유효한 설정을 입력하면 시작 전 요약을 확인할 수 있습니다.';}
+}
+// What a field's error says. Blinds that only the ante rules out (it was on from the start, not by the user's choice) say how to
+// keep them: that is told when the same setup without the ante passes, and of no other blinds.
+function fieldErrorText(field) {
+  if (field === 'blinds') {
+    const { ante, anteBbPercent, ...without } = setupFromForm();
+    if (ante === 'bb') {
+      try {
+        checkSetup(without);
+        return "BB 앤티를 쓰면 작은 블라인드는 큰 블라인드의 절반 이하여야 합니다. 상세 설정에서 앤티를 '없음'으로 바꾸면 이 블라인드를 쓸 수 있습니다.";
+      } catch { /* not the ante alone */ }
+    }
+  }
+  return FIELD_ERRORS[field];
 }
 const FIELD_ERRORS = {
   blinds: '블라인드는 "작은 블라인드/큰 블라인드" 숫자로 입력하세요. 예: 25/50. BB 앤티를 쓰면 작은 블라인드는 큰 블라인드의 절반 이하여야 합니다.',
@@ -1080,7 +1109,7 @@ function markFieldError(error) {
   const message = document.createElement('p');
   message.className = 'ui-error field-error';
   message.id = `field-error-${String(error.field).replace(/[^a-zA-Z]/g, '-')}`;
-  message.textContent = FIELD_ERRORS[error.field] ?? '이 값을 확인하세요.';
+  message.textContent = fieldErrorText(error.field) ?? '이 값을 확인하세요.';
   const last = inputs.at(-1);
   (last.closest('.ui-field, .ui-check') ?? last.parentElement).append(message);
   for (const input of inputs) {
@@ -1090,6 +1119,12 @@ function markFieldError(error) {
   return inputs[0];
 }
 form.addEventListener('input',updateSetupSummary);
+// The ante and its size are held until the first answer says what a tournament starts with (nothing can be started before it
+// either): choosing again what a select already shows fires no event, so a choice made earlier could not be told from none. (A
+// browser that goes back to this page may put an earlier choice into the select, which shows the size: it is held too.)
+form.elements.ante.disabled=true;
+form.elements.anteBbPercent.disabled=true;
+{ const help=$('ante-default-help'); if(help) help.textContent='새 토너먼트의 기본은 BB 앤티(BB의 100%)입니다. '; }
 $("training-preset").onclick = applyTrainingPreset;
 form.onsubmit = (e) => {
   e.preventDefault();

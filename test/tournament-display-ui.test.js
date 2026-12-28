@@ -77,14 +77,16 @@ function lobby({ room = null, over = {}, mode = 'tournament' } = {}) {
 }
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-test('U1: a lobby tournament asks for no ante and winner-take-all by default, with the setup it always sent', () => {
+test('U1: a lobby tournament without an ante, winner-take-all, sends the setup it always sent', () => {
+  // (what a new tournament starts with is the script's to say: test/lobby-ante-default.test.js)
   const page = lobby();
   assert.deepEqual([page.fields.ante.value, page.fields.payouts.value, page.fields.anteBbPercent.value], ['off', 'winner-take-all', '100']);
   const setup = page.submit();
   for (const key of ['ante', 'anteBbPercent', 'payouts']) assert.equal(Object.hasOwn(setup, key), false, key);
   page.form.onchange();
   assert.deepEqual(['ante-percent-field', 'payout-shares-field', 'tournament-rules-help'].map((id) => page.$(id).hidden), [true, true, false]);
-  assert.doesNotMatch(page.$('setup-summary').textContent, /앤티|상금/);
+  assert.match(page.$('setup-summary').textContent, / · 앤티 없음$/);
+  assert.doesNotMatch(page.$('setup-summary').textContent, /상금/);
   // A cash game never sends them, whatever the hidden controls hold.
   const cash = lobby({ mode: 'cash-training', over: { ante: 'bb', payouts: 'custom', payoutShares: 'x' } });
   const sent = cash.submit();
@@ -168,7 +170,10 @@ test('U3: a structure the game would refuse is refused in the form, at the field
   assert.equal(blinds.submit(), null);
   assert.equal(blinds.context.focused, 'blinds');
   blinds.form.onchange();
-  assert.match(blinds.$('setup-summary').textContent, / · 블라인드는 "작은 블라인드\/큰 블라인드" 숫자로 입력하세요\. 예: 25\/50\. BB 앤티를 쓰면 작은 블라인드는 큰 블라인드의 절반 이하여야 합니다\.$/);
+  assert.match(blinds.$('setup-summary').textContent, / · BB 앤티를 쓰면 작은 블라인드는 큰 블라인드의 절반 이하여야 합니다\. 상세 설정에서 앤티를 '없음'으로 바꾸면 이 블라인드를 쓸 수 있습니다\.$/);
+  const digits = lobby({ over: { ante: 'bb', blinds: '40' } });
+  digits.form.onchange();
+  assert.match(digits.$('setup-summary').textContent, / · 블라인드는 "작은 블라인드\/큰 블라인드" 숫자로 입력하세요\. 예: 25\/50\. BB 앤티를 쓰면 작은 블라인드는 큰 블라인드의 절반 이하여야 합니다\.$/);
 });
 
 test('U4: while a room is open the payouts are checked against the room\'s seats, not the form\'s', () => {
@@ -213,9 +218,11 @@ test('U6: a room opened, resized or closed repaints the seats and the settings t
 test('U5: the setup the server keeps as its default fills the ante and the payouts in, a custom list as percents', () => {
   const fill = (defaults) => {
     const page = lobby();
-    Object.assign(page.context, { defaults, appliedDefaults: false });
+    Object.assign(page.context, { snapshot: { ...page.context.snapshot, defaultSetup: defaults }, appliedDefaults: false });
     page.form.elements.mode = [];
-    vm.runInContext(between('for (const [key, value] of Object.entries(defaults))', 'appliedDefaults = true;'), page.context);
+    // (the whole block that puts the server's default setup on the form)
+    vm.runInContext(between('if (!appliedDefaults && snapshot.defaultSetup) {', '\n  render();\n}\nconst BOOT_ORDER'), page.context);
+    assert.equal(page.context.appliedDefaults, true);
     return page;
   };
   const custom = fill({ mode: 'tournament', ante: 'bb', anteBbPercent: 40, payouts: [6550, 3450] });
