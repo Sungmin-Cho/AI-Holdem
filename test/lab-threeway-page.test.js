@@ -1735,6 +1735,22 @@ test('why a flop of two was refused is said on the trainer\'s tab too, and on a 
     await page.settled();
     assert.match(page.status(), /9,999,999/);
   }
+  // Asked for on the spot tab, and sent only when the page stood on the played hand's: of two its reason is said there, as it was.
+  for (const [fill, refusal, error] of [[flopOfTwo, shape, 'LAB_TOO_LARGE'], [(page) => threeForm(page, { street: 'river', depth: 20 }), { ok: false, code: 'LAB_SPEC_INVALID', reason: 'depth' }, 'THREE_LATE']]) {
+    const page = await afterPlayed(t);
+    fill(page);
+    const first = page.svc.hold('/api/lab/solve');
+    void page.controller.recheck();
+    await came(first);
+    const asked = page.svc.sent('/api/lab/spot').length;
+    page.svc.refusals['/api/lab/spot'] = refusal;
+    page.$('spot-form').dispatch('submit');
+    page.$('tab-mine').click();
+    assert.equal(page.svc.sent('/api/lab/spot').length, asked, 'it waits for its turn');
+    first.go();
+    await page.settled();
+    assert.deepEqual([page.svc.sent('/api/lab/spot').length - asked, page.controller.state.mode, page.controller.state.error], [1, 'mine', error]);
+  }
 });
 
 test('where a solve stands is not asked from another tab, however that was asked for; a turn or a river of two is asked about at once, as it was', async (t) => {

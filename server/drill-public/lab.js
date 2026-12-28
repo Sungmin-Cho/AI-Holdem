@@ -834,9 +834,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // that is still there is read again.
       if (!made.ok) {
         const again = () => build(form);
-        // (Making a spot names none: that the lab is closed is heard as on main. Why it was refused is said on a tab with the form,
-        // and where the spot on screen may be spoken of: a flop of two is asked for again from a played hand's tab too.)
-        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current: here || current, asked: three }, again, three ? onTab : undefined);
+        // (Making a spot names none: that the lab is closed is heard as on main. Why it was refused is said on a tab with the form;
+        // of two players also where the spot on screen may be spoken of: a flop is asked for again from a played hand's tab too.)
+        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current: here || (!three && current), asked: three }, again, three ? onTab : undefined);
         else {
           refuse(made.code, again);
           // (Why a turn or river spot was refused, as the service said: a tournament spot's stacks or prizes, its depth.)
