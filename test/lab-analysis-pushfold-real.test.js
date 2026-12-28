@@ -1,5 +1,6 @@
 // The value the tournament analysis gives a push/fold decision of three and of four seats (#545 PR-A), on the real three-seat table
 // (local only: the table is not committed). PF_ALLIN3_FILE names it.
+import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,7 +8,7 @@ import { HAND_CLASSES } from '../shared/poker-eval.js';
 import { WEAK_ORDERINGS } from '../training/pushfold/allin-format.js';
 import { openAllin2, openAllin3 } from '../training/pushfold/allin-tables.js';
 import { analyzeIndependentProfile } from '../training/pushfold/pf-indep.js';
-import { LAB_MAX_IN, createPushFoldJob } from '../training/pushfold/pf-lab-job.js';
+import { LAB_MAX_IN, createPushFoldJob, validatePushFoldRequest } from '../training/pushfold/pf-lab-job.js';
 import { buildIndependentModel } from '../training/pushfold/pf-model.js';
 import { createPushFoldAnalysisJob } from '../training/solver/analysis-pushfold.js';
 
@@ -70,5 +71,18 @@ test('four seats: a margin is what the solver\'s own gains change by when this h
     const answer = job.grid({ node, cls: cls(name), action: 1 });
     assert.equal(answer.refused, null, node);
     assert.ok(Math.abs(answer.marginBb - expected) < 1e-6, `${name} at ${node}: ${answer.marginBb} is not ${expected}`);
+  }
+});
+
+test('three seats: a lab solve whose request names nothing contested is what it was before a request could, byte for byte', { skip, timeout: 600_000 }, () => {
+  for (const [request, pin] of [
+    [{ seats: 3, stacksBb: [5, 6, 5.5], ante: true, payouts: null }, '1e0516ae73e5b251ced15e392fe95d6bc41026621d51fa4f8d096bcfeaf416b3'],
+    [{ seats: 3, stacksBb: [8, 10, 12.5], ante: false, payouts: 'sng-50-30-20' }, '78008678ba5e31f1eaf527c7908bdffcd31b51f965620953913f96ad76637ae0'],
+  ]) {
+    const job = createPushFoldJob(request, tables());
+    while (job.progress().phase === 'running') job.advance({ budgetMs: 1000 });
+    const result = job.result();
+    const said = JSON.stringify([validatePushFoldRequest(request), result, result.nodes.map(({ key }) => job.grid(key))]);
+    assert.equal(crypto.createHash('sha256').update(said).digest('hex'), pin, JSON.stringify(request));
   }
 });

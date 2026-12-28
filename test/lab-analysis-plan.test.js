@@ -16,7 +16,8 @@ import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
 
 const chartOf = (key) => { if (!parsePreflopKeyV3(key)) return null; const chart = chartForKey(key); return { raise: chart.raise, call: chart.call }; };
 const TABLES = { pair: 'a'.repeat(64), triple: 'b'.repeat(64), built: true };
-const OPTIONS = { chartOf, tables: TABLES };
+const WTA = { shares: [10000], antePercent: null };
+const OPTIONS = { chartOf, tables: TABLES, terms: WTA };
 const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
 const SRP = { hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: BOARD,
   script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] },
@@ -91,8 +92,8 @@ test('a board an action names that is not the hand\'s is not taken, whoever\'s c
 // ---- the closed list -----------------------------------------------------------------------------------------------
 
 test('a plan is an exclusion with a reason of the closed list, or a decision to solve', async () => {
-  assert.deepEqual([...ANALYSIS_REASONS], ['legacy-record', 'ante', 'unreadable', 'payouts', 'forced', 'multiway', 'stack-range', 'no-preflop-range',
-    'line-not-in-tree', 'action-not-in-tree', 'hand-outside-range', 'table-missing', 'rarely-played']);
+  assert.deepEqual([...ANALYSIS_REASONS], ['legacy-record', 'unreadable', 'forced', 'multiway', 'stack-range', 'ante', 'no-preflop-range',
+    'line-not-in-tree', 'action-not-in-tree', 'hand-outside-range', 'payouts', 'table-missing', 'rarely-played']);
   const [hand] = await played({ hands: [SRP] });
   assert.deepEqual(plansOf(hand).map((plan) => [plan.street, plan.status, plan.reason, plan.kind]),
     [['preflop', 'excluded', 'stack-range', null], ['flop', 'pending', null, 'postflop'], ['turn', 'pending', null, 'postflop'], ['river', 'pending', null, 'postflop']]);
@@ -100,12 +101,15 @@ test('a plan is an exclusion with a reason of the closed list, or a decision to 
   assert.equal(turn.tree, 'standard');
   assert.equal(planOf(hand, 'flop').tree, 'light');
   assert.deepEqual(turn.shown, { position: 'BTN', seats: 6, potBb: 9.1, toCallBb: 0, depthBb: 95.7, hole: ['As', 'Kd'], board: BOARD.slice(0, 4),
-    action: 'raise', toBb: 6.66, potType: 'srp', projected: [] });
+    action: 'raise', toBb: 6.66, potType: 'srp', projected: [], paid: 1, anteBb: null });
+  assert.deepEqual(turn.prizes, { basis: 'winner-take-all', contested: 10000, rest: [10000] });
+  assert.deepEqual([turn.prize, turn.chipsBb], [null, 600]);
 });
 
 test('every refusal of from-replay has a reason of its own in the closed list, and an unknown one is not guessed', async () => {
-  // (`evidence` is a broken record or a sound one that no spot can be made of: told apart below.)
-  assert.deepEqual(Object.keys(REFUSALS).sort(), [...INELIGIBLE].filter((reason) => reason !== 'street' && reason !== 'evidence').sort());
+  // (`evidence` is a broken record or a sound one that no spot can be made of: told apart below. `ante` is not said to who asks for
+  // hands with one, as the analysis does.)
+  assert.deepEqual(Object.keys(REFUSALS).sort(), [...INELIGIBLE].filter((reason) => !['street', 'evidence', 'ante'].includes(reason)).sort());
   for (const reason of Object.values(REFUSALS)) assert.ok(ANALYSIS_REASONS.includes(reason), reason);
 });
 
@@ -158,14 +162,16 @@ test('a chart that cannot be read is no reason of the hand\'s: nothing is planne
   assert.equal(planDecision(input, turn, { ...OPTIONS, chartOf: () => null }).reason, 'no-preflop-range');
 });
 
-test('legacy, ante and several paid places are told before anything else is read', async () => {
+test('an old record, and one that disagrees with the game\'s own terms, is told before anything else is read', async () => {
   const [hand] = await played({ hands: [SRP] });
   const legacy = structuredClone(hand); delete legacy.replay.rulesVersion;
   assert.deepEqual(plansOf(legacy).map((plan) => plan.reason), Array(4).fill('legacy-record'));
   const unknown = structuredClone(hand); unknown.replay.rulesVersion = 9;
   assert.deepEqual(plansOf(unknown).map((plan) => plan.reason), Array(4).fill('unreadable'));
   const paid = structuredClone(hand); for (const snapshot of paid.decisions) snapshot.paidPlaces = 3;
-  assert.deepEqual(plansOf(paid).map((plan) => plan.reason), Array(4).fill('payouts'));
+  assert.deepEqual(plansOf(paid).map((plan) => plan.reason), Array(4).fill('unreadable'), 'the snapshots say three places and the game one');
+  assert.deepEqual(plansOf(hand, { ...OPTIONS, terms: { ...WTA, shares: [5000, 3000, 2000] } }).map((plan) => plan.reason), Array(4).fill('unreadable'), 'and the other way round');
+  assert.deepEqual(plansOf(hand, { ...OPTIONS, terms: { ...WTA, antePercent: 100 } }).map((plan) => plan.reason), Array(4).fill('unreadable'), 'a hand without the ante the game has');
   // Without the host's own snapshot of a decision nobody can say whether the game paid several places.
   const blind = structuredClone(hand); blind.decisions = [];
   assert.deepEqual(plansOf(blind).map((plan) => plan.reason), Array(4).fill('unreadable'));
@@ -179,7 +185,7 @@ test('the first reason that holds is the one that is told, and every host action
   const paid = (other) => { for (const snapshot of other.decisions) snapshot.paidPlaces = 2; };
   const force = (other) => { other.replay.actions[0].forced = true; };
   assert.deepEqual(change((other) => { delete other.replay.rulesVersion; other.decisions = []; paid(other); }), Array(4).fill('legacy-record'));
-  assert.deepEqual(change((other) => { paid(other); force(other); }), Array(4).fill('payouts'));
+  assert.deepEqual(change((other) => { paid(other); force(other); }), Array(4).fill('unreadable'));
   assert.deepEqual(change(force), Array(4).fill('forced'));
   assert.deepEqual(change((other) => { force(other); paid(other); other.replay.startStacks.user += 1; }), Array(4).fill('unreadable'));
   // Two snapshots of one decision are no snapshot of it; one that is not available is none; one that names no places pays one.
@@ -249,9 +255,11 @@ test('a hand with an ante is told as one, from the engine\'s own record', async 
   while (!legalFor(state).handOver) { const legal = legalFor(state); state = applyAction(state, legal.toAct, legal.canCheck ? 'check' : 'call').state; }
   const replay = replayRecord(state.lastHand, { reveal: 'all' });
   assert.equal(replay.rulesVersion, 3);
-  const plans = plansOf({ replay, decisions: [] });
-  assert.ok(plans.length >= 1);
-  assert.ok(plans.every((plan) => plan.reason === 'ante' && plan.input === null));
+  const decisions = replay.actions.filter((action) => action.playerId === 'user').map(({ decisionId }) => ({ decisionId, processStatus: 'available' }));
+  const told = (antePercent) => plansOf({ replay, decisions }, { ...OPTIONS, terms: { ...WTA, antePercent } });
+  assert.ok(told(100).length >= 1);
+  assert.ok(told(100).every((plan) => plan.reason !== 'unreadable' && plan.reason !== 'ante' && plan.shown.anteBb === 1));
+  assert.ok(told(null).every((plan) => plan.reason === 'unreadable' && plan.input === null), 'in a game that was set to have none');
 });
 
 test('a street that starts with next to nothing behind is no broken record', async () => {
@@ -357,15 +365,15 @@ test('a preflop decision is a push/fold node only when the chips at stake are th
 
 test('three all-ins before the host are more than the solved game has, table or not', async () => {
   const four = { stacks: { UTG: 1000, BTN: 1000, SB: 1000, BB: 1000 }, hero: 'BB', script: { UTG: ALL, BTN: 'call', SB: 'call', BB: 'call' } };
-  for (const built of [true, false]) assert.equal(verdict(await pushPlan(four, { chartOf, tables: { ...TABLES, built } })), 'line-not-in-tree');
+  for (const built of [true, false]) assert.equal(verdict(await pushPlan(four, { ...OPTIONS, tables: { ...TABLES, built } })), 'line-not-in-tree');
   const two = { ...four, script: { UTG: ALL, BTN: 'fold', SB: 'call', BB: 'call' } };
   assert.equal(verdict(await pushPlan(two)), '3:101 call 1');
   // Without the table it is not solved here, and is the very decision that is solved where the table is.
-  const [here, there] = [await pushPlan(two, { chartOf, tables: { ...TABLES, built: false } }), await pushPlan(two)];
+  const [here, there] = [await pushPlan(two, { ...OPTIONS, tables: { ...TABLES, built: false } }), await pushPlan(two)];
   assert.deepEqual([here.status, here.reason, here.kind, here.input], ['excluded', 'table-missing', 'pushfold', there.input]);
   // Heads-up no such table is read.
   const pair = { stacks: { 'BTN/SB': 1000, BB: 1500 }, hero: 'BTN/SB', script: { 'BTN/SB': ALL } };
-  assert.equal((await pushPlan(pair, { chartOf, tables: { ...TABLES, built: false } })).status, 'pending');
+  assert.equal((await pushPlan(pair, { ...OPTIONS, tables: { ...TABLES, built: false } })).status, 'pending');
 });
 
 test('a node that is planned is one of the solve\'s own', async () => {

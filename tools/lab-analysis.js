@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 import { HOST_ID } from '../training/solver/from-replay.js';
 import { PUSHFOLD_LIMITS } from './pushfold-lab-service.js';
 import { handInput, planDecision } from '../training/solver/analysis-plan.js';
-import { notSolved, rowOf } from '../training/solver/analysis-record.js';
+import { pairedRow, rowOf, unanswered } from '../training/solver/analysis-record.js';
 
 const WORKER = new URL('./lab-analysis-worker.js', import.meta.url);
 /** The thread of one push/fold decision: the lab's (pushfold-lab-service.js startPushFoldWorker), marked as the analysis'. */
@@ -45,12 +45,32 @@ const STOPS = new Set(['GRID_LOCKED', 'STUDY_BUSY']);
 const FAILS = new Set(['LAB_STUCK', 'LAB_ANALYSIS_UNWRITTEN']);
 
 /**
+ * The row of one decision: solved in chips and then, when that gave a value and prize money is no share of the chips, for the
+ * prizes. The second solve takes the very plan with the prizes in it (planDecision's `prize`). Whatever is wrong with either is
+ * that solve's, and leaves the decision without a value; only what ends the run is thrown. Of a run that is over by the time the
+ * first solve is, the second is not started: the row is as it was.
+ */
+export async function solvePair(row, plan, { alive, solve }) {
+  const answered = async (one, side) => {
+    try { return await solve(one, side); } catch (error) {
+      if (!alive() || STOPS.has(error?.code) || error?.code === 'LAB_STUCK') throw error;
+      return unanswered('failed');
+    }
+  };
+  const chip = await answered(plan, 'chip');
+  if (chip.value === null || plan.prize === null) return pairedRow(row, plan, chip);
+  if (!alive()) return row;
+  return pairedRow(row, plan, chip, await answered({ ...plan, ...plan.prize }, 'prize'));
+}
+
+/**
  * runAnalysis({ rows, plans, alive, solve, commit, now, onStep })
  *   rows     the rows as they stand (an array of its own: it is changed in place, one row at a time, and by `commit`)
  *   plans    row id -> what is to be solved
  *   alive    () => whether this run is still the one the service has
- *   solve    async (row, plan) => the row with what became of it. The gate that refuses to have it solved and a solver that
- *            stays (LAB_STUCK) end the run; of anything else it throws the decision is `not-solved` (failed) and the next one comes
+ *   solve    async (plan, side) => what one solve says (analysis-record.js): the chips' ('chip') or the prizes' ('prize'). The
+ *            gate that refuses to have it solved and a solver that stays (LAB_STUCK) end the run; of anything else it throws the
+ *            decision is `not-solved` (failed) and the next one comes
  *   commit   async ({ solveMs }) => puts the rows on record, through the gate, and into `rows` what another listener of the
  *            store has settled of them. What it throws ends the run
  *   onStep   (row | null) => what is being solved now
@@ -72,11 +92,7 @@ export async function runAnalysis({ rows, plans, alive, solve, commit, now = () 
       const before = rows[k];
       onStep(before);
       const from = now();
-      let after;
-      try { after = await solve(before, plans.get(before.id)); } catch (error) {
-        if (!alive() || STOPS.has(error?.code) || error?.code === 'LAB_STUCK') throw error;
-        after = notSolved(before, 'failed');
-      }
+      const after = await solvePair(before, plans.get(before.id), { alive, solve });
       if (!alive()) return null;
       solveMs += Math.max(0, Math.round(now() - from));
       rows[k] = after;
