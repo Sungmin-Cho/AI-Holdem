@@ -19,7 +19,7 @@ export const LAB_RECORD_UNCONFIRMED_KO = '"이 창의 연습"은 이 창에서�
 export const LAB_TRAINER_HISTORY_NOTE_KO = '모델과의 비교(추정 레인지 기준 근사 균형)입니다. 실력·수익·GTO 정답의 증명이 아니며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 들어가지 않습니다. 답하지 않고 넘긴 문제는 기록되지 않습니다. 기록은 최대 약 40일치(하루 50문제 기준)가 남고, 실제로 남은 수를 아래에 적습니다.';
 export const TRAINER_PERIOD_LABELS = Object.freeze({ '7d': '최근 7일', '30d': '최근 30일', all: '남아 있는 전체' });
 
-const POT_TYPES = { srp: '싱글 레이즈 팟', '3bp': '3벳 팟' };
+const POT_TYPES = { limped: '림프 팟', srp: '싱글 레이즈 팟', '3bp': '3벳 팟', '4bp': '4벳 팟' };
 const STREETS = { flop: '플랍', turn: '턴', river: '리버' };
 const LINES = { xx: '체크-체크', 'bet33-call': '벳 33% - 콜', 'bet75-call': '벳 75% - 콜' };
 const TREES = { minimal: '최소 · 벳 50%, 레이즈 없음', custom: '직접 정한 크기', light: '가벼움 · 벳 50%, 레이즈 1회', standard: '표준 · 벳 33/75%, 레이즈 2회', big: '큰 벳 · 벳 33/75/125%, 레이즈 1회' };
@@ -35,6 +35,10 @@ const REASONS = {
   evidence: '기록이 불완전하거나 서로 맞지 않거나, 팟·남은 스택·베팅 금액을 모델이 그대로 담지 못하는 핸드입니다.',
   // (Said by a service from before #587, or one that was not asked for ante hands.)
   ante: '앤티가 있는 핸드입니다. 이런 핸드를 푸는 학습 서비스인지 확인되지 않아 풀지 않습니다. 이 화면을 새로 고치고, 그래도 같으면 학습 서비스를 다시 시작하세요.',
+  // A decision asked for with the ranges of a finished preflop solve (#498 PR-C3).
+  'no-solved-range': '프리플랍 풀이로 옮길 수 없는 핸드입니다(2인 테이블만. 작은 쪽 스택 15~100BB, 작은 블라인드가 큰 블라인드의 절반, 앤티는 없거나 BB의 10~100%, 트리에 있는 프리플랍 행동과 비슷한 크기, 올인 없음).',
+  'preflop-unsolved': '이 핸드의 판을 푼 프리플랍 결과가 아직 없습니다.',
+  'preflop-unconverged': '이 판의 프리플랍 풀이가 목표 이득에 닿지 못해 그 레인지로 풀지 않습니다.',
 };
 /** Why a hand with an ante is not solved where its depth alone rules it out (`depthBb` of its row). A depth just outside is not rounded to one that is covered. */
 const depthReason = (depth) => `스택 깊이 때문에 풀지 않습니다(앤티 때문이 아닙니다). 두 사람 가운데 작은 시작 스택이 ${bb(depth < 25 ? Math.min(depth, 24.99) : Math.max(depth, 250.01))}BB인데, 기준표의 레인지는 25~250BB만 다룹니다.`;
@@ -51,6 +55,8 @@ const ERRORS = {
   LAB_NOT_FOUND: '풀이가 만료되었습니다. 스팟을 다시 만들어 주세요.',
   // (The page's own: a flop solve or its spot is gone, and the flop's place is back to where a spot is made.)
   FLOP_LOST: '이 플랍 풀이나 스팟을 더 쓸 수 없습니다(풀이가 실패했거나, 15분 동안 보지 않아 내려갔거나, 다른 창에서 다른 풀이를 시작했거나, 스팟을 많이 만들었거나, 연구실이 닫혔을 수 있습니다). 폼에 남은 입력으로 스팟을 다시 만들어 주세요(무작위 보드면 새 보드가 나오고, 고친 레인지는 다시 고쳐야 합니다).',
+  // (The page's own: the preflop solve a spot was to be made from is no longer held, #498 PR-C3.)
+  SOURCE_GONE: '레인지를 가져올 프리플랍 풀이의 결과가 더 없습니다. 프리플랍 탭에서 그 판을 다시 푼 뒤 골라 주세요.',
   LAB_NOT_READY: '아직 풀고 있습니다. 풀이가 멈춘 뒤에 볼 수 있습니다.',
   LAB_STALE: '풀이가 더 진행되어 이전 내용과 맞지 않습니다. 다시 불러옵니다.',
   LAB_NO_QUESTION: '이번에는 그 자리의 결정이 뽑히지 않았습니다. 다시 시도해 주세요.',
@@ -106,12 +112,20 @@ function reasonOf({ code, reason, actions, maxActions, depth, needed, limit }) {
   if (code === 'LAB_SPEC_INVALID' && reason === 'icm-payouts') return '상금 구조를 이 인원에 쓸 수 없습니다. 입상 자리 수와 지분(합 10000)을 확인해 주세요.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'icm-chip') return '승자 독식은 칩 EV와 같습니다. 칩 EV를 고르거나 다른 상금 구조를 골라 주세요.';
   if (code === 'LAB_SPEC_INVALID' && reason === 'icm-flat') return '이 상금 구조에서는 상금 가치가 칩에 따라 달라지지 않아 토너먼트($EV)로 풀 수 없습니다.';
+  // (#498 PR-C3: an end of a preflop solve that no spot is made from.)
+  if (code === 'LAB_SPEC_INVALID' && Object.hasOwn(PREFLOP_SOURCE_REASONS_KO, reason)) return PREFLOP_SOURCE_REASONS_KO[reason];
   if (code === 'LAB_SPEC_INVALID' && reason === 'depth') return '프리플랍과 앞 스트리트의 행동 뒤에 남는 스택이 없습니다. 시작 스택을 늘려 주세요.';
   // Locks set by hand and an opponent's observed tendencies (#487 PR-C).
   const own = LOCK_REASONS_KO[`${code}:${reason}`];
   if (own) return own;
   return null;
 }
+const PREFLOP_SOURCE_REASONS_KO = {
+  'preflop-icm': '상금 구조(ICM)로 푼 프리플랍 결과의 레인지로는 아직 스팟을 만들지 않습니다. 칩 EV로 푼 결과에서 골라 주세요.',
+  'preflop-end': '두 좌석이 플랍에 가는 자리가 아닙니다. 세 좌석이 가는 플랍은 풀지 않습니다.',
+  'preflop-unconverged': '이 프리플랍 풀이는 목표 이득에 닿지 못했습니다. 그 레인지로는 스팟을 만들지 않습니다.',
+  'preflop-line': '림프 팟은 먼저 벳하는 쪽을 정할 근거가 없어, 이전 라인은 체크-체크만 고를 수 있습니다.',
+};
 const LOCK_REASONS_KO = {
   'LAB_SPEC_INVALID:lock-bot': '봇 공략 풀이에는 노드를 직접 고정하지 않습니다. 봇 없이 푼 풀이에서 고정해 주세요.',
   'LAB_SPEC_INVALID:lock-spot': '노드 고정은 칩 EV로 푼 턴·리버 풀이에서만 씁니다(플랍·토너먼트 스팟은 고정하지 않습니다).',
@@ -398,6 +412,7 @@ export const EXPLOITABILITY_NOTE_KO = '균형까지의 거리는 이 풀이 전�
 export const playedAnte = (context) => context.origin === 'replay' && (context.ranges?.projection ?? []).includes('ante');
 /** The spot in one paragraph: who, where, how much, and where the ranges come from. */
 export function spotLines(spec, context) {
+  if (fromSolve(context)) return solvedSpotLines(spec, context);
   const lines = [];
   const where = context.positions ? `${context.positions[0]}(먼저 행동) 대 ${context.positions[1]}` : '';
   lines.push(`${context.seated}인 · ${potTypeLabel(context.potType)} · ${where} · ${streetLabel(spec.street)}`);
@@ -416,6 +431,90 @@ export function spotLines(spec, context) {
   if (projection.includes('3bet-size')) notes.push(`3벳 ${bb(context.threeBetBb)}BB는 기준표 크기(6~12BB) 밖이라 투영입니다`);
   lines.push(notes.join(' · '));
   return lines;
+}
+
+// ---- ranges from a finished preflop solve (#498 PR-C3, DESIGN §14.4.6) --------------------------------------------------
+// A spot whose ranges come from the chart and one whose ranges come from a solve are told apart by the context the service made, and every
+// sentence on the page that says where ranges come from, what is recorded or what the ranges are fitted to is read from `rangeSourceTexts`.
+const fromSolve = (context) => context?.ranges?.source === 'preflop-solver';
+/** The game a solve's ranges are of, in the form preflopSetupLabel and abstractionLine read a summary (chip EV: no other solve is a source). */
+const solvedGame = ({ seats, stacksBb, anteBbPercent, abstraction }) => ({ seats, stacksBb, anteBbPercent, abstraction, positions: preflopPositions(seats), utility: { kind: 'chip' } });
+const sideNames = (context) => [0, 1].map((side) => context.positions?.[side] ?? (side === 0 ? '먼저 행동하는 쪽' : '나중에 행동하는 쪽'));
+const RAISE_NAMES = { 'open-size': '오픈', '3bet-size': '3벳', '4bet-size': '4벳' };
+/** Two sizes as they are told: to two places, and where that would make two that differ the same, to as few more as tell them apart. */
+function apart(was, solved) {
+  let told = [bb(was), bb(solved)];
+  for (let places = 3; places < 14 && was !== solved && told[0] === told[1]; places += 1) told = [was, solved].map((x) => (places > 12 ? String(x) : String(Number(x.toFixed(places)))));
+  return told;
+}
+const wasSolved = (was, solved) => { const [one, other] = apart(was, solved); return `실제 ${one}BB, 푼 판 ${other}BB`; };
+/** What of a played hand was not as it was solved: the stacks, each raise, the pot and what was behind as the flop came. Only what differs. */
+function playedLines({ played }) {
+  if (!played) return [];
+  const lines = [];
+  const stacks = played.stacks.filter((one) => one.played !== one.solved);
+  if (stacks.length) lines.push(`시작 스택: ${stacks.map(({ position, played: was, solved }) => `${position} ${wasSolved(was, solved)}`).join(' · ')}`);
+  const raises = played.raises.filter((one) => one.played !== one.solved);
+  if (raises.length) lines.push(`프리플랍 크기: ${raises.map(({ name, played: was, solved }) => `${RAISE_NAMES[name] ?? name} ${wasSolved(was, solved)}`).join(' · ')}`);
+  const { played: was, solved } = played.flop;
+  const [pots, behinds] = [apart(was.pot, solved.pot), apart(was.behind, solved.behind)];
+  if (was.pot !== solved.pot || was.behind !== solved.behind) lines.push(`플랍에 들어갈 때: 실제 팟 ${pots[0]}BB·남은 스택 ${behinds[0]}BB, 푼 판 팟 ${pots[1]}BB·남은 스택 ${behinds[1]}BB. 팟과 스택은 실제 값으로 풀고 레인지만 푼 판에서 가져왔습니다`);
+  return lines;
+}
+function solvedSpotLines(spec, context) {
+  const { ranges } = context;
+  const [first, second] = sideNames(context);
+  const lines = [`${context.seated}인 · ${potTypeLabel(context.potType)} · ${first}(먼저 행동) 대 ${second} · ${streetLabel(spec.street)}`,
+    `시작 팟 ${bb(spec.pot)}BB · 남은 스택 ${bb(spec.stack)}BB · ${context.tree === 'custom' ? customTreeLabel(spec.tree) : treeLabel(context.tree)}`];
+  if (Number.isFinite(context.depth)) lines.push(`시작 스택 ${bb(context.depth)}BB(두 좌석 가운데 작은 쪽)`);
+  if (context.lines?.length) lines.push(`이전 라인: ${context.lines.map((entry) => `${streetLabel(entry.street)} ${lineLabel(entry.line)}`).join(', ')}`);
+  const edited = Array.isArray(context.edited) ? context.edited : [false, false];
+  const solved = '프리플랍 풀이의 결과';
+  lines.push(edited[0] && edited[1] ? '레인지: 두 쪽 모두 직접 고침' : edited[0] || edited[1] ? `레인지: ${[first, second].map((who, side) => `${who} ${edited[side] ? '직접 고침' : solved}`).join(' · ')}` : `레인지: ${solved}`);
+  lines.push(`푼 판: ${preflopSetupLabel(solvedGame(ranges))}`, `프리플랍 행동: ${preflopHistoryLine(ranges.history, preflopPositions(ranges.seats))}`, ...playedLines(ranges));
+  // (Of what was edited nothing of this is so.)
+  const taken = [first, second].filter((_, side) => !edited[side]);
+  if (taken.length === 2) lines.push(ranges.method ? '두 레인지는 플랍 이후의 공개 행동으로 다시 어림한 상대적인 무게입니다(보정되지 않은 휴리스틱이며, 푼 플랍 전략이 아닙니다)' : '레인지의 무게는 그 풀이에서 각 패가 플랍까지 온 비율 그대로입니다');
+  if (taken.length === 1) lines.push(ranges.method ? `${taken[0]}의 레인지는 플랍 이후의 공개 행동으로 다시 어림한 상대적인 무게입니다(보정되지 않은 휴리스틱이며, 푼 플랍 전략이 아닙니다)` : `${taken[0]}의 레인지의 무게는 그 풀이에서 각 패가 플랍까지 온 비율 그대로입니다`);
+  if (ranges.seats > 2) lines.push(`${['', '옮긴 레인지와 ', '옮긴 두 레인지와 '][taken.length]}포스트플랍 풀이에는 접은 좌석의 카드 제거를 반영하지 않습니다(두 레인지 사이의 카드는 셉니다)`);
+  return lines;
+}
+export const LAB_SOLVED_HONESTY_KO = '이 풀이는 입력한 레인지와 벳 크기만 있는 단순화한 게임의 균형 근사입니다. 레인지는 프리플랍 풀이의 결과에서 왔고(그 풀이의 단순화는 스팟 요약에 하나씩 적습니다. 레인지 편집으로 고쳤다면 직접 고친 값), 실제 상대는 이대로 플레이하지 않습니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가에 들어가지 않습니다.';
+export const LAB_SOLVED_LIST_KO = '아래 목록에서는 프리플랍 풀이의 레인지로 풀 수 있습니다.';
+/** The help items that speak of the chart, as they read while a spot of a solve is on screen: { id of the item: [its name, its text] }. */
+const SOLVED_HELP = Object.freeze({
+  'help-post-solve': ['풀이', ': 고른 벳 크기만 있는 2인 게임을 반복 계산(CFR)으로 푼 근사 균형입니다. 이 스팟의 두 레인지는 프리플랍 탭에서 끝난 풀이가 그 자리까지 데려온 것입니다(플랍은 그대로, 턴·리버는 플랍 이후의 공개 행동으로 다시 어림한 것. 레인지 편집으로 고쳤다면 그 레인지). 세 명 이상이 남은 팟은 풀지 않습니다.'],
+  'help-post-edit': ['레인지 편집', ': "스팟 풀이" 탭에서 두 시작 레인지를 13×13 격자로 고쳐 새 스팟으로 풀 수 있습니다. 한쪽만 고치면 다른 쪽은 고치기 전 그대로입니다. 고친 레인지는 저장되지 않고(새로고침하면 사라집니다), 편집기를 열어도 아무것도 기록하지 않습니다.'],
+  'help-post-mine': ['내 핸드', ': 프리플랍 풀이의 레인지로는 2인 테이블의 플랍·턴·리버 결정을 풉니다(림프 팟부터 4벳 팟까지, 앤티가 있어도 됩니다). 그 핸드의 스택과 앤티로 푼 프리플랍 결과가 있어야 하고, 없으면 그 판부터 풀 수 있습니다. 상대의 실제 패는 쓰지 않습니다. 토너먼트 핸드도 칩 EV로 풉니다. 내 패가 그 레인지에 없으면 턴·리버에서는 그 패가 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교로 표시하고, 플랍에서는 견주지 않고 그 결정의 레인지 노드를 보입니다.'],
+  'help-record': ['기록', ': 연구실은 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않습니다. 이 스팟은 기준표의 레인지를 쓰지 않으므로 열람도 트레이너의 답도 남기지 않습니다(답은 이 창에서만 셉니다). 평가·재평가·일반화 연습이 진행 중일 때는 연구실의 내용을 볼 수 없습니다.'],
+});
+/**
+ * Everything the page says of where the ranges of the spot on screen come from: { solved, lines, simplified, honesty, caveat, editedNote, kept, help }.
+ * `lines` is the spot's summary, `simplified` a sentence for each simplification of the preflop solve (under a head of their own), `caveat` the
+ * notice that the chart is of another depth (null where it is not the chart's), `kept` what becomes of a trainer answer (null: as the service
+ * said), `help` the help items to say otherwise (null: as the page has them). No context, or the chart's: the texts there always were.
+ */
+export function rangeSourceTexts(context = null, spec = null) {
+  const lines = context === null || spec === null ? [] : spotLines(spec, context);
+  if (!fromSolve(context)) return { solved: false, lines, simplified: [], honesty: LAB_HONESTY_KO, caveat: LAB_RANGE_CAVEAT_KO, editedNote: LAB_EDITED_NOTE_KO, kept: null, help: null };
+  const edited = Array.isArray(context.edited) ? context.edited : [false, false];
+  const names = sideNames(context);
+  const game = solvedGame(context.ranges);
+  return { solved: true, lines, simplified: (context.ranges.abstraction ?? []).map((label) => abstractionLine(label, game)), honesty: LAB_SOLVED_HONESTY_KO, caveat: null,
+    editedNote: edited[0] && edited[1] ? '이 풀이는 직접 고친 두 레인지 기준입니다. 프리플랍 풀이의 결과나 실제 상대의 레인지가 아닙니다.'
+      : `${names[edited[0] ? 0 : 1]}의 레인지는 직접 고친 값이고, ${names[edited[0] ? 1 : 0]}의 레인지는 프리플랍 풀이의 결과입니다. 실제 상대의 레인지가 아닙니다.`,
+    kept: LAB_WINDOW_ONLY_KO, help: SOLVED_HELP };
+}
+/** The end of a solve a spot is to be made from, as the form says it: { stacksBb, …, history, seats, pot, behind }. */
+export function solvedSourceLines(source) {
+  return [`레인지: 프리플랍 풀이의 결과 · ${preflopSetupLabel(solvedGame(source))}`, `프리플랍 행동: ${preflopHistoryLine(source.history, preflopPositions(source.seats))} · 팟 ${bb(source.pot)}BB · 남은 스택 ${bb(source.behind)}BB`];
+}
+/** What follows an action of a preflop node that ends the play before the flop, by its end (`{ seats, pot, behind }`): the words, and whether a spot can be made of it. */
+export function preflopEndView(end, summary) {
+  if (!end) return { text: '여기서 끝', offered: false };
+  const offered = end.seats === 2 && summary?.converged === true && !preflopUnits(summary).icm;
+  const why = offered ? '' : end.seats !== 2 ? ' · 세 좌석이 가는 플랍은 풀지 않습니다' : preflopUnits(summary).icm ? ' · 상금 구조로 푼 결과에서는 아직 플랍을 풀지 않습니다' : ' · 목표 이득에 닿지 못한 결과에서는 플랍을 풀지 않습니다';
+  return { text: `플랍으로 · 팟 ${bb(end.pot)}BB · 남은 스택 ${bb(end.behind)}BB${why}`, offered };
 }
 
 // ---- the flop -------------------------------------------------------------------------------------------------

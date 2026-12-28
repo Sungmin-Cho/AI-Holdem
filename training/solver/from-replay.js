@@ -19,13 +19,15 @@
 import { rulesOfRecord } from '../../shared/hand-replay.js';
 import { PREFLOP_ORDERS_V3, trainingPositionV3 } from '../../shared/preflop-key.js';
 import { V3_BANDS } from '../../shared/reference-coverage-v3.js';
-import { cardInt, classOfCards } from '../../shared/poker-eval.js';
+import { HAND_CLASSES, cardInt, classOfCards } from '../../shared/poker-eval.js';
 import { COACH_RANGE_METHOD, reweightRange } from '../ranges/coach-estimate.js';
 import { BOARD_CARDS, actionIndex } from './tree.js';
 import { SOLVED_STREETS, SPOT_LIMITS, SPOT_SCHEMA_VERSION, normalizeSpec, normalizeSpotFields, prepareSpot } from './spot.js';
 import { treePreset } from './presets.js';
 import { lazyTree, prepareKernelSpot } from './kernel-tree.js';
 import { preflopSituation, situationKeys } from './preflop.js';
+import { flopEndsOf, hundredthsOf, rangeOfReach, treeLine } from '../preflop-solver/flop-ends.js';
+import { POT_NAMES } from '../preflop-solver/solved-ends.js';
 
 export const HOST_ID = 'user';
 // The streets whose decisions become spots. (The lab solves preset flops too, spot.js SOLVED_STREETS.) A caller may name
@@ -43,6 +45,14 @@ export const FLOP_STREETS = Object.freeze(['flop']);
 //   legacy            the hand was recorded under the engine's earlier rules (before rules v2), which this replay does not mirror
 //   evidence          the record is incomplete or does not add up
 //   ante              the hand was played with a big-blind ante (rules v3, issue 406) and the caller did not ask for one
+// and, only for who asks for a solve's ranges (`solved`, #498 PR-C3):
+//   no-solved-range   the preflop line, its sizes, the stacks, the blinds or the ante are none a solve of the lab has
+//   preflop-unsolved  there is no finished solve of the hand's game yet (`preflop` says which)
+//   (and what whoever looks for the solve says of one that is no source: tools/lab-service.js `preflop-unconverged`)
+//
+// Whoever asks for a solve's ranges (`{ solved }`) has hands of a two-seat table, which the chart does not cover, with or without an ante: the two
+// ranges are what a finished preflop solve of the hand's own stacks and ante reaches the flop with. The pot, the stacks and all that follows are
+// the hand's.
 //
 // Whoever asks for ante hands (`{ ante: true }`: the tournament analysis, #545 PR-C, and the lab's hand tab, #587) has them
 // replayed with the ante the big blind paid as dead money: it is in the pot and in nobody's bet. The ranges stay the chart's,
@@ -298,6 +308,64 @@ function replayRows(prefix, trace = null, ante = false) {
   return { before, failedAt: null };
 }
 
+// The chart's ranges of a hand at the flop: { rangeOf, positionOf (by player), spotKeys, seated, potType, projected, depth, openBb, threeBetBb }; null
+// when the chart does not cover it, { reason, depthBb } when that is for the depth of an ante hand's stacks alone.
+function chartSource(prefix, { dealt, sawFlop, bb }, chartOf) {
+  const situation = preflopLine(prefix, dealt.length, bb);
+  if (!situation || ![situation.openerId, situation.defenderId].every((pid) => sawFlop.includes(pid))) return null;
+  // The chart has the line and its sizes (every situation of `preflopLine` is one of its own): what is left to keep the hand without
+  // a range is how deep the two were. (Said as it is: rounded, a chip less than the chart begins at would read as where it begins.)
+  const depth = Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb;
+  if (!within(depth, V3_BANDS.deepProjected)) return prefix.rulesVersion === 3 ? { reason: 'no-preflop-range', depthBb: depth } : null;
+  // (The chart is of a game without an ante, whatever this one's was.)
+  const projected = [...(within(depth, V3_BANDS.deepExact) ? [] : ['depth']), ...(prefix.rulesVersion === 3 ? ['ante'] : []), ...situation.projected];
+  const charted = preflopSituation(situation, chartOf);
+  if (!charted) return null;
+  return { rangeOf: (pid) => (pid === situation.openerId ? charted.ranges.opener : charted.ranges.defender), positionOf: (pid) => (pid === situation.openerId ? situation.opener : situation.defender),
+    spotKeys: charted.spotKeys, seated: situation.seated, potType: situation.potType, projected, depth, openBb: situation.openBb, threeBetBb: situation.threeBetBb };
+}
+
+const ANY_HAND = Object.freeze({ reachOf: () => [0, 1].map(() => new Float64Array(HAND_CLASSES.length).fill(1)), originOf: () => ({}) });
+const SOLVED_BB = Object.freeze({ least: 1500, most: 10000 }); // the stacks a preflop solve takes, in hundredths of a big blind
+/**
+ * A finished preflop solve's ranges of a heads-up hand at the flop, in the form of chartSource with `solved` (what was played and what was solved),
+ * or { reason } (`preflop-unsolved` with `preflop`, the game to solve). `solved`: { treeOf(game), the tree of the game's solve; find(game), its
+ * finished result as { reachOf (history → each seat's class reach), originOf (history → what the spot says of the solve) }, { reason } for one that is
+ * no source, or null }, a game being { stacksBb: [small blind, big blind], anteBbPercent }. Without `find` nothing is looked for: whether the hand could
+ * have one is judged with every hand in both ranges (the list of a hand's decisions).
+ */
+function solvedSource(prefix, { dealt, sawFlop, bb, flopAt }, solved) {
+  const none = { reason: 'no-solved-range' };
+  const seatOf = (pid) => (prefix.positions?.[pid] === 'BTN/SB' ? 0 : prefix.positions?.[pid] === 'BB' ? 1 : -1);
+  if (dealt.length !== 2 || dealt.some((pid) => seatOf(pid) < 0) || prefix.blinds[0] * 2 !== bb) return none;
+  const ante = (prefix.antes ?? []).reduce((sum, { amount }) => sum + amount, 0);
+  if ((BigInt(ante) * 100n) % BigInt(bb) !== 0n) return none;
+  const anteBbPercent = Number((BigInt(ante) * 100n) / BigInt(bb));
+  if (anteBbPercent !== 0 && !(anteBbPercent >= 10 && anteBbPercent <= 100)) return none;
+  const pids = [0, 1].map((seat) => dealt.find((pid) => seatOf(pid) === seat));
+  const starts = pids.map((pid) => hundredthsOf(prefix.startStacks[pid], bb));
+  if (Math.min(...starts) < SOLVED_BB.least || Math.min(...starts) > SOLVED_BB.most) return none;
+  const stacks = starts.map((x) => Math.min(x, SOLVED_BB.most));
+  const game = { stacksBb: stacks.map((x) => x / 100), anteBbPercent };
+  const tree = solved.treeOf(game);
+  const line = treeLine(tree, prefix.actions.slice(0, flopAt).map((action) => ({ seat: seatOf(action.playerId), action: action.action, to: action.amount, allIn: action.action === 'raise' && action.amount === action.maxRaiseTo })), bb);
+  if (line === null) return none;
+  const result = solved.find === undefined ? ANY_HAND : solved.find(game);
+  if (result === null) return { reason: 'preflop-unsolved', preflop: game };
+  if (result.reason !== undefined) return { reason: result.reason };
+  const end = flopEndsOf(tree).find(({ history }) => history === line.history);
+  const ranges = result.reachOf(line.history).map(rangeOfReach);
+  if (ranges.some((range) => Object.keys(range).length === 0)) throw emptyRange();
+  const projected = [...(starts.some((x) => x > SOLVED_BB.most) ? ['stack'] : []), ...line.projected];
+  return { rangeOf: (pid) => ranges[seatOf(pid)], positionOf: (pid) => ['SB', 'BB'][seatOf(pid)], spotKeys: [], seated: 2, potType: POT_NAMES[end.potType], projected,
+    depth: Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb, openBb: null, threeBetBb: null,
+    // (What was played is said beside what was solved as it was, not rounded: who tells the two rounds them, once.)
+    solved: { origin: result.originOf(line.history), raises: line.raises.map(({ name, played, solved: size }) => ({ name, played, solved: size })),
+      stacks: pids.map((pid, seat) => ({ position: ['SB', 'BB'][seat], played: prefix.startStacks[pid] / bb, solved: stacks[seat] / 100 })), end: { pot: end.pot / 100, behind: end.behind / 100 } } };
+}
+
+const emptyRange = () => Object.assign(new Error('a range of the solve has no hand left'), { code: 'SOLVER_RANGE_EMPTY' });
+
 // The whole preflop action list as one covered situation, or null: an open and
 // a call, or an open, a 3-bet and a call, with nothing else but folds, at sizes
 // the chart's bands admit. `projected` lists what lies outside the exact bands.
@@ -334,7 +402,7 @@ function preflopLine(prefix, seated, bb) {
 }
 
 // `memo` (one per hand) keeps the ranges at the start of a street: every decision of that street shares them.
-function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS, ante = false) {
+function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS, ante = false, solved = null) {
   // An ante hand nobody asked for is refused whatever the street.
   if (prefix.rulesVersion === 3 && !ante) return refuse('ante');
   if (!streets.includes(prefix.street)) return refuse('street');
@@ -369,16 +437,9 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
   const stack = Math.min(...behind) / bb;
   if (!(pot >= SPOT_LIMITS.minPotBb && pot <= SPOT_LIMITS.maxPotBb && stack >= SPOT_LIMITS.minStackBb && stack <= SPOT_LIMITS.maxStackBb)) return refuse('evidence');
 
-  const situation = preflopLine(prefix, dealt.length, bb);
-  if (!situation || ![situation.openerId, situation.defenderId].every((pid) => sawFlop.includes(pid))) return refuse('no-preflop-range');
-  // The chart has the line and its sizes (every situation of `preflopLine` is one of its own): what is left to keep the hand without
-  // a range is how deep the two were. (Said as it is: rounded, a chip less than the chart begins at would read as where it begins.)
-  const depth = Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb;
-  if (!within(depth, V3_BANDS.deepProjected)) return { ...refuse('no-preflop-range'), ...(prefix.rulesVersion === 3 ? { depthBb: depth } : {}) };
-  // (The chart is of a game without an ante, whatever this one's was.)
-  const projected = [...(within(depth, V3_BANDS.deepExact) ? [] : ['depth']), ...(prefix.rulesVersion === 3 ? ['ante'] : []), ...situation.projected];
-  const charted = preflopSituation(situation, chartOf);
-  if (!charted) return refuse('no-preflop-range');
+  const source = solved === null ? chartSource(prefix, { dealt, sawFlop, bb }, chartOf) : solvedSource(prefix, { dealt, sawFlop, bb, flopAt }, solved);
+  if (source === null) return refuse('no-preflop-range');
+  if (source.reason !== undefined) return { ...refuse(source.reason), ...(source.preflop === undefined ? {} : { preflop: source.preflop }), ...(source.depthBb === undefined ? {} : { depthBb: source.depthBb }) };
 
   // Out of position: whichever of the two acted first on the flop.
   const ids = prefix.actions[flopAt].playerId === HOST_ID ? [HOST_ID, villainId] : [villainId, HOST_ID];
@@ -393,8 +454,11 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
         if (action.playerId !== pid) continue;
         seen.push({ action: action.action, board: action.board.map((card) => cardInt(card)), potTotal: action.potTotal, callAmount: action.callAmount, amount: action.amount });
       }
-      const narrowed = reweightRange(pid === situation.openerId ? charted.ranges.opener : charted.ranges.defender, seen, { memo: true });
-      if (!narrowed) return refuse('evidence');
+      // (A solve's range is taken as it is until something has been seen of the player since: reweighting brings the largest weight to 1 even with
+      // nothing seen, which the chart's ranges have always had.)
+      const narrowed = solved !== null && seen.length === 0 ? source.rangeOf(pid) : reweightRange(source.rangeOf(pid), seen, { memo: true });
+      // (A solve's range with no hand left on the board is the solve's trouble: what was seen came from a replay that holds.)
+      if (!narrowed) { if (solved !== null) throw emptyRange(); return refuse('evidence'); }
       ranges.push(narrowed);
     }
     memo?.set(street, ranges);
@@ -429,7 +493,7 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
 
   const hole = prefix.hole;
   if (hole.length !== 2 || hole.some((card) => cardInt(card) < 0 || board.includes(cardInt(card))) || hole[0] === hole[1]) return refuse('evidence');
-  const positions = ids.map((pid) => (pid === situation.openerId ? situation.opener : situation.defender));
+  const positions = ids.map((pid) => source.positionOf(pid));
   const strip = ({ player, kind, to }) => (to === undefined ? { player, kind } : { player, kind, to });
   const sized = ['bet', 'raise', 'allin'].includes(chosen.kind);
   const flop = street === 'flop';
@@ -455,7 +519,8 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
       root = prepared.tree.root;
     }
   } catch (error) {
-    if (error.code === 'SOLVER_TOO_LARGE') throw error;
+    // (A range of a solve that the board leaves no hand of is the solve's, not the record's.)
+    if (error.code === 'SOLVER_TOO_LARGE' || (solved !== null && error.code === 'SOLVER_RANGE_EMPTY')) throw error;
     return refuse('evidence');
   }
   let node = root;
@@ -464,17 +529,19 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
   if (focus.player !== heroSide || action < 0) return refuse('action');
   return {
     eligible: true, spec: normal, heroSide, hole: [...hole], line, chosen, path: focus.path, action,
-    spotKeys: charted.spotKeys, seated: situation.seated, positions, potType: situation.potType,
+    spotKeys: source.spotKeys, seated: source.seated, positions, potType: source.potType,
     // Whether the solve holds the host's hand is read from the ranges the solve will use (weights below 0.0001 are gone).
-    outside: !(normal.ranges[heroSide][classOfCards(hole)] > 0), projected, depthBb: round4(depth), openBb: situation.openBb, threeBetBb: situation.threeBetBb,
+    outside: !(normal.ranges[heroSide][classOfCards(hole)] > 0), projected: source.projected, depthBb: round4(source.depth), openBb: source.openBb, threeBetBb: source.threeBetBb,
+    ...(solved === null ? {} : { solved: { ...source.solved, flop: { pot: before[flopAt].pot / bb, behind: Math.min(...sawFlop.map((pid) => before[flopAt].stack[pid])) / bb } } }),
   };
 }
 
-function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS, ante = false) {
+function inspect(replay, decisionId, chartOf, tree, memo = null, trace = null, streets = REPLAY_STREETS, ante = false, solved = null) {
   const prefix = replayPrefix(replay, decisionId, { ante });
   if (!prefix) return refuse('evidence');
-  try { return analyze(prefix, chartOf, tree, memo, trace, streets, ante); } catch (error) {
-    if (error?.code === 'SOLVER_TOO_LARGE') throw error;
+  try { return analyze(prefix, chartOf, tree, memo, trace, streets, ante, solved); } catch (error) {
+    // (A solve's own trouble is not the record's: its empty range, or a tree that is not its result's.)
+    if (error?.code === 'SOLVER_TOO_LARGE' || (solved !== null && (error?.code === 'SOLVER_RANGE_EMPTY' || error?.code === 'PREFLOP_INTERNAL'))) throw error;
     return refuse('evidence');
   }
 }
@@ -496,9 +563,11 @@ export function replayDecisions(replay, chartOf, options) {
 
 /**
  * The rows of `replayDecisions`, one at a time. `streets`: those whose decisions may be eligible (REPLAY_STREETS). `ante`: a hand
- * with a big-blind ante is taken too, and a row of one that only its depth leaves without a range says that depth (`depthBb`).
+ * with a big-blind ante is taken too, and a row of one that only its depth leaves without a range says that depth (`depthBb`). `solved`: whether
+ * each may be asked for with a preflop solve's ranges (#498 PR-C3); a hand with an ante is then one of a game that is solved with it.
  */
-export function* replayDecisionRows(replay, chartOf, { trace = null, streets = REPLAY_STREETS, ante = false } = {}) {
+export function* replayDecisionRows(replay, chartOf, { trace = null, streets = REPLAY_STREETS, ante: asked = false, solved = null } = {}) {
+  const ante = asked || solved !== null;
   if (!isObject(replay) || !Array.isArray(replay.actions)) return;
   const memo = new Map();
   const host = replay.actions.filter((action) => isObject(action) && action.playerId === HOST_ID && typeof action.decisionId === 'string');
@@ -518,7 +587,7 @@ export function* replayDecisionRows(replay, chartOf, { trace = null, streets = R
     if (!['flop', 'turn', 'river'].includes(action.street)) continue;
     // A decision id the host used more than once is refused as replayPrefix would refuse it, without its scan.
     let result = refuse('evidence');
-    if (uses.get(action.decisionId) === 1) try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace, streets, ante); } catch { /* refused */ }
+    if (uses.get(action.decisionId) === 1) try { result = inspect(replay, action.decisionId, chartOf, 'light', memo, trace, streets, ante, solved); } catch { /* refused */ }
     yield { decisionId: action.decisionId, street: action.street, action: action.action, amount: isChips(action.amount) ? action.amount : 0,
       eligible: result.eligible, reason: result.eligible ? null : result.reason,
       ...(!result.eligible && result.depthBb !== undefined ? { depthBb: result.depthBb } : {}) };
@@ -536,16 +605,19 @@ export function* replayDecisionRows(replay, chartOf, { trace = null, streets = R
  * the stacks. `streets`: those whose decisions may be eligible (REPLAY_STREETS; FLOP_STREETS for a flop decision, whose
  * tree is one of the flop's; its spec has the line and the action taken, which only the kernel takes on a flop, and the
  * effective stack the hand started with is said besides, `depthBb`: with it the lab decides whether the spot is made,
- * flop-limits.js kernelShape). `ante`: a hand with a big-blind ante is taken too.
+ * flop-limits.js kernelShape). `ante`: a hand with a big-blind ante is taken too. `solved`: the ranges of a finished preflop solve instead of the
+ * chart's, for a hand of a two-seat table (solvedSource; an ante is then part of the game that was solved).
  */
-export function replaySpot(replay, decisionId, chartOf, { tree = 'standard', streets = REPLAY_STREETS, ante = false } = {}) {
+export function replaySpot(replay, decisionId, chartOf, { tree = 'standard', streets = REPLAY_STREETS, ante: asked = false, solved = null } = {}) {
+  const ante = asked || solved !== null;
   const flop = streets.includes('flop');
   treePreset(tree, flop ? 'flop' : null);
-  const found = inspect(replay, decisionId, chartOf, tree, null, null, streets, ante);
+  const found = inspect(replay, decisionId, chartOf, tree, null, null, streets, ante, solved);
   if (!found.eligible) return found;
   const context = { origin: 'replay', handNo: replayPrefix(replay, decisionId, { ante }).handNo, decisionId, seated: found.seated, potType: found.potType,
-    positions: found.positions, tree, openBb: found.openBb, threeBetBb: found.threeBetBb,
-    ranges: { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false,
+    positions: found.positions, tree, ...(solved === null ? { openBb: found.openBb, threeBetBb: found.threeBetBb } : {}),
+    ranges: solved !== null ? { source: 'preflop-solver', ...(flop ? {} : { method: COACH_RANGE_METHOD.id }), ...found.solved.origin, projection: found.projected, depthBb: found.depthBb, heroOutside: found.outside,
+      played: { stacks: found.solved.stacks, raises: found.solved.raises, flop: { played: found.solved.flop, solved: found.solved.end } } } : { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false,
       projected: found.projected.length > 0, projection: found.projected, depthBb: found.depthBb, heroOutside: found.outside } };
   const hero = { side: found.heroSide, hand: found.hole, line: found.line, chosen: found.chosen, path: found.path, action: found.action };
   return { eligible: true, spec: found.spec, context, hero, spotKeys: found.spotKeys, ...(flop ? { depthBb: found.depthBb } : {}) };

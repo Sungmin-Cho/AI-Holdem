@@ -1,0 +1,420 @@
+{
+  "steps": {
+    "preset 3 srp flop": {
+      "sha256": "55f2873a277bb162be8de890e96ad39addc0622cdf2d1a275028ae9d2985d5e3",
+      "bytes": 1970
+    },
+    "preset 3 srp flop 20BB": {
+      "sha256": "35843fd50055654c31b11a580deda6592d7367a144bcc7a0904a875d658108c4",
+      "bytes": 1970
+    },
+    "preset 3 srp flop prizes": {
+      "sha256": "77d8322c12870563da323f8bb9484c7a3ecb828fb89519816a235a59f4fb2176",
+      "bytes": 2183
+    },
+    "preset 3 srp turn": {
+      "sha256": "a69a01848f84685c230e1290934c654226192e4296980786655c789644f70662",
+      "bytes": 3177
+    },
+    "preset 3 srp river": {
+      "sha256": "480b9f4f602b70736e047869a644881fbd5586c1b6204a8f61a899263a03ebf4",
+      "bytes": 3334
+    },
+    "preset 3 3bp flop": {
+      "sha256": "a8926c3bc6ccbc6620cdd4a676087b4421a7078c8b66acf4914fdca6c46c3f12",
+      "bytes": 1515
+    },
+    "preset 3 3bp turn": {
+      "sha256": "0abb729d3daa5d6503b5d43111c11f6be4af10264cbecd1c4d61cd59c5ff211a",
+      "bytes": 2496
+    },
+    "preset 3 3bp turn 20BB ante": {
+      "sha256": "2f05325b3f5b9ead0038b6bc1b71bf9a895e6f6f1b1a62983b152608bc73e3b4",
+      "bytes": 2518
+    },
+    "preset 3 3bp river": {
+      "sha256": "3c1aa2e5ddaf76dd3ec24eebfcda734f99432a71d035aba69a77018cdef86cd5",
+      "bytes": 2699
+    },
+    "preset 4 srp flop": {
+      "sha256": "4a43e80895f4d487cb593ae07855e2ac211626f46f7887ae8a05a2db558038c0",
+      "bytes": 1807
+    },
+    "preset 4 srp turn": {
+      "sha256": "fb365b94b1298dc3fbdca672795ce7b43ad0af15f9363aedbf229635f7e22693",
+      "bytes": 3177
+    },
+    "preset 4 srp turn prizes": {
+      "sha256": "d664bc67dd30db862efd1f173e1164f73f12365ec4ede2f606dcca0235876bfb",
+      "bytes": 3413
+    },
+    "preset 4 srp river": {
+      "sha256": "1fe0178791659009ec68441b0091ba52b2f32032fa10e0f0bac68ed31f44bded",
+      "bytes": 3334
+    },
+    "preset 4 srp river 20BB ante": {
+      "sha256": "61b7f655ea00e995b982b71e9b9389aca9fb355322652ed3acafeb13b4251877",
+      "bytes": 3357
+    },
+    "preset 4 3bp flop": {
+      "sha256": "b69eb7674d1e51cf21660ccf3ad2b01c1e3af9a1df1f3764a0a0e9b0f845b790",
+      "bytes": 1515
+    },
+    "preset 4 3bp turn": {
+      "sha256": "e2f83a0d3bb742a031b2344cfc2cb2d013522fcb7f7fddd5cb4112d65b0a759b",
+      "bytes": 2089
+    },
+    "preset 4 3bp river": {
+      "sha256": "546df1dd8164498174cacc739223973838bb06b881581d301096eafc044c191e",
+      "bytes": 1380
+    },
+    "preset 5 srp flop": {
+      "sha256": "5699deab44c17fc60db69e3ece511a80dfe91e05343150aa02da75bcecfdcab0",
+      "bytes": 1528
+    },
+    "preset 5 srp flop 20BB": {
+      "sha256": "f334d56bc5ed68834e49b6cd4c57b8a87e8619fb03ba68a8129576a11ef07de9",
+      "bytes": 1527
+    },
+    "preset 5 srp turn": {
+      "sha256": "c444bbbb8d702a39e4d6bef60b2b8e1783266b7b5bfbc49df1bb6900d8c9a24d",
+      "bytes": 1817
+    },
+    "preset 5 srp river": {
+      "sha256": "ed992e4fefc5e96eeba2967051b945edc605440ec840e63462ca4d53f418bc78",
+      "bytes": 1713
+    },
+    "preset 5 srp river prizes": {
+      "sha256": "5fda308a48088eade9d43d3fcb3c407f3a8e3c970c9ca822f5bc1c44cb2ba296",
+      "bytes": 1964
+    },
+    "preset 5 3bp flop": {
+      "sha256": "fbf0ddd187253740a92984e626759dc7906667e072316e63f1a727c030d84c40",
+      "bytes": 1254
+    },
+    "preset 5 3bp turn": {
+      "sha256": "25da2ec81df19b122a9c58e7fdbb84f554f2ef9c9aa9b6fd6dff556a84a81a68",
+      "bytes": 1218
+    },
+    "preset 5 3bp turn 20BB ante": {
+      "sha256": "4dcd4c45f8718dd9017d106e9b3b4e3b3c3e003487dd1f92e110c7e2037f95e4",
+      "bytes": 1240
+    },
+    "preset 5 3bp river": {
+      "sha256": "78b68efca7212fd45cb99028bd57ad4c22620a3f3b3306125f117149d5ef3232",
+      "bytes": 1380
+    },
+    "preset 6 srp flop": {
+      "sha256": "c8673b5597ca16f7579a51c86fbfdf5939514fbaf077cec62d20d8c6f9137f11",
+      "bytes": 1422
+    },
+    "preset 6 srp turn": {
+      "sha256": "bdbd2881ff8bf08b61f1b4c36c8981559e86b6c5f5ee45d6c01618952375768e",
+      "bytes": 1679
+    },
+    "preset 6 srp river": {
+      "sha256": "4be50917646599038dbad2279495bebbb34d19666585c302c3e54496466a3d8a",
+      "bytes": 1845
+    },
+    "preset 6 srp river 20BB ante": {
+      "sha256": "50c02f766737890d4db21c75fed0108886f260dc9dbfc47afb3457d1fd323774",
+      "bytes": 1874
+    },
+    "preset 6 3bp flop": {
+      "sha256": "2ebb032ffd301372157fb071d71c023c561f9b07febe5f527053e3de6f8fbe83",
+      "bytes": 1144
+    },
+    "preset 6 3bp flop prizes": {
+      "sha256": "3a7ff7ff6ede05f77c2cafe595d3930fc9905d9fe7870f685589f54430606dca",
+      "bytes": 1392
+    },
+    "preset 6 3bp turn": {
+      "sha256": "137e5ae4c00faf8b48433d5a90f48842e5603b74c7505f527bdadbd47905d84b",
+      "bytes": 1218
+    },
+    "preset 6 3bp river": {
+      "sha256": "d54bd19eb2d374c05eb3f718889b7f7e30fa38f1a4ff48f828e69e60f8b6159d",
+      "bytes": 1380
+    },
+    "preset 7 srp flop": {
+      "sha256": "f8824f39cad81e6adea0184ef01caee6f615b885b43715108407940f17173d99",
+      "bytes": 1807
+    },
+    "preset 7 srp flop 20BB": {
+      "sha256": "135a4a96a3ab9560184bb3f54da2b12401bb083ca25b9ae36588459222f79ce6",
+      "bytes": 1807
+    },
+    "preset 7 srp turn": {
+      "sha256": "b82942bf34f1be589350616f29345c7f296b43060f2007dac9c486f27ec9d454",
+      "bytes": 3177
+    },
+    "preset 7 srp river": {
+      "sha256": "3e23da9d71ec10e3f87c9b5db812cf0fe63c33f8155127a1535a0ff1a1125bcf",
+      "bytes": 1351
+    },
+    "preset 7 3bp flop": {
+      "sha256": "032b0d60446efbc97fc7a6fa6e4e20bfba716bde757ccb0597bcf308fb84daca",
+      "bytes": 1116
+    },
+    "preset 7 3bp turn": {
+      "sha256": "13ab5b6a3b461a5e9604b5aff4188aacab82728b180e8303d39ddeec1189bd13",
+      "bytes": 1830
+    },
+    "preset 7 3bp turn 20BB ante": {
+      "sha256": "c32a36a29e7e2f18a983cf29d15db5cd309fa72445636a97654fdc0b33bb6e1c",
+      "bytes": 1852
+    },
+    "preset 7 3bp turn prizes": {
+      "sha256": "3b5355fda29ae9520225eefe0b099009b4b4112c62bc3a2838f89b0eb8f9ecb5",
+      "bytes": 2104
+    },
+    "preset 7 3bp river": {
+      "sha256": "586c95a1b15c53289352f173c4a992e1a37576d92eb7d98f459197ba7b5b615f",
+      "bytes": 2699
+    },
+    "preset 8 srp flop": {
+      "sha256": "16c9dff6cc98c28906b2eed03af8fc3cf9d0546de0c9ad4917cd646a3443d62e",
+      "bytes": 1398
+    },
+    "preset 8 srp turn": {
+      "sha256": "1ddc4ce1c5965d84940cca0c694c180fd9b31968eb660bd57e936b0362bae5ef",
+      "bytes": 1641
+    },
+    "preset 8 srp river": {
+      "sha256": "5f360bd7a8191d34bfad35d16a12c7950482c34773a29c715f913d806e131033",
+      "bytes": 1616
+    },
+    "preset 8 srp river 20BB ante": {
+      "sha256": "8684db32f3fb907781888902f117f1397fcbf00d4ba49b8e9430a0c2cdd6139b",
+      "bytes": 1645
+    },
+    "preset 8 3bp flop": {
+      "sha256": "f7a6abe58a3cba5a356fdbd4ec34aabc5fd4d1f6e3c6a2f38bf1dc3c55cfd8be",
+      "bytes": 1515
+    },
+    "preset 8 3bp turn": {
+      "sha256": "ee5dc3f7cdac9fa748aa8809b3d6d87f1101e69a77171ebc1fa8109cfaefcae6",
+      "bytes": 1004
+    },
+    "preset 8 3bp river": {
+      "sha256": "fb4610d3e563bb33485134c83513254b2a941abe5887adf5a852c07646c45bf1",
+      "bytes": 1090
+    },
+    "preset 8 3bp river prizes": {
+      "sha256": "5665e6e9a3b3a8e4125bd0197e07293356ea069ae8344584415a5f9ed6b8dcd0",
+      "bytes": 1377
+    },
+    "preset 9 srp flop": {
+      "sha256": "4c12a3dba0a194d3a53a67ffbd0328443a06e39810ac31239149263e5d759fea",
+      "bytes": 1174
+    },
+    "preset 9 srp flop 20BB": {
+      "sha256": "6cffd3a22a27ab713af42f6d529170506fb28feb9ce6162ef2a01f8a39ee3308",
+      "bytes": 1173
+    },
+    "preset 9 srp turn": {
+      "sha256": "6d2bf833c6d72bee4ee720315e9f1a3dbb60a70ce765a3af6d3a23b41b45068d",
+      "bytes": 1250
+    },
+    "preset 9 srp river": {
+      "sha256": "76e15224174d58c018dc414acc5d619990bb6a5885ce80c7335cd24441a060e3",
+      "bytes": 1295
+    },
+    "preset 9 3bp flop": {
+      "sha256": "908df6de410fd20aeb15c464410b19a540e54b59e9824be3e513f7f00c126486",
+      "bytes": 1095
+    },
+    "preset 9 3bp turn": {
+      "sha256": "2c2b46e7b0b099b733cb145232e23cfdc6573b7ef8b837e1940412bed466e47e",
+      "bytes": 1586
+    },
+    "preset 9 3bp turn 20BB ante": {
+      "sha256": "282c00a377a4ef9810b6ba0ad3fc7e67a62eca8238557020a9bd75c07810c3dc",
+      "bytes": 1608
+    },
+    "preset 9 3bp river": {
+      "sha256": "7373d3a4b52f4e79625c8d9af5d09cd77bf39209fc7a2c9ba5237357808dce29",
+      "bytes": 1689
+    },
+    "editor turn spot": {
+      "sha256": "6487ecc8eff99d51887827ec47db293542c96130d59f7a54d5726d4ecedaba4d",
+      "bytes": 3273
+    },
+    "editor turn ranges": {
+      "sha256": "0e45225129450c21c37a71e9e2d8e19e54568d930b3f2e8fdefef6734a3baa7b",
+      "bytes": 5377
+    },
+    "editor turn edit": {
+      "sha256": "51845ada8fc40f1fe69f931600f7497b266ecfbd5587305e25d392a1935241d5",
+      "bytes": 4784
+    },
+    "editor turn estimate": {
+      "sha256": "c4d64eb3f2ec8ee8444590569fa05ee2ab0fb9b6eecb5d6de2856f59223b98fb",
+      "bytes": 176
+    },
+    "editor flop spot": {
+      "sha256": "4267c7d4c3ce56f0ceaf2394007cd6344c42ad30a02b3169d7e06c05beb03981",
+      "bytes": 2621
+    },
+    "editor flop ranges": {
+      "sha256": "15fedd50bb28951171d5172703e5c4f5df591645bcb178073404f9300d84e68a",
+      "bytes": 3808
+    },
+    "editor flop edit": {
+      "sha256": "5205a64931cf78ae4926d894dfc9e45a6060a1f5238cf04b05a1085366e5030d",
+      "bytes": 3779
+    },
+    "editor flop estimate": {
+      "sha256": "786433b5e4ccd9d4b1f7776e8e1aff1f8ca0a4897895bbca72e2b138aab15845",
+      "bytes": 181
+    },
+    "without seated": {
+      "sha256": "a56f9299252912db55fea92958012b29137653683899c381fe08dcc678ace0e8",
+      "bytes": 31
+    },
+    "without potType": {
+      "sha256": "a56f9299252912db55fea92958012b29137653683899c381fe08dcc678ace0e8",
+      "bytes": 31
+    },
+    "without opener": {
+      "sha256": "a56f9299252912db55fea92958012b29137653683899c381fe08dcc678ace0e8",
+      "bytes": 31
+    },
+    "without defender": {
+      "sha256": "a56f9299252912db55fea92958012b29137653683899c381fe08dcc678ace0e8",
+      "bytes": 31
+    },
+    "without street": {
+      "sha256": "a56f9299252912db55fea92958012b29137653683899c381fe08dcc678ace0e8",
+      "bytes": 31
+    },
+    "without flopLine": {
+      "sha256": "a56f9299252912db55fea92958012b29137653683899c381fe08dcc678ace0e8",
+      "bytes": 31
+    },
+    "refused: two seats": {
+      "sha256": "8f1197135ea1ede2b2e43ca4dbd5e10399f64a31dac81637aeba4087c3ad9634",
+      "bytes": 42
+    },
+    "refused: an unknown tree": {
+      "sha256": "8f1197135ea1ede2b2e43ca4dbd5e10399f64a31dac81637aeba4087c3ad9634",
+      "bytes": 42
+    },
+    "refused: a depth there is none of": {
+      "sha256": "8f1197135ea1ede2b2e43ca4dbd5e10399f64a31dac81637aeba4087c3ad9634",
+      "bytes": 42
+    },
+    "refused: an unknown field": {
+      "sha256": "a56f9299252912db55fea92958012b29137653683899c381fe08dcc678ace0e8",
+      "bytes": 31
+    },
+    "refused: a board of three cards": {
+      "sha256": "a56f9299252912db55fea92958012b29137653683899c381fe08dcc678ace0e8",
+      "bytes": 31
+    },
+    "refused: a card twice": {
+      "sha256": "8f1197135ea1ede2b2e43ca4dbd5e10399f64a31dac81637aeba4087c3ad9634",
+      "bytes": 42
+    },
+    "refused: no stack behind the line": {
+      "sha256": "49b84401605ca8bc37fa4134ca9f1396faa599108efe56d9c5b78c507528aa0d",
+      "bytes": 59
+    },
+    "refused: a pair the chart has not": {
+      "sha256": "8f1197135ea1ede2b2e43ca4dbd5e10399f64a31dac81637aeba4087c3ad9634",
+      "bytes": 42
+    },
+    "six: the list": {
+      "sha256": "a46b29765fc93c24821b2ba5cb6acd9f1f132bac24e8fa04e7a77e56e9de72d7",
+      "bytes": 388
+    },
+    "six: the flop's list": {
+      "sha256": "11509d2473905a8fba5fcfb827526a884bf6db3135f1c439484ada0411e4e43f",
+      "bytes": 192
+    },
+    "six: flop d-1-flop-7": {
+      "sha256": "c9b780e8eefbfefaf73f6c5d21ade3a7a69c3455e45aff5cfcba280e8710b2cc",
+      "bytes": 2871
+    },
+    "six: turn d-1-turn-10": {
+      "sha256": "bfdbac2ea610313b2908af1d263ea538d39c4e7029a3887f26913b01e6674a04",
+      "bytes": 3468
+    },
+    "six: river d-1-river-12": {
+      "sha256": "45699886f0b6cee1e3fc35e4d6fb324683f4f892d0e7249d58dfd97a13127f0c",
+      "bytes": 3493
+    },
+    "two: the list": {
+      "sha256": "19fc52fdf7e73c942a400c4fea2e6eed82105a74570be7c410351ca15c0de1c7",
+      "bytes": 414
+    },
+    "two: the flop's list": {
+      "sha256": "cee39a4f70bfedc3a24cdcd7cb6efbef8d3a95ea712ec6ce6600e63f872a81a6",
+      "bytes": 207
+    },
+    "two: flop d-1-flop-3": {
+      "sha256": "4a91813b314b40d0b3c507522aa57dbabbe23230925827fa843490f382dbb730",
+      "bytes": 60
+    },
+    "two: turn d-1-turn-6": {
+      "sha256": "4a91813b314b40d0b3c507522aa57dbabbe23230925827fa843490f382dbb730",
+      "bytes": 60
+    },
+    "two: river d-1-river-8": {
+      "sha256": "4a91813b314b40d0b3c507522aa57dbabbe23230925827fa843490f382dbb730",
+      "bytes": 60
+    },
+    "ante: the list": {
+      "sha256": "c5ff538e52c79ba31028bccbc3c78316e05a2406ab91be76d6671fe01ef5d8a9",
+      "bytes": 388
+    },
+    "ante: the flop's list": {
+      "sha256": "df00d719dd82787c19d76d0afeb24298ebf42aa901a9fabb619f602066af71fe",
+      "bytes": 195
+    },
+    "ante: flop d-1-flop-3": {
+      "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
+      "bytes": 48
+    },
+    "ante: turn d-1-turn-6": {
+      "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
+      "bytes": 48
+    },
+    "ante: river d-1-river-8": {
+      "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
+      "bytes": 48
+    },
+    "the solve": {
+      "sha256": "d4e11c0d7952d067b60fef1c1b84ba6be6cf720af214882a41bb00028a123e22",
+      "bytes": 673
+    },
+    "node 0": {
+      "sha256": "ecc7fb46f773d28ff3c825b129df3b0edb2fa1d26f173f0b59b33deb7c27be8e",
+      "bytes": 15263
+    },
+    "node 1": {
+      "sha256": "be7b87b9943ae95a8a4849e4332bdb7c19797f477edc77bd0c2ed81340b867ac",
+      "bytes": 17297
+    },
+    "node 2": {
+      "sha256": "4e261ad56931876cf154ab9c97454b5f8bcbcd88f8cf8b9a6ad16306deead582",
+      "bytes": 15267
+    },
+    "presets": {
+      "sha256": "784937c6c12ae1cb3bbdca27998d8b6092605b2f3c8e1d02d914cf7788e83dbc",
+      "bytes": 10133
+    },
+    "presets?solvedRanges=0": {
+      "sha256": "784937c6c12ae1cb3bbdca27998d8b6092605b2f3c8e1d02d914cf7788e83dbc",
+      "bytes": 10133
+    },
+    "presets?solvedRanges=": {
+      "sha256": "784937c6c12ae1cb3bbdca27998d8b6092605b2f3c8e1d02d914cf7788e83dbc",
+      "bytes": 10133
+    },
+    "presets?other=1": {
+      "sha256": "784937c6c12ae1cb3bbdca27998d8b6092605b2f3c8e1d02d914cf7788e83dbc",
+      "bytes": 10133
+    }
+  }
+}

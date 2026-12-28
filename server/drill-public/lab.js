@@ -20,6 +20,10 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_K
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
   LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows } from './lab-format.js';
+// (#498 PR-C3: the sentences of ranges that come from a finished preflop solve are read by their names at run time, not imported by them. While files
+// are put back to an earlier version this file and lab-format.js may come from two versions; one that has no such names leaves the page whole, and
+// none of it is asked for.)
+import * as labFormat from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -122,7 +126,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // (or depending on) the next paint, which draws what is left.
   onWithdraw = () => {},
   // The trainer of the push/fold tab draws its hand with this (a test hands in a fixed one).
-  random = () => Math.random() }) {
+  random = () => Math.random(),
+  // Whether the page has a place for what is asked with a preflop solve's ranges (#498 PR-C3): an older lab.html has none.
+  solvedPage = false }) {
   const state = { mode: 'spot', presets: null, spot: null, solve: null, starting: false, stalled: false, node: null, path: [], steps: [], view: 'strategy', detail: null,
     question: null, feedback: null, feedbackDetail: null, feedbackRows: null, grading: false, results: [], side: null, hand: null, mine: null,
     // Three notices, each cleared by its own kind of success: `error` is about a change (a spot, a solve, a hand,
@@ -161,6 +167,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // comparison (`mineRefused`), a played hand's flop decisions as the gate let them through (`flopHand`), and why a turn or river
     // spot was refused (`spotRefused`, an answer with its reason).
     more: null, filter: null, feedbackMore: null, mineRefused: null, flopHand: null, spotRefused: null, equityRefused: null,
+    // Ranges from a finished preflop solve (#498 PR-C3; see "ranges from a preflop solve" below): a played hand's decisions that may be asked
+    // for with them, as the gate let them through (`solvedHand`), the decision whose game is being solved first (`link`), and the end of a solve the
+    // form makes its spots from (`source`).
+    solvedHand: null, link: null, source: null,
     // Locks set by hand (#487 PR-C): the lock being written for the node on screen ({ at, path, percents, error, revision,
     // iteration, gapShare, filled }), and an opponent's observed tendencies ({ gameId, seats, picked, result, error, reading }).
     lockDraft: null, tendency: { gameId: null, seats: null, picked: [], games: null, gamesError: null, result: null, error: null, reading: false } };
@@ -421,10 +431,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // hand and a refused authorization take them off at once (the hand's turn and river decisions stay, as they always did), and a
   // list on its way when that happened is not put on screen. They are asked for again as the tab shows the hand again.
   let flopHandGen = 0;
+  // (The list of the decisions that may be asked for with a preflop solve's ranges goes by the same rules, and with it which game a decision has no
+  // solve of: #498 PR-C3. `flopHandGen` is then the view a request for such a spot was made in, too.)
   function dropFlopHand() {
     flopHandGen += 1;
-    if (!state.flopHand) return;
+    if (!state.flopHand && !state.solvedHand) return;
     state.flopHand = null;
+    state.solvedHand = null;
     offScreen('views');
   }
   const unwatch = () => { watching += 1; if (poller) { clearTimer(poller); poller = null; } };
@@ -486,6 +499,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     resetAn();
     restrictGen += 1;
     clearIcm();
+    Object.assign(state, { link: null, source: null });
     state.pf.misses = [];
     unseeFlop();
     Object.assign(state, { stopping: null, refused: null });
@@ -604,13 +618,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state, { solve: { solveId, spotId, state: 'unseen', runs }, stalled: false, progressError: null });
   }
   /** The flop leaves the screen (or the page has no business showing it): everything known of it is put away. */
+  function dropRefused() {
+    if (!state.refused) return;
+    if (state.error === state.refused.code) state.error = null;
+    state.refused = null;
+  }
   function unseeFlop() {
     flopGen += 1;
     clearEstimate();
-    if (state.refused) {
-      if (state.error === state.refused.code) state.error = null;
-      state.refused = null;
-    }
+    dropRefused();
     if (!isFlop()) return;
     dropFlopContent();
     if (state.editor) state.editor.error = null;
@@ -719,7 +735,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
 
   function start() {
     return enqueue(async () => {
-      const presets = usable(await ask('/api/lab/presets'));
+      const presets = usable(await ask(asksSolved ? '/api/lab/presets?solvedRanges=1' : '/api/lab/presets'));
       if (!presets.ok) { failure(presets.code); return; }
       state.presets = presets;
       // Whether the service analyses finished tournaments is said by its health (the presets are as they were): asked once, and of
@@ -776,7 +792,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   /** Makes a preset spot and solves it (a flop: shows what solving it takes). `form` holds the preset fields; `board` null draws a random one. */
   function build(form) {
-    return change(() => true, async () => {
+    // A spot of a preflop solve (`preflop` in the form, #498 PR-C3) is asked for in the view it was asked from, whatever its street: once that is left,
+    // covered or locked, or another source chosen, it is not sent, and what comes of it is not used.
+    const solved = form.preflop !== undefined;
+    const gen = flopHandGen;
+    const { source } = state;
+    const wanted = () => !solved || (gen === flopHandGen && state.source === source && !state.veiled && !state.locked);
+    return change(wanted, async () => {
       state.notice = '스팟을 만들고 있습니다.';
       emit();
       const flop = form.street === 'flop';
@@ -785,14 +807,23 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       const { exploit = null, ...spotForm } = form;
       const { answer: made, current } = hear(await ask('/api/lab/spot', { method: 'POST', body: spotForm }));
       state.notice = '';
+      if (!wanted()) { heardLate(made); return; }
       // A change voids the selections before it. This one did not take the screen: what the tab shows of the solve
       // that is still there is read again.
       if (!made.ok) {
         const again = () => build(form);
+        // (What it says is of that solve: it came through the gate just now, and leaves the screen with what else the gate let through, as a refusal of a
+        // flop does. The preflop solve may be gone: the solve on screen, if any, is not what was asked about.)
+        if (solved && !retryable(made.code) && !hidesContent(made.code) && !serviceLost(made.code)) {
+          const gone = made.code === 'LAB_NOT_FOUND';
+          if (gone) Object.assign(state, { source: null, error: 'SOURCE_GONE' }); else failure(made.code);
+          state.refused = gone ? { ...made, code: 'SOURCE_GONE' } : made;
+          opened();
+        } else if (solved) refuse(made.code, again, wanted);
         // (Making a spot names none: that the lab is closed is heard as on main.)
-        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current }, again);
+        else if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current }, again, wanted);
         else {
-          refuse(made.code, again);
+          refuse(made.code, again, wanted);
           // (Why a turn or river spot was refused, as the service said: a tournament spot's stacks or prizes, its depth.)
           if (!retryable(made.code) && typeof made.reason === 'string') state.spotRefused = made;
         }
@@ -1188,6 +1219,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (state.mode === 'fieldIcm') return;
     // A played hand's flop decisions, on its tab, once the gate lets them through (whatever spot there is).
     if (flopListWanted()) await flopListNow();
+    if (solvedListWanted()) await solvedListNow();
     // What the page knew of a flop solve was put away: it is asked about first, and shown from what it says now.
     if (isFlop() && isUnseen()) { if (flopShown()) await progress(state.solve.solveId, 0); return; }
     if (state.stalled) return;
@@ -1702,6 +1734,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function openHand(gameId, handNo) {
     const ticket = (listing += 1);
     leaveTab('mine');
+    // (The decision whose game was being solved first was of the hand that is left.)
+    dropLink();
     // The list that was there, and a retry that belonged to it, go at the click: a row of it can no longer be picked.
     state.hand = null;
     dropFlopHand();
@@ -1778,6 +1812,115 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     }).finally(() => { if (hand.attempt === decisionId) hand.attempt = null; emit(); });
   }
 
+  // ---- ranges from a preflop solve (#498 PR-C3, DESIGN §14.4) --------------------------------------------------------
+  // A spot's two ranges may come from a finished preflop solve instead of the chart: from an end of the solve on the preflop tab (`source`, which the
+  // form then makes its spots from), or for a decision of a hand played at a two-seat table (`solvedHand`, the list of those). All of it is asked for
+  // only of a service that says it has it, by a page that has the place and the words for it. What is asked so passes the gate whatever its street,
+  // so an answer is used only in the view it was asked from (`flopHandGen`: the tab, the hand, no cover and no lock since); of a later one only what is
+  // about the page as a whole is heard. The lab starts no preflop solve on its own: a decision whose game has none says which game that is, and the user
+  // solves it first by the link made of it: the decision, and the very body that starts the solve.
+  const asksSolved = solvedPage && typeof labFormat.rangeSourceTexts === 'function';
+  const solvedOn = () => asksSolved && state.presets?.solvedRanges === 1;
+  function heardLate(answer) {
+    if (!answer.ok && (hidesContent(answer.code) || answer.code === 'UNAUTHORIZED' || answer.code === 'FORBIDDEN')) failure(answer.code);
+  }
+  const solvedListWanted = () => solvedOn() && state.mode === 'mine' && Boolean(state.hand) && !state.solvedHand && !state.veiled && !state.locked && !authLost();
+  async function solvedListNow() {
+    const hand = state.hand;
+    const gen = flopHandGen;
+    const list = usable(await ask(`/api/lab/hand?game=${encodeURIComponent(hand.gameId)}&hand=${hand.handNo}&ranges=preflop`));
+    if (list.code === 'DISPOSED') return;
+    if (list.code === 'UNAUTHORIZED' || list.code === 'FORBIDDEN' || hidesContent(list.code)) { failure(list.code); return; }
+    if (gen !== flopHandGen || state.hand !== hand || state.mode !== 'mine' || state.veiled || state.locked) return;
+    const { gameId, handNo } = hand;
+    const kept = { gameId, handNo, decisions: [], error: null, more: false, attempt: null, refused: null };
+    if (!list.ok) { state.solvedHand = { ...kept, error: list.code }; return; }
+    opened();
+    state.solvedHand = { ...kept, decisions: list.decisions, more: list.table === 'more' };
+  }
+  /** That list asked for again (it was refused). */
+  function relistSolved() {
+    if (!state.solvedHand?.error) return Promise.resolve();
+    dropFlopHand();
+    emit();
+    return enqueue(show);
+  }
+  /**
+   * Builds and solves the spot of one played decision with the ranges of a finished preflop solve of its hand's game (a flop decision: shows what
+   * solving it takes).
+   */
+  function pickSolved(decisionId, tree, street) {
+    const hand = state.hand;
+    const gen = flopHandGen;
+    const wanted = () => gen === flopHandGen && state.hand === hand && state.mode === 'mine' && !state.veiled && !state.locked;
+    if (!hand || !solvedOn() || state.busy || authLost() || !wanted()) return Promise.resolve();
+    const mark = (fields) => { if (state.solvedHand && gen === flopHandGen) Object.assign(state.solvedHand, fields); };
+    mark({ attempt: decisionId });
+    return change(wanted, async () => {
+      mark({ attempt: decisionId, refused: null });
+      state.notice = '스팟을 만들고 있습니다.';
+      emit();
+      const flop = street === 'flop';
+      const made = usable(await ask('/api/lab/hand-spot', { method: 'POST', body: { gameId: hand.gameId, handNo: hand.handNo, decisionId, tree, ...(flop ? { street } : {}), ranges: 'preflop' } }));
+      state.notice = '';
+      if (!wanted()) { heardLate(made); return; }
+      if (!made.ok) {
+        const { code } = made;
+        refuse(code, () => pickSolved(decisionId, tree, street), wanted, 'hand');
+        // (Why, in the numbers the service said: it came through the gate just now.)
+        if (!retryable(code) && !hidesContent(code) && !serviceLost(code)) { state.refused = made; opened(); }
+        void enqueue(show);
+        return;
+      }
+      // (`preflop`: the body that starts the solve of the hand's game, when there is none yet.)
+      if (!made.eligible) { mark({ refused: { decisionId, street, tree, reason: made.reason, body: made.preflop ?? null } }); opened(); void enqueue(show); return; }
+      install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: made.hero, origin: { gameId: hand.gameId, handNo: hand.handNo, decisionId, solved: true },
+        ...(flop ? { estimate: made.estimate ?? null } : {}) });
+      await begun();
+    }).finally(() => { mark({ attempt: null }); emit(); });
+  }
+  /** The link goes, and with it what its start was answered with when the place was another solve's: the offer to start it there. */
+  function dropLink() {
+    if (state.link && state.pre.occupied?.link === state.link) state.pre.occupied = null;
+    state.link = null;
+  }
+  /** "Solve this game first": a link of the decision that has no solve yet, and its game's solve started on the preflop tab, with the body as it was given. */
+  function linkSolve() {
+    const refused = state.solvedHand?.refused;
+    if (!refused?.body || !solvedOn() || !pfUsable()) return Promise.resolve();
+    const { gameId, handNo } = state.solvedHand;
+    const { decisionId, street, tree, body } = refused;
+    leaveTab('preflop');
+    state.link = { gameId, handNo, decisionId, street, tree, body, solveId: null };
+    emit();
+    return startLinked();
+  }
+  /** Starts the linked game's solve (again, or in the place of the solve `replace` names): the form is not read. */
+  function startLinked(replace = null) { return state.link ? preStart(state.link.body, replace, state.link) : Promise.resolve(); }
+  // Where the linked solve stands: null when the solve on the tab is not it.
+  const linkedSolve = () => (state.link && state.link.solveId !== null && state.pre.solve?.solveId === state.link.solveId ? state.pre.solve : null);
+  const linkReady = () => linkedSolve()?.state === 'done' && state.pre.summary?.converged === true && preUsable();
+  /** Back to the decision once its game is solved: asked for again, once, as it was. The link is over. */
+  function returnLinked() {
+    const { link } = state;
+    if (!link || !linkReady() || state.busy || state.hand?.gameId !== link.gameId || state.hand.handNo !== link.handNo) return Promise.resolve();
+    state.link = null;
+    leaveTab('mine');
+    emit();
+    void enqueue(show);
+    return pickSolved(link.decisionId, link.tree, link.street);
+  }
+  /** The flop end that an action of the preflop node on screen leads to is what the form's spots are made from. */
+  function takeSource(actionIndex) {
+    const { node, summary, solve } = state.pre;
+    const action = node?.actions?.[actionIndex];
+    if (!solvedOn() || !action || !labFormat.preflopEndView(action.end ?? null, summary).offered) return Promise.resolve();
+    const { seats, stacksBb, anteBbPercent } = summary;
+    state.source = { id: solve.solveId, history: `${node.history}${node.history ? ' ' : ''}${node.seat}${action.code}`, seats, stacksBb: [...stacksBb], anteBbPercent, pot: action.end.pot, behind: action.end.behind };
+    return setMode('spot');
+  }
+  function clearSource() { state.source = null; dropRefused(); emit(); }
+
   // ---- what needs no service ------------------------------------------------------------------------------------
   // Another tab: what was being read for the one that is left is not shown, and a trainer question does not wait.
   function leaveTab(mode) {
@@ -1818,7 +1961,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   let editorSide = 0;
   let editorBrush = 1;
   let editorTokens = 0;
-  const editorOffered = () => Boolean(state.presets?.edit) && Boolean(state.spot) && !state.spot.hero && state.spot.context?.origin === 'preset'
+  // (`solved`: a preset spot whose ranges come from a preflop solve, #498 PR-C3.)
+  const editorOffered = () => Boolean(state.presets?.edit) && Boolean(state.spot) && !state.spot.hero && ['preset', 'solved'].includes(state.spot.context?.origin)
     && state.spot.editable !== false && state.mode === 'spot' && !state.veiled && !state.locked && !authLost();
   function revokeEditor() {
     const editor = state.editor;
@@ -1932,13 +2076,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const ranges = editor.draft.map((range) => normalizeDraft(range));
     const form = state.spot.form;
     const ticket = ticketOf('submit');
+    // (An edit of a spot of a preflop solve is asked for, and used, in the view and with the source it was asked with, as the spot was.)
+    const { source } = state;
+    const gen = flopHandGen;
+    const left = state.spot.context?.origin === 'solved' ? () => gen !== flopHandGen || state.source !== source || state.veiled || state.locked : () => false;
     // (The editor's last notice stays until the submit is sent: one that is not sent leaves it standing.)
     editor.waiting = { kind: 'submit', token: ticket.token };
     emit();
     return enqueue(async () => {
       // Looked at before anything is sent: a submit whose editor was closed or replaced, or that another change got
       // ahead of, sends nothing.
-      if (!holds(ticket) || state.busy) { letGo(ticket); return; }
+      if (!holds(ticket) || state.busy || left()) { letGo(ticket); return; }
       // What the tab is reading, and what the user picked after the click, is left as it is: a made spot takes the
       // screen (install supersedes it all), a refused one leaves it to go on.
       // (A change the service was too busy for keeps its retry and its notice: a refused edit changes nothing of the
@@ -1952,6 +2100,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (owns(ticket)) state.editor.error = null;
         emit();
         const { answer: made, current } = hear(await asked);
+        if (left()) { heardLate(made); return; }
         if (made.ok) {
           readAgain = false;
           Object.assign(state, { retry: null, error: null, refused: null });
@@ -2011,7 +2160,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // Whether that minute is over by the clock, whose timer may not have come round yet.
   const minuteOver = () => now() >= lastOpen + VIEW_LIMIT_MS;
   // Whether there is anything on the page the gate has to have let through.
-  const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || preHas() || anHas() || state.icm || state.flopHand);
+  const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || preHas() || anHas() || state.icm || state.flopHand || state.solvedHand || state.link || state.source);
   /**
    * Asks whether content may still be shown; another tab may have opened a measurement run. One check waits at a
    * time. Content stays on screen only while the gate has said "open" conclusively within the last minute: a check
@@ -2051,7 +2200,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // (What the tab shows is read behind whatever is waiting, another gate check included. The preflop tab reads its solve
       // again once a lock is over, as after a cover: the lock took its content and kept its metadata.)
       // (A played hand's flop decisions that a lock took off are asked for again. So is where an analysis stands; none of its values.)
-      if (state.veiled || (isFlop() && flopTab() && isUnseen()) || flopListWanted() || (wasLocked && ((state.mode === 'preflop' && state.pre.solve) || state.mode === 'analysis'))) { state.veiled = false; void enqueue(show); }
+      if (state.veiled || (isFlop() && flopTab() && isUnseen()) || flopListWanted() || solvedListWanted() || (wasLocked && ((state.mode === 'preflop' && state.pre.solve) || state.mode === 'analysis'))) { state.veiled = false; void enqueue(show); }
     });
     gateWaiting = run;
     return run;
@@ -2472,7 +2621,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (gen === preGen && current) { state.pre.error = code; state.pre.errorAnswer = answer; }
   }
   // The service no longer has the solve, or its result (LAB_NOT_FOUND, `gone`): what belongs to it goes; why stays said.
-  // (Nothing is waiting to go on with it: a start pending lets the solve go first, and a look or a stop of it checks the solve.)
+  // (Nothing is waiting to go on with it: a start pending lets the solve go first, or, started for a hand, goes on without it; a look or a stop of it
+  // checks the solve.)
   function preDropSolve(answer) {
     if (state.pre.solve?.solveId === preHeld) preHeld = null;
     if (prePoller) { clearTimer(prePoller); prePoller = null; }
@@ -2498,20 +2648,34 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     heldOver();
     noOffers();
   }
-  /** Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts }`. A solve this page holds, of any kind, is named as the one it replaces. */
-  function preStart(input, replace = null) {
+  /**
+   * Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts }`. A solve this page holds, of any kind, is named as the one it replaces.
+   * `link` (#498 PR-C3): the solve is of a played hand's game, and `input` the whole body the service gave for it, sent as it is; any other start, one
+   * the user made of the form, ends the link.
+   */
+  function preStart(input, replace = null, link = null) {
     if (!preUsable() || state.mode !== 'preflop' || state.pre.starting) return Promise.resolve();
+    if (link === null) state.link = null; else link.solveId = null;
     // (`preHeld` is the last preflop solve the service took for this page: set as it starts, let go once it is stopped, gone or
     // replaced. A live one is always it.)
     const old = replace ?? preHeld ?? pfHeld ?? ownSolveId;
-    clearPre(true);
-    const gen = preGen;
-    const watching = preWatch;
+    // (One started for a hand may yet not be sent: until it is its turn, the solve that is on the tab stays there, with its stop.)
+    if (link === null) clearPre(true);
+    let gen = preGen;
+    let watching = preWatch;
     state.pre.starting = true;
     emit();
     return enqueue(async () => {
       try {
         if (watching !== preWatch) return;
+        // (One started for a hand is the hand's: sent only while its link stands on the tab it was started on, with nothing over it.)
+        if (link !== null) {
+          if (state.link !== link || state.mode !== 'preflop' || state.veiled || state.locked) return;
+          clearPre(true);
+          state.pre.starting = true;
+          [gen, watching] = [preGen, preWatch];
+          emit();
+        }
         // Asked to replace the turn or river solve on screen: what the lab's views read of it goes as the request goes, as it does
         // for a push/fold start — the service may let that solve go whatever its answer says (design 10).
         if (old && old === state.solve?.solveId) { dropViews(); emit(); }
@@ -2521,7 +2685,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (!answer.ok) {
           // (A table the start needs is not there, or not the committed one: the refusal says which, and the tab words it from the
           // refusal alone. The push/fold tab's table status is the push/fold tab's: nothing of the preflop tab changes it.)
-          if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && watching === preWatch) state.pre.occupied = { id: answer.solve.solveId, input, ...(answer.solve.kind ? { kind: answer.solve.kind } : {}) };
+          // (Nor is it offered for a hand whose link is gone.)
+          if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && watching === preWatch && (link === null || state.link === link)) state.pre.occupied = { id: answer.solve.solveId, input, ...(answer.solve.kind ? { kind: answer.solve.kind } : {}), ...(link === null ? {} : { link }) };
           // (A postflop solve this page showed is not the one in the place: what the views read of it goes — design 10.)
           if (answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' && answer.solve.solveId !== state.solve?.solveId) dropViews(answer);
           preFail(answer.code, gen, answer);
@@ -2531,6 +2696,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // authorization or leaving the page answers this one with a refusal; anything else waits its turn behind it.)
         state.pre.solve = answer.preflop;
         preInput = input;
+        if (link !== null) link.solveId = answer.preflop.solveId;
         const live = PRE_LIVE.has(answer.preflop.state);
         // A solve was started (or the same live one found): whatever solve of another kind this page held was replaced by it, and an
         // offer to replace the solve that held the place is no one's now (the place is this page's). One that was started may be over
@@ -2604,7 +2770,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // One look at a node of the solve on screen: put on screen only if the content did not come off meanwhile (`gen`) and it is
   // still the latest look (`pick`).
   async function preRead(id, index, gen, pick) {
-    const answer = usable(await ask('/api/lab/preflop-node', { method: 'POST', body: { id, node: index } }));
+    const answer = usable(await ask('/api/lab/preflop-node', { method: 'POST', body: { id, node: index, ...(solvedOn() ? { ends: true } : {}) } }));
     if (answer.code === 'DISPOSED') return;
     if (!answer.ok) {
       if (!pfPageWide(answer.code) && answer.code === 'LAB_NOT_FOUND' && gen === preGen) { preDropSolve(answer); return; }
@@ -2674,7 +2840,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return Promise.resolve();
   }
   /** Solves what the solve shown (or gone) was asked with, again. */
-  const preAgain = () => (preInput ? preStart(preInput) : Promise.resolve());
+  const preAgain = () => (state.link && preInput === state.link.body ? startLinked() : preInput ? preStart(preInput) : Promise.resolve());
 
   // ---- the analyses of finished tournaments (#545 PR-B) --------------------------------------------------------------
   // The tab picks a finished tournament, starts the analysis of the decisions made in it, and shows what is on record of one
@@ -3033,6 +3199,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, saysAnalysis: anHas, flopStartable, estimateAgain, setFilter, viewsOn, flopTab, relistFlop,
     pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
     preStart, preStop, preDescend, preBack, prePick, preRecheck, preAgain,
+    solvedOn, relistSolved, pickSolved, linkSolve, startLinked, linkedSolve, linkReady, returnLinked, takeSource, clearSource,
     anChoose, anMoreGames, anRead, anReadAll, anView, anStart, anStop, anRecheck,
     // The large-field lane: one computation at a time, on a lane of its own (FIELD_ROUTE, FGS_ROUTE).
     icmRun, FIELD_ROUTE, FGS_ROUTE,
@@ -3060,6 +3227,9 @@ export function mountLab({ doc = document, location = window.location, history =
   const viewBox = $('lab-view');
   const handBox = $('hand-panel');
   const flopHandBox = $('flop-hand-panel');
+  // (#498 PR-C3: what an older lab.html has not; without them nothing is asked with a preflop solve's ranges.)
+  const solvedHandBox = $('solved-hand-panel');
+  const sourceBox = $('f-source');
   const solveBoxes = { panel: $('solve-panel'), line: $('solve-line'), note: $('solve-note'), occupied: $('occupied') };
   const flopBoxes = { panel: $('flop-panel'), estimate: $('flop-estimate') };
   const anBoxes = { games: $('an-games'), list: $('an-list'), line: $('an-line'), stop: $('an-stop') };
@@ -3091,7 +3261,8 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   // The trainer record's card last painted, and the trends on it if any (see withdrawHistory).
   let historyPainted = null;
-  const controller = createLabController({ ...controllerOptions, api, onState: render, onWithdraw: (kind, code) => { scrub(kind, code); controllerOptions.onWithdraw?.(kind, code); } });
+  // (`solvedPage`: this page has the places for what is asked with a preflop solve's ranges, #498 PR-C3.)
+  const controller = createLabController({ solvedPage: Boolean(solvedHandBox && sourceBox), ...controllerOptions, api, onState: render, onWithdraw: (kind, code) => { scrub(kind, code); controllerOptions.onWithdraw?.(kind, code); } });
   const { state } = controller;
   // A box emptied: by replacing its children, or (if that throws) by removing them one by one, or by clearing its
   // text. Whichever works first; none of them throws past here. True when the box is empty.
@@ -3138,12 +3309,15 @@ export function mountLab({ doc = document, location = window.location, history =
     const rank = SCRUB_RANK[kind] ?? SCRUB_RANK.leave;
     if (rendering && (!scrubbedDuring || rank > SCRUB_RANK[scrubbedDuring.kind])) scrubbedDuring = { kind, code };
     if (kind === 'views') {
-      for (const step of [() => emptyBox(viewBox), () => emptyBox(flopHandBox), () => hideNode(flopHandBox)]) { try { step(); } catch { /* the next step is taken all the same */ } }
+      for (const step of [() => emptyBox(viewBox), () => emptyBox(flopHandBox), () => hideNode(flopHandBox), () => emptyBox(solvedHandBox), () => hideNode(solvedHandBox)]) { try { step(); } catch { /* the next step is taken all the same */ } }
       return;
     }
     const steps = [
       () => emptyBox(flopHandBox),
       () => hideNode(flopHandBox),
+      () => { if (solvedHandBox) emptyBox(solvedHandBox); },
+      () => { if (solvedHandBox) hideNode(solvedHandBox); },
+      () => { if (sourceBox) emptyBox($('f-source-text')); },
       () => hideNode(editorBox),
       () => { editorBuilt = null; editorControls = null; },
       () => emptyBox(editorBox),
@@ -3275,15 +3449,20 @@ export function mountLab({ doc = document, location = window.location, history =
     const wanted = pairs.find((pair) => pair.opener === 'BTN' && pair.defender === 'BB') ?? pairs[0];
     if (wanted) form.pair.value = `${wanted.opener}:${wanted.defender}`;
   }
+  // Whether the form makes its spots from an end of a preflop solve (#498 PR-C3): the seats, the depth, the ante and the utility are the solve's, and no
+  // bot plays its ranges.
+  const sourced = () => sourceBox !== null && state.source !== null;
   function syncForm() {
     syncIcmForm();
     fillTrees();
     const flop = isFlopForm();
     $('f-flop-field').hidden = flop;
     $('f-turn-field').hidden = form.street.value !== 'river';
-    $('f-depth-field').hidden = !flop;
+    $('f-depth-field').hidden = !flop || sourced();
+    if (sourceBox) for (const id of ['f-seated-field', 'f-pot-field', 'f-pair-field']) $(id).hidden = sourced();
+    if (sourceBox) $('f-utility-field').hidden = !controller.viewsOn() || sourced();
     // (Against a bot: the turn and the river of a service that offers it.)
-    $('f-bot-field').hidden = flop || !(state.presets?.exploit?.policies?.length > 0);
+    $('f-bot-field').hidden = flop || !(state.presets?.exploit?.policies?.length > 0) || sourced();
     $('f-bot-side-wrap').hidden = form.bot.value === '';
     form.board.disabled = form.random.checked;
     form.board.placeholder = { flop: 'Ks 9d 4c', river: 'Ks 9d 4c 7h 2s' }[form.street.value] ?? 'Ks 9d 4c 7h';
@@ -3293,7 +3472,7 @@ export function mountLab({ doc = document, location = window.location, history =
   // ---- a tournament spot from the form (#445 PR-D design 5): offered by a service with the lab's views ----------------
   const ICM_PAYOUTS = [['sng-50-30-20', '3인 입상 50/30/20'], ['mtt-ft-9', '9인 결승 테이블'], ['custom', '직접 입력']];
   const spotIcm = { utility: $('f-utility'), depth: $('f-street-depth'), stacks: $('f-icm-stacks'), payouts: $('f-icm-payouts'), custom: $('f-icm-custom'), ante: $('f-ante') };
-  const isIcmForm = () => controller.viewsOn() && spotIcm.utility.value === 'icm';
+  const isIcmForm = () => controller.viewsOn() && spotIcm.utility.value === 'icm' && !sourced();
   const formDepth = () => Number(isFlopForm() ? form.depth.value : spotIcm.depth.value);
   function fillIcmForm() {
     const views = controller.viewsOn();
@@ -3375,7 +3554,8 @@ export function mountLab({ doc = document, location = window.location, history =
     if (flop && state.mode === 'trainer' && !controller.viewsOn()) return null;
     const tree = flop && form.tree.value === 'custom' ? readCustom() : form.tree.value;
     if (!tree) return null;
-    const input = { seated: Number(form.seated.value), potType: form.potType.value, opener, defender, street, ...(flop ? { depth: Number(form.depth.value) } : { flopLine: form.flopLine.value }), tree,
+    const input = sourced() ? { preflop: { id: state.source.id, history: state.source.history }, street, ...(flop ? {} : { flopLine: form.flopLine.value }), tree, ...(street === 'river' ? { turnLine: form.turnLine.value } : {}) } : {
+      seated: Number(form.seated.value), potType: form.potType.value, opener, defender, street, ...(flop ? { depth: Number(form.depth.value) } : { flopLine: form.flopLine.value }), tree,
       ...(street === 'river' ? { turnLine: form.turnLine.value } : {}),
       ...(!flop && form.bot.value !== '' ? { exploit: { policyId: form.bot.value, side: Number(form.botSide.value) } } : {}) };
     if (!form.random.checked) {
@@ -3393,6 +3573,7 @@ export function mountLab({ doc = document, location = window.location, history =
   form.bot.addEventListener('change', syncForm);
   flopForm.threads.addEventListener('change', () => controller.setFlop('threads', flopForm.threads.value === '' ? null : Number(flopForm.threads.value)));
   flopForm.memory.addEventListener('change', () => controller.setFlop('memoryShare', flopForm.memory.value === '' ? null : Number(flopForm.memory.value)));
+  $('f-source-clear')?.addEventListener('click', () => controller.clearSource());
   $('flop-solve').addEventListener('click', () => controller.solve());
   $('flop-estimate-again').addEventListener('click', () => controller.estimateAgain());
   form.side.addEventListener('change', () => controller.setSide(form.side.value === '' ? null : Number(form.side.value)));
@@ -4592,6 +4773,19 @@ export function mountLab({ doc = document, location = window.location, history =
     arrowKeys(grid, cells);
     box.append(grid);
   }
+  // The played decision whose game is solved first (#498 PR-C3): which it is, its game, and what can be done now — start it (again), or go back to the
+  // decision once the solve is there. Painted with the tab's content only, so neither under a cover nor while the page is locked.
+  function paintLink(lab, asking) {
+    const { link } = state;
+    const box = el('div', null, 'lab-summary ui-card lab-link');
+    box.append(el('p', `핸드 ${link.handNo}의 내 ${streetLabel(link.street)} 결정을 풀 판입니다: ${labFormat.preflopSetupLabel({ ...link.body, positions: preflopPositions(link.body.seats) })}`));
+    const solve = controller.linkedSolve();
+    const act = (text, action, cls) => { const b = button(text, action, cls); b.disabled = !asking || state.busy || state.pre.starting; box.append(b); };
+    if (controller.linkReady()) act('내 핸드로 돌아가기', () => controller.returnLinked(), 'ui-btn ui-btn--primary');
+    else if (solve?.state === 'done' && state.pre.summary) box.append(el('p', '목표 이득에 닿지 못한 채 끝나, 이 결과의 레인지로는 내 핸드를 풀지 않습니다.', 'ui-banner ui-banner--warn'));
+    else if (!state.pre.starting && !state.pre.occupied && (!solve || solve.state === 'stopped' || solve.state === 'failed')) act('이 판 풀기', () => controller.startLinked(), 'ui-btn ui-btn--secondary');
+    lab.append(box);
+  }
   function paintPre(lab, asking) {
     const pre = state.pre;
     if (pre.error && !occupiedByRun(pre, pre.error)) preNotice(lab, pre.error, pre.errorAnswer, asking);
@@ -4600,8 +4794,10 @@ export function mountLab({ doc = document, location = window.location, history =
       const { id, kind } = pre.occupied;
       if (kind === 'analysis') lab.append(el('p', ANALYSIS_LIVE_KO, 'ui-banner ui-banner--warn'));
       // (the form as it is now, not as it was when the start was refused)
-      lab.append(button(replaceLabel(kind), () => { const current = readPre(); if (current) void controller.preStart(current, id); }, 'ui-btn ui-btn--danger'));
+      // (A played hand's game is asked for again as the service gave it, whatever the form says: #498 PR-C3.)
+      lab.append(button(replaceLabel(kind), () => { if (state.link) { void controller.startLinked(id); return; } const current = readPre(); if (current) void controller.preStart(current, id); }, 'ui-btn ui-btn--danger'));
     }
+    if (state.link) paintLink(lab, asking);
     if (pre.stalled && asking) lab.append(el('p', '풀이의 상태를 확인하지 못해 읽기를 멈췄습니다.', 'ui-muted'), button('진행 상태 다시 보기', () => controller.preRecheck(), 'ui-btn ui-btn--ghost'));
     const summary = pre.summary;
     if (!summary) {
@@ -4649,7 +4845,12 @@ export function mountLab({ doc = document, location = window.location, history =
       if (Number.isInteger(action.child)) {
         const down = button('이 행동 뒤', () => controller.preDescend(a), 'ui-btn ui-btn--quiet');
         item.append(down);
-      } else item.append(el('span', '여기서 끝', 'ui-caption'));
+      } else {
+        // (#498 PR-C3) where it ends, and a way on from a flop two seats go to.
+        const view = action.end ? labFormat.preflopEndView(action.end, summary) : { text: '여기서 끝', offered: false };
+        item.append(el('span', view.text, 'ui-caption'));
+        if (view.offered && controller.solvedOn()) { const on = button('이 레인지로 플랍부터 풀기', () => controller.takeSource(a), 'ui-btn ui-btn--quiet'); on.disabled = !asking; item.append(on); }
+      }
       list.append(item);
     });
     lab.append(list);
@@ -4889,14 +5090,84 @@ export function mountLab({ doc = document, location = window.location, history =
       const b = button(row.text, () => controller.pick(row.decisionId, handTree('flop'), 'flop'), 'ui-btn ui-btn--ghost');
       b.disabled = !row.eligible || state.busy || !asking;
       const origin = state.spot?.origin;
-      if (origin && origin.gameId === listed.gameId && origin.handNo === listed.handNo && origin.decisionId === row.decisionId) b.setAttribute('aria-current', 'true');
+      if (origin && !origin.solved && origin.gameId === listed.gameId && origin.handNo === listed.handNo && origin.decisionId === row.decisionId) b.setAttribute('aria-current', 'true');
       item.append(b);
-      if (row.reason) item.append(el('span', row.reason, 'ui-caption'));
+      if (row.reason) item.append(el('span', rowReason(row), 'ui-caption'));
       else if (state.hand.attempt === row.decisionId) item.append(el('span', '이 결정의 스팟을 만드는 중입니다.', 'ui-caption'));
       else if (state.hand.refusedAt === row.decisionId) item.append(el('span', reasonText(state.hand.refused), 'ui-caption'));
       list.append(item);
     }
     flopHandBox.append(list);
+  }
+
+  // A played hand's decisions that may be asked for with the ranges of a preflop solve of its game (#498 PR-C3): under the lists there were, by the same
+  // rules. One without a solve says so, with the way to solve its game first.
+  function paintSolvedHand(asking) {
+    if (!solvedHandBox) return;
+    const listed = state.solvedHand;
+    const on = state.mode === 'mine' && Boolean(state.hand) && controller.solvedOn() && !state.locked && !state.veiled && Boolean(listed) && !listed.more;
+    solvedHandBox.hidden = !on;
+    emptied(solvedHandBox);
+    if (!on) return;
+    solvedHandBox.append(el('h2', `핸드 ${listed.handNo} · 프리플랍 풀이의 레인지로`, 'ui-h3'));
+    if (listed.error) {
+      solvedHandBox.append(el('p', labError(listed.error), 'ui-muted'));
+      const again = button('다시 읽기', () => controller.relistSolved(), 'ui-btn ui-btn--ghost');
+      again.disabled = state.busy || !asking;
+      solvedHandBox.append(again);
+      return;
+    }
+    if (!listed.decisions.length) { solvedHandBox.append(el('p', '이 핸드에는 플랍 이후의 내 결정이 없습니다.', 'ui-muted')); return; }
+    const list = el('ul', null, 'lab-decisions');
+    for (const raw of listed.decisions) {
+      const row = decisionRow(raw, state.hand.bigBlind);
+      const item = el('li');
+      const b = button(row.text, () => controller.pickSolved(row.decisionId, handTree(raw.street), raw.street), 'ui-btn ui-btn--ghost');
+      b.disabled = !row.eligible || state.busy || !asking;
+      const origin = state.spot?.origin;
+      if (origin?.solved && origin.gameId === listed.gameId && origin.handNo === listed.handNo && origin.decisionId === row.decisionId) b.setAttribute('aria-current', 'true');
+      item.append(b);
+      const refused = listed.refused?.decisionId === row.decisionId ? listed.refused : null;
+      if (row.reason) item.append(el('span', row.reason, 'ui-caption'));
+      else if (listed.attempt === row.decisionId) item.append(el('span', '이 결정의 스팟을 만드는 중입니다.', 'ui-caption'));
+      else if (refused) {
+        item.append(el('span', reasonText(refused.reason), 'ui-caption'));
+        if (refused.body) { const first = button('이 판부터 풀기', () => controller.linkSolve(), 'ui-btn ui-btn--secondary'); first.disabled = state.busy || !asking; item.append(first); }
+      }
+      list.append(item);
+    }
+    solvedHandBox.append(list, el('p', LAB_CHIP_EV_KO, 'ui-caption'));
+  }
+  // Why the lab's own ranges cannot solve a decision, and that the list below can (#498 PR-C3).
+  const rowReason = (row) => (row.reason && state.solvedHand?.decisions.some((other) => other.decisionId === row.decisionId && other.eligible) && !state.locked && !state.veiled ? `${row.reason} ${labFormat.LAB_SOLVED_LIST_KO}` : row.reason);
+  // The sentences about where the ranges of `spot` come from (none: the page's own, which are of the chart).
+  const rangeTexts = (spot) => {
+    if (typeof labFormat.rangeSourceTexts === 'function') return labFormat.rangeSourceTexts(spot?.context ?? null, spot?.spec ?? null);
+    return { solved: false, lines: spot ? spotLines(spot.spec, spot.context) : [], simplified: [], honesty: LAB_HONESTY_KO, caveat: LAB_RANGE_CAVEAT_KO, editedNote: LAB_EDITED_NOTE_KO, kept: null, help: null };
+  };
+  // The help items that speak of the chart say what is so of a solve's ranges while a spot of one is on screen; the page's own words come back after.
+  const helpKept = new Map();
+  function paintHelp(help) {
+    for (const [id, [name, text]] of Object.entries(help ?? {})) {
+      const node = $(id);
+      if (!node || helpKept.has(id)) continue;
+      helpKept.set(id, [...node.childNodes]);
+      node.replaceChildren(el('strong', name), text);
+    }
+    if (help) return;
+    for (const [id, nodes] of helpKept) $(id).replaceChildren(...nodes);
+    helpKept.clear();
+  }
+  // What the form makes its spots from, when it is not the chart.
+  let sourceDrawn = null;
+  function paintSource() {
+    if (!sourceBox) return;
+    const { source } = state;
+    if (source !== sourceDrawn && formFilled) { sourceDrawn = source; syncForm(); }
+    sourceBox.hidden = !source;
+    const shown = source && !state.locked && !state.veiled ? labFormat.solvedSourceLines(source) : source ? ['레인지: 프리플랍 풀이의 결과'] : [];
+    emptied($('f-source-text'));
+    $('f-source-text').append(...shown.map((line) => el('p', line, 'ui-caption')));
   }
 
   function paint(lab, status) {
@@ -4921,8 +5192,12 @@ export function mountLab({ doc = document, location = window.location, history =
     $('icm-form').hidden = state.mode !== 'icm' || !pfOffered;
     $('pf-form').hidden = state.mode !== 'pushfold' || !pfOffered;
     $('help-pf').hidden = !pfMode;
+    // (While a spot of a preflop solve is on its tab, what the page says of ranges and records is what is so of it: #498 PR-C3.)
+    const texts = rangeTexts(controller.onItsTab() ? state.spot : null);
+    paintHelp(preMode || anMode || pfMode || fiMode ? null : texts.help);
+    paintSource();
     $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : fiMode ? FIELD_ICM_NOTE_KO : preMode ? PREFLOP_HONESTY_KO : anMode ? ANALYSIS_HONESTY_KO
-      : state.solve?.exploit ? `${LAB_HONESTY_KO} ${LAB_BOT_HONESTY_KO}` : controller.heldLocks().length > 0 ? `${LAB_HONESTY_KO} ${LAB_LOCK_HONESTY_KO}` : LAB_HONESTY_KO;
+      : state.solve?.exploit ? `${texts.honesty} ${LAB_BOT_HONESTY_KO}` : controller.heldLocks().length > 0 ? `${texts.honesty} ${LAB_LOCK_HONESTY_KO}` : texts.honesty;
     $('f-side-field').hidden = state.mode !== 'trainer';
     // After a refused authorization nothing more can be asked of the service from this page.
     const asking = !controller.authLost();
@@ -4987,9 +5262,9 @@ export function mountLab({ doc = document, location = window.location, history =
           b.disabled = !row.eligible || state.busy || !asking;
           // The current row is the one whose spot is on screen, not the one being tried.
           const origin = state.spot?.origin;
-          if (origin && origin.gameId === state.hand.gameId && origin.handNo === state.hand.handNo && origin.decisionId === row.decisionId) b.setAttribute('aria-current', 'true');
+          if (origin && !origin.solved && origin.gameId === state.hand.gameId && origin.handNo === state.hand.handNo && origin.decisionId === row.decisionId) b.setAttribute('aria-current', 'true');
           item.append(b);
-          if (row.reason) item.append(el('span', row.reason, 'ui-caption'));
+          if (row.reason) item.append(el('span', rowReason(row), 'ui-caption'));
           else if (state.hand.attempt === row.decisionId) item.append(el('span', '이 결정의 스팟을 만드는 중입니다.', 'ui-caption'));
           else if (state.hand.refusedAt === row.decisionId) item.append(el('span', reasonText(state.hand.refused), 'ui-caption'));
           list.append(item);
@@ -4999,6 +5274,7 @@ export function mountLab({ doc = document, location = window.location, history =
       }
     }
     paintFlopHand(asking);
+    paintSolvedHand(asking);
     // The content.
     emptied(lab);
     if (state.locked) {
@@ -5041,16 +5317,22 @@ export function mountLab({ doc = document, location = window.location, history =
     const edited = Array.isArray(state.spot.context.edited) && state.spot.context.edited.some(Boolean);
     if (edited) summary.append(el('span', LAB_EDITED_BADGE_KO, 'ui-pill lab-edited'));
     summary.append(cards(state.spot.spec.board));
-    for (const line of spotLines(state.spot.spec, state.spot.context)) summary.append(el('p', line));
+    const ofSpot = rangeTexts(state.spot);
+    for (const line of ofSpot.lines) summary.append(el('p', line));
+    if (ofSpot.simplified.length) {
+      const simplified = el('ul', null, 'lab-pre-abstraction');
+      for (const line of ofSpot.simplified) simplified.append(el('li', line));
+      summary.append(el('p', '프리플랍 풀이의 단순화', 'ui-label'), simplified);
+    }
     // (A tournament spot's values are in prize-equivalent big blinds; its ranges, and those of an ante or another depth, are not
     // fitted to it. What a played hand of a tournament was solved for is said at the head of the comparison, below.)
     if (tournament()) summary.append(el('p', unitOnScreen() === ICM_UNIT_KO ? LAB_ICM_SPOT_KO : LAB_PRIZE_SPOT_KO, 'ui-caption'));
-    if (tournament() || (!state.spot.hero && (state.spot.context.ante !== undefined || (Number.isFinite(state.spot.context.depth) && state.spot.context.depth !== 100)))) {
-      summary.append(el('p', LAB_RANGE_CAVEAT_KO, 'ui-caption'));
+    if (ofSpot.caveat && (tournament() || (!state.spot.hero && (state.spot.context.ante !== undefined || (Number.isFinite(state.spot.context.depth) && state.spot.context.depth !== 100))))) {
+      summary.append(el('p', ofSpot.caveat, 'ui-caption'));
     }
     if (tournament() && Array.isArray(state.solve?.icm?.gainShares)) summary.append(el('p', LAB_EXPLOIT_SHARES_KO, 'ui-caption'));
     // About the solve, not the spot: said only while the solve on screen is this spot's.
-    if (edited && state.solve?.spotId === state.spot.spotId) summary.append(el('p', LAB_EDITED_NOTE_KO, 'ui-caption'));
+    if (edited && state.solve?.spotId === state.spot.spotId) summary.append(el('p', ofSpot.editedNote, 'ui-caption'));
     // The bot it is solved against (#487), and what that found: content, read with the solution and shown with it.
     const bot = state.spot.exploit ?? null;
     if (bot) summary.append(el('p', `상대 봇: ${botLabel(bot.policyId)} · 봇 자리: ${state.spot.context.positions?.[bot.side] ?? (bot.side === 0 ? '먼저 행동하는 쪽' : '나중에 행동하는 쪽')}`));
@@ -5063,7 +5345,7 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     // Locks set by hand, and an opponent's observed tendencies to set them by (#487 PR-C): of the solve on screen, while it is the spot's.
     if (!bot && !state.veiled && state.solve?.spotId === state.spot.spotId) renderLocks(summary);
-    if (state.mode === 'spot' && !state.spot.hero && state.spot.context.origin === 'preset' && state.presets?.edit && !controller.authLost()) summary.append(editorToggle());
+    if (state.mode === 'spot' && !state.spot.hero && ['preset', 'solved'].includes(state.spot.context.origin) && state.presets?.edit && !controller.authLost()) summary.append(editorToggle());
     lab.append(summary);
     // (Nothing is asked on the flop.)
     if (flop && state.mode === 'trainer' && !controller.viewsOn()) {
@@ -5120,8 +5402,9 @@ export function mountLab({ doc = document, location = window.location, history =
           select: (cls) => controller.selectFeedback(cls), key: 'feedback' });
         // What happened to this answer, as the service said: kept, not kept (the banner above says so), not known (a
         // service that keeps a record and said neither), or a service that keeps nothing.
-        const kept = state.recorded === true ? LAB_TRAINER_SAVED_KO : state.recorded === false ? LAB_WINDOW_ONLY_KO
-          : state.presets?.trainerLog === true ? LAB_RECORD_UNCONFIRMED_KO : LAB_SESSION_ONLY_KO;
+        // (Of ranges that are not the chart's nothing is kept, whatever the service keeps: #498 PR-C3.)
+        const kept = ofSpot.kept ?? (state.recorded === true ? LAB_TRAINER_SAVED_KO : state.recorded === false ? LAB_WINDOW_ONLY_KO
+          : state.presets?.trainerLog === true ? LAB_RECORD_UNCONFIRMED_KO : LAB_SESSION_ONLY_KO);
         lab.append(node, next(), el('p', sessionSummary(state.results), 'ui-caption'), el('p', `${LAB_SAMPLING_KO} ${kept}`, 'ui-caption'));
       }
       if (records) lab.append(historyCard());
