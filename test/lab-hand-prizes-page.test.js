@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { ICM_UNIT_KO, LAB_CHIP_EV_KO, LAB_HAND_PRIZES_KO, LAB_ICM_SPOT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_PRIZE_SPOT_KO, LAB_RANGE_CAVEAT_KO, PRIZE_UNIT_KO, accuracyLine, gradeView,
   prizesLine, solveLine, spotUnit } from '../server/drill-public/lab-format.js';
 import { ESTIMATE, GAME, HTML, PRESETS, flopSpot, open, service, statusRead } from './helpers/lab-page-harness.mjs';
+import { estimateFieldIcm } from '../training/icm/field-icm.js';
 import { treePreset } from '../training/solver/presets.js';
 
 const VIEWS = { ...PRESETS, labViews: 1 };
@@ -406,6 +407,9 @@ test('nor one that is heard once the minute is over by the clock, before its tim
   }
 });
 
+// What the large-field lane says of a small field (the service's own answer, worked out once).
+const FIELD_SAID = { kind: 'field', ...estimateFieldIcm({ players: 100, totalChips: 10000, table: { stacks: [300, 150, 80, 120, 60, 90], hero: 0 }, prizes: [3000, 2000, 1200, 800, 500, 300, 200, 100] }) };
+
 test('until when an "open" counts is settled as it is asked for: in whatever order the clock, its timer and another answer come', async (t) => {
   const orders = (events) => (events.length < 2 ? [events] : events.flatMap((event, k) => orders([...events.slice(0, k), ...events.slice(k + 1)]).map((rest) => [event, ...rest])));
   // `gate`: the "open" that was asked for ten milliseconds before the minute was over is heard. `timer`: that of the minute comes round
@@ -418,7 +422,7 @@ test('until when an "open" counts is settled as it is asked for: in whatever ord
       count += 1;
       let at = 0;
       let asked = 0;
-      const page = await compared(t, street, playing(street, { answers: { '/api/lab/field-icm': () => ({ ok: true, fieldIcm: null }),
+      const page = await compared(t, street, playing(street, { answers: { '/api/lab/field-icm': () => ({ ok: true, fieldIcm: FIELD_SAID }),
         // (A page that asks without end hears that a run is open, and stops.)
         '/api/lab/gate': (body, query, svc, base) => { asked += 1; return asked > 6 ? { ok: false, code: 'GRID_LOCKED' } : base(body, query); } } }), { now: () => at });
       const { svc, controller } = page;
@@ -469,7 +473,7 @@ test('an "open" asked for after the minute counts for a minute itself: not once 
   for (const street of ['turn', 'flop']) for (const [run, wake, again] of [[true, 130_000, 1], [true, 400_000, 1], [false, 129_999, 0], [false, 130_000, 1], [false, 400_000, 1]]) {
     const what = `${street} ${wake}${run ? ', a run open' : ''}`;
     let at = 0;
-    const page = await compared(t, street, playing(street, { answers: { '/api/lab/field-icm': () => ({ ok: true, fieldIcm: null }) } }), { now: () => at });
+    const page = await compared(t, street, playing(street, { answers: { '/api/lab/field-icm': () => ({ ok: true, fieldIcm: FIELD_SAID }) } }), { now: () => at });
     const { svc, controller } = page;
     await controller.setMode('fieldIcm');
     await page.settled();
