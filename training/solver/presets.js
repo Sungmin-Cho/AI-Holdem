@@ -113,73 +113,41 @@ export function presetKeys(input) {
   return keys;
 }
 
-/**
- * The spot of a preset.
- *   { seated, potType, opener, defender, street, flopLine, turnLine, board, tree, depth, ante, icm }
- * `board` is card strings in deal order; `flopLine` is read for a turn or river
- * spot, `turnLine` for a river spot; `tree` is a name of the street's presets.
- * `depth` is the stack both players started the hand with: one of FLOP_DEPTHS
- * for a flop spot, of STREET_DEPTHS for a turn or river spot (100 when omitted).
- * A flop spot also takes a `tree` of its own sizes, { bet, raise, maxRaises }.
- * `ante: 'bb'` puts a big-blind ante in the pot. `icm: { stacks, payouts }` makes it
- * a tournament spot: every seat's stack at the start of the hand (in the order of
- * presetOptions().positions; the smaller of the two players' is `depth`) and the
- * payouts (shared/payouts.js normalizePayouts). `chartOf` supplies the chart
- * cells (see preflop.js). Returns { spec, context, spotKeys }.
- */
-export function presetSpot(input, chartOf) {
+// What every preset reads of the street, the board and the tree, whatever its ranges come from: { street, flop, tree, treeName, cards, names } or
+// SOLVER_SPEC_INVALID. `names`: the lines through the earlier streets, [name, how many cards were out]. The board is read last (`readBoard`): a
+// preset of the chart is refused for its situation before its board.
+function presetShape(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) throw coded('SOLVER_SPEC_INVALID', 'preset');
-  const { seated, potType, opener, defender, street, flopLine, board } = input;
+  const { street, flopLine } = input;
   const turnLine = street === 'river' ? input.turnLine : null;
   if (!SOLVED_STREETS.includes(street)) throw coded('SOLVER_SPEC_INVALID', 'street');
   const flop = street === 'flop';
   const custom = input.tree !== null && typeof input.tree === 'object';
   if (!flop && custom) throw flopOption('custom tree');
-  const depth = input.depth ?? PRESET_STACK_BB;
-  if (!depthsOf(street).includes(depth)) throw coded('SOLVER_SPEC_INVALID', 'depth');
-  const ante = input.ante ?? null;
-  if (ante !== null && ante !== 'bb') throw coded('SOLVER_SPEC_INVALID', 'ante');
-  const icm = input.icm ?? null;
-  if (!flop && (!Object.hasOwn(STREET_LINES, flopLine) || (street === 'river' && !Object.hasOwn(STREET_LINES, turnLine)))) throw coded('SOLVER_SPEC_INVALID', 'line');
+  return { street, flop, custom, turnLine, names: [...(flop ? [] : [[flopLine, 3]]), ...(street === 'river' ? [[turnLine, 4]] : [])] };
+}
+function presetTree(input, { street, flop, custom, turnLine }) {
+  if (!flop && (!Object.hasOwn(STREET_LINES, input.flopLine) || (street === 'river' && !Object.hasOwn(STREET_LINES, turnLine)))) throw coded('SOLVER_SPEC_INVALID', 'line');
   const treeName = custom ? 'custom' : input.tree ?? 'standard';
-  const tree = custom ? customTree(input.tree) : treePreset(treeName, street);
-  presetKeys(input);
-  const situation = preflopSituation({ seated, potType, opener, defender }, chartOf);
-  if (!situation) throw coded('SOLVER_SPEC_INVALID', 'the chart does not cover this preflop situation');
+  return { treeName, tree: custom ? customTree(input.tree) : treePreset(treeName, street) };
+}
+function readBoard(board, street) {
   if (!Array.isArray(board) || board.length !== BOARD_CARDS[street]) throw coded('SOLVER_SPEC_INVALID', 'board');
   const cards = board.map((card) => cardInt(card));
   if (cards.some((card) => card < 0) || new Set(cards).size !== cards.length) throw coded('SOLVER_SPEC_INVALID', 'board');
-
-  const order = postflopOrder(seated);
-  const openerSide = order.indexOf(opener) < order.indexOf(defender) ? 0 : 1;
-  const sides = openerSide === 0 ? [opener, defender] : [defender, opener];
-  const aggressor = potType === 'srp' ? openerSide : 1 - openerSide;
-  const committed = potType === 'srp' ? SIZES_V3.openBb : SIZES_V3.threeBetBb;
-  const anteBb = ante === 'bb' ? ANTE_BB : 0;
-  // Blinds posted by players who are no longer in the hand stay in the pot, and so does an ante.
-  const dead = (sides.includes('SB') ? 0 : 0.5) + (sides.includes('BB') ? 0 : 1) + anteBb;
-  let pot = 2 * committed + dead;
-  // What each seat has at the start of the hand, in the preflop order (every seat `depth` without ICM), and what each
-  // puts in before the flop: a player its raise or call (its blind in it), a seat that folded its blind; the big blind
-  // the ante besides.
-  const seats = PREFLOP_ORDERS_V3[seated];
-  const starts = icm === null ? seats.map(() => depth) : icmStarts(icm, seats);
-  if (icm !== null && Math.min(...sides.map((position) => starts[seats.indexOf(position)])) !== depth) {
-    throw refused('icm-stacks', 'the smaller of the two players\' stacks is the depth');
-  }
-  const posted = seats.map((position) => (sides.includes(position) ? committed : position === 'SB' ? 0.5 : position === 'BB' ? 1 : 0)
-    + (position === 'BB' ? anteBb : 0));
-  const behind = seats.map((position, seat) => round4(starts[seat] - posted[seat]));
-  if (icm !== null && seats.some((position, seat) => !sides.includes(position) && !(behind[seat] >= SPOT_LIMITS.minStackBb))) {
-    throw refused('icm-stacks', 'a seat cannot pay its blind and ante');
-  }
-  const players = sides.map((position) => seats.indexOf(position));
-  let stack = Math.min(behind[players[0]], behind[players[1]]);
-  if (!(stack >= SPOT_LIMITS.minStackBb)) throw refused('depth', 'the preflop action leaves no stack behind');
-  const bySide = openerSide === 0 ? [situation.ranges.opener, situation.ranges.defender] : [situation.ranges.defender, situation.ranges.opener];
+  return cards;
+}
+/**
+ * Plays the lines of the earlier streets: what each player did there (`seen`, for the likelihoods), the lines as they are told, and the pot and the
+ * smaller stack they leave. `behind` (what each seat has) is brought down for the two `players` as they bet. `aggressor`: the side that bets a line
+ * with a bet.
+ */
+function playLines(names, { cards, aggressor, players, behind, pot: before, stack: least }) {
+  let pot = before;
+  let stack = least;
   const seen = [[], []];
   const lines = [];
-  for (const [name, count] of [...(flop ? [] : [[flopLine, 3]]), ...(street === 'river' ? [[turnLine, 4]] : [])]) {
+  for (const [name, count] of names) {
     const shown = cards.slice(0, count);
     const fraction = STREET_LINES[name];
     if (fraction === null) {
@@ -199,6 +167,66 @@ export function presetSpot(input, chartOf) {
     stack = round4(stack - bet);
     for (const seat of players) behind[seat] = round4(behind[seat] - bet);
   }
+  return { seen, lines, pot, stack };
+}
+
+/**
+ * The spot of a preset.
+ *   { seated, potType, opener, defender, street, flopLine, turnLine, board, tree, depth, ante, icm }
+ * `board` is card strings in deal order; `flopLine` is read for a turn or river
+ * spot, `turnLine` for a river spot; `tree` is a name of the street's presets.
+ * `depth` is the stack both players started the hand with: one of FLOP_DEPTHS
+ * for a flop spot, of STREET_DEPTHS for a turn or river spot (100 when omitted).
+ * A flop spot also takes a `tree` of its own sizes, { bet, raise, maxRaises }.
+ * `ante: 'bb'` puts a big-blind ante in the pot. `icm: { stacks, payouts }` makes it
+ * a tournament spot: every seat's stack at the start of the hand (in the order of
+ * presetOptions().positions; the smaller of the two players' is `depth`) and the
+ * payouts (shared/payouts.js normalizePayouts). `chartOf` supplies the chart
+ * cells (see preflop.js). Returns { spec, context, spotKeys }.
+ */
+export function presetSpot(input, chartOf) {
+  const shape = presetShape(input);
+  const { street, flop } = shape;
+  const { seated, potType, opener, defender, board } = input;
+  const depth = input.depth ?? PRESET_STACK_BB;
+  if (!depthsOf(street).includes(depth)) throw coded('SOLVER_SPEC_INVALID', 'depth');
+  const ante = input.ante ?? null;
+  if (ante !== null && ante !== 'bb') throw coded('SOLVER_SPEC_INVALID', 'ante');
+  const icm = input.icm ?? null;
+  const { treeName, tree } = presetTree(input, shape);
+  presetKeys(input);
+  const situation = preflopSituation({ seated, potType, opener, defender }, chartOf);
+  if (!situation) throw coded('SOLVER_SPEC_INVALID', 'the chart does not cover this preflop situation');
+  const cards = readBoard(board, street);
+
+  const order = postflopOrder(seated);
+  const openerSide = order.indexOf(opener) < order.indexOf(defender) ? 0 : 1;
+  const sides = openerSide === 0 ? [opener, defender] : [defender, opener];
+  const aggressor = potType === 'srp' ? openerSide : 1 - openerSide;
+  const committed = potType === 'srp' ? SIZES_V3.openBb : SIZES_V3.threeBetBb;
+  const anteBb = ante === 'bb' ? ANTE_BB : 0;
+  // Blinds posted by players who are no longer in the hand stay in the pot, and so does an ante.
+  const dead = (sides.includes('SB') ? 0 : 0.5) + (sides.includes('BB') ? 0 : 1) + anteBb;
+  const opened = 2 * committed + dead;
+  // What each seat has at the start of the hand, in the preflop order (every seat `depth` without ICM), and what each
+  // puts in before the flop: a player its raise or call (its blind in it), a seat that folded its blind; the big blind
+  // the ante besides.
+  const seats = PREFLOP_ORDERS_V3[seated];
+  const starts = icm === null ? seats.map(() => depth) : icmStarts(icm, seats);
+  if (icm !== null && Math.min(...sides.map((position) => starts[seats.indexOf(position)])) !== depth) {
+    throw refused('icm-stacks', 'the smaller of the two players\' stacks is the depth');
+  }
+  const posted = seats.map((position) => (sides.includes(position) ? committed : position === 'SB' ? 0.5 : position === 'BB' ? 1 : 0)
+    + (position === 'BB' ? anteBb : 0));
+  const behind = seats.map((position, seat) => round4(starts[seat] - posted[seat]));
+  if (icm !== null && seats.some((position, seat) => !sides.includes(position) && !(behind[seat] >= SPOT_LIMITS.minStackBb))) {
+    throw refused('icm-stacks', 'a seat cannot pay its blind and ante');
+  }
+  const players = sides.map((position) => seats.indexOf(position));
+  const least = Math.min(behind[players[0]], behind[players[1]]);
+  if (!(least >= SPOT_LIMITS.minStackBb)) throw refused('depth', 'the preflop action leaves no stack behind');
+  const bySide = openerSide === 0 ? [situation.ranges.opener, situation.ranges.defender] : [situation.ranges.defender, situation.ranges.opener];
+  const { seen, lines, pot, stack } = playLines(shape.names, { cards, aggressor, players, behind, pot: opened, stack: least });
   const narrowed = bySide.map((range, side) => reweightRange(range, seen[side], { memo: true }));
   if (narrowed.some((range) => range === null)) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left after the line');
   let payouts = null;
@@ -216,6 +244,36 @@ export function presetSpot(input, chartOf) {
     ...(icm === null ? {} : { icm: { stacks: [...starts], payouts: { presetId: payouts.presetId, shares: [...payouts.shares] }, positions: [...seats] } }),
     ranges: { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false, projected: false, projection: [], heroOutside: false } };
   return { spec, context, spotKeys: situation.spotKeys };
+}
+
+/**
+ * The spot of a preset whose two starting ranges come from a finished preflop solve (#498 PR-C3, DESIGN §14.4.4).
+ *   `input`   { street, flopLine, turnLine, board, tree }, as presetSpot reads them
+ *   `source`  the end of the solve the hand is at: { ranges: [first to act, second] ({ class: weight }, each class's reach by its own actions), pot,
+ *             behind: [big blinds each has], aggressor (the side that raised last, null in a limped pot), positions, seated, potType, depth (the smaller
+ *             of the two starting stacks), origin (what the spot says of where its ranges come from) }
+ * On the flop the ranges are the solve's own, as they are: nothing has been seen since, and how much of a class is left is what its weight says. After
+ * an earlier street they are reweighted by the public-action likelihoods as the chart's are. Returns { spec, context, spotKeys } — no chart is read.
+ */
+export function solvedPresetSpot(input, source) {
+  const shape = presetShape(input);
+  const { street, flop } = shape;
+  const { treeName, tree } = presetTree(input, shape);
+  const { board } = input;
+  const cards = readBoard(board, street);
+  const { ranges, aggressor, positions, seated, potType, depth, origin } = source;
+  // Nobody raised before the flop: nothing says who of the two bets first.
+  if (aggressor === null && shape.names.some(([name]) => STREET_LINES[name] !== null)) throw refused('preflop-line', 'a limped pot has no line with a bet');
+  const behind = [...source.behind];
+  const least = Math.min(...behind);
+  if (!(least >= SPOT_LIMITS.minStackBb)) throw refused('depth', 'the preflop action leaves no stack behind');
+  const { seen, lines, pot, stack } = playLines(shape.names, { cards, aggressor, players: [0, 1], behind, pot: source.pot, stack: least });
+  const narrowed = ranges.map((range, side) => (seen[side].length === 0 ? range : reweightRange(range, seen[side], { memo: true })));
+  if (narrowed.some((range) => range === null || Object.keys(range).length === 0)) throw coded('SOLVER_RANGE_EMPTY', 'a range has no hand left');
+  const spec = { schemaVersion: SPOT_SCHEMA_VERSION, street, board: [...board], pot: round4(pot), stack: round4(stack), ranges: narrowed, tree, line: null, observed: null };
+  const context = { origin: 'solved', seated, potType, positions: [...positions], aggressor, lines, tree: treeName, depth,
+    ranges: { source: 'preflop-solver', ...(flop ? {} : { method: COACH_RANGE_METHOD.id }), ...origin } };
+  return { spec, context, spotKeys: [] };
 }
 
 // The stacks every seat starts the hand with in a tournament spot, in the preflop order: one number of big blinds per

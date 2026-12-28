@@ -11,6 +11,7 @@ import { startDrillServer } from '../tools/drill-server.js';
 import { labChart, labGate } from '../tools/drill-cli.js';
 import { EXPLOIT_POLICY_IDS } from '../training/solver/exploit.js';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
+import * as limits from '../training/solver/threeway-limits.js';
 import { admitThreeway, THREEWAY_CLASSES, THREEWAY_DEADLINES, threewayEstimate } from '../training/solver/threeway-limits.js';
 import { threewayPresetKeys, threewayPresetOptions, threewayPresetSpot } from '../training/solver/threeway-presets.js';
 import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
@@ -164,7 +165,8 @@ test('a spot of two is made as it was: the same keys, the same form of id, nothi
   assert.match(made.spotId, /^[0-9a-f]{24}$/);
   assert.equal(Object.hasOwn(made.context, 'players') || Object.hasOwn(made.spec, 'kind'), false);
   const presets = await json('GET', 'presets');
-  assert.deepEqual(presets.threeway, { ...JSON.parse(JSON.stringify(threewayPresetOptions())), deadlineMs: { ...THREEWAY_DEADLINES } });
+  assert.deepEqual(presets.threeway, { ...JSON.parse(JSON.stringify(threewayPresetOptions())), deadlineMs: { ...THREEWAY_DEADLINES }, takes: JSON.parse(JSON.stringify({ takes: limits.THREEWAY_TAKES })).takes });
+  assert.deepEqual(presets.threeway.takes.flop, { small: { all: [5], some: [10] }, medium: { all: [5], some: [10] }, large: { all: [], some: [] } });
   assert.equal(presets.labViews, 1);
 });
 
