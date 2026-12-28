@@ -12,7 +12,9 @@ import { decisionRow, reasonText } from '../server/drill-public/lab-format.js';
 import { createReplayLibrary } from '../tools/replay-library.js';
 import { handInput, planDecision } from '../training/solver/analysis-plan.js';
 import { replayDecisionRows, replayDecisions, replaySpot } from '../training/solver/from-replay.js';
+import { preflopSituation, situationKeys } from '../training/solver/preflop.js';
 import { specDigest } from '../training/solver/spot.js';
+import { PREFLOP_ORDERS_V3 } from '../shared/preflop-key.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { GAME, gameOf } from './helpers/lab-analysis-game.mjs';
 import { flopWorkers, openRun } from './helpers/lab-flop-worker.mjs';
@@ -63,6 +65,11 @@ async function lab(t, game, { shares = ICM, percent = 100, mode = 'tournament', 
     return until(async () => { const status = await service.status(solveId, () => {}); return ['running', 'starting'].includes(status.state) ? null : status; }, 'the solve ends');
   };
   return { service, store, own, spot, lists, solved };
+}
+/** The one hand of `game` as the analysis of a tournament reads it. */
+async function analysed(game, paidPlaces) {
+  const report = await createReplayLibrary(game.storeDir).readReportGame(game.gameId, { budget: { used: 0, limit: 64 * 1024 * 1024 } });
+  return handInput(report.hands[0].replay, report.hands[0].decisions.map((row) => ({ ...row, paidPlaces })));
 }
 /** Each postflop decision once: the flop's of the flop list, the others of the other (which has the flop's as well, for `street`). */
 const rowsOf = ({ rest, flop }) => [...flop.decisions, ...rest.decisions.filter((row) => row.street !== 'flop')];
@@ -170,8 +177,7 @@ test('an ante hand played for several places is solved for the prizes, and its s
   for (const [percent, shares] of [[100, ICM], [40, ICM], [100, [5000, 3000, 2000]], [100, [4000, 2000, 2000, 2000]]]) {
     const game = await played(percent);
     const it = await lab(t, game, { percent, shares });
-    const report = await createReplayLibrary(game.storeDir).readReportGame(game.gameId, { budget: { used: 0, limit: 64 * 1024 * 1024 } });
-    const hand = handInput(report.hands[0].replay, report.hands[0].decisions.map((row) => ({ ...row, paidPlaces: shares.length })));
+    const hand = await analysed(game, shares.length);
     for (const street of STREETS) {
       const what = `${percent}% ${shares} ${street}`;
       const at = hand.actions.findIndex((action) => action.playerId === 'user' && action.street === street);
@@ -232,14 +238,32 @@ test('the cards of another seat change nothing of what is listed, said or solved
 
 test('a hand outside the depths of the chart is refused without a look at the chart, with an ante or without', async () => {
   // (A chart that cannot be read is no reason to refuse it otherwise, nor to stop an analysis at it.)
-  const broken = () => { throw Object.assign(new Error('read'), { code: 'EIO' }); };
+  let reads = 0;
+  const broken = () => { reads += 1; throw Object.assign(new Error('read'), { code: 'EIO' }); };
   for (const ante of [null, 100]) {
-    const { replays: [replay] } = await playScriptedHands(newStore(), { aiCount: 3, startStack: 1000, ante, payouts: 'sng-50-30-20', hands: [{ ...HAND, script: { preflop: HAND.script.preflop } }] });
-    for (const row of [...replayDecisionRows(replay, broken, { ante: true })].filter((one) => one.street !== 'flop')) {
-      assert.deepEqual([row.reason, row.depthBb], ['no-preflop-range', ante === null ? undefined : 20]);
-      assert.equal(replaySpot(replay, row.decisionId, broken, { ante: true }).reason, 'no-preflop-range');
+    const game = await playScriptedHands(newStore(), { aiCount: 3, startStack: 1000, ante, payouts: 'sng-50-30-20', hands: [{ ...HAND, script: { preflop: HAND.script.preflop } }] });
+    const { replays: [replay] } = game;
+    const hand = await analysed(game, 3);
+    const rows = [...replayDecisionRows(replay, broken, { ante: true, streets: STREETS })];
+    assert.deepEqual(rows.map((row) => [row.street, row.reason, row.depthBb]), STREETS.map((street) => [street, 'no-preflop-range', ante === null ? undefined : 20]));
+    for (const row of rows) {
+      assert.equal(replaySpot(replay, row.decisionId, broken, { ante: true, streets: STREETS }).reason, 'no-preflop-range');
+      const at = hand.actions.findIndex((action) => action.playerId === 'user' && action.street === row.street);
+      assert.equal(planDecision(hand, at, { chartOf: broken, tables: TABLES, terms: { shares: [5000, 3000, 2000], antePercent: ante } }).reason, 'no-preflop-range', `${ante} ${row.street}`);
     }
   }
+  assert.equal(reads, 0);
+  // What lets the depth be looked at first: every line that is taken for a charted one has its ranges in the chart.
+  let situations = 0;
+  for (const [seated, order] of Object.entries(PREFLOP_ORDERS_V3).filter(([count]) => Number(count) > 2)) {
+    for (const potType of ['srp', '3bp']) for (const opener of order) for (const defender of order) {
+      const situation = { seated: Number(seated), potType, opener, defender };
+      if (!situationKeys(situation)) continue;
+      situations += 1;
+      assert.ok(preflopSituation(situation, labChart), JSON.stringify(situation));
+    }
+  }
+  assert.ok(situations > 200, `${situations}`);
 });
 
 test('whoever reads the rows without asking for ante hands has them as they were, and asking changes no row of a hand without one', async () => {
