@@ -1488,6 +1488,21 @@ export const ANALYSIS_BOUNDS_KO = Object.freeze([
   '상대의 실제 패는 공개됐더라도 쓰지 않습니다.',
   '점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않습니다.',
 ]);
+/** What a loss of prize money is in where it is no loss of chips by another name. */
+export const ANALYSIS_UNIT_KO = '$EV 손실의 BB는 상금을 환산한 것입니다. 전체 상금을 그 테이블의 칩 전부와 같다고 보았습니다.';
+export const ANALYSIS_ANTE_RANGES_KO = '앤티 핸드의 플랍·턴·리버 레인지는 앤티 없는 기준표의 것입니다.';
+/**
+ * The same with what is so of what is on screen alone. One game's (`decisions`) are those that show a value or how well they were
+ * solved; of several games the sums say it.
+ */
+export function analysisBounds({ totals, decisions = null }) {
+  const paid = decisions === null ? totals.by !== undefined && totals.by['winner-take-all'] < totals.counted : decisions.some((row) => row.value !== null && basisOf(row) !== 'winner-take-all');
+  const icm = decisions === null ? totals.by?.icm ?? 0 : decisions.filter(({ measured }) => Boolean(measured?.prize)).length;
+  const ante = decisions === null ? (totals.anteRanges ?? 0) > 0 : decisions.some(({ kind, measured, shown }) => kind === 'postflop' && measured !== null && shown.projected.includes('ante'));
+  return [...ANALYSIS_BOUNDS_KO, ...(paid ? [ANALYSIS_UNIT_KO] : []),
+    ...(icm > 0 ? [`$EV 풀이를 따로 한 결정 ${icm}개는 ICM으로 상금을 환산했습니다. 칩 비율로 순위 확률을 정하는 가정이고, 다음 핸드의 블라인드와 실력 차이는 넣지 않습니다.`] : []),
+    ...(ante ? [ANALYSIS_ANTE_RANGES_KO] : [])];
+}
 
 const ANALYSIS_ERRORS = {
   LAB_ANALYSIS_UNSUPPORTED: '끝난 토너먼트만 분석합니다.',
@@ -1507,10 +1522,14 @@ const ANALYSIS_ERRORS = {
 };
 export const analysisError = (code) => ANALYSIS_ERRORS[code] ?? labError(code);
 
-const localDay = (iso) => (typeof iso === 'string' && !Number.isNaN(Date.parse(iso)) ? day(iso) : null);
+// (To the minute: more than one tournament can be of a day.)
+const savedText = (iso) => {
+  const at = new Date(typeof iso === 'string' ? iso : NaN);
+  return Number.isNaN(at.getTime()) ? null : `${day(iso)} ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+};
 /** A tournament of the play record as a row to choose from. */
 export function analysisGameLabel(game) {
-  const parts = [localDay(game.savedAt) ?? `게임 ${game.gameId.slice(0, 8)}`];
+  const parts = [savedText(game.savedAt) ?? `게임 ${game.gameId.slice(0, 8)}`];
   if (Number.isSafeInteger(game.seatCount)) parts.push(`${game.seatCount}인`);
   if (Number.isSafeInteger(game.completedHandCount)) parts.push(`${game.completedHandCount}핸드`);
   return parts.join(' · ');
@@ -1535,68 +1554,99 @@ export function analysisRunLine(run) {
   return `${how} 결정 ${far}까지 기록했습니다. "결과 보기"를 누르세요.`;
 }
 
+// A service of before the prizes (its answers name no `rules`) solves no ante hand and no tournament of several paid places: what it
+// has a value for is winner-take-all, and the two reasons are wider ones. The page reads both, each for what it is.
 /** Why a decision has no value, in the order of the record's closed list: each says no more than is so of every decision it is said of. */
 export const ANALYSIS_REASON_LABELS = Object.freeze({
-  'legacy-record': '옛 규칙으로 기록된 핸드', ante: '앤티가 있는 핸드', unreadable: '기록이 불완전하거나 서로 맞지 않음', payouts: '여러 순위에 상금이 있는 토너먼트',
-  forced: '시간 초과 등으로 자동 처리된 행동이 있음', multiway: '플랍을 세 명 이상이 봄', 'stack-range': '풀이기가 다루는 스택 깊이나 팟 크기 밖', 'no-preflop-range': '기준표가 다루지 않는 프리플랍 라인·크기·스택 깊이이거나 2인 테이블',
-  'line-not-in-tree': '앞의 행동이나 블라인드 비율이 푸는 게임에 없음', 'action-not-in-tree': '내 행동이 푸는 게임에 없음', 'hand-outside-range': '플랍에서 내 패가 추정 레인지 밖', 'table-missing': '3인 올인 표가 없음',
+  'legacy-record': '옛 규칙으로 기록된 핸드', unreadable: '기록이 불완전하거나 서로 맞지 않음',
+  forced: '시간 초과 등으로 자동 처리된 행동이 있음', multiway: '플랍을 세 명 이상이 봄', 'stack-range': '프리플랍에서 5~25BB 밖인 좌석이 있음(더 깊은 판의 프리플랍 풀이는 아직 분석에 잇지 않음), 또는 플랍부터의 스택·팟이 푸는 범위 밖', ante: '앤티를 BB의 100%로 정하지 않은 게임의 푸시/폴드', 'no-preflop-range': '기준표가 다루지 않는 프리플랍 라인·크기·스택 깊이이거나 2인 테이블',
+  'line-not-in-tree': '앞의 행동이나 블라인드 비율이 푸는 게임에 없음', 'action-not-in-tree': '내 행동이 푸는 게임에 없음', 'hand-outside-range': '플랍에서 내 패가 추정 레인지 밖', payouts: '여러 순위 상금인데 이 스택과 상금으로 $EV 풀이를 만들 수 없음', 'table-missing': '3인 올인 표가 없음',
   'rarely-played': '풀이에서 이 라인·패·행동이 거의 나오지 않음',
 });
+const REASONS_BEFORE = Object.freeze({ ...ANALYSIS_REASON_LABELS, ante: '앤티가 있는 핸드', payouts: '여러 순위에 상금이 있는 토너먼트' });
+// (What was said before the prizes is known by the fields it does not have: the sums `by` basis, and a decision's `prizes`.)
+const reasonsOf = (old) => (old ? REASONS_BEFORE : ANALYSIS_REASON_LABELS);
 /** Why a decision was not solved, and whether trying again can change it. */
 export const ANALYSIS_CAUSE_LABELS = Object.freeze({
   accuracy: '정확도 기준에 이르지 못함(다시 해도 같습니다)', 'too-large': '이 연구실이 푸는 크기를 넘음(다시 해도 같습니다)', deadline: '시한 안에 풀지 못함(다시 하면 풀릴 수 있습니다)',
   memory: '메모리가 모자람(다른 프로그램을 닫고 다시 하면 풀릴 수 있습니다)', failed: '풀이가 실패함(다시 하면 풀릴 수 있습니다)',
 });
-export const ANALYSIS_AXES = Object.freeze({
+const AXES = Object.freeze({
   street: { label: '거리', names: STREETS_ALL },
   position: { label: '자리', names: null },
   depth: { label: '유효 스택', names: { '0-10': '10BB 이하', '10-15': '10BB 초과 15BB 이하', '15-25': '15BB 초과 25BB 이하', '25-50': '25BB 초과 50BB 이하', '50+': '50BB 초과' } },
   seats: { label: '인원', names: { 2: '2인', 3: '3인', '4-6': '4~6인', '7-9': '7~9인' } },
-  shift: { label: '어떻게 달랐나', names: { 'folded-too-much': '폴드했는데 더 나은 행동이 있었음', 'called-too-much': '콜했는데 폴드가 나았음', 'too-passive': '체크·콜했는데 벳·레이즈가 나았음', 'too-aggressive': '벳·레이즈했는데 체크·콜·폴드가 나았음', sizing: '벳·레이즈의 크기가 달랐음', none: '기록된 손실 없음(0.001BB 미만 포함)' } },
+  shift: { label: '어떻게 달랐나($EV 기준)', names: { 'folded-too-much': '폴드했는데 더 나은 행동이 있었음', 'called-too-much': '콜했는데 폴드가 나았음', 'too-passive': '체크·콜했는데 벳·레이즈가 나았음', 'too-aggressive': '벳·레이즈했는데 체크·콜·폴드가 나았음', sizing: '벳·레이즈의 크기가 달랐음', none: '기록된 $EV 손실 없음(0.001BB 미만 포함)' } },
+  pressure: { label: '상금까지', names: { 'before-bubble': '버블 전', bubble: '버블', 'in-the-money': '상금권', 'winner-take-all': '승자 독식' } },
   hand: { label: '시작 패', names: { pair: '포켓 페어', broadway: '두 장 모두 T 이상', ace: 'A와 9 이하', suited: '그 밖의 같은 무늬', offsuit: '그 밖의 다른 무늬' } },
 });
+/** The axes a record's sums (`leaks`) are divided by, in the order they are offered: { name, label, names }. */
+export const analysisAxes = (leaks) => Object.entries(AXES).filter(([name]) => Object.hasOwn(leaks, name)).map(([name, axis]) => ({ name, ...axis }));
+// A page that was loaded before the prizes offers every axis of this list, and its service has no `pressure`.
+const { pressure: _since, ...axesBefore } = AXES;
+export const ANALYSIS_AXES = Object.freeze(axesBefore);
 
-const both = ({ chip, prize }, say = (value) => fineAmount(value, 'BB')) => `칩 EV 손실 ${say(chip)} · $EV 손실 ${say(prize)}`;
+const amountBb = (value) => fineAmount(value, 'BB');
+const both = ({ chip, prize }) => `칩 EV 손실 ${amountBb(chip)} · $EV 손실 ${amountBb(prize)}`;
+// What a loss is of the whole prize pool, from the record's ten-billionths of it.
+const ofPool = (parts) => (parts === 0 ? '0%' : parts < 1e6 ? '0.01% 미만' : `${(parts / 1e8).toFixed(2)}%`);
+// What the counted decisions of a record of the prizes lost: in both units, and of the pool. A sum is of losses that were each rounded.
+function summedLoss({ counted, lossBb, lossPool, by }) {
+  const unseen = lossBb.prize === 0 && lossPool > 0 ? '(결정마다 반올림한 값의 합입니다. 0으로 반올림된 손실이 있었습니다)' : '';
+  return `${both(lossBb)}${unseen} · 전체 상금의 ${ofPool(lossPool)}${by['winner-take-all'] === counted ? ' (승자 독식이라 두 값이 같습니다)' : ''}.`;
+}
+const partOf = (share) => (share > 0 && Math.round(share * 1e4) === 0 ? '0.01% 미만' : `${Math.round(share * 1e4) / 1e2}%`);
+/** What a tournament was played for and where the host finished, in a line. */
+export function analysisTermsLine({ shares, result }) {
+  const paid = shares.length === 1 ? '승자 독식' : `1위부터 ${shares.map((share) => partOf(share / 1e4)).join(' · ')}`;
+  const placed = result === null ? '기록에 없습니다' : `${result.place === result.placeTo ? `${result.place}위` : `${result.place}~${result.placeTo}위 공동`}, 전체 상금의 ${partOf(result.share)}`;
+  return `상금: ${paid}. 실제 결과: ${placed}. 손실의 합이 실제 결과를 설명하지는 않습니다.`;
+}
 /**
  * The sums of one record, or of several (`merged`), as text: `head` how much of the tournament they speak of, `loss` what the
- * counted decisions lost, `lines` what is not in the sum. `causes` names why decisions were not solved (one record only).
+ * counted decisions lost, `lines` what is not in the sum. `causes` names why decisions were not solved and `terms` what the
+ * tournament was played for (one record only).
  */
-export function analysisSummaryView({ totals, unreadableHands = 0, causes = null, merged = false }) {
+export function analysisSummaryView({ totals, unreadableHands = 0, causes = null, terms = null, merged = false }) {
+  const old = totals.by === undefined;
   const { decisions, counted, hypothetical, uncompared, notSolved, pending, lossBb } = totals;
   const lines = [];
+  if (merged && !old && counted > 0) lines.push('전체 상금의 비율은 토너먼트마다 그 상금 전체를 100%로 본 손실의 합입니다.');
+  if (terms) lines.push(analysisTermsLine(terms));
   if (hypothetical > 0) lines.push(`레인지 밖 가상 비교 ${hypothetical}개는 합계에 넣지 않았습니다(견줄 행동이 없던 것도 여기에 셉니다).`);
   if (pending > 0) lines.push(`이 기록에 아직 결과가 없는 결정이 ${pending}개 있습니다. ${merged ? '분석은 게임마다 따로 시작합니다.' : '이 게임을 고르고 "분석 시작"을 누르면 이어서 합니다.'}`);
   if (notSolved > 0) lines.push(`풀이 결과가 없는 결정이 ${notSolved}개 있습니다${causes?.length ? `: ${causes.map(({ label, count: n }) => `${label} ${n}개`).join(' · ')}` : ''}.`);
   if (unreadableHands > 0) lines.push(`읽지 못한 핸드 ${unreadableHands}개의 결정은 전체 수에 들어 있지 않습니다.`);
   return {
     head: `전체 ${decisions}개 결정 가운데 지원 ${counted + hypothetical + uncompared}개(이 기록에서 값이 나온 결정). 그 가운데 레인지 안인데 견줄 행동이 없던 결정은 ${uncompared}개입니다.`,
-    loss: counted === 0 ? '합계에 든 결정이 없습니다.' : `합계에 든 결정 ${counted}개의 손실: ${both(lossBb)} (승자 독식이라 두 값이 같습니다).`,
+    loss: counted === 0 ? '합계에 든 결정이 없습니다.' : `합계에 든 결정 ${counted}개의 손실: ${old ? `${both(lossBb)} (승자 독식이라 두 값이 같습니다).` : summedLoss(totals)}`,
     lines,
   };
 }
 /** Of the decisions without a value, how many there are for each reason (those there are; the most first, then the list's order). */
 export function analysisReasonRows(totals) {
-  return Object.entries(ANALYSIS_REASON_LABELS).map(([reason, label]) => ({ reason, label, count: totals.excluded[reason] ?? 0 })).filter((row) => row.count > 0).sort((a, b) => b.count - a.count);
+  return Object.entries(reasonsOf(totals.by === undefined)).map(([reason, label]) => ({ reason, label, count: totals.excluded[reason] ?? 0 })).filter((row) => row.count > 0).sort((a, b) => b.count - a.count);
 }
 /** Of the decisions that were not solved, how many there are for each cause. */
 export function analysisCauseRows(decisions) {
   return Object.entries(ANALYSIS_CAUSE_LABELS).map(([cause, label]) => ({ cause, label, count: decisions.filter((row) => row.status === 'not-solved' && row.cause === cause).length })).filter((row) => row.count > 0);
 }
-/** The cells of one axis as rows; `largest`, one of `decisions`, is there where the record names it (one game's). */
+/** The cells of one axis as rows; `largest`, one of `decisions`, is there where the record names it (one game's): by its loss of prize money. */
 export function analysisLeakRows(leaks, axis, decisions = []) {
-  const { names } = ANALYSIS_AXES[axis];
+  const { names } = AXES[axis];
   return (leaks?.[axis] ?? []).map((cell) => ({ name: names ? names[cell.name] ?? cell.name : cell.name ?? '자리 없음', decisions: cell.decisions, loss: both(cell.lossBb),
-    largest: cell.largest ? { id: cell.largest.id, text: oneLoss(decisions.find(({ id }) => id === cell.largest.id).value)(cell.largest.lossBb.chip) } : null }));
+    largest: cell.largest ? { id: cell.largest.id, text: prizeText(decisions.find(({ id }) => id === cell.largest.id)) } : null }));
 }
 
-const compares = (row) => row.status === 'solved' && row.value.compared >= 2;
+// (With something to compare the action with in either solve: as the sums count, analysis-record.js.)
+const compares = (row) => row.status === 'solved' && row.value.compared >= 2 && !(row.value.prize?.compared < 2);
 const inSum = (row) => compares(row) && !row.value.outside;
 const inOrder = (a, b) => a.hand - b.hand || a.at - b.at;
-/** The decisions of a record in the order they are listed: the counted by their loss, what is compared but not counted, then those without a value. */
+/** The decisions of a record in the order they are listed: the counted by their loss of prize money and then of chips, what is compared but not counted, then those without a value. */
 export function analysisOrder(decisions) {
   const solved = decisions.filter((row) => row.status === 'solved');
   return {
-    valued: [...solved.filter(inSum).sort((a, b) => b.value.lossBb.chip - a.value.lossBb.chip || inOrder(a, b)), ...solved.filter((row) => !inSum(row)).sort(inOrder)],
+    valued: [...solved.filter(inSum).sort((a, b) => b.value.lossBb.prize - a.value.lossBb.prize || b.value.lossBb.chip - a.value.lossBb.chip || inOrder(a, b)), ...solved.filter((row) => !inSum(row)).sort(inOrder)],
     valueless: decisions.filter((row) => row.status !== 'solved').sort(inOrder),
   };
 }
@@ -1614,16 +1664,29 @@ const playedText = ({ street, shown }) => {
   return stepText({ kind: street !== 'preflop' && shown.toCallBb === 0 ? 'bet' : 'raise', to: shown.toBb });
 };
 const sameStep = (a, b) => a.kind === b.kind && a.to === b.to;
-// A loss of a decision whose best action is another one is there, however small: it was rounded to thousandths.
-const oneLoss = ({ chosen, best }) => (value) => (value === 0 && !sameStep(chosen, best) ? '0.001BB 미만' : fineAmount(value, 'BB'));
-const lossText = (value) => both(value.lossBb, oneLoss(value));
+// What a decision was played for (winner-take-all, of a service of before the prizes, whose rows do not say it).
+const basisOf = (row) => row.prizes?.basis ?? 'winner-take-all';
+// A loss of a decision whose best action is another one is there, however small: it was rounded to thousandths. (Of the prizes the
+// record says of the whole pool whether there was one; winner-take-all, it is the very loss of the chips.)
+const SMALL_LOSS = '0.001BB 미만';
+const chipText = ({ value }) => (value.lossBb.chip === 0 && !sameStep(value.chosen, value.best) ? SMALL_LOSS : amountBb(value.lossBb.chip));
+const prizeText = (row) => (basisOf(row) === 'winner-take-all' ? chipText(row) : row.value.lossBb.prize === 0 && row.value.lossPool > 0 ? SMALL_LOSS : amountBb(row.value.lossBb.prize));
+const lossText = (row) => (basisOf(row) === 'flat' ? `칩 EV 손실 ${chipText(row)} · $EV 손실 없음(남은 상금이 모두 같음)` : `칩 EV 손실 ${chipText(row)} · $EV 손실 ${prizeText(row)}`);
+// (The list has one reason for both; of one decision it is known which. The lab has a solver for a deeper table before the flop,
+// 15 to 100 big blinds: the analysis does not ask it yet.)
+const OUT_OF_RANGE = (street) => (street === 'preflop' ? '프리플랍은 모든 좌석이 5~25BB일 때만 분석함(더 깊은 판의 풀이는 아직 분석에 잇지 않음)' : '스택이나 팟이 플랍부터 푸는 범위 밖');
 /** What the record says of a decision, in a few words: its loss, or why it has none. */
 export function analysisOutcome(row) {
   if (row.status === 'pending') return '이 기록에 아직 결과가 없습니다';
   if (row.status === 'not-solved') return ANALYSIS_CAUSE_LABELS[row.cause] ?? '풀이 결과가 없습니다';
-  if (row.status === 'excluded') return ANALYSIS_REASON_LABELS[row.reason] ?? '분석하지 않는 결정';
-  if (row.value.compared < 2) return row.value.outside ? '견줄 행동 없음 · 레인지 밖' : '견줄 행동 없음';
-  return `${lossText(row.value)}${row.value.outside ? ' · 레인지 밖 가상 비교(합계 밖)' : ''}`;
+  if (row.status === 'excluded') return (row.reason === 'stack-range' ? OUT_OF_RANGE(row.street) : reasonsOf(row.prizes === undefined)[row.reason]) ?? '분석하지 않는 결정';
+  if (!compares(row)) {
+    // (Of two solves, whichever had nothing to compare it with.)
+    const { compared, prize } = row.value;
+    const which = !prize || (compared < 2 && prize.compared < 2) ? '' : compared < 2 ? '(칩 EV 풀이)' : '($EV 풀이)';
+    return `견줄 행동 없음${which}${row.value.outside ? ' · 레인지 밖' : ''}`;
+  }
+  return `${lossText(row)}${row.value.outside ? ' · 레인지 밖 가상 비교(합계 밖)' : ''}`;
 }
 /** One line of the list of decisions. */
 export const analysisRowLabel = (row) => `핸드 ${row.hand} · ${STREETS_ALL[row.street] ?? '거리 모름'} · ${playedText(row)}`;
@@ -1644,45 +1707,82 @@ const tableSeats = (count) => (count === 2 ? ['BTN/SB', 'BB'] : Array.from({ len
 const whole = (chips) => chips.toLocaleString('ko-KR');
 // (The record names the model and holds no error bound of the three-seat table: none is said.)
 const modelName = (model) => (model.kind === 'table-triple' ? '표본으로 만든 3인 올인 표' : pfModelName({ modelKind: model.kind, model }));
-/** How the game was solved that a decision was compared in: accuracy, and for push/fold what each stack was solved as. */
-function solvedLines({ kind, cause, measured }) {
+const CHIP_SOLVE = '칩 EV 풀이';
+const PRIZE_SOLVE = '$EV 풀이';
+const ACCURACY_MISSED = Object.freeze({ postflop: '정확도 기준에 이르지 못해 값을 내지 않았습니다. 기준은 착취 가능성 0.5% 이하입니다.', pushfold: '정확도 기준에 이르지 못해 값을 내지 않았습니다. 기준은 풀이가 수렴하고 이득이 0.01BB 이하인 것입니다.' });
+/**
+ * How the game was solved that a decision was compared in: accuracy, and for push/fold what each stack was solved as. Of a
+ * decision that was solved for the prizes as well, how well each of the two was, by its name.
+ */
+function solvedLines(row) {
+  const { kind, cause, measured, shown } = row;
   if (measured === null) return [];
-  const missed = cause === 'accuracy';
+  const { prize = null } = measured;
+  const two = basisOf(row) === 'icm';
+  // (Which of two missed its bound is said with what became of the other: `sideLines`.)
+  const missed = cause === 'accuracy' && !two ? [ACCURACY_MISSED[kind]] : [];
+  const name = two ? `${CHIP_SOLVE} — ` : '';
   if (kind === 'postflop') {
-    return [...(missed ? ['정확도 기준에 이르지 못해 값을 내지 않았습니다. 기준은 착취 가능성 0.5% 이하입니다.'] : []),
-      `푼 게임: 트리 ${treeLabel(measured.tree)} · 착취 가능성 ${measureOf(measured.exploitability, SHARE_BOUND, sharePct)}(그 거리를 시작할 때의 팟 대비) · 반복 ${measured.iterations}번. ${ANALYSIS_WHOLE_KO}`];
+    return [...missed,
+      `${name}푼 게임: 트리 ${treeLabel(measured.tree)} · 착취 가능성 ${measureOf(measured.exploitability, SHARE_BOUND, sharePct)}(그 거리를 시작할 때의 팟 대비) · 반복 ${measured.iterations}번. ${ANALYSIS_WHOLE_KO}`,
+      ...(prize === null ? [] : [`${PRIZE_SOLVE} — 같은 트리 · 착취 가능성 ${measureOf(prize.exploitability, SHARE_BOUND, sharePct)}(두 사람의 이득을 저마다 거리 시작 팟의 자기 상금 가치로 나눈 것의 평균) · 반복 ${prize.iterations}번. ${ANALYSIS_WHOLE_KO}`]),
+      ...(shown.projected.includes('ante') ? ['레인지는 앤티 없는 기준표의 것입니다.'] : [])];
   }
   const { stacks, model } = measured;
   const names = tableSeats(stacks.played.length);
-  return [...(missed ? ['정확도 기준에 이르지 못해 값을 내지 않았습니다. 기준은 풀이가 수렴하고 이득이 0.01BB 이하인 것입니다.'] : []),
-    `푼 게임: ${modelName(model)} · 이 모델에서 한 자리가 혼자 바꿔 얻는 이득은 최대 ${measureOf(measured.maxGainBb, GAIN_BOUND, gainBb)} · 반복 ${measured.iterations}번. ${ANALYSIS_WHOLE_KO}`,
+  return [...missed,
+    `${name}푼 게임: ${modelName(model)} · 이 모델에서 한 자리가 혼자 바꿔 얻는 이득은 최대 ${measureOf(measured.maxGainBb, GAIN_BOUND, gainBb)} · 반복 ${measured.iterations}번. ${ANALYSIS_WHOLE_KO}`,
+    ...(prize === null ? [] : [`${PRIZE_SOLVE} — 같은 모델 · 이득은 최대 ${measureOf(prize.maxGainBb, GAIN_BOUND, gainBb)}(다투는 상금을 100%로 본 BB) · 반복 ${prize.iterations}번. ${ANALYSIS_WHOLE_KO}`]),
     `스택(빅 블라인드 ${whole(stacks.bb)}칩): ${stacks.played.map((chips, k) => `${names[k]} ${whole(chips)}칩 → 푼 스택 ${(stacks.solved[k] / 100).toFixed(2)}BB`).join(' · ')}`,
-    ...(stacks.rounded ? ['푼 스택은 0.01BB로 반올림했습니다.'] : []), ...(stacks.tied ? ['반올림으로 서로 다른 두 스택이 같아졌습니다.'] : [])];
+    ...(stacks.rounded ? ['푼 스택은 0.01BB로 반올림했습니다.'] : []), ...(stacks.tied ? [`반올림으로 서로 다른 두 스택이 같아졌습니다${Number.isFinite(shown.anteBb) ? '(BB는 앤티를 낸 뒤의 스택으로도 견줍니다)' : ''}.`] : [])];
 }
 // What INCOMPARABLE says of a board, of a game that has none yet.
 const PUSHFOLD_INCOMPARABLE = {
   'line-not-reached': '모델에서는 이 라인이 거의 나오지 않아(0.1% 미만) 견줄 전략이 없습니다.',
   'hand-not-possible': '모델에서는 이 패를 들고 이 자리에 오는 일이 사실상 없습니다.',
 };
+const rareText = ({ kind, detail }) => (kind === 'pushfold' && PUSHFOLD_INCOMPARABLE[detail]) || INCOMPARABLE[detail];
+const CAUSE_TEXT = { deadline: '시한 안에 끝나지 않아 값을 내지 않았습니다.', memory: '메모리가 모자라 풀지 못했습니다.', failed: '풀이가 실패했습니다.' };
+// Which of the two solves a decision has no value for, and what became of the other.
+function sideLines(row) {
+  const why = row.detail !== null ? rareText(row) : row.cause === 'accuracy' ? ACCURACY_MISSED[row.kind] : CAUSE_TEXT[row.cause];
+  if (row.side === 'chip') return [`${CHIP_SOLVE}: ${why}`, `${PRIZE_SOLVE}는 하지 않았습니다.`];
+  const { measured } = row;
+  const ended = row.kind === 'postflop' ? `착취 가능성 ${measureOf(measured.exploitability, SHARE_BOUND, sharePct)}로` : `이득 최대 ${measureOf(measured.maxGainBb, GAIN_BOUND, gainBb)}로`;
+  return [`${CHIP_SOLVE}: ${ended} 끝났습니다.`, `${PRIZE_SOLVE}: ${why}`];
+}
+// What one solve says of the action that was taken: which was the best, what it lost, how often the solve takes it.
+const comparedText = ({ frequency, compared }, actions) => `균형에서 고른 행동의 빈도 ${pct(frequency, 1)} · 모형의 행동 ${actions}개 가운데 견준 것 ${compared}개.`;
+const bestText = (chosen, best, say) => (sameStep(chosen, best) ? `이 풀이에서 값이 가장 높은 행동을 골랐습니다: ${say(chosen)}.` : `고른 행동 ${say(chosen)} → 값이 가장 높은 행동 ${say(best)}.`);
+function valueLines(row) {
+  const { value, shown, prizes } = row;
+  const say = (action) => stepText(action, shown.toCallBb);
+  if (basisOf(row) === 'icm') {
+    const { prize } = value;
+    const one = (name, of, loss) => `${name}: ${of.compared < 2 ? '견줄 다른 행동이 없습니다.' : `${bestText(value.chosen, of.best, say)} 손실 ${loss}.`} ${comparedText(of, value.actions)}`;
+    return [one('칩 EV', value, chipText(row)), one('$EV', prize, prizeText(row)),
+      ...(compares(row) && !sameStep(value.best, prize.best) ? [`칩으로는 ${say(value.best)}, $EV로는 ${say(prize.best)} 쪽이 높습니다.`] : []),
+      ...(compares(row) || value.outside ? [] : ['두 풀이 가운데 하나라도 견줄 행동이 없는 결정은 합계에 넣지 않습니다.'])];
+  }
+  if (value.compared < 2) return ['견줄 행동 없음 — 이 자리에서 값이 있는 행동이 하나뿐이라 손실을 말할 수 없습니다.', comparedText(value, value.actions)];
+  const lost = basisOf(row) === 'flat' ? [`칩 EV 손실 ${chipText(row)}.`, '남은 상금이 모두 같아 $EV 손실이 없습니다.'] : [`${lossText(row)}.`];
+  return [bestText(value.chosen, value.best, say), ...lost, ...(basisOf(row) === 'linear' ? [`이 자리에서 $EV의 변화는 칩에 비례합니다(다투는 상금은 전체의 ${partOf(prizes.contested / 1e4)}).`] : []), comparedText(value, value.actions)];
+}
 /** One decision: `title`, the `cards` and the situation it was made in, `result` (what the comparison says), and how it was solved. */
 export function analysisDecisionView(row) {
   const { shown, value } = row;
   const situation = [shown.position, Number.isSafeInteger(shown.seats) && shown.seats > 0 ? `${shown.seats}인` : null, Number.isFinite(shown.potBb) ? `팟 ${bb(shown.potBb)}BB` : null,
-    Number.isFinite(shown.toCallBb) ? `콜 금액 ${fineAmount(shown.toCallBb, 'BB')}` : null, Number.isFinite(shown.depthBb) ? `결정 때의 유효 스택 ${fineAmount(shown.depthBb, 'BB')}` : null, shown.potType ? potTypeLabel(shown.potType) : null];
+    Number.isFinite(shown.toCallBb) ? `콜 금액 ${fineAmount(shown.toCallBb, 'BB')}` : null, Number.isFinite(shown.depthBb) ? `결정 때의 유효 스택 ${fineAmount(shown.depthBb, 'BB')}` : null, Number.isFinite(shown.anteBb) ? `BB 앤티 ${fineAmount(shown.anteBb, 'BB')}` : null, shown.potType ? potTypeLabel(shown.potType) : null];
   const result = [];
   if (value === null) {
-    result.push(row.status === 'excluded' || row.status === 'not-solved' ? `값 없음 — ${analysisOutcome(row)}.` : `${analysisOutcome(row)}.`);
-    if (row.reason === 'rarely-played') result.push((row.kind === 'pushfold' && PUSHFOLD_INCOMPARABLE[row.detail]) || INCOMPARABLE[row.detail]);
+    const outcome = analysisOutcome(row);
+    result.push(row.status === 'excluded' || row.status === 'not-solved' ? `값 없음 — ${outcome}.` : `${outcome}.`);
+    if (row.side && basisOf(row) === 'icm') result.push(...sideLines(row));
+    else if (row.reason === 'rarely-played') result.push(rareText(row));
     if (row.status !== 'pending') result.push(ANALYSIS_NO_VALUE_KO);
-  } else if (value.compared < 2) {
-    result.push('견줄 행동 없음 — 이 자리에서 값이 있는 행동이 하나뿐이라 손실을 말할 수 없습니다.');
   } else {
-    const [chosen, best] = [value.chosen, value.best].map((action) => stepText(action, shown.toCallBb));
-    result.push(sameStep(value.chosen, value.best) ? `이 풀이에서 값이 가장 높은 행동을 골랐습니다: ${chosen}.` : `고른 행동 ${chosen} → 값이 가장 높은 행동 ${best}.`, `${lossText(value)}.`);
-  }
-  if (value !== null) {
     if (value.outside) result.push('레인지 밖 가상 비교 — 내 패가 추정 레인지에 없습니다. 합계에 넣지 않습니다.');
-    result.push(`균형에서 고른 행동의 빈도 ${pct(value.frequency, 1)} · 모형의 행동 ${value.actions}개 가운데 견준 것 ${value.compared}개.`);
+    result.push(...valueLines(row));
   }
   return { title: `핸드 ${row.hand} · ${STREETS_ALL[row.street] ?? '거리 모름'}`, hole: shown.hole ?? [], board: shown.board, situation: situation.filter(Boolean).join(' · '), played: `내 행동: ${playedText(row)}`,
     result, solved: solvedLines(row), inHand: row.kind === 'postflop' && value !== null };
@@ -1696,6 +1796,6 @@ export function analysisMergedView({ games, unread }) {
     head: `합친 토너먼트 ${added}개. 분석을 저장하지 않은 토너먼트는 들어 있지 않습니다.`,
     left: [...Object.entries(MERGED_STATES).map(([state, label]) => [label, games.filter((game) => game.state === state).length]), ['한도 때문에 열지 않은 기록', unread]]
       .filter(([, n]) => n > 0).map(([label, n]) => `${label} ${n}개는 합계에 들어 있지 않습니다.`),
-    games: games.map(({ gameId, state, savedAt }) => ({ gameId, text: [localDay(savedAt) ?? `게임 ${gameId.slice(0, 8)}`, MERGED_STATES[state]].filter(Boolean).join(' · ') })),
+    games: games.map(({ gameId, state, savedAt }) => ({ gameId, text: [savedText(savedAt) ?? `게임 ${gameId.slice(0, 8)}`, MERGED_STATES[state]].filter(Boolean).join(' · ') })),
   };
 }

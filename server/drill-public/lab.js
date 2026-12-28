@@ -15,8 +15,8 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   LAB_BOT_HONESTY_KO, LAB_BOT_SPOT_KO, LAB_BOT_UNREAD_KO, botLabel, botNodeLine, botPhaseLine, botSummaryLines,
   ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_EXPLOIT_SHARES_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_ELSEWHERE_VIEWS_KO, LAB_FLOP_ROW_WAIT_KO, LAB_ICM_SPOT_KO,
   LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_UNREAD_KO, LAB_HAND_READING_KO, LAB_HAND_MISSED_KO, LAB_HAND_UNREAD_KO, LAB_READ_AGAIN_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel,
-  ANALYSIS_AXES, ANALYSIS_BOUNDS_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
-  ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
+  ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
+  ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisAxes, analysisBounds, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
   LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows } from './lab-format.js';
@@ -725,7 +725,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       emit();
       const health = usable(await ask('/api/health'));
       if (health.code === 'UNAUTHORIZED' || health.code === 'FORBIDDEN') { failure(health.code); return; }
-      state.an.offered = health.ok && health.capabilities?.labAnalysis === 1;
+      state.an.offered = health.ok && [1, 2].includes(health.capabilities?.labAnalysis);
     });
   }
 
@@ -869,10 +869,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (a push/fold solve this page held was replaced by this start: its poll, its content and its id go with it)
     if (pfHeld !== null || state.pf.solve) clearPf();
     pfHeld = null;
-    // (and a preflop one likewise; the preflop tab's offer to replace the solve that held the place is no one's now)
+    // (and a preflop one likewise)
     if (preHeld !== null || state.pre.solve) preReplaced();
-    state.pre.occupied = null;
-    Object.assign(state, { solve: started.solve, stopping: null, occupied: null });
+    noOffers();
+    Object.assign(state, { solve: started.solve, stopping: null });
     // (It left the screen while it was asked for: nothing of it is shown until it is asked about again.)
     if (!current) { unseeSolve(); return; }
     if (goesOn(started.solve)) watch(0);
@@ -2239,8 +2239,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         state.pf.solve = answer.pushfold;
         pfHeld = answer.pushfold.id;
         if (preHeld !== null || state.pre.solve) preReplaced();
-        // (the preflop tab's offer to replace the solve that held the place is no one's now: the place is this page's)
-        state.pre.occupied = null;
+        noOffers();
         // (a postflop solve this page held was replaced by this start: its poll, its content and its id go with it; a flop's
         // takes the flop's place back to where a spot is made)
         if (isFlop() && state.solve) flopLost(null);
@@ -2455,11 +2454,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     else if (ownSolveId !== null || state.solve) { unwatch(); staleRuns = 0; state.stalled = false; clearContent(); Object.assign(state, { solve: null, occupied: null, progressError: null }); }
     ownSolveId = null;
   }
-  // A solve of another kind that this page started took the place: an offer to replace the one that held it is no one's now, either.
+  // A solve that this page started took the place: an offer to replace the one that held it is no one's now, on whichever tab. (The
+  // analysis tab's own is gone already: it goes as that tab is left, and as a start is asked for there.)
+  function noOffers() {
+    for (const tab of [state, state.pf, state.pre]) tab.occupied = null;
+  }
   function placeTaken() {
     heldOver();
-    state.pf.occupied = null;
-    state.occupied = null;
+    noOffers();
   }
   /** Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts }`. A solve this page holds, of any kind, is named as the one it replaces. */
   function preStart(input, replace = null) {
@@ -2824,7 +2826,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     else if (answer.code === 'LAB_NOT_FOUND') anHear({ id, gameId: state.an.run.gameId, state: 'unknown' });
     // The connection is gone: the page stops asking by itself ("look again" is the user's). A busy service is asked again.
     // (Nor does one it had planned since it asked.)
-    else if (serviceLost(answer.code)) { lose(answer.code); anUnwatch(); state.an.stalled = true; } else anWatch();
+    else if (serviceLost(answer.code)) { lose(answer.code); anUnwatch(); state.an.stalled = true; } else if (!state.an.stalled) anWatch();
     // (Nothing moved: what is on screen is not painted again, and stays as it was scrolled and focused.)
     return !unpainted && seen() === before && !state.an.stalled ? NOTHING_NEW : undefined;
   }
@@ -2862,7 +2864,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
           // It holds the place now: whatever solve this page held is over. It is this page's to stop however late this answer is.
           placeTaken();
           if (preHeld !== null || state.pre.solve) preReplaced();
-          state.pre.occupied = null;
           anFound(answer.run.id, answer.run.gameId);
           if (gen === anGen) anHear(answer.run);
           return;
@@ -4400,10 +4401,12 @@ export function mountLab({ doc = document, location = window.location, history =
   const occupiedByRun = (tab, code) => code === 'LAB_OCCUPIED' && tab.occupied?.kind === 'analysis';
   // The box of a postflop start: what goes on in the place, and the button that closes just that. The words come first: where the paint
   // fails half-way, the button still names the solve that was there before, which holds the place no more, and closes nothing.
-  function paintOccupied(holder, off) {
+  // (Of a flop's start nothing is said under a cover, so not that it is an analysis either: `hushed`, and the button is off.)
+  function paintOccupied(holder, off, hushed) {
     const replace = $('occupied-replace');
-    $('occupied-text').textContent = holder?.kind === 'analysis' ? ANALYSIS_LIVE_KO : LAB_OCCUPIED_KO;
-    replace.textContent = replaceLabel(holder?.kind);
+    const kind = hushed ? undefined : holder?.kind;
+    $('occupied-text').textContent = kind === 'analysis' ? ANALYSIS_LIVE_KO : LAB_OCCUPIED_KO;
+    replace.textContent = replaceLabel(kind);
     $('occupied').hidden = !holder;
     replace.dataset.solve = holder?.solveId ?? '';
     replace.disabled = off;
@@ -4641,7 +4644,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const more = $('an-more');
     more.hidden = !asking || (an.listError === null && (an.games === null || an.next === null));
     more.disabled = an.listing || !usable;
-    more.textContent = an.listError === null ? '목록 더 보기' : an.listError === 'REPLAY_LIMIT_EXCEEDED' ? '줄여서 다시 읽기' : '목록 다시 읽기';
+    more.textContent = an.listError === null ? '목록 더 보기' : an.listError === 'REPLAY_LIMIT_EXCEEDED' && an.limit > 1 ? '줄여서 다시 읽기' : '목록 다시 읽기';
     writeLine(anBoxes.list, an.listing ? '토너먼트 목록을 읽고 있습니다.' : an.listError !== null ? analysisError(an.listError)
       : an.games === null || an.games.length > 0 ? '' : an.next === null ? '끝난 토너먼트의 기록이 없습니다.' : '여기까지는 끝난 토너먼트가 없습니다. "목록 더 보기"를 누르면 이어서 찾습니다.');
     $('an-read').disabled = !usable || an.gameId === null || an.reading;
@@ -4677,23 +4680,25 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   // The sums by one axis at a time. `open` opens the largest decision of a cell, one of `decisions` (a game's own view only).
   function anLeaks(leaks, decisions = [], open = null) {
-    const { axis } = state.an;
+    // (An axis the sums do not have is one the service does not know.)
+    const axes = analysisAxes(leaks);
+    const { name: axis, label: divided } = axes.find(({ name }) => name === state.an.axis) ?? axes[0];
     const picks = el('div', null, 'lab-an-axes');
     picks.setAttribute('role', 'group');
     picks.setAttribute('aria-label', '나누는 기준');
-    for (const [name, { label }] of Object.entries(ANALYSIS_AXES)) {
+    for (const { name, label } of axes) {
       const b = keyed(button(label, () => controller.anView({ axis: name })), `axis:${name}`);
       b.setAttribute('aria-pressed', String(axis === name));
       picks.append(b);
     }
     const rows = analysisLeakRows(leaks, axis, decisions);
-    const table = fiTable([ANALYSIS_AXES[axis].label, '결정', '손실 합', ...(open ? ['가장 큰 결정'] : [])],
+    const table = fiTable([divided, '결정', '손실 합', ...(open ? ['$EV 손실이 가장 큰 결정'] : [])],
       rows.map((row) => [row.name, `${row.decisions}`, row.loss, ...(open ? [row.largest ? keyed(button(`핸드 ${row.largest.id.split(':')[0]} · ${row.largest.text}`, () => open(row.largest.id)), `largest:${row.name}`) : '—'] : [])]));
     const wide = el('div', null, 'lab-an-wide');
     wide.append(table);
     return card('어디에서 잃었나', el('p', ANALYSIS_SMALL_KO, 'ui-caption'), picks, rows.length ? wide : el('p', '합계에 든 결정이 없습니다.', 'ui-muted'));
   }
-  const anBounds = () => card('이 값이 뜻하는 것', listOf(ANALYSIS_BOUNDS_KO));
+  const anBounds = (of) => card('이 값이 뜻하는 것', listOf(analysisBounds(of)));
   // One decision, under its row of the list.
   function anDecision(gameId, row, asking) {
     const view = analysisDecisionView(row);
@@ -4725,11 +4730,11 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   function paintAnRecord(lab, asking) {
     const { an } = state;
-    const { gameId, analysis, summary } = an.record;
+    const { gameId, analysis, summary, terms = null } = an.record;
     lab.append(el('h2', `${gameName(gameId)}의 솔버 분석`, 'ui-h2'), el('p', ANALYSIS_SOURCE_KO, 'ui-caption'));
     if (!summary) { lab.append(el('p', analysis?.outdated ? ANALYSIS_OUTDATED_KO : ANALYSIS_NONE_KO, 'ui-muted')); return; }
     const { decisions } = analysis;
-    const view = analysisSummaryView({ totals: summary.totals, unreadableHands: analysis.game.unreadableHands, causes: analysisCauseRows(decisions) });
+    const view = analysisSummaryView({ totals: summary.totals, unreadableHands: analysis.game.unreadableHands, causes: analysisCauseRows(decisions), terms });
     const { valued, valueless } = analysisOrder(decisions);
     // Opens a decision wherever it is in the list, and goes to it.
     const open = (id) => {
@@ -4737,14 +4742,14 @@ export function mountLab({ doc = document, location = window.location, history =
       for (const b of viewBox.querySelectorAll('[data-lab-cell]')) if (b.dataset.labCell === `an:row:${id}`) { b.focus(); break; }
     };
     lab.append(card(null, el('p', view.head), el('p', view.loss, 'lab-an-loss'), ...view.lines.map((line) => el('p', line)), el('p', ANALYSIS_ROUNDED_KO, 'ui-caption')), ...anReasons(summary.totals), anLeaks(summary.leaks, decisions, open));
-    const list = card('결정', el('p', '합계에 든 결정을 손실이 큰 순서로 보이고, 레인지 밖과 견줄 행동이 없던 결정은 그 뒤에 둡니다.', 'ui-caption'));
+    const list = card('결정', el('p', '합계에 든 결정을 $EV 손실이 큰 순서로(같으면 칩 EV 손실이 큰 순서로) 보이고, 레인지 밖과 견줄 행동이 없던 결정은 그 뒤에 둡니다.', 'ui-caption'));
     if (valued.length === 0) list.append(el('p', '값이 나온 결정이 없습니다.', 'ui-muted'));
     // (Every row of both lists counts: a long tournament is not drawn whole at once.)
     const rows = an.valueless ? [...valued, ...valueless] : valued;
     list.append(listOf(anRows(gameId, rows.slice(0, an.shown), asking), 'lab-decisions'));
     if (rows.length > an.shown) list.append(keyed(button(`더 보기(${rows.length - an.shown}개 남음)`, () => controller.anView({ shown: an.shown + AN_ROWS })), 'more'));
     if (valueless.length > 0) list.append(keyed(button(an.valueless ? '값이 없는 결정 접기' : `값이 없는 결정도 보기(${valueless.length}개)`, () => controller.anView({ valueless: !an.valueless })), 'valueless'));
-    lab.append(list, anBounds());
+    lab.append(list, anBounds({ totals: summary.totals, decisions }));
   }
   function paintAnAll(lab, asking) {
     const { summary } = state.an.all;
@@ -4764,7 +4769,7 @@ export function mountLab({ doc = document, location = window.location, history =
         return item;
       }), 'lab-decisions')));
     }
-    if (summary) lab.append(anBounds());
+    if (summary) lab.append(anBounds({ totals: summary.totals }));
   }
   function paintAnalysis(lab, asking) {
     const { an } = state;
@@ -4910,7 +4915,8 @@ export function mountLab({ doc = document, location = window.location, history =
     // The help says what this service does with trainer answers (an older service, still running, keeps none).
     const keeps = state.presets?.trainerLog === true;
     for (const [id, visibleHelp] of [['help-trainer-log', keeps], ['help-trainer-none', !keeps]]) { const node = doc.getElementById(id); if (node) node.hidden = !visibleHelp; }
-    paintOccupied(state.occupied, state.busy || !asking || (flop && !controller.flopStartable()));
+    const hushed = flop && (state.locked || state.veiled);
+    paintOccupied(state.occupied, state.busy || !asking || hushed || (flop && !controller.flopStartable()), hushed);
     paintFlop(flop && shown && !state.locked, asking);
     paintAnForm(anMode, asking);
     // Played hand: its decisions.

@@ -433,11 +433,11 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     const share = gap / (utility === null ? view.pot : utility.potValue(side, at.node.commit));
     // No band for a hypothetical hand, an unfinished solve, or a node where nothing else can be compared.
     const banded = converged && !row.outside && alternatives >= 2;
-    // `exact` is the service's own (the trainer record keeps the unrounded share, banded as here): it never leaves the
-    // study service.
+    // `exact` is the service's own (the trainer record keeps the unrounded share, banded as here; the tournament analysis makes
+    // a loss of the whole prize pool of the unrounded gap): it never leaves the study service.
     return { ...out, comparable: true, best: round(best, 3), bestAction, alternatives, gap: round(gap, 3), gapShare: round(share, 4),
       band: !banded ? null : share <= DISPLAY_BANDS.close ? 'close' : share <= DISPLAY_BANDS.clear ? 'clear' : 'wide',
-      frequency: row.freq ? row.freq[action] : null, exact: { gapShare: share } };
+      frequency: row.freq ? row.freq[action] : null, exact: { gapShare: share, gap } };
   }
 
   /**

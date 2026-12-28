@@ -3,7 +3,10 @@
 // page shows. It never writes anything and shows no reference-table chart: the strategies are this solver's own.
 //
 //   request  { seats: 2..9, stacksBb: one stack per seat in big blinds (5..25, at most two decimals), ante: boolean (a big
-//            blind ante of one big blind), payouts: null (chip EV) | a payout preset id | a share list (parts of 10000) }
+//            blind ante of one big blind), payouts: null (chip EV) | a payout preset id | a share list (parts of 10000),
+//            contested?: with it, `payouts` is what is left of each place above what every player has already (#545 PR-C):
+//            two places or more, as they are, adding up to `contested`, 1 to 9999. The gains are of that money alone. No page
+//            asks for it: only the tournament analysis makes such a request (training/solver/analysis-prizes.js) }
 //   tables   { pair: { bytes, sha256 }, triple?: { bytes, sha256 } }: bytes of training/data/allin2-v1.bin and
 //            allin3-v1.bin and the committed digests they must have. 3 or more seats need the triple table.
 //
@@ -13,7 +16,7 @@
 //   job.result()               the page's view of the solve (see below); the gains are known when it is done or stopped
 //   job.grid(key)              the 13x13 view of one decision node
 import { HAND_CLASSES } from '../../shared/poker-eval.js';
-import { normalizePayouts } from '../../shared/payouts.js';
+import { PAYOUT_SCALE, normalizePayouts, snapshotShares } from '../../shared/payouts.js';
 import { openAllin2, openAllin3 } from './allin-tables.js';
 import { buildIndependentModel } from './pf-model.js';
 import { createIndependentSolver } from './pf-indep.js';
@@ -58,10 +61,24 @@ export function positionNames(players) {
   return [...NAMES[players]];
 }
 
+// What is left of the prizes: positive whole parts, none more than the place above it, that add up to what is contested.
+function contestedPrizes(payouts, contested, seats) {
+  if (!Number.isInteger(contested) || contested < 1 || contested >= PAYOUT_SCALE) throw invalid(`contested is a whole number from 1 to ${PAYOUT_SCALE - 1}`);
+  if (!Array.isArray(payouts) || payouts.length < 2 || payouts.length > seats) throw invalid('what is contested is two places or more, at most one per seat');
+  const prizes = snapshotShares(payouts);
+  let total = 0;
+  prizes.forEach((prize, place) => {
+    if (!Number.isSafeInteger(prize) || prize <= 0 || (place > 0 && prize > prizes[place - 1])) throw invalid('payouts: positive whole parts, none more than the place above');
+    total += prize;
+  });
+  if (total !== contested) throw invalid('payouts: they add up to what is contested');
+  return prizes;
+}
+
 function requestOf(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) throw invalid('the request is an object');
-  for (const key of Object.keys(input)) if (!['seats', 'stacksBb', 'ante', 'payouts'].includes(key)) throw invalid(`unknown field ${key}`);
-  const { seats, stacksBb, ante, payouts } = input;
+  for (const key of Object.keys(input)) if (!['seats', 'stacksBb', 'ante', 'payouts', 'contested'].includes(key)) throw invalid(`unknown field ${key}`);
+  const { seats, stacksBb, ante, payouts, contested } = input;
   if (!Number.isInteger(seats) || seats < 2 || seats > 9) throw invalid('seats is a whole number from 2 to 9');
   if (!Array.isArray(stacksBb) || stacksBb.length !== seats) throw invalid('one stack per seat');
   const stacks = [];
@@ -75,6 +92,7 @@ function requestOf(input) {
     stacks.push(chips);
   }
   if (typeof ante !== 'boolean') throw invalid('ante is true or false');
+  if (contested !== undefined) return { seats, stacks, ante, utility: { kind: 'icm', prizes: contestedPrizes(payouts, contested, seats) }, contested };
   let utility = { kind: 'chip' };
   if (payouts !== null && payouts !== undefined) {
     let normalized;
@@ -84,7 +102,7 @@ function requestOf(input) {
   return { seats, stacks, ante, utility };
 }
 
-/** Checks a request as the job does and returns its normalized form ({ seats, stacks (chips), ante, utility }); PFLAB_INVALID when it is not one. */
+/** Checks a request as the job does and returns its normalized form ({ seats, stacks (chips), ante, utility }, and `contested` where it has one); PFLAB_INVALID when it is not one. */
 export const validatePushFoldRequest = requestOf;
 
 /**
@@ -235,7 +253,8 @@ export function createPushFoldJob(rawRequest, tables, options = {}) {
     const known = out !== null;
     const maxGain = known && out.gains.length > 0 ? Math.max(...out.gains) : 0;
     return {
-      request: { seats, stacksBb: request.stacks.map((chips) => chips / BB), ante: request.ante, payouts: request.utility.kind === 'icm' ? [...request.utility.prizes] : null },
+      request: { seats, stacksBb: request.stacks.map((chips) => chips / BB), ante: request.ante, payouts: request.utility.kind === 'icm' ? [...request.utility.prizes] : null,
+        ...(request.contested === undefined ? {} : { contested: request.contested }) },
       modelKind: kind,
       // (a fresh copy every time, nested objects too: what a page does to a result does not reach the next one)
       model: kind === 'independent-seats' && known
