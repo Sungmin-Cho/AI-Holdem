@@ -151,9 +151,10 @@ export function actionLabel(code) {
 /**
  * One decision node of a checked result: who acts and after what, its actions (with the node each leads to, or null for an
  * end), and per hand class its range mass there (own reach × counterfactual mass), its strategy and its conditional EV
- * (class value / counterfactual mass, BB; null where the mass is 0). Throws a RangeError for an index outside the tree.
+ * (class value / counterfactual mass, BB; null where the mass is 0). Throws a RangeError for an index outside the tree. With `endOf` (solved-ends.js
+ * resultEnds, #498 PR-C3) each action says the flop end it leads to besides, `end`, or null.
  */
-export function nodeOf(result, index, seats) {
+export function nodeOf(result, index, seats, { endOf = null } = {}) {
   if (!Number.isInteger(index) || index < 0 || index >= result.nodes.length) throw new RangeError('no such node');
   const C = HAND_CLASSES.length;
   const node = result.nodes[index];
@@ -161,7 +162,7 @@ export function nodeOf(result, index, seats) {
   const { starts } = edgeStarts(result.nodes);
   const actions = node.actions.map((code) => {
     const next = `${node.history}${node.history ? ' ' : ''}${node.seat}${code}`;
-    return { code, label: actionLabel(code), child: byHistory.has(next) ? byHistory.get(next) : null };
+    return { code, label: actionLabel(code), child: byHistory.has(next) ? byHistory.get(next) : null, ...(endOf === null ? {} : { end: endOf(next) }) };
   });
   const classes = {};
   HAND_CLASSES.forEach((name, c) => {

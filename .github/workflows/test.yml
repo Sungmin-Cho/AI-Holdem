@@ -325,6 +325,9 @@ jobs:
       # #487 PR-C: a node of a river solve locked by hand and solved again, and an opponent's counts from a played game.
       - name: Solver lab lock browser journey
         run: node test/browser/lab-lock-journey.mjs --out-dir output/playwright/ui-journey/lab-lock
+      # #498 PR-C3: a two-seat ante hand's turn decision with the ranges of a preflop solve (solved here first, 20BB), and a river spot from its flop end.
+      - name: Solver lab solved-ranges browser journey
+        run: node test/browser/lab-solved-ranges-journey.mjs --out-dir output/playwright/ui-journey/lab-solved-ranges
       - name: Short phone screen browser journey
         run: node test/browser/short-phone-journey.mjs --out-dir output/playwright/ui-journey/short-phone
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5

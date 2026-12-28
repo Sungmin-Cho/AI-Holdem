@@ -42,6 +42,8 @@ class MiniNode {
     this.scrollTop = 0; this.scrollHeight = 0; this.clientHeight = 0; this.offsetTop = 0; this.offsetHeight = 0;
   }
   get isText() { return this.localName === '#text'; }
+  // (Every child here, a text node too: `children` holds both.)
+  get childNodes() { return this.children; }
   append(...nodes) {
     for (const node of nodes) {
       const child = typeof node === 'string' ? new MiniNode(this.ownerDocument, '#text', node) : node;
