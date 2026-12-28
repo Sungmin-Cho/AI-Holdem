@@ -14,7 +14,7 @@ export const POT_NAMES = Object.freeze(['limped', 'srp', '3bp', '4bp']);
 const sameNode = (a, b) => a.history === b.history && a.seat === b.seat && a.actions.length === b.actions.length && a.actions.every((code, k) => code === b.actions[k]);
 
 /**
- * The tree of a checked result and what is at its ends: { tree, endOf(history), twoAt(history), reachOf(history) }. `endOf` is a flop end as the
+ * What is at the ends of a checked result: { endOf(history), twoAt(history), reachOf(history) }. `endOf` is a flop end as the
  * lab tells it, `{ seats, pot, behind }` (how many are in the pot; big blinds), or null; `twoAt` one of two seats (flopEndsOf) or undefined; `reachOf`
  * every seat's class reach by its own actions. `spec` and `tables` are the request's own (labSpecOf).
  */
@@ -24,7 +24,6 @@ export function resultEnds({ spec, tables }, result) {
   const flops = new Map(tree.terminals.filter(({ kind }) => kind === 'flop').map((t) => [t.history, t]));
   const two = new Map(flopEndsOf(tree).map((end) => [end.history, end]));
   return Object.freeze({
-    tree,
     endOf(history) {
       const t = flops.get(history);
       if (t === undefined) return null;

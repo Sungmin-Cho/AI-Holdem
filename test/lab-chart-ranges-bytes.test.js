@@ -94,7 +94,7 @@ test('S1: preset spots of the chart, of every table size, kind of pot and street
     'no stack behind the line': { depth: 5, flopLine: 'bet75-call' }, 'a pair the chart has not': { opener: 'BB', defender: 'BTN' } })) step(`refused: ${name}`, await ask('POST', 'spot', { ...SPOT, ...more }));
 });
 
-test('S1: a played hand\'s lists and its spots without a solve\'s ranges are what they were: a six-seat table\'s, a two-seat table\'s and an ante hand\'s refusals', async (t) => {
+test('S1: a played hand\'s lists and its spots without a solve\'s ranges are what they were: a six-seat table\'s, a two-seat table\'s, and an ante hand\'s, refused and taken', async (t) => {
   const script = { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], BTN: [['raise', 90]] }, turn: { BB: [['check']], BTN: [['check']] }, river: { BB: [['check']], BTN: [['raise', 200]] } };
   const two = { preflop: { 'BTN/SB': [['raise', 125]], BB: [['call']] }, flop: { BB: [['check'], ['call']], 'BTN/SB': [['raise', 90]] }, turn: { BB: [['check']], 'BTN/SB': [['check']] }, river: { BB: [['check']], 'BTN/SB': [['check']] } };
   const board = ['Ks', '9d', '4c', '7h', '2s'];
@@ -103,14 +103,19 @@ test('S1: a played hand\'s lists and its spots without a solve\'s ranges are wha
     six: await playScriptedHands(newStore(), { startStack: 2000, hands: [{ hero: 'BTN', holes, board, script }] }),
     two: await playScriptedHands(newStore(), { aiCount: 1, startStack: 2000, hands: [{ hero: 'BTN/SB', holes, board, script: two }] }),
     ante: await playScriptedHands(newStore(), { aiCount: 1, startStack: 2000, ante: 100, hands: [{ hero: 'BTN/SB', holes, board, script: two }] }),
+    'ante at six seats': await playScriptedHands(newStore(), { startStack: 2000, ante: 100, hands: [{ hero: 'BTN', holes, board, script }] }),
+    'ante, too shallow': await playScriptedHands(newStore(), { startStack: 1000, ante: 100, hands: [{ hero: 'BTN', holes, board, script }] }),
   };
   const { ask } = await served(t, { readHand: async (gameId, handNo) => ({ replay: Object.values(games).find((game) => game.gameId === gameId).replays[handNo - 1], game: { mode: 'cash-training' } }) });
   for (const [name, { gameId, replays }] of Object.entries(games)) {
     step(`${name}: the list`, await ask('GET', `hand?game=${gameId}&hand=1`));
     step(`${name}: the flop's list`, await ask('GET', `hand?game=${gameId}&hand=1&street=flop`));
     for (const { street, decisionId } of replays[0].actions.filter((action) => action.playerId === HOST_ID && action.street !== 'preflop')) {
-      step(`${name}: ${street} ${decisionId}`, await ask('POST', 'hand-spot', { gameId, handNo: 1, decisionId, tree: street === 'flop' ? 'minimal' : 'light', ...(street === 'flop' ? { street } : {}) }));
+      const body = { gameId, handNo: 1, decisionId, tree: street === 'flop' ? 'minimal' : 'light', ...(street === 'flop' ? { street } : {}) };
+      step(`${name}: ${street} ${decisionId}`, await ask('POST', 'hand-spot', body));
+      if (name.startsWith('ante')) step(`${name}, asked for: ${street} ${decisionId}`, await ask('POST', 'hand-spot', { ...body, ante: true }));
     }
+    if (name.startsWith('ante')) for (const query of ['&ante=1', '&street=flop&ante=1']) step(`${name}: the list${query}`, await ask('GET', `hand?game=${gameId}&hand=1${query}`));
   }
 });
 

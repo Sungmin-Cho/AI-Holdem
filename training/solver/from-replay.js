@@ -532,7 +532,7 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
     spotKeys: source.spotKeys, seated: source.seated, positions, potType: source.potType,
     // Whether the solve holds the host's hand is read from the ranges the solve will use (weights below 0.0001 are gone).
     outside: !(normal.ranges[heroSide][classOfCards(hole)] > 0), projected: source.projected, depthBb: round4(source.depth), openBb: source.openBb, threeBetBb: source.threeBetBb,
-    ...(solved === null ? {} : { solved: { ...source.solved, flop: { blind: bb, pot: before[flopAt].pot, behind: Math.min(...sawFlop.map((pid) => before[flopAt].stack[pid])) } } }),
+    ...(solved === null ? {} : { solved: { ...source.solved, blind: bb, flop: { pot: before[flopAt].pot, behind: Math.min(...sawFlop.map((pid) => before[flopAt].stack[pid])) }, start: { pot: start.pot, behind: Math.min(...behind) } } }),
   };
 }
 
@@ -617,8 +617,8 @@ export function replaySpot(replay, decisionId, chartOf, { tree = 'standard', str
   const context = { origin: 'replay', handNo: replayPrefix(replay, decisionId, { ante }).handNo, decisionId, seated: found.seated, potType: found.potType,
     positions: found.positions, tree, ...(solved === null ? { openBb: found.openBb, threeBetBb: found.threeBetBb } : {}),
     ranges: solved !== null ? { source: 'preflop-solver', ...(flop ? {} : { method: COACH_RANGE_METHOD.id }), ...found.solved.origin, projection: found.projected, depthBb: found.depthBb, heroOutside: found.outside,
-      played: { blind: found.solved.flop.blind, stacks: found.solved.stacks, raises: found.solved.raises,
-        pot: { chips: found.solved.flop.pot, solved: found.solved.end.pot }, behind: { chips: found.solved.flop.behind, solved: found.solved.end.behind } } } : { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false,
+      played: { blind: found.solved.blind, stacks: found.solved.stacks, raises: found.solved.raises,
+        pot: { chips: found.solved.flop.pot, solved: found.solved.end.pot }, behind: { chips: found.solved.flop.behind, solved: found.solved.end.behind }, start: found.solved.start } } : { source: 'local-preflop-baseline@3.0.0', method: COACH_RANGE_METHOD.id, calibrated: false,
       projected: found.projected.length > 0, projection: found.projected, depthBb: found.depthBb, heroOutside: found.outside } };
   const hero = { side: found.heroSide, hand: found.hole, line: found.line, chosen: found.chosen, path: found.path, action: found.action };
   return { eligible: true, spec: found.spec, context, hero, spotKeys: found.spotKeys, ...(flop ? { depthBb: found.depthBb } : {}) };

@@ -202,6 +202,7 @@ test('S7: a hand of a two-seat table with an ante: its decisions are listed as o
     const { ranges } = got.context;
     assert.deepEqual([ranges.source, ranges.history, ranges.eqr.id, ranges.projection, ranges.depthBb], ['preflop-solver', '0r300 1c', 'v1', [], 40]);
     assert.deepEqual([ranges.played.blind, ranges.played.pot, ranges.played.behind], [50, { chips: 350, solved: 7 }, { chips: 1800, solved: 36 }]);
+    assert.deepEqual([ranges.played.start.pot / 50, ranges.played.start.behind / 50], [got.spec.pot, got.spec.stack], 'as the street began');
   }
   // the turn decision is solved as any turn decision
   const turn = await json('POST', 'hand-spot', askFor(game, 'turn'));
@@ -350,6 +351,9 @@ test('S10: while a measurement run is open every request for a solve\'s ranges i
     session(store, null);
     await assert.rejects(asked(), { code: 'GRID_LOCKED' });
   }
+  // (a spot of a solve reads no replay: the run is open by the time it is said)
+  session(store, openRun());
+  for (const body of [spotOf(id), spotOf(id, { street: 'flop', board: BOARD.flop, flopLine: undefined, tree: 'minimal' })]) await assert.rejects(it.service.spot(body, send), { code: 'GRID_LOCKED' }, body.street);
   assert.deepEqual(sent.filter((one) => one !== 'GRID_LOCKED'), []);
   opening = null;
   session(store, null);

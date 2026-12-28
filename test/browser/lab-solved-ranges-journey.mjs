@@ -102,10 +102,10 @@ export async function runLabSolvedRangesJourney(outDir) {
     await browser(['set', 'viewport', '1280', '900']);
     await browser(['open', `http://127.0.0.1:${server.port}/lab.html?game=${game.gameId}&hand=1#token=${token}`]);
 
-    // The played hand: refused with the chart's ranges, offered with a solve's.
+    // The played hand: no hand of a two-seat table has the chart's ranges, and this one is offered with a solve's.
     const listed = await waitUi((value) => value.solvedRows.some(([text, disabled]) => /^턴/.test(text) && !disabled), 'the decisions that may be asked for with a solve\'s ranges');
-    assert.ok(listed.hand.includes(reasonText('ante')), listed.hand);
-    check('ante-hand-refused-with-the-charts-ranges', { rows: listed.solvedRows });
+    assert.ok(listed.hand.includes(reasonText('no-preflop-range')), listed.hand);
+    check('two-seat-hand-has-no-chart-ranges', { rows: listed.solvedRows });
     assert.equal(await press('#solved-hand-panel button', '/^턴/'), true, 'the turn decision');
     const unsolved = await waitUi((value) => value.solved.includes(reasonText('preflop-unsolved')), 'the answer that its game has no solve');
     check('decision-without-a-solve-says-so', { row: unsolved.solved });

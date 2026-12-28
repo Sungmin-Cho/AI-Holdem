@@ -1,5 +1,5 @@
 // The flop ends of a preflop tree with two seats in the pot, and the ranges a finished result brings them there with
-// (#498 PR-C2, DESIGN §14.3.3). Pure. A range is each class's reach by the seat's own actions (0 to 1, the same for every
+// (#498 PR-C3, DESIGN §14.4.3). Pure. A range is each class's reach by the seat's own actions (0 to 1, the same for every
 // combo of the class): what a postflop solve takes as a range. It is not multiplied by a number of combos, and nothing of
 // the other seats' cards is in it; a postflop solve counts both itself.
 import { HAND_CLASSES } from '../../shared/poker-eval.js';
@@ -7,8 +7,7 @@ import { endState } from './endstate.js';
 import { internal } from './errors.js';
 
 /**
- * Every two-seat flop end of a tree, in the tree's order: { history, seats: [first to act, second], pot, behind (chips),
- * potType, band }.
+ * Every two-seat flop end of a tree, in the tree's order: { history, seats: [first to act, second], pot, behind (chips), potType }.
  */
 export function flopEndsOf(tree) {
   const out = [];
@@ -16,7 +15,7 @@ export function flopEndsOf(tree) {
     if (t.kind !== 'flop' || t.inSeats.length !== 2) continue;
     const { flop } = endState(tree, t);
     const seats = flop.rels[0] < flop.rels[1] ? [...t.inSeats] : [t.inSeats[1], t.inSeats[0]];
-    out.push(Object.freeze({ history: t.history, seats: Object.freeze(seats), pot: flop.pot, behind: flop.behind, potType: flop.potType, band: flop.band }));
+    out.push(Object.freeze({ history: t.history, seats: Object.freeze(seats), pot: flop.pot, behind: flop.behind, potType: flop.potType }));
   }
   return out;
 }

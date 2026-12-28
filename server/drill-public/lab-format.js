@@ -442,17 +442,22 @@ const solvedGame = ({ seats, stacksBb, anteBbPercent, abstraction }) => ({ seats
 const sideNames = (context) => [0, 1].map((side) => context.positions?.[side] ?? (side === 0 ? '먼저 행동하는 쪽' : '나중에 행동하는 쪽'));
 const RAISE_NAMES = { 'open-size': '오픈', '3bet-size': '3벳', '4bet-size': '4벳' };
 /**
- * What was played, `chips` of a big blind of `blind`, beside what was solved, `solved` big blinds (whole hundredths): null where they are the same, else
- * what is said of each. Compared and rounded (the half up) in whole numbers, once, to two places, and where that would make the two the same to as few
- * more as tell them apart: a quotient of large chips can fall on the wrong side of a half, or on the solve's own size.
+ * `chips` of a big blind of `blind` as big blinds, to `places` places: rounded once (the half up), in whole numbers. A quotient of large chips can fall on
+ * the wrong side of a half, and two places are too few to say one pot twice (5.015 is told as 5.01 or as 5.02 by who multiplies it how).
+ */
+function sizeOf(chips, blind, places = 4) {
+  const [one, unit] = [BigInt(blind), 10n ** BigInt(places)];
+  const told = (2n * BigInt(chips) * unit + one) / (2n * one);
+  return `${told / unit}.${String(told % unit).padStart(places, '0')}`.replace(/\.?0+$/, '');
+}
+/**
+ * What was played beside what was solved, `solved` big blinds (whole hundredths): null where the two are the same, else what is said of each, to four
+ * places or to as many as tell them apart.
  */
 function apart(chips, blind, solved) {
-  const [played, one, hundredths] = [BigInt(chips), BigInt(blind), BigInt(Math.round(solved * 100))];
-  if (played * 100n === hundredths * one) return null;
-  for (let places = 2, unit = 100n; ; places += 1, unit *= 10n) {
-    const told = (2n * played * unit + one) / (2n * one);
-    if (told * 100n !== hundredths * unit) return [`${told / unit}.${String(told % unit).padStart(places, '0')}`.replace(/\.?0+$/, ''), bb(solved)];
-  }
+  if (BigInt(chips) * 100n === BigInt(Math.round(solved * 100)) * BigInt(blind)) return null;
+  const said = bb(solved);
+  for (let places = 4; ; places += 1) { const told = sizeOf(chips, blind, places); if (told !== said) return [told, said]; }
 }
 /** What of a played hand was not as it was solved: the stacks, each raise, the pot and what was behind as the flop came. Only what differs. */
 function playedLines({ played }) {
@@ -474,8 +479,10 @@ function playedLines({ played }) {
 function solvedSpotLines(spec, context) {
   const { ranges } = context;
   const [first, second] = sideNames(context);
+  const [pot, stack] = ranges.played ? [ranges.played.start.pot, ranges.played.start.behind].map((chips) => sizeOf(chips, ranges.played.blind)) : [bb(spec.pot), bb(spec.stack)];
   const lines = [`${context.seated}인 · ${potTypeLabel(context.potType)} · ${first}(먼저 행동) 대 ${second} · ${streetLabel(spec.street)}`,
-    `시작 팟 ${bb(spec.pot)}BB · 남은 스택 ${bb(spec.stack)}BB · ${context.tree === 'custom' ? customTreeLabel(spec.tree) : treeLabel(context.tree)}`];
+    // (of a played hand from its chips, as the lines below: the pot of the flop may be said there again)
+    `시작 팟 ${pot}BB · 남은 스택 ${stack}BB · ${context.tree === 'custom' ? customTreeLabel(spec.tree) : treeLabel(context.tree)}`];
   if (Number.isFinite(context.depth)) lines.push(`시작 스택 ${bb(context.depth)}BB(두 좌석 가운데 작은 쪽)`);
   if (context.lines?.length) lines.push(`이전 라인: ${context.lines.map((entry) => `${streetLabel(entry.street)} ${lineLabel(entry.line)}`).join(', ')}`);
   const edited = Array.isArray(context.edited) ? context.edited : [false, false];

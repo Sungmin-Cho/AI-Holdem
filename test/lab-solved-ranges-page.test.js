@@ -17,7 +17,7 @@ const CAPABLE = { ...PRESETS, labViews: 1, solvedRanges: 1, preflop: { seats: { 
 const BODY = { seats: 2, stacksBb: [40, 38.5], anteBbPercent: 100, payouts: null };
 const LABELS = ['tree-v2', 'eqr-v1-uncalibrated'];
 const RANGES = { source: 'preflop-solver', method: 'coach', specHash: 'f'.repeat(64), seats: 2, stacksBb: [40, 38.5], anteBbPercent: 100, history: '0r300 1c', eqr: { id: 'v1', status: 'uncalibrated' }, abstraction: LABELS, projection: ['open-size'], depthBb: 38.5, heroOutside: false,
-  played: { blind: 100, stacks: [{ position: 'SB', chips: 4000, solved: 40 }, { position: 'BB', chips: 3850, solved: 38.5 }], raises: [{ name: 'open-size', chips: 340, solved: 3 }], pot: { chips: 780, solved: 7 }, behind: { chips: 3410, solved: 34.5 } } };
+  played: { blind: 100, stacks: [{ position: 'SB', chips: 4000, solved: 40 }, { position: 'BB', chips: 3850, solved: 38.5 }], raises: [{ name: 'open-size', chips: 340, solved: 3 }], pot: { chips: 780, solved: 7 }, behind: { chips: 3410, solved: 34.5 }, start: { pot: 3000, behind: 2000 } } };
 const classes = Object.fromEntries(HAND_CLASSES.map((cls) => [cls, { mass: 0.5, strategy: [0.2, 0.3, 0.5], value: 0.1 }]));
 // (what the lab's views read besides a node, as test/lab-views-page.test.js scripts it)
 const EXTRA = { classes: [{ cls: 'AA', value: 1.5 }], categories: { made: [{ id: 'overpair', combos: 6, share: 1, classes: ['AA'] }], draws: [{ id: 'gutshot', combos: 2, share: 0.25, classes: ['AA'] }] },
@@ -506,6 +506,53 @@ test('S10: the offer goes with the link it was made for: another decision of the
   assert.equal(page.view().includes('그 풀이를 닫고 풀기'), false);
 });
 
+test('S10: what a preflop solve let through is content by itself: a form\'s source, a hand\'s list and a link each leave with the gate and with the minute, nothing else on the page', async (t) => {
+  const alone = {
+    // (picked on the preflop tab, whose own content went as the tab was left)
+    'a source': async (svc) => { const page = await open(t, { svc }); await preflopTab(page); page.press('이 레인지로 플랍부터 풀기'); await page.settled(); return [page, () => page.$('f-source-text').textContent, /BTN 레이즈 2\.1BB/, 'source']; },
+    'a list': async (svc) => { const page = await open(t, { svc, search: HAND }); return [page, () => solvedBox(page).textContent, /턴/, 'solvedHand']; },
+    'a link': async (svc, pre) => { const page = await open(t, { svc, search: HAND }); pressIn(solvedBox(page), '턴'); await page.settled(); pre.state = 'running'; pressIn(solvedBox(page), '이 판부터 풀기'); await page.settled(); return [page, () => page.view(), /핸드 7의 내 턴 결정을 풀 판입니다/, 'link']; },
+  };
+  const ends = { 'the gate': async (page) => { page.svc.locked = 'GRID_LOCKED'; page.checkGate(); await page.settled(); }, 'the minute': async (page) => { page.endMinute(); } };
+  for (const [what, make] of Object.entries(alone)) for (const [how, end] of Object.entries(ends)) {
+    const { svc, pre } = solvedService();
+    const [page, told, said, key] = await make(svc, pre);
+    // (the flop's list of the hand is content too: what is looked at here is left alone)
+    const others = page.controller.state;
+    if (key === 'solvedHand') others.flopHand = null;
+    assert.deepEqual([others.spot, others.refused, others.history, others.icm, others.flopHand, others.pre.summary, ...['source', 'solvedHand', 'link'].filter((one) => one !== key).map((one) => others[one])], Array(8).fill(null), what);
+    assert.match(told(), said, what);
+    await end(page);
+    assert.doesNotMatch(told(), said, `${what}, ${how}`);
+  }
+});
+
+test('S10: an offer made for the form\'s start is not one for a hand linked since', async (t) => {
+  const { svc, pre } = solvedService();
+  const page = await open(t, { svc, search: HAND });
+  page.$('tab-preflop').click();
+  await page.settled();
+  pre.occupied = 'c'.repeat(24);
+  page.$('pre-form').dispatch('submit');
+  await page.settled();
+  assert.ok(page.view().includes('그 풀이를 닫고 풀기'), 'the form\'s own');
+  page.$('tab-mine').click();
+  await page.settled();
+  pressIn(solvedBox(page), '턴');
+  await page.settled();
+  const gate = svc.hold('/api/lab/gate');
+  page.checkGate();
+  await gate.reached;
+  pressIn(solvedBox(page), '이 판부터 풀기');
+  page.$('tab-mine').click();
+  gate.go();
+  await page.settled();
+  page.$('tab-preflop').click();
+  await page.settled();
+  assert.equal(svc.sent('/api/lab/preflop-solve', 'POST').length, 1, 'the hand\'s start was not sent');
+  assert.equal(page.view().includes('그 풀이를 닫고 풀기'), false);
+});
+
 test('S10: a lock and a cover take the list off with what its rows say; it is read again after', async (t) => {
   const { svc } = solvedService();
   const page = await open(t, { svc, search: HAND });
@@ -679,8 +726,8 @@ test('S9: a played hand says both the sizes it had and those that were solved, o
   assert.match(help['help-record'][1], /기준표의 레인지를 쓰지 않으므로/);
   assert.doesNotMatch(help['help-record'][1], /레인지는 프리플랍 풀이의 결과/);
   // two sizes that differ by less than is told are told to as many places as tell them apart (a stack is rarely a round number of blinds)
-  const fine = rangeSourceTexts({ ...context, ranges: { ...RANGES, played: { blind: 30000, stacks: [{ position: 'SB', chips: 1200147, solved: 40 }, { position: 'BB', chips: 469000, solved: 15.63 }], raises: [{ name: 'open-size', chips: 90003, solved: 3 }], pot: { chips: 210006, solved: 7 }, behind: { chips: 1035000, solved: 34.5 } } } }, spec).lines.join('\n');
-  assert.match(fine, /SB 실제 40\.005BB, 푼 판 40BB · BB 실제 15\.633BB, 푼 판 15\.63BB$/m);
+  const fine = rangeSourceTexts({ ...context, ranges: { ...RANGES, played: { blind: 30000, stacks: [{ position: 'SB', chips: 1200147, solved: 40 }, { position: 'BB', chips: 469000, solved: 15.63 }], raises: [{ name: 'open-size', chips: 90003, solved: 3 }], pot: { chips: 210006, solved: 7 }, behind: { chips: 1035000, solved: 34.5 }, start: { pot: 210006, behind: 1035000 } } } }, spec).lines.join('\n');
+  assert.match(fine, /SB 실제 40\.0049BB, 푼 판 40BB · BB 실제 15\.6333BB, 푼 판 15\.63BB$/m);
   assert.match(fine, /오픈 실제 3\.0001BB, 푼 판 3BB/);
   assert.match(fine, /실제 팟 7\.0002BB·남은 스택 34\.5BB, 푼 판 팟 7BB·남은 스택 34\.5BB/);
   // a flop has the solve's own weights; a table of more seats says whose cards are not counted

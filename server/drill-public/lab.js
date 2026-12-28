@@ -1891,7 +1891,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const { gameId, handNo } = state.solvedHand;
     const { decisionId, street, tree, body } = refused;
     leaveTab('preflop');
-    dropLink();
+    // (What is offered there was to start something else in the place of another solve: this hand's start asks for the place itself.)
+    state.pre.occupied = null;
     state.link = { gameId, handNo, decisionId, street, tree, body, solveId: null };
     emit();
     return startLinked();
