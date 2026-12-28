@@ -60,7 +60,7 @@ import {
   resolverFor,
   makeCoachAdapter,
   resolverForCoach,
-  waitUntilDead,
+  waitUntilExited,
   WIN32_SCALE,
   waitFor,
   waitForUserSnapshot,
@@ -310,7 +310,7 @@ test('done resume adopts a live server so normal cleanup stops it without spawni
   assert.equal(resolverCalls, 0);
   assert.equal(loop.serverPid, external.child.pid, 'done resume did not adopt the live server');
   await loop.requestStop();
-  await waitUntilDead(external.child.pid);
+  await waitUntilExited(external.child);
 });
 
 // #265 B: a finished game resumes without a relay when its relay died; a lock whose pid now
@@ -536,7 +536,7 @@ test('Task 7A r1: persisted coach workers를 shared deadline으로 동시에 닫
 
   await loop.resume();
   await waitFor(() => upper.starts.length === 1, 'replacement coach did not start');
-  await Promise.all(orphans.map((child) => waitUntilDead(child.pid)));
+  await Promise.all(orphans.map((child) => waitUntilExited(child)));
 
   assert.deepEqual(liveAtReplacement, [], 'persisted worker와 replacement generation이 겹쳤다');
   const terms = signals.filter((entry) => entry.signal === 'SIGTERM');
@@ -675,10 +675,11 @@ test('#247 a live coach recorded with the owned start time is confirmed by that 
   await waitFor(() => upper.starts.length >= 1, 'the replacement coach did not start');
   assert.equal((await loop.run()).phase, 'done');
   assert.equal(signals.includes('SIGTERM'), true, 'a confirmed coach is signalled');
-  await waitUntilDead(orphan.pid);
+  // The release is the product's word that it saw the coach gone: asked first, so a failure says which of the two it was.
+  const row = readJson(path.join(gameDir, '.coach-authority.json')).retiredAttempts.find((one) => one.generation === 1);
+  assert.equal(row?.cleanupState, 'released', JSON.stringify({ signals, row }));
+  await waitUntilExited(orphan);
   assert.equal(legacyReads, 0, 'an owned handle is never read with the legacy reader');
-  assert.equal(readJson(path.join(gameDir, '.coach-authority.json')).retiredAttempts
-    .find((row) => row.generation === 1)?.cleanupState, 'released');
 });
 
 // #311: the adapter starts every POSIX CLI child as the leader of its own process group (#297), and
@@ -761,7 +762,7 @@ test('#311 a recorded coach that leads no session is signalled by its pid alone'
   await loop.resume();
   await waitFor(() => upper.starts.length >= 1, 'the replacement coach did not start');
   assert.equal((await loop.run()).phase, 'done');
-  await waitUntilDead(orphan.pid);
+  await waitUntilExited(orphan);
   assert.deepEqual(tried, [{ pid: orphan.pid, leads: false }]);
   assert.deepEqual(groups, [], 'no group signal without a session it leads');
   assert.deepEqual(signalled.filter((entry) => entry.pid === orphan.pid), [{ pid: orphan.pid, signal: 'SIGTERM' }]);
@@ -1272,7 +1273,7 @@ test('#255 an ambiguous coach row is released by the next resume once its pid is
   await assert.rejects(first.loop.resume(), (error) => error.code === 'FINALIZATION_ABORTED' && /IDENTITY_AMBIGUOUS/.test(error.message));
   await first.loop.requestStop();
   orphan.kill('SIGKILL');
-  await waitUntilDead(orphan.pid);
+  await waitUntilExited(orphan);
   const second = finalizingLoop(t, gameDir, init.sessionToken, {
     upper: makeCoachAdapter(),
     stateOverrides: { port: external.lock.port },
@@ -1311,7 +1312,7 @@ test('#255 a linux-v1 coach read back identically is signalled and released', { 
   await waitFor(() => upper.starts.length >= 1, 'the replacement coach did not start');
   assert.equal((await loop.run()).phase, 'done');
   assert.deepEqual(signals, ['SIGTERM']);
-  await waitUntilDead(orphan.pid);
+  await waitUntilExited(orphan);
   assert.equal(readJson(path.join(gameDir, '.coach-authority.json')).retiredAttempts
     .find((row) => row.generation === 1)?.cleanupState, 'released');
 });
@@ -1475,7 +1476,7 @@ test('#255 Windows: an owned coach is terminated through its process handle', {
   await loop.resume();
   await waitFor(() => upper.starts.length >= 1, 'the replacement coach did not start');
   assert.equal((await loop.run()).phase, 'done');
-  await waitUntilDead(orphan.pid);
+  await waitUntilExited(orphan);
   assert.equal(readJson(path.join(gameDir, '.coach-authority.json')).retiredAttempts
     .find((row) => row.generation === 1)?.cleanupState, 'released');
 });
@@ -2020,7 +2021,7 @@ test('Task 7A r2: persisted identity unknown은 deadline까지 재조회하고 �
 
   assert.equal(Number(fs.readFileSync(countPath, 'utf8')) >= 2, true);
   assert.equal(signals.includes('SIGTERM'), true);
-  await waitUntilDead(orphan.pid);
+  await waitUntilExited(orphan);
 });
 
 test('Task 7A r3: permanently unknown persisted identity는 result-wait cutoff에서 polling을 끝내고 durable recovery를 남긴다', { timeout: 15_000 * WIN32_SCALE, concurrency: false }, async (t) => {
@@ -3656,7 +3657,7 @@ test('#192 FO-3 RED: policy playing resume도 살아 있는 persisted coach를 �
   const beginIndex = calls.findIndex((args) => args[0] === 'begin-owner');
   assert.equal(cleanupIndex >= 0, true, 'policy playing resume skipped persisted coach reclaim');
   assert.equal(beginIndex > cleanupIndex, true, 'begin-owner ran before persisted cleanup completed');
-  await waitUntilDead(orphan.pid);
+  await waitUntilExited(orphan);
 });
 
 test('#192 S3 D6: policy playing resume의 persisted coach 회수는 ensureServer 뒤·beginCoachOwner 전에 실행되고 player adapter를 호출하지 않는다', { timeout: 20_000 * WIN32_SCALE }, async (t) => {
@@ -3719,7 +3720,7 @@ test('#192 S3 D6: policy playing resume의 persisted coach 회수는 ensureServe
   );
   assert.equal(player.calls.length, 0, 'policy resume warmed up a player adapter');
   assert.equal(player.decideCalls.length, 0, 'policy resume asked a player adapter to decide');
-  await waitUntilDead(orphan.pid);
+  await waitUntilExited(orphan);
 });
 
 test('#192 FO-1 RED: bind-handle 실패 뒤 종료 미확인 worker를 finalize가 NOT_SPAWNED로 닫지 않는다', { timeout: 45_000 * WIN32_SCALE, concurrency: false }, async (t) => {
@@ -4691,7 +4692,7 @@ test('#192 S2b 분류자 5: stamp, sidecar identity(live orphan), handle 없음 
 
   assert.equal(resumed.halt, undefined, `resume이 halt됐다: ${JSON.stringify(resumed.halt)}`);
   assert.equal(signals.includes('SIGTERM'), true, 'sidecar identity의 live orphan에 SIGTERM을 보내지 않았다');
-  await waitUntilDead(orphan.pid);
+  await waitUntilExited(orphan);
   const authority = readJson(path.join(gameDir, '.coach-authority.json'));
   const row = authority.retiredAttempts.find((entry) => entry.handNo === 1);
   assert.equal(row?.cleanupState, 'released');
@@ -7526,7 +7527,7 @@ for (const budgetPlatform of ['win32', undefined]) {
     const loop = createGameLoop({ gameDir, resolver: resolverForCoach(makeAdapter(), makeCoachAdapter()), opts: { port: 0, waitMs: 0, budgetPlatform, log: (row) => logs.push(row) } });
     t.after(() => loop.requestStop().catch(() => {}));
     assert.equal((await loop.resume()).phase, 'playing');
-    await waitUntilDead(orphan.pid);
+    await waitUntilExited(orphan);
     const row = logs.find((entry) => entry.event === 'resume-reclaim-budget');
     assert.ok(row);
     const defaults = defaultReclaimBudgets(budgetPlatform);
@@ -7636,7 +7637,7 @@ for (const foreign of [false, true]) {
     assert.match(halt.message, /종료되지 않아/);
     assert.doesNotMatch(halt.message, /authority 수동 복구|확인할 수 없어/);
     await terminateIfAlive(f.orphan);
-    await waitUntilDead(f.orphan.pid);
+    await waitUntilExited(f.orphan);
     if (foreign) {
       assert.match(halt.message, /--row-owner.*--operator-confirmed 1/);
       const args = ['cleanup-result', '--owner', 'intermediate-owner-205', '--hand', '1', '--generation', String(row.generation), '--cleanup-state', 'released', '--row-owner', 'old-owner-205'];

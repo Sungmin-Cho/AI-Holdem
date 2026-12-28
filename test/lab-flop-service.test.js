@@ -73,6 +73,12 @@ function lab(t, { workers = {}, ...options } = {}) {
   };
   return { store, service, made: solver.made, said, send, spot, solved };
 }
+/**
+ * The limits of a lab whose solve a test means to have let go of: the product's long idle time until the test says
+ * otherwise. The lab reads its limits at each request, so setting `idleMs` once `solved` has returned makes the
+ * requests after it the ones the short time counts from, and a slow machine's wait for the solve cannot lose it (#554).
+ */
+const ownLimits = (more = {}) => ({ ...LAB_LIMITS, ...more });
 /** The same behind the study server; `ask` gives the status and the body's text. */
 async function served(t, options) {
   const it = lab(t, options);
@@ -771,8 +777,10 @@ test('a measurement run writes its answers while a flop solve is looked at witho
 
 test('a look that is told of a run that is open does not keep the solve either: one nobody could see for that long is let go of', async (t) => {
   let closed = false;
-  const { service, spot, solved, ask, made } = await served(t, { limits: { ...LAB_LIMITS, idleMs: 300 }, gate: (dir, hooks) => (closed ? Promise.reject(Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' })) : labGate(dir, hooks)) });
+  const limits = ownLimits();
+  const { service, spot, solved, ask, made } = await served(t, { limits, gate: (dir, hooks) => (closed ? Promise.reject(Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' })) : labGate(dir, hooks)) });
   const { solveId } = await solved(await spot(), { iterations: 2 });
+  limits.idleMs = 300;
   const looks = async (ms) => { for (const from = performance.now(); performance.now() - from < ms;) { await ask('GET', `solve?id=${solveId}`); await sleep(20); } };
   // Looks that are answered keep it, for longer than it would last without them.
   await looks(900);
@@ -1251,7 +1259,8 @@ test('the first status after a measurement run closes is the full status', async
 test('what a status or a question is told is decided under the lock: the solve failed, or was let go of, while it waited', async (t) => {
   for (const [what, expected] of [['fails', { status: 'failed', node: 'LAB_FAILED', stop: 'LAB_FAILED' }], ['is let go of', { status: 'LAB_NOT_FOUND', node: 'LAB_NOT_FOUND', stop: 'LAB_NOT_FOUND' }]]) {
     // (Nobody asks about it for that long: it is let go of. Nothing else takes a flop solve away while the lock is held.)
-    const { store, service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, lockRetryMs: 5, lockRetries: 2000, ...(what === 'fails' ? {} : { idleMs: 150 }) } });
+    const limits = ownLimits({ lockRetryMs: 5, lockRetries: 2000 });
+    const { store, service, made, spot, solved } = lab(t, { limits });
     const spotId = await spot();
     const { solveId, revision } = await solved(spotId, { iterations: 5 });
     // Another process of ours holds the drill lock: everything waits.
@@ -1259,6 +1268,7 @@ test('what a status or a question is told is decided under the lock: the solve f
     const { withDrillLock } = await import('../tools/drill-cli.js');
     const holding = withDrillLock(store, () => new Promise((resolve) => { let_go = resolve; }));
     await until(() => let_go);
+    if (what !== 'fails') limits.idleMs = 150;
     const status = service.status(solveId).then((solve) => solve.state, (error) => error.code);
     const node = codeOf(service.node({ solveId, path: [], revision }, () => {}));
     const stop = codeOf(service.stop(solveId));
@@ -1892,8 +1902,11 @@ test('a request to solve that has waited its time is told so at once, whatever h
 });
 
 test('a flop solve nobody asks about is let go of, and asking about it keeps it', async (t) => {
-  const { service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, idleMs: 80 } });
+  const limits = ownLimits();
+  const { service, made, spot, solved } = lab(t, { limits });
   const { solveId } = await solved(await spot(), { iterations: 3 });
+  limits.idleMs = 80;
+  await service.status(solveId);
   for (let k = 0; k < 6; k += 1) { await sleep(30); assert.equal((await service.status(solveId)).state, 'done'); }
   assert.equal(made[0].terminated, false);
   await until(() => made[0].terminated);
@@ -2074,9 +2087,12 @@ test('a flop solve asked to go on by its id that is not live is not found: nothi
   };
   for (const [what, then] of Object.entries(cases)) await t.test(what, async () => {
     const { pushFold, threads } = PF();
-    const it = lab(t, { pushFold, ...(what.startsWith('one let go of') ? { limits: { ...LAB_LIMITS, idleMs: 200 } } : {}) });
+    const limits = ownLimits();
+    const it = lab(t, { pushFold, limits });
     const spotId = await it.spot();
     const first = await it.solved(spotId, { iterations: 3 });
+    // Armed by the status: nobody asks about it after this, and it is let go of.
+    if (what.startsWith('one let go of')) { limits.idleMs = 200; await it.service.status(first.solveId); }
     const how = await then(it, first);
     const solveId = what === 'no such solve' ? `flop-${'e'.repeat(24)}` : first.solveId;
     const made = it.made.length;

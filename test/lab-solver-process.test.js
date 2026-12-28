@@ -1472,7 +1472,9 @@ test('a child that ended without being asked died: the solver says so as a worke
 // The time from a solver's own end to the lab service hearing it, the child's against main's (a worker thread that dies
 // of an error nobody caught), on each system the tests run on. Nothing bounds it but the system's scheduling, in either
 // arrangement, so no bound is asserted: it is logged. What is asserted: each death is told once, and the service hears it
-// after the death.
+// after the death. Of the child's, that order is read from what happened — nothing is said of it before it is told to die,
+// and it has noted its end when the service hears of it — not from the two processes' clocks, which need not agree (#518):
+// the difference of the two stamps is only logged.
 test('from a solver\'s own end to the lab service hearing it, the child\'s against main\'s worker: logged', async (t) => {
   const ROUNDS = 20;
   const stamp = path.join(folder, `died-${process.pid}.txt`);
@@ -1487,19 +1489,22 @@ test('from a solver\'s own end to the lab service hearing it, the child\'s again
     serve();`);
   const child = [];
   for (let k = 0; k < ROUNDS; k += 1) {
+    fs.rmSync(stamp, { force: true });
     const relay = relayed();
     const solver = startLabSolver({ file, relay: RELAY_ENTRY, spawnModule: relay.spawnModule });
     t.after(async () => { await within(solver.terminate()); relay.close(); });
     const told = [];
     let heardAt = null;
-    solver.on('error', (error) => { heardAt ??= performance.timeOrigin + performance.now(); told.push(error.code); });
+    let notedWhenHeard = null;
+    solver.on('error', (error) => { heardAt ??= performance.timeOrigin + performance.now(); notedWhenHeard ??= fs.existsSync(stamp); told.push(error.code); });
     const exited = new Promise((resolve) => { solver.once('exit', resolve); });
     assert.equal(typeof await solver.childPid, 'number');
+    assert.deepEqual(told, [], `round ${k}: nothing is said of it before it is told to die`);
     solver.postMessage({ die: true });
     assert.equal(await within(exited), true);
     const diedAt = Number(fs.readFileSync(stamp, 'utf8'));
     assert.deepEqual(told, ['LAB_CHILD_ENDED'], `round ${k}`);
-    assert.ok(heardAt > diedAt, `round ${k}: heard after it died`);
+    assert.equal(notedWhenHeard, true, `round ${k}: heard after it had come to its end`);
     child.push(heardAt - diedAt);
   }
   const worker = [];
