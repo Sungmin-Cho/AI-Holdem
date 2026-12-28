@@ -61,6 +61,8 @@ export async function runSpectatorJourney(outDir) {
     await pause();
     const seeded = engine();
     assert.equal(seeded.handNo, 1);
+    // The host touched no ante: a new lobby tournament has the big-blind ante (#498).
+    assert.deepEqual(seeded.config.ante, { format: 'bb', bbPercent: 100 });
     assert.equal(seeded.button, 0);
     assert.deepEqual(seeded.hand.holes, {h1:['3d','9c'],h2:['2d','7s'],user:['Qs','Kc']});
     await join('observer','관전자',href);

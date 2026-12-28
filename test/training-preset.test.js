@@ -42,6 +42,8 @@ function lobbyForm(over = {}) {
   add('resultHoldSec', '4', { type: 'select-one' });
   add('playerSoftMs', '25000', { type: 'number' });
   add('playerHardMs', '300000', { type: 'number' });
+  add('ante', 'off', { type: 'select-one' });
+  add('anteBbPercent', '100', { type: 'number' });
   const mode = ['cash-training', 'tournament'].map((value) => ({ name: 'mode', type: 'radio', value, checked: value === 'cash-training', disabled: false }));
   for (const [name, value] of Object.entries(over)) {
     if (name === 'mode') for (const radio of mode) radio.checked = radio.value === value;

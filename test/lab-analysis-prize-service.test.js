@@ -295,8 +295,10 @@ test('the same tournament decision is the same bytes on one thread and on four',
   for (const count of [1, 4]) {
     const made = [];
     const createWorker = () => { const child = startLabSolver(); const post = child.postMessage.bind(child); child.postMessage = (message) => { if (message.type === 'start') made.push([message.spec.street, message.spec.utility?.kind ?? 'chips', message.active]); post(message); }; return child; };
-    const { store, start, over } = await prized(t, { memory: () => 600 * MIB, threads: () => count, createWorker, limits: { ...LAB_LIMITS, goalShare: 0.02 } });
-    await over(await start());
+    // (Four real solves, the first time on one thread: a slow runner took over a minute for them. Neither the wait nor the time a solve
+    // may take is what this test is about.)
+    const { store, start, over } = await prized(t, { memory: () => 600 * MIB, threads: () => count, createWorker, limits: { ...LAB_LIMITS, goalShare: 0.02, deadlineMs: 300_000 } });
+    await over(await start(), 420_000);
     assert.deepEqual(made, [['turn', 'chips', count], ['turn', 'icm', count], ['river', 'chips', count], ['river', 'icm', count]]);
     const { decisions, game } = recorded(store);
     assert.deepEqual(states(decisions), ['1:3 excluded stack-range', '1:7 not-solved memory', '1:10 solved', '1:13 solved']);

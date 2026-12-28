@@ -47,7 +47,7 @@ function arrangeDeck(state, { holes = {}, board = [] }) {
  *   ante (percent of the big blind) and payouts (a preset's name) make it a tournament
  * Returns { storeDir, gameId, replays, records, positions } with one entry per hand.
  */
-export async function playScriptedHands(storeDir, { aiCount = 5, startStack = 5000, blinds0, stacks = null, ante = null, payouts = null, hands }) {
+export async function playScriptedHands(storeDir, { aiCount = 5, startStack = 5000, blinds0, stacks = null, carry = false, ante = null, payouts = null, hands }) {
   const prepared = prepareSession(storeDir);
   // A cash game tops every stack up between hands; uneven stacks need a tournament (with a level that never ends).
   let state = createGame({ aiCount, ...(ante === null ? {} : { ante: { format: 'bb', bbPercent: ante } }), ...(payouts === null ? {} : { payouts }), ...(stacks || ante !== null || payouts !== null ? { mode: 'tournament', levelEvery: 1000 } : { mode: 'cash-training', levelEvery: null, handLimit: hands.length }),
@@ -55,7 +55,8 @@ export async function playScriptedHands(storeDir, { aiCount = 5, startStack = 50
   const records = [];
   const positions = [];
   for (const hand of hands) {
-    if (stacks) for (const seat of state.seats) if (stacks[seat.playerId] != null) seat.stack = stacks[seat.playerId];
+    // (`stacks`: what each has as every hand begins; with `carry`, as the first one does. The button is put for each hand on its own.)
+    if (stacks && !(carry && records.length)) for (const seat of state.seats) if (stacks[seat.playerId] != null) seat.stack = stacks[seat.playerId];
     // Put the button where the host gets the wanted position.
     let chosen = null;
     for (let button = 0; button < state.seats.length && !chosen; button += 1) {
