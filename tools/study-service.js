@@ -9,6 +9,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireOwnedLock, releaseOwnedLock, ownedIdentityStatus, ownedProcessStartTime, parseOwnedLockIdentity, isReclaimAsideName, isDeadReclaimAsideName, sweepDeadReclaimAsides, DELETE_PENDING_WAIT_MS } from '../engine/state.js';
 import { startDrillServer } from './drill-server.js';
+import { restartGuard } from './drill-cli.js';
+import { studyCodeVersion, studyVersionState, STUDY_CODE_VERSION } from './study-code-version.js';
 import { lstatExact, fstatExact, plainIdOf } from '../shared/exact-stat.js';
 import { boundedNetworkCall } from './bounded-network-call.js';
 
@@ -50,6 +52,12 @@ export const HTTP_WAIT_MS = process.platform === 'win32' ? 30_000 : 3_000;
 // when that process closes it, well under a second for every holder seen. The client waits
 // WAIT_MS for the whole stop. POSIX never meets the condition, so one attempt there.
 const STOP_CLEANUP_MS = process.platform === 'win32' ? 10_000 : 0;
+// #446: how long a guarded (restart) stop waits for the lab's disposal once the listener is closed. A disposal that outlasts it
+// is left behind: the descriptor and the lock are cleaned and the process ends, so the replacement is not kept waiting on a solver
+// child that is not confirmed gone (tools/lab-solver-watch.js ends it with its parent). Inside the client's stop budget.
+const GUARDED_DISPOSE_MS = process.platform === 'win32' ? 20_000 : 5_000;
+// What an acknowledged guarded stop is given to finish: its disposal bound, the cleanup after it, and the polls around them.
+const GUARDED_COMPLETE_MS = GUARDED_DISPOSE_MS + (process.platform === 'win32' ? 25_000 : 10_000);
 const STOP_CLEANUP_RETRY_MS = 50;
 const HEX = /^[0-9a-f]{64}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -604,10 +612,14 @@ function sameLock(a, b) {
   return sameInode(a?.stat, b?.stat) && sameInode(a?.pidStat, b?.pidStat)
     && a.pid === b.pid && a.startTime === b.startTime;
 }
+// #446: the code version a verified service said in its health answer, beside the descriptor value it was read with (the
+// descriptor itself stays the eight keys it was). `null` for a service that says none: an older build, "unknown".
+const serviceVersions = new WeakMap();
 function publicHandle(value) {
   return { pid: value.pid, startTime: value.startTime, instanceId: value.instanceId,
     storeIdentity: value.storeIdentity, port: value.port,
-    studyUrl: `http://127.0.0.1:${value.port}/#token=${value.drillToken}` };
+    studyUrl: `http://127.0.0.1:${value.port}/#token=${value.drillToken}`,
+    serviceCodeVersion: serviceVersions.get(value) ?? null };
 }
 export function isStudyTransportFailure(error) {
   const message = String(error?.message ?? '');
@@ -689,6 +701,8 @@ async function verified(ctx, descriptor, owner, deadline) {
   // absent lock fails there) and verifies afresh once it reads alive. After the descriptor's own check, which it never masks.
   if (unprovenSameOwner(owner, lock)) return { [UNPROVEN]: `unknown pid=${lock.pid} recorded=${lock.startTime}` };
   if (!sameLock(owner, lock) || !descriptorMatches(value, ctx, lock)) fail();
+  const said = health.body?.studyCodeVersion;
+  serviceVersions.set(value, typeof said === 'string' && STUDY_CODE_VERSION.test(said) ? said : null);
   return value;
 }
 // #437 test seam: the lock reads of `waitForLiveService`'s loop go through `read(ctx, readLock)`, so a test can make
@@ -864,7 +878,7 @@ function optionsForChild(options) {
   if (options.port !== undefined && options.port !== 0) throw new TypeError('study port must be 0');
   const testOptions = options.testOptions ?? {};
   if (!testOptions || typeof testOptions !== 'object' || Array.isArray(testOptions)
-    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents','lockDirectoryError'].includes(key))) throw new TypeError('invalid study test options');
+    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents','lockDirectoryError','codeVersion','restartHoldFile','releaseHoldFile','disposeHoldFile','lockFault'].includes(key))) throw new TypeError('invalid study test options');
   const idleTimeoutMs = testOptions.idleTimeoutMs ?? 10 * 60 * 1000;
   const checkpointMs = testOptions.checkpointMs ?? 1000;
   // #256 test seam: hold the first descriptor publish, so a client provably meets the new
@@ -885,6 +899,18 @@ function optionsForChild(options) {
   // production child writes neither; carried to the child only when true, as `closeFailure` is (an older child refuses
   // a key it does not know).
   const { noteParents, lockDirectoryError } = testOptions;
+  // #446 test seams: `codeVersion` is the version this service says instead of the one it computes (a service that is
+  // "from another build"); the three files hold, until they exist, the guarded restart's stop at three places - before the
+  // listener is closed (`restartHoldFile`), after it is closed and before the drill lock is let go (`releaseHoldFile`), and
+  // before the lab is disposed (`disposeHoldFile`). Carried to the child only when set.
+  const { codeVersion, restartHoldFile, releaseHoldFile, disposeHoldFile, lockFault } = testOptions;
+  // `lockFault`: the first release of the drill lock the restart guard takes fails with EIO (a refusal's, or a commit's).
+  if (lockFault !== undefined && lockFault !== true) throw new TypeError('invalid study test options');
+  // `false`: a service that says no version at all, as one of an older build does.
+  if (codeVersion !== undefined && codeVersion !== false && !(typeof codeVersion === 'string' && STUDY_CODE_VERSION.test(codeVersion))) throw new TypeError('invalid study test options');
+  for (const file of [restartHoldFile, releaseHoldFile, disposeHoldFile]) {
+    if (file !== undefined && (typeof file !== 'string' || !path.isAbsolute(file))) throw new TypeError('invalid study test options');
+  }
   // #418 test seam (`lockDirectoryError`): the child's mkdir of the lock's temporary directory fails with this errno code,
   // as a training directory that refuses a new subdirectory makes it fail. The same failure on a platform whose private-path
   // check would refuse such a directory first (POSIX needs mode 0700); ENOSPC is a failure that is not a refused permission.
@@ -897,7 +923,8 @@ function optionsForChild(options) {
     || (reclaimHoldFile !== undefined && (typeof reclaimHoldFile !== 'string' || !path.isAbsolute(reclaimHoldFile)))
     || (clearHoldFile !== undefined && (typeof clearHoldFile !== 'string' || !path.isAbsolute(clearHoldFile)))) throw new TypeError('invalid study lifetime');
   return { idleTimeoutMs, checkpointMs, ...(publishDelayMs && { publishDelayMs }), ...(reclaimHoldFile && { reclaimHoldFile }), ...(clearHoldFile && { clearHoldFile }),
-    ...(closeFailure && { closeFailure }), ...(noteParents && { noteParents }), ...(lockDirectoryError && { lockDirectoryError }) };
+    ...(closeFailure && { closeFailure }), ...(noteParents && { noteParents }), ...(lockDirectoryError && { lockDirectoryError }),
+    ...(codeVersion !== undefined && { codeVersion }), ...(restartHoldFile && { restartHoldFile }), ...(releaseHoldFile && { releaseHoldFile }), ...(disposeHoldFile && { disposeHoldFile }), ...(lockFault && { lockFault }) };
 }
 
 // #306: on Windows a name deleted while another process reads it stays pending — before libuv 1.49
@@ -1094,6 +1121,14 @@ async function ensureStudyServiceWithinBudget(storeDir, options = {}) {
   }
   if (options.parentIdentity !== undefined) await readSettled(() => validateParent(ctx, options.parentIdentity), deadline);
   let pending = inFlight.get(ctx.storeIdentity);
+  if (pending && options.replacing !== undefined) {
+    // #446: the restart that just saw its service stop starts the replacement. An ensure that is already under way was
+    // verifying that retired instance (another tab's open, `open` on the command line): it ends with an error, or with the
+    // instance that is gone, and a replacement that joined it would end with it. Let it settle and start the next one.
+    const settled = pending;
+    while (inFlight.get(ctx.storeIdentity) === settled && platformNow() < deadline) await sleep(5);
+    pending = inFlight.get(ctx.storeIdentity);
+  }
   if (!pending) {
     pending = ensureOwned(ctx, options, deadline, coldDeadline);
     inFlight.set(ctx.storeIdentity, pending);
@@ -1142,9 +1177,10 @@ async function inspectStudyServiceWithinBudget(storeDir) {
   const value = await waitForLiveService(ctx, owner, deadline);
   return { status: 'running', ...publicHandle(value) };
 }
-async function stopStudyServiceWithinBudget(storeDir, { expectedInstanceId } = {}) {
-  const deadline = platformNow() + platformTimeout(WAIT_MS);
+async function stopStudyServiceWithinBudget(storeDir, { expectedInstanceId, guard } = {}) {
+  let deadline = platformNow() + platformTimeout(WAIT_MS);
   if (!UUID.test(expectedInstanceId)) fail('STUDY_IDENTITY_MISMATCH');
+  if (guard !== undefined && guard !== 'unless-open-run' && guard !== 'confirmed') throw new TypeError('invalid study stop guard');
   const { ctx, descriptor, owner } = await readSettled(() => readContextOwnership(storeDir), deadline);
   if ((!owner || owner.status === 'dead') && descriptor.state === 'missing') return { stopped: true, alreadyStopped: true };
   if (descriptor.state === 'valid' && descriptor.value.instanceId === expectedInstanceId
@@ -1154,9 +1190,22 @@ async function stopStudyServiceWithinBudget(storeDir, { expectedInstanceId } = {
   }
   const value = await waitForLiveService(ctx, owner, deadline, { expectedInstanceId });
   let response;
-  try { response = await httpJson(value, '/internal/shutdown', { control: true, body: { expectedInstanceId }, deadline }); }
+  try { response = await httpJson(value, '/internal/shutdown', { control: true, body: { expectedInstanceId, ...(guard === undefined ? {} : { guard }) }, deadline }); }
   catch { fail(); }
+  // #446: what a guarded stop's refusal says reaches the caller with its own code: an open run (known, or not ruled out), a
+  // service that is not the one asked about, a refusal whose drill lock could not be let go. Nothing is stopped by any of them.
+  if (guard !== undefined) {
+    const code = response.body?.code;
+    if (response.status === 409 && code === 'OPEN_RUN') fail('OPEN_RUN', undefined, undefined, { measuredRunOpen: response.body.measuredRunOpen === true ? true : null });
+    if (response.status === 409 && code === 'STUDY_IDENTITY_MISMATCH') fail('STUDY_IDENTITY_MISMATCH');
+    if (response.status === 500 && code === 'STUDY_RESTART_RELEASE_FAILED') fail('STUDY_RESTART_RELEASE_FAILED');
+  }
   if (response.status !== 200 || response.body.ok !== true) fail();
+  // #446: a guarded stop that was acknowledged has committed: the service closes its listener, lets its disposal run for at
+  // most GUARDED_DISPOSE_MS, then cleans its descriptor and lock. Waiting for that is its own budget, not what a slow
+  // verification left of the first one: a client that gave up at the end of the first would leave the app without a
+  // replacement for a service that is going away.
+  if (guard !== undefined) { deadline = Math.max(deadline, platformNow() + GUARDED_COMPLETE_MS); extendPlatformDeadline(deadline); }
   // #211: while the service pid still runs, the stop cannot have completed and no
   // replacement can exist, so a kill(0) probe is enough to keep waiting. The full ACL and
   // identity check (a PowerShell spawn each on Windows) runs once the pid is gone, at least
@@ -1319,6 +1368,11 @@ function assertAcquirable(ctx, lock, descriptor) {
   } else if (descriptorIdentityStatus(descriptor.value, null) !== 'dead') fail('STUDY_DESCRIPTOR_CORRUPT', 'descriptor owner not dead');
 }
 // The reclaimHoldFile seam: bounded, so a test that died leaves no child waiting for ever.
+// #446 test seam: wait, without stopping the event loop, until `file` exists (nothing when there is none to wait for).
+async function holdUntilFileAsync(file) {
+  if (!file) return;
+  while (!fs.existsSync(file)) await sleep(20);
+}
 function holdUntilFile(file) {
   const end = Date.now() + 60_000;
   while (!fs.existsSync(file) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
@@ -1426,6 +1480,10 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     throw error;
   } finally { fs.mkdirSync = realMkdir; }
   let server, timer, value, stopping = false, instanceId;
+  // #446: set at the moment a restart can no longer be refused (the guarded shutdown's commit, or a confirmed one); never cleared.
+  let restartCommitted = false;
+  // The version of the code this process loaded, computed once now and said in the health answer from here on.
+  const codeVersion = config.codeVersion === false ? null : (config.codeVersion ?? studyCodeVersion());
   const parents = new Map();
   // #384: the lines the test option `noteParents` asks for; none without it.
   const parentNotes = config.noteParents ? {
@@ -1439,13 +1497,43 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
   // A service that ends on its own is invisible to its client, which can only
   // report that the lock stopped being alive. Say why, on the same stderr the
   // startup failure uses: discarded in production, read by a piped caller.
-  const stop = async (reason = 'requested') => {
+  const stop = async (reason = 'requested', { guarded = false, onListenerClosed } = {}) => {
     if (stopping) return; stopping = true; clearTimeout(timer);
+    // A guarded restart closes the listener first and the lab's disposal can outlast it: nothing the process holds open then
+    // keeps it up, and it must not end before its descriptor and lock are cleaned.
+    const keepAlive = guarded ? setInterval(() => {}, 1000) : null;
+    // Set where the `finally` below can read it (a `let` inside the `try` is not in scope there).
+    let disposalLeft = false;
+    try {
     try { process.stderr.write(`STUDY_CHILD_STOPPED ${reason} pid=${own.pid} instance=${instanceId ?? 'none'}\n`); } catch { /* closed stdio */ }
+    if (guarded) {
+      // The listener, then (and only then) the drill lock the guarded shutdown took: a start in another process meets a
+      // service that no longer answers. A listener whose close is not confirmed leaves the lock held - the process ends, and
+      // a lock whose owner is gone is taken over by the next user.
+      try {
+        await holdUntilFileAsync(config.restartHoldFile);
+        await server.closeListener();
+        await holdUntilFileAsync(config.releaseHoldFile);
+        onListenerClosed?.();
+      } catch (error) {
+        try { process.stderr.write(`STUDY_CHILD_CLOSE ${error?.code ?? error?.name ?? 'unknown'} pid=${own.pid} listener\n`); } catch { /* closed stdio */ }
+      }
+    }
     // The listener is closed either way; a solver child of the lab that could not be confirmed gone does not outlive
     // this process (tools/lab-solver-watch.js) and does not hold it. Say so and go on: the descriptor and the lock must
     // not be left behind for that.
-    try { await server?.close(); } catch (error) {
+    try {
+      if (guarded && server) {
+        const disposal = Promise.resolve(server.close());
+        disposal.catch(() => {});
+        let bound;
+        let outlasted;
+        try { outlasted = await Promise.race([disposal.then(() => false), new Promise((resolve) => { bound = setTimeout(() => resolve(true), GUARDED_DISPOSE_MS); })]); }
+        finally { clearTimeout(bound); }
+        if (outlasted) { disposalLeft = true; try { process.stderr.write(`STUDY_CHILD_CLOSE disposal-outlasted pid=${own.pid}\n`); } catch { /* closed stdio */ } }
+        else await disposal;
+      } else await server?.close();
+    } catch (error) {
       try { process.stderr.write(`STUDY_CHILD_CLOSE ${error?.code ?? error?.name ?? 'unknown'} pid=${own.pid}\n`); } catch { /* closed stdio */ }
     }
     const cleanupDeadline = platformNow() + STOP_CLEANUP_MS;
@@ -1472,6 +1560,11 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     try {
       if (sameInode(exactInode(path.join(ctx.training, LOCK)), own)) process.stderr.write('STUDY_CHILD_CLEANUP_LEFT lock\n');
     } catch { /* unreadable now: nothing more to report */ }
+    } finally {
+      if (keepAlive) clearInterval(keepAlive);
+      // The metadata is cleaned: what still holds the loop is the disposal that outlasted its bound, so the process ends here.
+      if (disposalLeft) process.exit(0);
+    }
   };
   const checkpoint = () => {
     if (stopping) return;
@@ -1493,12 +1586,15 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     const drillToken = randomBytes(32).toString('hex'), controlToken = randomBytes(32).toString('hex');
     instanceId = randomUUID();
     const health = { pid: own.pid, startTime: own.startTime, instanceId, storeIdentity: ctx.storeIdentity };
-    server = await startDrillServer({ storeDir: ctx.root, token: drillToken, health,
+    server = await startDrillServer({ storeDir: ctx.root, token: drillToken, health, codeVersion: codeVersion ?? undefined,
+      startGuard() { if (restartCommitted) throw Object.assign(new Error('STUDY_RESTARTING'), { code: 'STUDY_RESTARTING' }); },
       beforeRequest() {
         setProofPhase('beforeRequest');
         try { aclTransaction(ctx, () => { assertOwnLock(ctx, own); readDescriptor(ctx); }); }
         catch (error) { void stop(`request ${error?.code ?? error?.name ?? 'unknown'} ${String(error?.stack ?? '').split('\n').slice(0, 3).join(' / ')}`); throw error; }
         finally { setProofPhase(null); }
+        // A committed restart says so (also while its stop is under way); any other stop is the refusal it always was.
+        if (restartCommitted) throw Object.assign(new Error('STUDY_RESTARTING'), { code: 'STUDY_RESTARTING' });
         if (stopping) fail();
       },
       onActivity() { lastActivity = Date.now(); },
@@ -1513,12 +1609,40 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
           const parent = validateParent(ctx, identity);
           parents.set(`${parent.pid}:${parent.startTime}`, parent); lastActivity = Date.now(); hadLiveParent = true;
         },
-        shutdown({ expectedInstanceId }) {
+        async shutdown({ expectedInstanceId, guard }) {
           if (expectedInstanceId !== instanceId) fail('STUDY_IDENTITY_MISMATCH');
-          return () => { void stop('shutdown requested'); };
+          if (guard === undefined) return () => { void stop('shutdown requested'); };
+          // #446: a restart the user asked for. `confirmed` is the user's go-ahead with a measured run open, so nothing is
+          // judged: the commit and the stop are the same as for the other.
+          if (guard === 'confirmed') { restartCommitted = true; return () => { void stop('restart confirmed', { guarded: true }); }; }
+          // `unless-open-run`: judged, committed and (until the listener is closed) held under the drill lock - see
+          // `restartGuard`. A refusal changes nothing about this service.
+          let decide;
+          const decided = new Promise((resolve) => { decide = resolve; });
+          let listenerClosed;
+          const closed = new Promise((resolve) => { listenerClosed = resolve; });
+          let faulted = false;
+          const lockHooks = config.lockFault ? { unlinkPid(file) {
+            if (!faulted) { faulted = true; throw Object.assign(new Error('EIO: injected'), { code: 'EIO', syscall: 'unlink' }); }
+            fs.unlinkSync(file);
+          } } : undefined;
+          void restartGuard(ctx.root, { lockHooks, commit() { restartCommitted = true; decide({}); return closed; } })
+            .then(() => decide({}), (error) => decide({ error }));
+          const { error } = await decided;
+          if (error) {
+            if (error.code === 'STUDY_RESTART_RELEASE_FAILED') throw error;
+            // A run that is open, a state that cannot be proven and a lock that cannot be had are one answer to the user:
+            // do not restart without asking; `true` only for the run that is known to be open.
+            throw Object.assign(new Error('OPEN_RUN'), { code: 'OPEN_RUN', measuredRunOpen: error.code === 'GRID_LOCKED' ? true : null });
+          }
+          return () => { void stop('restart requested', { guarded: true, onListenerClosed: listenerClosed }); };
         },
       },
     });
+    if (config.disposeHoldFile) {
+      const close = server.close;
+      server.close = async () => { await holdUntilFileAsync(config.disposeHoldFile); return close(); };
+    }
     if (config.closeFailure) {
       const close = server.close;
       server.close = async () => { await close(); throw Object.assign(new Error('the closeFailure test seam'), { code: 'LAB_FAILED' }); };
@@ -1545,10 +1669,20 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
 // process, so no shell sits between the user's quoting and it. `npm run study` hands its arguments to `sh -c` unquoted,
 // which reads a glob character in a store path (`store[12]`) as a pattern and opens or stops another store.
 // Same calls and same one-shot exit as the package scripts; a failure prints the error's code and detail on stderr.
+// #446: one line for a person who opens a study service whose code is not the code on disk now - on stderr, so what a script
+// reads from stdout (the URL) and the exit status are what they were. Nothing for a service that is current or says no version.
+export function studyRestartNotice(handle, store, root) {
+  if (studyVersionState(handle?.serviceCodeVersion, root) !== 'stale') return null;
+  return `study-service restart-needed: the running study service loaded code that differs from the code on disk now; `
+    + `stop it with: node tools/study-service.js stop '${store}' and open it again`;
+}
 async function runStudyCommand(verb, store) {
   if (verb === 'open') {
     const handle = await ensureStudyService(store);
     fs.writeSync(1, `${handle.studyUrl}\n`);
+    const notice = studyRestartNotice(handle, store);
+    // Advisory only: a stderr that cannot be written never changes the exit status or the URL printed above.
+    if (notice) { try { fs.writeSync(2, `${notice}\n`); } catch { /* closed stderr */ } }
   } else {
     const handle = await inspectStudyService(store);
     if (handle.status === 'running') await stopStudyService(store, { expectedInstanceId: handle.instanceId });
