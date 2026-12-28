@@ -3,7 +3,7 @@
 // could take, this one included — until it exited. Now the lock is also left for this process to finish, as a refused one
 // is (#362, test/mutex-release.test.js): its next acquire takes it back, and the timer tries the removal a bounded number
 // of turns.
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -29,6 +29,7 @@ const root = () => createOwnedTempDir('holdem-mutex-retry');
 function failingUnlink(code = 'EIO', { times = 1, platform } = {}) {
   const state = { left: times, thrown: [], removed: [], hooks: { ...(platform && { platform }) } };
   state.hooks.unlinkPid = (file) => {
+    assert.ok(state.thrown.length < 1000, 'tried without end'); // not a refusal: ends a release that waits on a driven clock
     if (state.left > 0) { state.left -= 1; state.thrown.push(coded(code)); throw state.thrown.at(-1); }
     fs.unlinkSync(file);
     state.removed.push(file);
@@ -72,6 +73,29 @@ async function waitsDuring(call) {
   Atomics.wait = (...args) => { waits.push(args[3]); return real.apply(Atomics, args); };
   try { await call(); } finally { Atomics.wait = real; }
   return waits;
+}
+
+// The engine's clock and its synchronous wait in the test's hands: the clock moves by what is waited, by what the test
+// adds to it, and by nothing else.
+async function withClock(run) {
+  const clock = { ms: 1000, waits: [] };
+  const wait = Atomics.wait;
+  const now = mock.method(performance, 'now', () => clock.ms);
+  Atomics.wait = (...args) => { clock.waits.push(args[3]); clock.ms += args[3]; return 'timed-out'; };
+  try { return await run(clock); } finally { Atomics.wait = wait; now.mock.restore(); }
+}
+
+// Every removal of the directory `dir` refused with `code` while `call` runs; how many there were.
+async function refusedRmdirs(dir, code, call) {
+  const real = fs.rmdirSync;
+  let tries = 0;
+  fs.rmdirSync = (file, ...rest) => {
+    if (file !== dir) return real(file, ...rest);
+    tries += 1;
+    throw coded(tries < 1000 ? code : 'tried without end');
+  };
+  try { await call(); } finally { fs.rmdirSync = real; }
+  return tries;
 }
 
 // What another process gets when it asks for the lock once.
@@ -176,6 +200,22 @@ test('#578: every wrapper leaves the lock to its next acquire; a release that fa
   }
 });
 
+test('#578: a synchronous caller that catches the release\'s error has the lock back in the same turn', async () => {
+  for (const [label, call] of [
+    ['withMutation', (store, hooks) => withMutation(store, (state) => ({ state: { ...state, n: (state?.n ?? 0) + 1 } }), { hooks, timeoutMs: 0 }).state.n],
+    ['runExclusive', (store, hooks) => runExclusive(store, () => 2, { hooks, timeoutMs: 0 })],
+  ]) {
+    await withTimers(() => {
+      const store = root();
+      fs.writeFileSync(path.join(store, 'state.json'), JSON.stringify({ stateVersion: 0 }));
+      const unlink = failingUnlink();
+      assert.throws(() => call(store, unlink.hooks), (error) => error === unlink.thrown[0], label);
+      assert.equal(call(store, unlink.hooks), 2, label); // nothing awaited in between
+      assert.equal(absent(path.join(store, '.mutex')), true, label);
+    });
+  }
+});
+
 test('#578: with no acquire of this process, the timer finishes the release, and another process has the lock', async () => {
   await withTimers(async ({ timers, waiting, turn }) => {
     const store = root();
@@ -257,7 +297,7 @@ test('#578: two locks left together are both tried on every turn, and given up t
 });
 
 test('#578: a release that fails again after its take-back is tried 250 ms later, whatever the last one had come to wait for', async () => {
-  await withTimers(async ({ timers, waiting, turn }) => {
+  await withClock(() => withTimers(async ({ timers, waiting, turn }) => {
     const store = root();
     const unlink = failingUnlink('EIO', { times: Infinity });
     const fail = () => assert.rejects(withNamedLock(store, NAME, () => {}, { hooks: unlink.hooks, timeoutMs: 0 }), { code: 'EIO' });
@@ -273,6 +313,37 @@ test('#578: a release that fails again after its take-back is tried 250 ms later
     unlink.left = 0;
     assert.equal(await outcomeOf(() => withNamedLock(store, NAME, () => 'back', { hooks: unlink.hooks, timeoutMs: 0 })), 'back');
     assert.equal(timers.filter((timer) => timer.state === 'waiting').length, 0);
+  }));
+});
+
+test('#578: a lock left while the timer waits for another does not put that turn off', async () => {
+  await withClock((clock) => withTimers(async ({ waiting, turn }) => {
+    const store = root();
+    const unlinks = [failingUnlink('EIO', { times: 2 }), failingUnlink('EIO', { times: 2 })];
+    const names = [NAME, 'other.lock.d'];
+    await assert.rejects(withNamedLock(store, names[0], () => {}, { hooks: unlinks[0].hooks }), { code: 'EIO' });
+    const [first] = waiting(); // due at 250 ms
+    clock.ms += 200;
+    await assert.rejects(withNamedLock(store, names[1], () => {}, { hooks: unlinks[1].hooks }), { code: 'EIO' });
+    assert.deepEqual([first.state, waiting().length], ['waiting', 1], 'its turn was put off');
+    clock.ms += 50;
+    turn();
+    assert.deepEqual(unlinks.map((unlink) => unlink.thrown.length), [2, 2]);
+    turn();
+    assert.deepEqual([names.map((name) => absent(path.join(store, name))), waiting().length], [[true, true], 0]);
+  }));
+});
+
+test('#578: a lock whose pid file is found gone does not end the turn for the next one', async (t) => {
+  if (skipOnWin32(t, 'the failure is made up after a real removal')) return;
+  await withTimers(async ({ waiting, turn }) => {
+    const store = root();
+    const gone = path.join(store, NAME), kept = path.join(store, 'other.lock.d');
+    await assert.rejects(withNamedLock(store, NAME, () => {}, { hooks: { unlinkPid(file) { fs.unlinkSync(file); throw coded('EIO'); } } }), { code: 'EIO' });
+    await assert.rejects(withNamedLock(store, 'other.lock.d', () => {}, { hooks: failingUnlink().hooks }), { code: 'EIO' });
+    assert.deepEqual([pidIn(gone), pidIn(kept)], ['ENOENT', String(process.pid)]);
+    turn();
+    assert.deepEqual([absent(gone), absent(kept), waiting().length], [false, true, 0]);
   });
 });
 
@@ -292,6 +363,25 @@ test('#578: a lock directory that cannot be removed once its pid file is gone is
       assert.equal(result, outcome, label);
       assert.deepEqual([absent(dir), pidIn(dir), timers.length], [false, 'ENOENT', 0], label);
     });
+  }
+});
+
+test('#578: on Windows the directory gets what is left of the release\'s 2 s and the section\'s result stands; the timer does not wait for it at all', async () => {
+  for (const [code, tries, waits] of [['EBUSY', 2, [20]], ['EPERM', 2, [20]], ['EACCES', 1, []]]) {
+    await withClock((clock) => withTimers(async ({ timers, waiting, turn }) => {
+      const store = root();
+      const dir = path.join(store, NAME);
+      const hooks = { platform: 'win32', unlinkPid(file) { clock.ms += 1980; fs.unlinkSync(file); } };
+      let result;
+      assert.equal(await refusedRmdirs(dir, code, async () => { result = await withNamedLock(store, NAME, () => 'done', { hooks }); }), tries, code);
+      assert.deepEqual([result, clock.waits, absent(dir), pidIn(dir), timers.length], ['done', waits, false, 'ENOENT', 0], code);
+      // The same refusal of the directory met by the timer, once its pid file could be removed.
+      const other = path.join(store, 'other.lock.d');
+      await assert.rejects(withNamedLock(store, 'other.lock.d', () => {}, { hooks: failingUnlink('EIO', { platform: 'win32' }).hooks }), { code: 'EIO' }, code);
+      clock.waits.length = 0;
+      assert.equal(await refusedRmdirs(other, code, turn), 1, `${code}: the timer`);
+      assert.deepEqual([clock.waits, absent(other), pidIn(other), waiting().length], [[], false, 'ENOENT', 0], `${code}: the timer`);
+    }));
   }
 });
 
@@ -388,25 +478,49 @@ test('#578: a release deferred by a Windows sharing refusal is still tried past 
   }
 });
 
-test('#578: a Windows sharing refusal is waited for as before: every 20 ms for 2 s, the attempt at 2 s the last one before the lock is left', async (t) => {
-  await withTimers(async ({ waiting, turn }) => {
+test('#578: a Windows sharing refusal is waited for as before: every 20 ms for 2 s, the attempt at 2 s the last one before the lock is left', async () => {
+  await withClock((clock) => withTimers(async ({ waiting, turn }) => {
     const store = root();
     const dir = path.join(store, NAME);
     const unlink = failingUnlink('EBUSY', { times: Infinity, platform: 'win32' });
-    // The engine's clock and its synchronous wait, driven: the clock moves by what is waited and by nothing else.
-    let clock = 1000;
-    const waits = [];
-    const realWait = Atomics.wait;
-    const now = t.mock.method(performance, 'now', () => clock);
-    Atomics.wait = (...args) => { waits.push(args[3]); clock += args[3]; return 'timed-out'; };
-    try { assert.equal(await withNamedLock(store, NAME, () => 'done', { hooks: unlink.hooks }), 'done'); }
-    finally { Atomics.wait = realWait; now.mock.restore(); }
-    assert.deepEqual([waits, unlink.thrown.length], [Array(100).fill(20), 101]);
+    assert.equal(await withNamedLock(store, NAME, () => 'done', { hooks: unlink.hooks }), 'done');
+    assert.deepEqual([clock.waits, unlink.thrown.length], [Array(100).fill(20), 101]);
     assert.deepEqual(waiting().map((timer) => [timer.delay, timer.held]), [[250, false]]);
     unlink.left = 0;
     turn();
     assert.equal(absent(dir), true);
-  });
+  }));
+  // Refused a quarter of a millisecond before the 2 s are over: one more wait, and the attempt after it does it.
+  await withClock((clock) => withTimers(async ({ timers }) => {
+    const store = root();
+    let refused = false;
+    const hooks = { platform: 'win32', unlinkPid(file) { if (refused) return fs.unlinkSync(file); refused = true; clock.ms += 1999.75; throw coded('EBUSY'); } };
+    assert.equal(await withNamedLock(store, NAME, () => 'done', { hooks }), 'done');
+    assert.deepEqual([clock.waits, timers.length, absent(path.join(store, NAME))], [[20], 0, true]);
+  }));
+});
+
+test('#578: a Windows sharing refusal of the look is one like that of the removal: waited for in the release, not counted in the timer', async () => {
+  for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+    for (const at of ['.', 'pid']) {
+      const label = `${code} at ${at}`;
+      await withClock((clock) => withTimers(async ({ timers, waiting, turn }) => {
+        const store = root();
+        const dir = path.join(store, NAME);
+        let refusals = 0;
+        const hooks = { platform: 'win32', identity(file) { if (refusals > 0 && file === path.join(dir, at)) { refusals -= 1; throw coded(code); } return identityOf(file); } };
+        assert.equal(await withNamedLock(store, NAME, () => { refusals = 1; return 'done'; }, { hooks }), 'done', label);
+        assert.deepEqual([clock.waits, refusals, timers.length, absent(dir)], [[20], 0, 0, true], label);
+        // Refused again at the next look: left to the timer, which goes on past its bound for the other failures.
+        assert.equal(await withNamedLock(store, NAME, () => { refusals = Infinity; return 'done'; }, { hooks }), 'done', label);
+        for (let i = 0; i < TURNS + 1; i += 1) turn();
+        assert.deepEqual([waiting().length, pidIn(dir)], [1, String(process.pid)], label);
+        refusals = 0;
+        turn();
+        assert.deepEqual([absent(dir), waiting().length], [true, 0], label);
+      }));
+    }
+  }
 });
 
 test('#578: a process whose release keeps failing is not kept alive by the timer', async () => {

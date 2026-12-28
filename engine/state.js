@@ -868,9 +868,10 @@ function acquireMutex(dir, ctx) {
 // failed, when nothing says yet whose lock is there: the record only has it looked at again, and whatever is done then
 // follows the full look above. The section is over by then (its release is what threw), so a take-back overlaps nothing.
 // Every failed turn of such a lock counts, a sharing refusal too: the timer stops trying it after UNFINISHED_ODD_TURNS,
-// at most 42.75 s of scheduled waits in all (less when other locks are left meanwhile: each brings the next turn
-// forward; a busy or suspended process stretches them). A directory left without our pid file is not recorded: it goes
-// stale, as above.
+// at most 42.75 s of scheduled waits in all (less when other locks are left meanwhile: each can bring the next turn
+// forward; a busy or suspended process stretches them). A directory without our pid file is nothing to finish: a look
+// that finds it so ends the record, a directory that could not be removed after the file gets none, and it goes stale, as
+// above.
 const RELEASE_HELD = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const UNFINISHED_RETRY_MS = 250;
 const UNFINISHED_RETRY_MAX_MS = 5000;
