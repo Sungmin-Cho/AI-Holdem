@@ -429,6 +429,13 @@ catch (error) { process.stdout.write(error.code); }`;
   assert.equal(await takeFromAnotherProcess(store), 'acquired');
 });
 
+// Puts another pid file in place of the one in the lock directory. The old one is there until the new one takes its name,
+// so the two never share an inode number.
+function replacePidFile(dir, pid) {
+  fs.writeFileSync(path.join(dir, 'pid.new'), String(pid));
+  fs.renameSync(path.join(dir, 'pid.new'), path.join(dir, 'pid'));
+}
+
 // Puts a lock naming `pid` where the lock directory is, as another process's acquire would (the directory renamed in).
 function replaceLock(dir, pid) {
   fs.rmSync(dir, { recursive: true });
@@ -447,6 +454,7 @@ test('#578: what is at the path after a failed release is left alone unless it i
     'another process\'s lock': { change: (dir) => replaceLock(dir, other), left: other },
     'another process\'s lock under both identities of the old one': { change: (dir) => replaceLock(dir, other), left: other, reused: true },
     'the pid file rewritten in place': { change: (dir) => fs.writeFileSync(path.join(dir, 'pid'), other), left: other },
+    'another pid file that names this process too': { change: (dir) => replacePidFile(dir, process.pid), left: String(process.pid) },
     'the directory without its pid file': { change: (dir) => fs.unlinkSync(path.join(dir, 'pid')), left: 'ENOENT' },
   };
   for (const [what, { change, left, reused }] of Object.entries(changes)) {
@@ -486,6 +494,20 @@ test('#578: what is at the path after a failed release is left alone unless it i
       }
     }
   }
+});
+
+test('#578: the release right after the critical section leaves alone a pid file that is not the one this process installed', async (t) => {
+  if (skipOnWin32(t, 'the pid file is changed by hand')) return;
+  const sleeper = registerOwnedProcess(spawnSleeper(60_000), 'mutex owner');
+  t.after(() => { sleeper.kill(); });
+  await withTimers(async ({ waiting }) => {
+    const store = root();
+    const dir = path.join(store, NAME);
+    const unlink = failingUnlink('EIO', { times: Infinity });
+    // Its directory is still the installed one (or was handed the same number): the pid file alone tells the two apart.
+    assert.equal(await withNamedLock(store, NAME, () => { replacePidFile(dir, sleeper.pid); return 'done'; }, { hooks: unlink.hooks }), 'done');
+    assert.deepEqual([unlink.thrown.length, waiting().length, pidIn(dir)], [0, 0, String(sleeper.pid)]);
+  });
 });
 
 test('#578: a removal that failed though the pid file went leaves the empty directory to go stale', async (t) => {
