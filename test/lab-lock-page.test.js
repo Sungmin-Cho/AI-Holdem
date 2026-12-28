@@ -4,7 +4,7 @@
 // with it, letting go of it, asking again after a refusal, and why a lock was refused.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LAB_LOCK_HONESTY_KO, labError } from '../server/drill-public/lab-format.js';
+import { LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_VIEWS_READING_KO, labError } from '../server/drill-public/lab-format.js';
 import { GAME, PRESETS, open, service, stoppedFlop } from './helpers/lab-page-harness.mjs';
 import { treePreset } from '../training/solver/presets.js';
 
@@ -425,6 +425,114 @@ test('a decision of the host\'s locked by hand is not compared again: its node i
   assert.match(page.view(), /직접 정한 고정입니다/);
   assert.match(page.view(), /고정한 노드는 채점하지 않습니다/);
   assert.equal(page.$('lab-view').querySelectorAll('.lab-lock-ungraded').length, 1);
+});
+
+// What the lab's views say of a node (as test/lab-views-page.test.js has them), for a service of the views.
+const VIEWED = { classes: [{ cls: 'AA', value: 1.5 }], categories: { made: [{ id: 'overpair', combos: 6, share: 1, classes: ['AA'] }], draws: [] } };
+const EQUITIES = { classes: [{ cls: 'AA', value: 0.8276 }] };
+const equityCell = (page) => page.$('lab-view').querySelector('[data-lab-cell="node:equity:AA"]')?.getAttribute('aria-label') ?? null;
+const viewsAgain = (page) => page.$('lab-view').querySelector('[data-lab="views-again"]');
+
+test('a decision of the host\'s locked by hand has the views asked of it: another view, or one picked while covered, reads its node again, not compared (c3)', async (t) => {
+  // (Its comparison's views are read beside the comparison; a locked one has none, and was read in the comparison's way: the
+  // answer was dropped, and the read again with it — astra c3.)
+  const svc = lockService({ presets: { ...LOCKS, labViews: 1 }, answers: PLAYED });
+  const node = svc.answers['/api/lab/node'];
+  svc.answers['/api/lab/node'] = (body, query) => {
+    const said = node(body, query);
+    return !said.ok ? said : { ...said, ...(body.extra ? { extra: VIEWED } : {}), ...(body.equity ? { equity: EQUITIES } : {}) };
+  };
+  const page = await open(t, { svc, search: `?game=${GAME}&hand=3` });
+  await page.settled();
+  await page.controller.pick(DECISION.decisionId, 'light', null);
+  await page.settled();
+  page.svc.at(40, 'done');
+  await page.poll();
+  await page.settled();
+  const grades = () => page.svc.sent('/api/lab/grade').length;
+  assert.equal(grades(), 1);
+  lockButton(page).click();
+  await page.settled();
+  write(page, ['100', '0']);
+  page.press('고정하고 다시 풀기');
+  await page.settled();
+  page.svc.at(80, 'done', { locks: lockOf([[0]]) });
+  await page.poll();
+  await page.settled();
+  const { state } = page.controller;
+  const reads = () => page.svc.sent('/api/lab/node').map((request) => request.body).filter((body) => body.solveId === 'locked-1');
+  assert.deepEqual(reads(), [{ solveId: 'locked-1', revision: 80, path: [0], extra: true }]);
+  assert.ok(state.more?.extra, 'its values are on the page');
+  // A view picked while the page is covered: read once it is back. While that read waits its turn (behind another gate
+  // check), the view says it is on its way.
+  page.hide();
+  await page.settled();
+  page.controller.setView('equity');
+  await page.settled();
+  assert.equal(reads().length, 1, 'not read while the page is covered');
+  const first = page.svc.hold((route) => route === '/api/lab/gate');
+  page.back();
+  await first.reached;
+  const second = page.svc.hold((route) => route === '/api/lab/gate');
+  const checked = page.controller.checkGate();
+  first.go();
+  await second.reached;
+  assert.equal(reads().length, 1, 'its read waits its turn');
+  assert.ok(page.view().includes(LAB_VIEWS_READING_KO), page.view());
+  assert.equal(viewsAgain(page) === null, true, 'no "read again" while its read waits its turn');
+  second.go();
+  await checked;
+  await page.settled();
+  assert.deepEqual(reads().at(-1), { solveId: 'locked-1', revision: 80, path: [0], extra: true, equity: true });
+  assert.equal(equityCell(page), 'AA: 승률 83%', page.view());
+  // Another view picked on screen, at a node of the hand below it: that node is read again with what the view asks of it.
+  page.press('전략');
+  await page.settled();
+  await page.controller.descend(0);
+  await page.settled();
+  assert.deepEqual(reads().at(-1), { solveId: 'locked-1', revision: 80, path: [0, 0], extra: true });
+  page.press('에퀴티');
+  await page.settled();
+  assert.deepEqual(reads().at(-1), { solveId: 'locked-1', revision: 80, path: [0, 0], extra: true, equity: true });
+  assert.equal(equityCell(page), 'AA: 승률 83%', page.view());
+  assert.equal(grades(), 1, 'not compared');
+  page.controller.back(1);
+  await page.settled();
+  assert.match(page.view(), /고정한 노드는 채점하지 않습니다/);
+});
+
+test('a solve that holds as many locks as it may offers no other: the lock of a node says why, and none is opened or sent (c3)', async (t) => {
+  // (The route takes at most 64 decisions; a 65th was sent, and refused for its form — astra c3.)
+  const page = await open(t, { svc: lockService() });
+  await riverSolved(page);
+  const held = (n) => Array.from({ length: n }, (_, i) => [1, i]);
+  const locked = async (n, iteration) => {
+    lockButton(page).click();
+    await page.settled();
+    write(page, ['100', '0']);
+    page.press('고정하고 다시 풀기');
+    await page.settled();
+    page.svc.at(iteration, 'done', { locks: lockOf(held(n)) });
+    await page.poll();
+    await page.settled();
+  };
+  // One short of the limit: another may be locked, and is sent with the others kept.
+  await locked(63, 80);
+  assert.equal(page.controller.heldLocks().length, 63);
+  assert.ok(lockButton(page), page.view());
+  assert.equal(page.view().includes(LAB_LOCK_FULL_KO), false);
+  await locked(64, 120);
+  assert.equal(starts(page).at(-1).locks.length, 64);
+  // At the limit: no lock to open, and why.
+  assert.equal(page.controller.heldLocks().length, 64);
+  gone(lockButton(page), 'the lock button');
+  assert.equal(page.$('lab-view').querySelectorAll('.lab-lock-full').length, 1, page.view());
+  assert.ok(page.view().includes(LAB_LOCK_FULL_KO), page.view());
+  const sent = starts(page).length;
+  page.controller.openLock();
+  await page.settled();
+  assert.equal(page.controller.lockDraft(), null, 'nothing opened');
+  assert.equal(starts(page).length, sent, 'nothing sent');
 });
 
 const cellOf = (n, shares) => ({ n, actions: Object.fromEntries(Object.entries(shares).map(([kind, share]) => [kind, { k: Math.round(share * n), share, low: 0, high: 1 }])) });

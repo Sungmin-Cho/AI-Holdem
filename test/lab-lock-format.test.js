@@ -3,8 +3,9 @@
 // how an observed tendency fills them, or why it does not.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { botNodeLine, labError, LAB_LOCK_HONESTY_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, situationOf, tendencyFill, tendencyRows,
+import { botNodeLine, labError, LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, situationOf, tendencyFill, tendencyRows,
   TENDENCY_MIN } from '../server/drill-public/lab-format.js';
+import { LOCK_LIMITS } from '../training/solver/locks.js';
 
 test('a decision locked by hand says so, with the reach its frequencies were of, and nothing of a bot', () => {
   const node = { locked: true, sizes: { mapped: 3, unmapped: 0, p50: 0.1, p90: 0.2, max: 0.3 } };
@@ -97,6 +98,13 @@ test('observed rows say the sample, the scope and the interval, and mark a sampl
   // A cell of no sample: a dash for each action, no share and no interval.
   const none = { n: 0, actions: { check: { k: 0, share: null, low: null, high: null }, bet: { k: 0, share: null, low: null, high: null } } };
   assert.equal(tendencyRows(tendency('turn', 'first', none, none))[0].actions, '체크 — · 벳 —');
+});
+
+test('the page\'s limit of locks is the lab\'s, and says itself (c3)', () => {
+  // (The page cannot import the solver: the number is its own, kept to the lab's here. A solve that holds as many offers no
+  // other lock, which the route would refuse for its form: astra c3.)
+  assert.equal(LAB_LOCK_NODES, LOCK_LIMITS.nodes);
+  assert.equal(LAB_LOCK_FULL_KO, '고정은 노드 64개까지입니다. 이 노드를 고정하려면 다른 고정을 먼저 풀어 주세요.');
 });
 
 test('every reason a lock or a tendency is refused for has its own words', () => {

@@ -19,7 +19,7 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
-  LAB_LOCK_HONESTY_KO, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows } from './lab-format.js';
+  LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -913,13 +913,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const heldLocks = () => (Array.isArray(state.solve?.locks?.paths) ? state.solve.locks.paths : []);
   const samePath = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const heldAt = (path) => heldLocks().some((held) => samePath(held, path));
+  // A played hand whose decision of the host's is locked by hand: it has no comparison, and its nodes are read as a spot's are,
+  // with the views asked of them (#487 PR-C, astra c3).
+  const heldHero = () => Boolean(state.spot?.hero) && !state.mine && !state.mineRefused && heldAt(state.spot.hero.path);
   // Whether the node on screen may be locked: a turn or river solve in chips, of no bot, standing with content.
   // (Only of a service that takes locks: an older one says nothing of them and would refuse the request — #487 PR-C.)
   const lockable = () => state.presets?.locks === 1 && !isFlop() && !tournament() && !state.spot?.exploit && !state.solve?.exploit && readable();
   /** Opens the lock of the node on screen, filled with its overall frequencies now. */
   function openLock() {
     const node = state.node;
-    if (!lockable() || node?.kind !== 'decision' || heldAt(state.path)) return;
+    // (A solve that holds as many locks as it may takes no other: the request would be refused for its form — astra c3.)
+    if (!lockable() || node?.kind !== 'decision' || heldAt(state.path) || heldLocks().length >= LAB_LOCK_NODES) return;
     // (A line too rare to show a strategy of has none to start from: its inputs start empty — cd2.)
     const percents = lockPercents(node.overall);
     state.lockDraft = { at: lockKey(), path: [...state.path], percents: percents ? percents.map(String) : node.actions.map(() => ''), error: null, filled: null,
@@ -1201,6 +1205,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // is read instead.)
       if (heldAt(state.spot.hero.path)) {
         if (!state.node) await goNow(state.spot.hero.path, state.spot.hero.line.map((step) => stepLabel(step)), null, latest);
+        // (Its views not all there — a view picked while the page was covered, or gone with a failure: read now, as a spot's are.)
+        else if (viewsMissing()) await goNow(state.path, state.steps, state.view !== 'opponent' ? state.detail : null, latest);
         return;
       }
       if (!state.mine) {
@@ -1426,7 +1432,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** The views of the node on screen read, when they are not all there: a view picked, or the view's own "read again". */
   function readViews() {
     if (!viewsMissing()) return Promise.resolve();
-    return state.spot?.hero ? selection((latest) => moreNow(state.path, latest), refusalKey(state.path, state.view !== 'opponent' ? state.detail : null))
+    // (A played hand's comparison has its views read beside it; a hand whose decision of the host's is locked has none: its nodes
+    // are read again, as a spot's.)
+    return state.spot?.hero && !heldHero() ? selection((latest) => moreNow(state.path, latest), refusalKey(state.path, state.view !== 'opponent' ? state.detail : null))
       : go(state.path, state.steps, state.detail);
   }
   // What a `show` waiting in the queue reads of the views on screen: those of the spot tab's node, or of a played decision's
@@ -1436,7 +1444,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function shownViews() {
     if (state.stalled || !readable() || !visible() || state.retryContent) return null;
     if (owed?.valid()) return owed.waiting?.() ? null : owed.about ?? null;
-    return (state.mode === 'spot' || (state.mode === 'mine' && state.mine && !state.mineRefused)) && viewsMissing()
+    return (state.mode === 'spot' || (state.mode === 'mine' && ((state.mine && !state.mineRefused) || heldHero()))) && viewsMissing()
       ? refusalKey(state.path, state.view !== 'opponent' ? state.detail : null) : null;
   }
   // Whether what the lab's views say of the node on screen is not all there: what its hands are worth and hold, its class's
@@ -3875,6 +3883,12 @@ export function mountLab({ doc = document, location = window.location, history =
       return;
     }
     const draft = controller.lockDraft();
+    // (A solve that holds as many locks as it may: why there is no lock to open here.)
+    if (!draft && controller.heldLocks().length >= LAB_LOCK_NODES) {
+      panel.append(el('p', LAB_LOCK_FULL_KO, 'ui-caption lab-lock-full'));
+      box.append(panel);
+      return;
+    }
     if (!draft) {
       const b = button('이 노드 고정', () => controller.openLock(), 'ui-btn ui-btn--secondary');
       b.dataset.lab = 'lock-open';
