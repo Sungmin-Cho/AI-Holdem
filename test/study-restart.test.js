@@ -207,7 +207,7 @@ test('#446: a run that cannot be ruled out is "not known" (null): the drill lock
   assert.ok(alive(handle.pid));
 });
 
-test('#446: a refusal whose drill lock cannot be released is its own error: nothing stopped, nothing ensured; a confirmed restart recovers', async (t) => {
+test('#446: a refusal whose drill lock cannot be released is its own error: nothing stopped, nothing ensured; the same service goes on (#578), and a confirmed restart works', async (t) => {
   if (skipOnWin32(t, 'POSIX lock semantics; the injected release fault is POSIX-only')) return;
   const { storeDir, handle } = await staleService(t, { lockFault: true });
   stopAfter(t, storeDir);
@@ -221,24 +221,23 @@ test('#446: a refusal whose drill lock cannot be released is its own error: noth
   // The app asked once to stop (the guarded stop that was refused) and never to ensure: a service reused by an ensure would
   // leave every other observation here the same, so this is what pins it.
   assert.deepEqual(counted.calls, { ensure: 0, inspect: 1, stop: 1 });
-  // The release failed: the lock still names the live service, and what takes it meets LOCKED (the stated limit).
-  assert.equal(lockOwner(storeDir)?.split('\n')[0].trim(), String(handle.pid));
+  // The release failed once. The service finishes it by itself (#578): its next request that takes the lock takes it back,
+  // or its timer has let it go by then. The same service serves the same run, and the lock is free again.
   const descriptor = readDescriptor(storeDir);
-  // (the service waits out its own lock's budget, about three seconds, before it says so)
-  const stuck = await fetch(`http://127.0.0.1:${descriptor.port}/api/current`, { headers: { 'x-drill-token': descriptor.drillToken }, signal: AbortSignal.timeout(60_000) });
-  assert.equal((await stuck.json()).code, 'LOCKED');
-  // Recovery: the confirmed restart takes the service down and the new one takes over the dead owner's lock.
+  const served = await fetch(`http://127.0.0.1:${descriptor.port}/api/current`, { headers: { 'x-drill-token': descriptor.drillToken }, signal: AbortSignal.timeout(60_000) });
+  assert.equal(served.status, 200, JSON.stringify(await served.json()));
+  assert.ok(alive(handle.pid));
+  assert.equal(lockOwner(storeDir), null, 'the lock was let go');
+  // The confirmed restart is what it was: the service goes down and a new one comes up.
   const confirmed = await post(app, '/api/study/restart', { expectedInstanceId: handle.instanceId, confirmOpenRun: true });
   assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
   assert.deepEqual(counted.calls, { ensure: 1, inspect: 2, stop: 2 }, 'ensure only after the confirmed stop');
   const next = readDescriptor(storeDir);
   assert.notEqual(next.instanceId, handle.instanceId);
-  // Before the new service's first drill request the lock is still the dead service's: that request is what reclaims it.
   assert.equal(alive(handle.pid), false);
-  assert.equal(lockOwner(storeDir)?.split('\n')[0].trim(), String(handle.pid), 'the stranded lock still names the dead owner');
   const current = await request(next.port, next.drillToken, '/api/current');
   assert.equal(current.status, 200, JSON.stringify(current.body));
-  assert.notEqual(lockOwner(storeDir)?.split('\n')[0].trim(), String(handle.pid), 'taken over and let go');
+  assert.equal(lockOwner(storeDir), null, 'taken and let go');
 });
 
 test('#446: a commit whose lock release fails still stops the service, and the next service and the next start are fine', async (t) => {
@@ -250,7 +249,7 @@ test('#446: a commit whose lock release fails still stops the service, and the n
   await gone(handle.pid);
   const next = await ensureStudyService(storeDir, { onChild(child) { child.ref(); registerOwnedProcess(child, 'study service next'); } });
   assert.notEqual(next.instanceId, handle.instanceId);
-  assert.equal((await openRun(storeDir)).queue.length > 0, true, 'a start takes the drill lock the dead owner left');
+  assert.equal((await openRun(storeDir)).queue.length > 0, true, 'a start takes the drill lock, whether the dead owner left it or its timer had let it go');
 });
 
 test('#446: the shutdown is scheduled whether or not its answer can be read: a destroyed answer socket does not cancel it', async (t) => {
