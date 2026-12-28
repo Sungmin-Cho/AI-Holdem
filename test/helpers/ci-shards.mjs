@@ -94,7 +94,16 @@ export const NAMED = {
     // and 1.3 / 1.0 on Linux in its PR's first run (51247111091, in study-c). With lab-solver-policy in study-a, loop-c has the
     // lowest max of the table over #514's runs, main's 51448573045 and #498's 51468517806 (29.7 / 29.9 with the preflop
     // solver's files): 31.2 / 31.4 with it. On Linux it is in services with lab-solver-policy: 32.9 / 33.6 with both files.
-    'lab-solver-match.test.js'],
+    'lab-solver-match.test.js',
+    // study-restart (#446: a study service restarted for its code, with real service processes): 2.5 / 2.4 min on Windows Node 20 / 22 and
+    // 0.35 on Linux in its PR's run 52236330995, where the hash had it in learning-b and that shard took 36.2 on Node 20. Its other heavy
+    // file, study-version-service (1.7 / 2.0; 0.1 on Linux), was in rest, which has the highest median of all. Over the first attempts of
+    // the sixteen runs from 52098761977 to 52236330995 (without those of #521 PR-B), moved to this layout, restart here and version-service in study-c leave the fewest
+    // job minutes over the 35 minute line of all the pairs of shards. Job minutes with them, Windows Node 20 | 22, median/max:
+    // loop-c 33.5/37.0 | 28.2/36.1, study-c 29.5/36.1 | 32.7/34.6. recovery, with the three-player files, would be at 33.5/40.4 |
+    // 34.9/38.5 with both. On Linux loop-c is in services (27.8/32.4 | 26.4/30.8 with the three-player files) and study-c in loops
+    // (22.2/24.3 | 19.6/23.1).
+    'study-restart.test.js'],
   // study-lock-followups (#388, #393): several study service starts.
   // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. Pinned in the same shard for the same reason.
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
@@ -125,7 +134,9 @@ export const NAMED = {
   // 5.6 / 7.0 min on Windows (median / max over four runs) and 2.3 / 3.4 on Linux in its PR's first run.
   // timed-levels-loop left for loop-c at #514.
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js'],
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js',
+    // study-version-service (#446): the numbers are at study-restart in loop-c.
+    'study-version-service.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;
