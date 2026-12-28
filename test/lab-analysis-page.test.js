@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { ANALYSIS_ANTE_RANGES_KO, ANALYSIS_BOUNDS_KO, ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO, ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO,
   ANALYSIS_UNIT_KO, LAB_HONESTY_KO, analysisDecisionView, analysisGameLabel, analysisOutcome, analysisReasonRows, analysisSummaryView } from '../server/drill-public/lab-format.js';
 import { GAMES, SNG_50_30_20, allOf, analysisService, analysisTab, beforePrizes, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
-import { HTML, TOKEN, open } from './helpers/lab-page-harness.mjs';
+import { HTML, PRESETS, TOKEN, open } from './helpers/lab-page-harness.mjs';
 import { ICM, LINEAR, notSolved, plannedRow, pushedRow, solvedRow, unsolvedRow } from './helpers/lab-analysis-rows.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { playScriptedHands } from './helpers/solver-replay-fixture.mjs';
@@ -362,4 +362,88 @@ test('the page against the real service: a finished tournament listed, analysed,
   await page.settled();
   assert.match(page.view(), /저장된 분석을 합친 것/);
   assert.match(page.view(), /전체 3개 결정 가운데 지원 2개/);
+});
+
+// ---- #596 -----------------------------------------------------------------------------------------------------------
+test('a hand come to from its analysis is solved with the bet sizes the analysis solved it with, until the user picks others (#596)', async (t) => {
+  const listed = ['turn', 'river'].map((street, k) => ({ decisionId: `d-${street}`, street, action: 'check', amount: 0, eligible: true, reason: null, at: k }));
+  const flop = { decisionId: 'd-flop', street: 'flop', action: 'check', amount: 0, eligible: true, reason: null };
+  const presets = { ...PRESETS, labViews: 1 };
+  const answers = { '/api/lab/hand': (_body, query) => ({ ok: true, bigBlind: 100, tournament: true, decisions: query.get('street') === 'flop' ? [flop] : listed }) };
+  const rows = [solvedRow({ hand: 12, at: 1, street: 'flop' }), solvedRow({ hand: 12, at: 2, street: 'turn', loss: 1.25, best: 'bet' }), solvedRow({ hand: 12, at: 3, street: 'river' }), solvedRow({ hand: 13, at: 1, street: 'river' })];
+  // (The record's word for each street of the hand, whatever another hand's is.)
+  for (const [k, tree] of [[0, 'minimal'], [2, 'light']]) rows[k] = { ...rows[k], measured: { ...rows[k].measured, tree } };
+  const come = async () => {
+    const page = await reading(t, rows, { presets, answers });
+    press(page, 'row:12:2');
+    press(page, 'hand');
+    await page.settled();
+    assert.equal(page.controller.state.mode, 'mine');
+    return page;
+  };
+  const asked = async (page, box, nth = 0) => {
+    [...page.$(box).querySelectorAll('button')][nth].click();
+    await page.settled();
+    return page.svc.sent('/api/lab/hand-spot').at(-1).body.tree;
+  };
+  const page = await come();
+  // (The form is at the turn, at its light setting as it opens: the analysis's is taken there too.)
+  assert.equal(await asked(page, 'hand-panel'), 'standard', 'the turn, as the record says');
+  assert.equal(page.$('f-tree').value, 'standard');
+  assert.equal(await asked(page, 'flop-hand-panel'), 'minimal', 'the flop, though the form is at the turn');
+  assert.equal(await asked(page, 'hand-panel', 1), 'light', 'the river, as well');
+  // A setting picked on the form since is the one.
+  page.pick('f-tree', 'light');
+  assert.equal(await asked(page, 'hand-panel'), 'light');
+  assert.equal(await asked(page, 'flop-hand-panel'), 'light');
+  // So is a street picked, with the setting the form has there; and another hand is not the one that was come to.
+  const other = await come();
+  other.pick('f-street', 'flop');
+  other.pick('f-tree', 'light');
+  assert.equal(await asked(other, 'flop-hand-panel'), 'light');
+  const next = await come();
+  await next.controller.openHand(A, 13);
+  await next.settled();
+  assert.equal(await asked(next, 'flop-hand-panel'), 'light', 'of another hand nothing is known');
+  // One that was not come to from an analysis: as before.
+  const plain = await open(t, { svc: analysisService({ presets, answers }), search: `?game=${A}&hand=12` });
+  await plain.settled();
+  assert.equal(await asked(plain, 'hand-panel'), 'light');
+});
+
+test('a reading of the record that failed can be made again with the page\'s own button, and only as the user says so (#596)', async (t) => {
+  const svc = analysisService();
+  svc.an.records[A] = recordOf(A, [solvedRow({ hand: 1, at: 1, loss: 1.25, best: 'bet' })]);
+  const page = await analysisTab(t, { svc });
+  const retry = page.$('lab-retry');
+  assert.equal(retry.hidden, true);
+  for (const [route, read, sent] of [['/api/lab/analysis', 'an-read', `analysis?game=${A}`], ['/api/lab/analyses', 'an-all', 'analyses']]) {
+    svc.refusals[route] = { ok: false, code: 'LOCKED' };
+    page.$(read).click();
+    await page.settled();
+    assert.deepEqual([page.an().error, retry.hidden], ['LOCKED', false], route);
+    const before = svc.values();
+    // Coming round by itself, a gate check or a look at the tab reads nothing.
+    await page.controller.checkGate();
+    await page.settled();
+    assert.equal(svc.values(), before, route);
+    retry.click();
+    await page.settled();
+    assert.deepEqual([svc.values(), svc.asked().at(-1)], [before + 1, sent], route);
+    assert.deepEqual([page.an().error, retry.hidden, Boolean(page.an().record ?? page.an().all)], [null, true, true], route);
+  }
+  // It goes with what it was of: another game picked, a start, a cover, another tab.
+  const fail = async () => { svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LOCKED' }; await page.read(); assert.equal(retry.hidden, false); };
+  for (const [what, leave] of [['another game', () => page.controller.anChoose(B)], ['a cover', () => { page.hide(); page.back(); }], ['another tab', async () => { await page.controller.setMode('spot'); await page.controller.setMode('analysis'); }], ['a start', () => page.start()]]) {
+    await fail();
+    const before = svc.values();
+    await leave();
+    await page.settled();
+    assert.deepEqual([page.an().error, page.controller.state.retryContent, retry.hidden, svc.values()], [null, null, true, before], what);
+  }
+  // One the authorization went with leaves nothing to press.
+  svc.refusals['/api/lab/analysis'] = { ok: false, code: 'UNAUTHORIZED' };
+  await page.controller.anRead(A);
+  await page.settled();
+  assert.deepEqual([page.controller.state.retryContent, retry.hidden], [null, true]);
 });

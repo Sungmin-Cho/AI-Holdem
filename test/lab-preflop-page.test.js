@@ -581,3 +581,42 @@ test('leaving the tab takes the result off the screen even when the paints after
   assert.ok(page.paintErrors.length >= 1, 'the paint did fail');
   page.paintErrors.splice(0);
 });
+
+test('a read of a finished solve that failed, its summary or a node, is made again with the page\'s own button (#596)', async (t) => {
+  const refuse = { summary: 1, node: 0 };
+  const no = { ok: false, code: 'LOCKED' };
+  const once = (what, answer) => (refuse[what] > 0 ? ((refuse[what] -= 1), no) : answer());
+  const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('done') } : once('summary', () => ({ ok: true, preflop: META('done'), summary: SUMMARY() }))),
+    '/api/lab/preflop-node': (path, init) => once('node', () => nodeAnswer(path, init)) } });
+  const { state } = page.controller;
+  const retry = page.$('lab-retry');
+  const nodes = () => page.posts('/api/lab/preflop-node').map((r) => r.body.node);
+  page.$('tab-preflop').click();
+  page.$('pre-form').dispatch('submit');
+  await until(() => state.pre.error === 'LOCKED', 'the summary refused');
+  await page.controller.settled();
+  assert.deepEqual([state.pre.summary, retry.hidden], [null, false]);
+  retry.click();
+  await until(() => page.cells().length === 169, 'the grid');
+  assert.deepEqual([state.pre.error, state.pre.errorAnswer, retry.hidden, nodes()], [null, null, true, [0]]);
+  // A node gone down to: that node is what is asked for again.
+  refuse.node = 1;
+  await page.controller.preDescend(2);
+  assert.deepEqual([state.pre.node, state.pre.error, retry.hidden], [null, 'LOCKED', false]);
+  retry.click();
+  await until(() => page.cells().length === 169, 'the node');
+  assert.deepEqual([state.pre.node.index, state.pre.error, retry.hidden, nodes()], [2, null, true, [0, 2, 2]]);
+  // Another node asked for takes the failure with it, and so does a cover.
+  await page.controller.preBack(0);
+  refuse.node = 1;
+  await page.controller.preDescend(2);
+  const back = page.controller.preBack(0);
+  assert.deepEqual([state.retryContent, state.pre.error, retry.hidden], [null, null, true]);
+  await back;
+  assert.equal(state.pre.node.index, 0);
+  refuse.node = 1;
+  await page.controller.preDescend(2);
+  assert.equal(retry.hidden, false);
+  page.endMinute();
+  assert.deepEqual([state.retryContent, state.pre.error, retry.hidden], [null, null, true]);
+});

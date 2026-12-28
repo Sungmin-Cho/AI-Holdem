@@ -1464,3 +1464,27 @@ test('a stop whose answer could not say what came of it: a run the page had give
   assert.deepEqual([page.an().run, page.an().stalled], [null, false]);
   assert.match(page.runLine(), /중단했습니다/);
 });
+
+test('an analysis started here takes no preflop result off that is there to be read; one that was not over goes, as before (#596)', async (t) => {
+  for (const [over, kept] of [[true, true], [false, false]]) {
+    const it = { saved: false, over: false };
+    const page = await preflopTab(t, it);
+    const { state } = page.controller;
+    it.over = over;
+    if (over) { await page.poll(); assert.ok(state.pre.summary); }
+    await page.controller.setMode('analysis');
+    await page.settled();
+    page.$('an-start').click();
+    await page.settled();
+    assert.equal(state.an.run?.id, page.svc.an.run.id);
+    assert.equal(state.pre.solve?.solveId ?? null, kept ? PRE_META('done').solveId : null, `over: ${over}`);
+    if (!kept) continue;
+    await page.controller.setMode('preflop');
+    await page.settled();
+    assert.deepEqual([state.pre.summary?.converged, state.pre.node?.index], [true, 0]);
+    // It holds no place: what is started next does not name it.
+    page.$('pre-form').dispatch('submit');
+    await page.settled();
+    assert.equal(page.svc.sent('/api/lab/preflop-solve', 'POST').at(-1).body.replace, undefined);
+  }
+});

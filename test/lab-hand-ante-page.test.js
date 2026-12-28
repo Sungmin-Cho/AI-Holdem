@@ -129,8 +129,8 @@ test('an ante hand that is too shallow is left out for its depth, in so many wor
   const row = { decisionId: 'd', street: 'turn', action: 'check', amount: 0, eligible: false, reason: 'no-preflop-range' };
   assert.equal(decisionRow(row, 100).reason, reasonText('no-preflop-range'), 'a row that says no depth reads as it did');
   // A depth that would be rounded to an end of what the chart covers does not read as one that is covered.
-  assert.match(decisionRow({ ...row, depthBb: 24.9975 }, 100).reason, /24\.99BB인데/);
-  assert.match(decisionRow({ ...row, depthBb: 250.0025 }, 100).reason, /250\.01BB인데/);
+  assert.match(decisionRow({ ...row, depthBb: 24.9975 }, 100).reason, /24\.998BB인데/);
+  assert.match(decisionRow({ ...row, depthBb: 250.0025 }, 100).reason, /250\.003BB인데/);
 });
 
 test('the words: the ante is in the pot that is shown, and the ranges are said to be those the analysis says they are', () => {

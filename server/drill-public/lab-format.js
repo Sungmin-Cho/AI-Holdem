@@ -43,8 +43,8 @@ const REASONS = {
   'preflop-unsolved': '이 핸드의 판을 푼 프리플랍 결과가 아직 없습니다.',
   'preflop-unconverged': '이 판의 프리플랍 풀이가 목표 이득에 닿지 못해 그 레인지로 풀지 않습니다.',
 };
-/** Why a hand with an ante is not solved where its depth alone rules it out (`depthBb` of its row). A depth just outside is not rounded to one that is covered. */
-const depthReason = (depth) => `스택 깊이 때문에 풀지 않습니다(앤티 때문이 아닙니다). 두 사람 가운데 작은 시작 스택이 ${bb(depth < 25 ? Math.min(depth, 24.99) : Math.max(depth, 250.01))}BB인데, 기준표의 레인지는 25~250BB만 다룹니다.`;
+/** Why a hand with an ante is not solved where its depth alone rules it out (`depthBb` of its row). */
+const depthReason = (depth) => `스택 깊이 때문에 풀지 않습니다(앤티 때문이 아닙니다). 두 사람 가운데 작은 시작 스택이 ${outsideOf(depth, 25, 250)}인데, 기준표의 레인지는 25~250BB만 다룹니다.`;
 const INCOMPARABLE = {
   'line-not-reached': '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 견줄 전략이 없습니다.',
   'hand-not-possible': '이 자리에서 가질 수 없는 패입니다(깔린 카드와 겹치거나 상대 레인지와 양립하지 않음).',
@@ -275,22 +275,40 @@ export const LAB_NOTHING_SOLVED_KO = '한 번도 반복하지 않고 멈춘 풀�
 /** Errors that mean the service itself is gone (another address or token may be needed). */
 export const serviceLost = (code) => code === 'CONNECTION' || code === 'UNAUTHORIZED' || code === 'FORBIDDEN';
 
+/**
+ * An amount rounded to `places` decimals: the one rounding of every amount on the page, the half away from zero on both sides. A
+ * half is a half although the number that carries it is a hair less (4.225 times a hundred is 422.49999999999994).
+ */
+const rounded = (value, places = 2) => { const unit = 10 ** places; return Math.sign(value) * Math.round(Number((Math.abs(value) * unit).toFixed(6))) / unit; };
 /** An amount in big blinds as it is shown: two decimals at most. */
-export const bb = (value) => (Number.isFinite(value) ? `${Math.round(value * 100) / 100}` : '—');
+export const bb = (value) => (Number.isFinite(value) ? `${rounded(value)}` : '—');
+/** A value of the solve, always with two decimals: `+1.50` where its sign is said (`sign`), `1.50` where it is not. */
+export const evText = (value, { sign = false, none = '값 없음' } = {}) => (Number.isFinite(value) ? `${value < 0 ? '-' : sign ? '+' : ''}${Math.abs(rounded(value)).toFixed(2)}` : none);
 /**
  * An amount that two decimals may say nothing of (a grade's gap, what a tournament pot is worth to a short stack), with its
  * unit: two decimals, three where two would round it to nothing, and "less than a thousandth" below that.
  */
 export const fineAmount = (value, unit) => {
   if (!Number.isFinite(value)) return '—';
-  if (value === 0 || Math.round(value * 100) !== 0) return `${bb(value)}${unit}`;
-  const third = Math.round(value * 1000) / 1000;
+  if (value === 0 || rounded(value) !== 0) return `${bb(value)}${unit}`;
+  const third = rounded(value, 3);
   return third !== 0 ? `${third}${unit}` : `0.001${unit} 미만`;
 };
 /** One that was rounded to thousandths before it came here (the service's gaps): under a hundredth it is said as it is, for rounding it again could double it. */
-const roundedAmount = (value, unit) => (value < 0.01 ? `${value}${unit}` : fineAmount(value, unit));
+const roundedAmount = (value, unit) => (value < 0.01 && rounded(value, 3) !== 0 ? `${value}${unit}` : fineAmount(value, unit));
 export const pct = (share, digits = 0) => (Number.isFinite(share) ? `${(share * 100).toFixed(digits)}%` : '—');
-const signed = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${(Math.round(value * 100) / 100).toFixed(2)}` : '—');
+/**
+ * An amount in big blinds that a sentence says is outside `low` to `high`: with as many decimals as it takes not to read as one
+ * inside. One that came here rounded to the very bound is said to be under it, or over it.
+ */
+const outsideOf = (value, low, high) => {
+  if (value === low) return `${bb(value)}BB 미만`;
+  if (value === high) return `${bb(value)}BB 초과`;
+  let places = 2;
+  if (value < low || value > high) while (rounded(value, places) >= low && rounded(value, places) <= high) places += 1;
+  return `${rounded(value, places)}BB`;
+};
+const topic = (text) => `${text}${text.endsWith('미만') ? '은' : '는'}`;
 
 /**
  * "체크", "벳 3.3", "레이즈 12.5까지", "올인 30", "콜 4.5". The tree counts what a player has put in since the spot
@@ -436,9 +454,9 @@ export function spotLines(spec, context) {
     : edited[0] || edited[1] ? `레인지: ${[0, 1].map((side) => `${who(side)} ${edited[side] ? '직접 고침' : estimated}`).join(' · ')}`
       : `레인지: ${estimated}`];
   const projection = context.ranges?.projection ?? [];
-  if (projection.includes('depth')) notes.push(`스택 깊이 ${bb(context.ranges.depthBb)}BB는 기준표 범위(80~150BB) 밖이라 투영입니다`);
-  if (projection.includes('open-size')) notes.push(`오픈 ${bb(context.openBb)}BB는 기준표 크기(2~3BB) 밖이라 투영입니다`);
-  if (projection.includes('3bet-size')) notes.push(`3벳 ${bb(context.threeBetBb)}BB는 기준표 크기(6~12BB) 밖이라 투영입니다`);
+  if (projection.includes('depth')) notes.push(`스택 깊이 ${topic(outsideOf(context.ranges.depthBb, 80, 150))} 기준표 범위(80~150BB) 밖이라 투영입니다`);
+  if (projection.includes('open-size')) notes.push(`오픈 ${topic(outsideOf(context.openBb, 2, 3))} 기준표 크기(2~3BB) 밖이라 투영입니다`);
+  if (projection.includes('3bet-size')) notes.push(`3벳 ${topic(outsideOf(context.threeBetBb, 6, 12))} 기준표 크기(6~12BB) 밖이라 투영입니다`);
   lines.push(notes.join(' · '));
   return lines;
 }
@@ -774,7 +792,6 @@ export const LAB_HAND_ANTE_KO = 'BB 앤티를 낸 핸드입니다. 앤티는 팟
 export const LAB_MINE_CHIP_UNKNOWN_KO = '칩 EV로 풀었습니다(ICM 아님). 이 핸드가 토너먼트 핸드인지 아직 확인하지 못했습니다. 토너먼트 핸드라면 상금 가치는 반영하지 않은 값입니다.';
 export const LAB_FLOP_ROW_WAIT_KO = '플랍 결정은 연구실 내용을 보여도 되는지 확인한 뒤에 읽습니다.';
 export const LAB_FLOP_ELSEWHERE_VIEWS_KO = '플랍 풀이의 상태는 그 스팟을 보이는 탭에서 봅니다.';
-const signedValue = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${value.toFixed(2)}` : '값 없음');
 
 /**
  * The 13x13 view of a node's values for the lab's views: `values` a Map of class to a number or null, `kind` 'ev' (in `unit`)
@@ -794,7 +811,7 @@ export function valueMatrixModel(node, values, kind, { unit = 'BB' } = {}) {
     if (!cell.present) return { ...cell, heat: null };
     const value = values.has(cell.cls) ? values.get(cell.cls) : null;
     const heat = !Number.isFinite(value) ? null : kind === 'equity' ? value : high > low ? (value - low) / (high - low) : 0.5;
-    const text = !Number.isFinite(value) ? '값 없음' : kind === 'equity' ? `승률 ${pct(value, 0)}` : `전략의 값 ${signedValue(value)}${unit}`;
+    const text = !Number.isFinite(value) ? '값 없음' : kind === 'equity' ? `승률 ${pct(value, 0)}` : `전략의 값 ${evText(value, { sign: true })}${unit}`;
     return { ...cell, heat, value, segments: [], label: `${cell.cls}: ${text}` };
   });
   return { cells };
@@ -941,7 +958,7 @@ export function gradeView(grade, { own = '고른 행동', icm = false, potValue 
   const rows = node.actions.map((action, a) => ({
     label: actionLabel(action, node),
     ev: node.hand.ev[a],
-    evText: node.hand.ev[a] === null ? '값 없음' : `${signed(node.hand.ev[a])}${unit}`,
+    evText: node.hand.ev[a] === null ? '값 없음' : `${evText(node.hand.ev[a], { sign: true })}${unit}`,
     freq: node.hand.freq ? node.hand.freq[a] : null,
     chosen: a === grade.action,
     best: a === grade.bestAction,
@@ -1635,8 +1652,8 @@ export function preflopUnits(summary) {
   if (summary?.utility?.kind === 'icm') return { icm: true, unit: ' 상금 등가 BB', change: '기대 상금 가치의 변화, 상금 등가 BB' };
   return { icm: false, unit: 'BB', change: '시작 스택에서의 변화' };
 }
-// A signed amount to the cent, rounded away from zero alike on both sides (two seats' EVs of a zero-sum game read as opposites).
-const evLabel = (value) => (Number.isFinite(value) ? `${value < 0 ? '-' : '+'}${(Math.round(Math.abs(value) * 100) / 100).toFixed(2)}` : '—');
+// (Rounded alike on both sides of zero: two seats' EVs of a zero-sum game read as opposites.)
+const evLabel = (value) => evText(value, { sign: true, none: '—' });
 const PREFLOP_ERRORS = {
   LAB_SPEC_INVALID: '입력을 확인해 주세요(인원 2~9, 스택 15~100BB·소수 둘째 자리까지, 앤티는 끔 또는 BB의 10~100%).',
   LAB_TIMEOUT: '시한 안에 끝나지 않아 멈췄습니다. 값은 보이지 않습니다.',
@@ -1972,7 +1989,8 @@ export const analysisAxes = (leaks) => Object.entries(AXES).filter(([name]) => O
 const { pressure: _since, ...axesBefore } = AXES;
 export const ANALYSIS_AXES = Object.freeze(axesBefore);
 
-const amountBb = (value) => fineAmount(value, 'BB');
+// (The record's losses are thousandths: `roundedAmount`.)
+const amountBb = (value) => roundedAmount(value, 'BB');
 const both = ({ chip, prize }) => `칩 EV 손실 ${amountBb(chip)} · $EV 손실 ${amountBb(prize)}`;
 // What a loss is of the whole prize pool, from the record's ten-billionths of it.
 const ofPool = (parts) => (parts === 0 ? '0%' : parts < 1e6 ? '0.01% 미만' : `${(parts / 1e8).toFixed(2)}%`);
