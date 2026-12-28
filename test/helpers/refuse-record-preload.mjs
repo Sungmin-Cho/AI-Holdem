@@ -8,8 +8,9 @@
 // was written in (`executionAsyncId()`): a timer's own, so two lines written in one checkpoint carry the same id. A
 // timer's callback that wrote a `read` or refusal line appends `done`, its clock and that id once it has returned (an
 // async hook's `after`): the checkpoint has judged what it read. With
-// HOLDEM_TEST_REFUSE_SCOPE=checkpoint only opens made in a timer's callback (a checkpoint) are refused; one made while
-// a request is handled goes through. The child's own code is not changed: it reads through the shared `fs` and writes
+// HOLDEM_TEST_REFUSE_SCOPE=checkpoint only opens made in a timer's callback (a checkpoint; the look for requests that waited
+// is one too, #586, but none waits unless the service's own files are refused) are refused; one made while a request is
+// handled goes through. The child's own code is not changed: it reads through the shared `fs` and writes
 // through `process.stderr` as it always does. Paths are compared by their folder's real name.
 import fs from 'node:fs';
 import path from 'node:path';

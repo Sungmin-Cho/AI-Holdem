@@ -14,6 +14,7 @@ import { createLabService, LAB_LIMITS, LIMITS_VERSION } from '../tools/lab-servi
 import { createPushFoldLab, PUSHFOLD_LIMITS } from '../tools/pushfold-lab-service.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { labGate } from '../tools/drill-cli.js';
+import { createSelfCheck } from '../tools/study-self-check.js';
 import { CHILD_BYTES } from '../tools/lab-solver-job.js';
 import { solverMemory } from '../tools/solver-resources.js';
 import { FLOP_MAX_ACTIONS, flopBytes, perIterationMs } from '../training/solver/flop-limits.js';
@@ -948,7 +949,7 @@ test('a gate that fails at its own work is no answer: what went wrong is said in
 });
 
 test('what is decided before a spot or a solve is looked at stays what it is, and is the same for a flop as for a river', async (t) => {
-  // By name: LOCKED (the drill lock is not to be had), STUDY_BUSY (the drill's state cannot be read), a refused
+  // By name: LOCKED (the drill lock is not to be had, or the service cannot read its own files for a moment), STUDY_BUSY (the drill's state cannot be read), a refused
   // authorization, and a body that cannot be read.
   let held = false;
   const { store, port, service, spot, solved } = await served(t, { gate: (dir, hooks) => (held ? Promise.reject(Object.assign(new Error('held'), { code: 'LOCKED' })) : labGate(dir, hooks)),
@@ -1173,6 +1174,34 @@ test('a stop and a request to go on whose bodies end in the same turn are taken 
     await until(async () => (await service.status(solveId)).state === 'done', 'it stands');
     // A stop that came first is over by the time the request to go on comes: it goes on. One that came later keeps it where it is.
     assert.deepEqual([(await service.status(solveId)).iteration, made[0].types().includes('more')], order[0] === 'stop' ? [4, true] : [3, false], order.join());
+  }
+});
+
+test('#586: of a stop and a request to go on that waited while the service could not read its files, the later one wins', async (t) => {
+  for (const order of [['stop', 'more'], ['more', 'stop']]) {
+    const { store, service, spot, solved } = lab(t);
+    let refusals = 0;
+    let looks = 0;
+    let over = false;
+    const look = () => { looks += 1; if (refusals > 0) { refusals -= 1; throw new Error('refused'); } };
+    const check = createSelfCheck({ look, checkpoint: look, momentary: () => true, failed: (who, error) => { over = true; throw error; }, confirm: () => {}, stopping: () => over, delay: () => 60_000 });
+    t.after(() => check.end());
+    const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service, beforeRequest: () => check.admit() });
+    t.after(() => handle.close());
+    const spotId = await spot(SLOW);
+    const { solveId } = await solved(spotId, { iterations: 3 });
+    // (Far more than it can do before the stop behind it is heard, when it comes first.)
+    const requests = { stop: ['POST', 'stop', { solveId }], more: ['POST', 'solve', { spotId, iterations: order[0] === 'stop' ? 4 : 1000 }] };
+    refusals = 1;
+    looks = 0;
+    const statuses = (await pipelined(handle.port, order.map((name) => requests[name]))).map(({ status }) => status);
+    // The one refused look, and the checkpoint's for both.
+    assert.deepEqual([statuses, looks], [[200, 200], 2], order.join());
+    await sleep(20);
+    await until(async () => (await service.status(solveId)).state === 'done', 'it stands');
+    const { iteration } = await service.status(solveId);
+    if (order[0] === 'stop') assert.equal(iteration, 4, order.join());
+    else assert.ok(iteration < 1000, `${order.join()}: it went on to ${iteration}`);
   }
 });
 
@@ -2240,7 +2269,7 @@ test('a lab in which no flop solve has lived answers a trainer answer as a turn 
   assert.deepEqual(said, []);
 });
 
-test('an ownership proof that fails is what a flop request hears, every time it fails', async (t) => {
+test('an ownership proof that fails for good is what a flop request hears, every time it fails', async (t) => {
   let broken = false;
   const lost = () => Object.assign(new Error('the store is not ours'), { code: 'STUDY_NOT_OURS' });
   const { service, send, spot, solved } = lab(t, { proof: () => { if (broken) throw lost(); } });

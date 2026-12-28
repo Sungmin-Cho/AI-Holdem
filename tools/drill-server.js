@@ -350,8 +350,10 @@ const ANSWER_FIELDS = {
 };
 
 /** Shared HTTP adapter. Store and hooks are trusted startup configuration only. */
-export function createDrillHandler({ storeDir, token, onActivity = () => {}, beforeRequest = () => {},
+export function createDrillHandler({ storeDir, token, onActivity = () => {}, beforeRequest = () => {}, proof = () => beforeRequest(),
   health = {}, parentRegistry, replayLibrary, replayEnabled = true, staticAssets, playReport, labService, labEnabled = true,
+  // `beforeRequest` comes before anything is done for a request: it throws to refuse it, and may return a promise for a
+  // request that has to wait (#586). `proof` is the lab's own, asked with the drill lock in hand: it answers at once or throws.
   // #446: the version of the code this process loaded (tools/study-code-version.js), said in the health answer only - never in
   // `health`, which the study service also writes into its descriptor. `startGuard` is called (synchronously) right before a start
   // takes the drill lock, and may throw to refuse it.
@@ -372,7 +374,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
   const labOffered = labEnabled && LAB_REQUIRED.every((url) => assets.has(url) && isFile(assets.get(url)[0]));
   let lab = labService ?? null;
   let disposed = false;
-  const labOf = () => (disposed ? fail('NOT_FOUND') : lab ??= createLabService({ storeDir, proof: () => beforeRequest(),
+  const labOf = () => (disposed ? fail('NOT_FOUND') : lab ??= createLabService({ storeDir, proof,
     readHand: replayEnabled ? async (gameId, handNo) => (await library()).readHand(gameId, handNo) : null,
     // (#487 PR-C) the library itself: an opponent seat's observed tendencies read its games whole, as the play report does.
     replays: replayEnabled ? library : null,
@@ -383,6 +385,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
     } : null,
     readTerms: replayEnabled ? async (gameId) => (await library()).readTournamentTerms(gameId) : null }));
   const handler = async (req, res) => {
+    // #586: a check that waited can outlast its client. Nothing is done then in its name, nor a body read whose end was missed.
+    const left = (waited) => typeof waited?.then === 'function' && req.socket.destroyed;
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
       const api = url.pathname === '/api' || url.pathname.startsWith('/api/');
@@ -395,7 +399,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED' }); return;
         }
         if (!sameOrigin(req)) { sendJson(res, 403, { ok: false, code: 'FORBIDDEN' }); return; }
-        await beforeRequest();
+        const waited = beforeRequest();
+        await waited; if (left(waited)) return;
         if (api) await onActivity();
       }
       if (internal) {
@@ -456,7 +461,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // Before anything is done for it, a form refused included, a request that names a flop passes the gate, whatever its
         // route: while a measurement run is open it is told so and does nothing. A stop alone is done all the same (what it is
         // told passes the gate like the rest).
-        // (Its place among the requests to go on and to stop is taken as it is told apart, a stop's too, before anything waits.)
+        // (Its place among the requests to go on and to stop is taken as it is told apart, a stop's too, before anything of the
+        // lab's waits. The check before every request may have waited already, #586.)
         const enter = async () => {
           if (!send.flop) return;
           const service = labOf();
@@ -525,7 +531,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           const body = objectBody(read);
           nowhereElse(query);
           nowhereElse(fields.filter(([key, value]) => typeof value !== 'string' || !LAB_FLOP_FIELDS.has(key)));
-          // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
+          // The store's ownership was proved before the request was taken up and is proved again as content leaves (the lab's
           // gate); between the two only this request's own body is read.
           typedBody(body, ...(route === 'spot' && ofPlayers ? LAB_THREEWAY_SPOT : LAB_FIELDS[route]));
           if (route === 'spot-edit' && body.ranges.length !== (namesThreeway(body.spotId) ? 3 : 2)) fail('USAGE');
@@ -605,7 +611,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         sendJson(res, 200, { ok: true, report, view }); return;
       }
       if (req.method === 'GET' && url.pathname === '/api/spot') {
-        await beforeRequest();
+        const waited = beforeRequest();
+        await waited; if (left(waited)) return;
         const version = url.searchParams.get('version');
         if (version && !['1.0.0', '2.0.0', '3.0.0'].includes(version)) fail('USAGE');
         const known = version ? KNOWN_REFERENCE_SOURCES.find((row) => row.version === version) : undefined;
@@ -617,7 +624,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       }
       if (req.method === 'POST' && ['/api/start', '/api/answer', '/api/heartbeat'].includes(url.pathname)) {
         const body = await readJsonBody(req, res); if (body === null) return;
-        await beforeRequest();
+        const waited = beforeRequest();
+        await waited; if (left(waited)) return;
         if (url.pathname === '/api/start') {
           typedBody(body, START_FIELDS, ['idempotencyKey']);
           const session = await startDrill(storeDir, body, { beforeLock: startGuard });

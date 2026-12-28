@@ -3,11 +3,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { startDrillServer } from '../tools/drill-server.js';
+import { createDrillHandler, startDrillServer } from '../tools/drill-server.js';
 import { startDrill } from '../tools/drill-cli.js';
 import { startServer } from '../server/server.js';
 import { evaluationIdOf } from '../training/contracts.js';
@@ -20,6 +20,8 @@ import { nextSchedule } from '../training/spaced-repetition.js';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 
 import { readFirstFixtureRecord } from './helpers/fixture-readiness.mjs';
+
+const TOKEN_586 = 'drill-586-token';
 
 test('fixture readiness waits for a complete JSONL record', () => {
   const file = path.join(tmp(), 'partial.jsonl');
@@ -633,3 +635,49 @@ test('HTTP forged source hash is 409 and preserves the current drill session',as
   assert.equal(response.status,409);assert.equal(response.json.code,'SOURCE_UNAVAILABLE');assert.deepEqual(fs.readFileSync(file),before);
  }finally{await server.close();}
 });
+
+// #586: the check before a request can wait now. A client that goes away while it waits is gone for good: the handler ends
+// (its body, not all sent, would never end), and nothing is done in its name. One that is still there is served as ever.
+const START_586 = () => JSON.stringify({ mode: 'free', idempotencyKey: randomUUID() });
+for (const { name, at, method = 'POST', route = '/api/start', body = null, sent = null } of [
+  { name: 'before its body is read', at: 1, sent: '{' },
+  { name: 'after its body was read', at: 2, body: START_586() },
+  { name: 'before a chart is shown', at: 2, method: 'GET', route: '/api/spot?spotKey=6max-100bb-btn-rfi-v3' },
+]) {
+  for (const stays of sent ? [false] : [false, true]) {
+    test(`#586: a request whose client ${stays ? 'stays' : 'leaves'} while the check ${name} waits ${stays ? 'is served' : 'ends and does nothing'}`, async (t) => {
+      const storeDir = tmp();
+      let calls = 0;
+      let release;
+      let came;
+      const waiting = new Promise((resolve) => { came = resolve; });
+      const handler = createDrillHandler({ storeDir, token: TOKEN_586, labEnabled: false, beforeRequest: () => {
+        calls += 1;
+        if (calls !== at) return undefined;
+        came();
+        return new Promise((resolve) => { release = resolve; });
+      } });
+      let ended = null;
+      let left;
+      const gone = new Promise((resolve) => { left = resolve; });
+      const server = http.createServer((req, res) => { req.on('error', () => {}); req.socket.once('close', left); ended = handler(req, res).then(() => 'ended'); });
+      await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+      t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+      const length = body ? Buffer.byteLength(body) : sent ? 20 : 0;
+      const client = http.request({ host: '127.0.0.1', port: server.address().port, method, path: route,
+        headers: { 'x-drill-token': TOKEN_586, ...(length ? { 'content-type': 'application/json', 'content-length': String(length) } : {}) } });
+      const status = new Promise((resolve) => { client.on('response', (response) => { response.resume(); resolve(response.statusCode); }); client.on('error', () => resolve(null)); });
+      if (sent) client.write(sent); else client.end(body ?? undefined);
+      await waiting;
+      if (!stays) { client.destroy(); await gone; }
+      release();
+      let timer;
+      const late = new Promise((resolve) => { timer = setTimeout(resolve, 5000, 'left hanging'); });
+      assert.equal(await Promise.race([ended, late]), 'ended');
+      clearTimeout(timer);
+      assert.equal(await status, stays ? 200 : null);
+      // Everything either of the two routes does leaves something here (the session, the record of a chart shown).
+      assert.equal(fs.existsSync(path.join(storeDir, '.training')), stays, stays ? 'nothing was done' : 'something was done for nobody');
+    });
+  }
+}
