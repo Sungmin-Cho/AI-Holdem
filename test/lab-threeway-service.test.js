@@ -424,7 +424,8 @@ test('a solve of three that would not fit in memory ends nothing and starts noth
 // ---------------------------------------------------------------- what is not made of three
 test('no question is dealt, graded or recorded of three, no other view is made, and the solver is not asked', async (t) => {
   const { store, json, few, solved, made } = await served(t);
-  const { solveId, revision } = await solved(await few());
+  const solvedSpot = await few();
+  const { solveId, revision } = await solved(solvedSpot);
   const posted = made[0].posted.length;
   const refused = (reason) => ({ status: 400, ok: false, code: 'LAB_SPEC_INVALID', reason });
   assert.deepEqual(await json('POST', 'deal', { solveId, revision }), refused('threeway-trainer'));
@@ -442,6 +443,16 @@ test('no question is dealt, graded or recorded of three, no other view is made, 
   // Nor is it solved against a bot, a turn or river that two players could be asked of.
   const spotId = await few(TURN);
   assert.deepEqual(await json('POST', 'solve', { spotId, replace: solveId, exploit: { policyId: EXPLOIT_POLICY_IDS[0], side: 0 } }), refused('exploit-spot'));
+  // Nor with decisions locked by hand (#487 PR-C), in whatever part that is asked for, of the spot that is solved or of another.
+  const lock = { path: [], frequencies: [1, 0] };
+  for (const body of [{ locks: [lock], basis: { revision } }, { locks: [{ ...lock, frequencies: null }] }, { basis: { revision } }]) {
+    assert.deepEqual(await json('POST', 'solve', { spotId, replace: solveId, ...body }), refused('lock-spot'), JSON.stringify(body));
+    assert.deepEqual(await json('POST', 'solve', { spotId: solvedSpot, replace: solveId, ...body }), refused('lock-spot'), JSON.stringify(body));
+  }
+  // And a spot of two takes no lock from a solve of three.
+  const { spotId: two } = await json('POST', 'spot', { seated: 6, potType: 'srp', opener: 'CO', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Qs', '8d', '3c', '7h', '2s'], tree: 'light' });
+  const { status, code, reason } = await json('POST', 'solve', { spotId: two, replace: solveId, locks: [lock], basis: { revision } });
+  assert.deepEqual([status, code, reason], [409, 'LAB_STALE', 'lock-basis']);
   assert.deepEqual([made.length, made[0].terminated, made[0].posted.length], [1, false, posted]);
   // The third player is asked about as the two others are; of two players there is no third.
   const asked = [];

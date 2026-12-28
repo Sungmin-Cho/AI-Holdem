@@ -273,6 +273,7 @@ test('what is of two players alone is refused, with the reason, before a worker 
   assert.deepEqual(refusal(await lab.ask('deal', { side: 0, revision: 20 })), [false, 'LAB_SPEC_INVALID', 'threeway-trainer']);
   assert.deepEqual(refusal(await lab.ask('grade', grade)), [false, 'LAB_SPEC_INVALID', 'threeway-trainer']);
   for (const more of [{ extra: true }, { equity: true }]) assert.deepEqual(refusal(await lab.ask('node', { path: [], revision: 20, ...more })), [false, 'LAB_SPEC_INVALID', 'threeway-views']);
+  assert.deepEqual(refusal(await lab.ask('fill', { path: [], frequencies: [1, 0], revision: 20 })), [false, 'LAB_SPEC_INVALID', null]);
   assert.ok(lab.said.slice(asked).every((message) => !message.ok && !Object.hasOwn(message, 'result')));
   assert.equal((await lab.ask('node', { path: [], revision: 20 })).ok, true);
 });
