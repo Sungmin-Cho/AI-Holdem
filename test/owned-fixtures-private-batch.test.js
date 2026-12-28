@@ -80,7 +80,9 @@ test('a pooled directory that changed before it was handed out is refused and no
   }
 });
 
-// The cleanup runs in the after() hook of the file that used the helper, so it is checked from outside one.
+// The cleanup runs in the after() hook of the file that used the helper, so it is checked from outside one. A hook
+// that throws does not change the exit status of `node file`, so what it did is read from what it printed.
+const CLEANUP_THREW = /owned fixture cleanup failed/;
 function runChild(t, body) {
   const dir = fixtures.createOwnedTempDir('holdem-pool-child');
   const out = path.join(dir, 'out.json');
@@ -116,6 +118,8 @@ test('use the pool', () => {
 test('directories left in the pool are removed by the cleanup, with those handed out', (t) => {
   const { result, out } = runChild(t, '');
   assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.doesNotMatch(result.stdout, /OWNED_FIXTURE_CLEANUP_FAILED/);
+  assert.doesNotMatch(result.stdout, CLEANUP_THREW);
   assert.equal(out.pooled.length, 5, 'one, then four');
   assert.equal(out.handed.length, 2);
   for (const dir of [...out.pooled, ...out.handed]) assert.equal(fs.existsSync(dir), false, dir);
@@ -130,7 +134,7 @@ test('the cleanup does not remove what took the place of a directory left in the
 `);
   const left = out.pooled[2];
   try {
-    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, CLEANUP_THREW);
     assert.match(result.stdout, /OWNED_FIXTURE_CLEANUP_FAILED kind=directory/);
     assert.equal(fs.readFileSync(path.join(left, 'theirs'), 'utf8'), 'x');
     assert.equal(fs.existsSync(`${left}-moved`), true);
@@ -141,8 +145,29 @@ test('the cleanup does not remove what took the place of a directory left in the
   }
 });
 
+test('the cleanup does not empty a pooled directory that something was written into, and says so', (t) => {
+  const { result, out } = runChild(t, `
+  fs.writeFileSync(path.join(pooled[2], 'theirs'), 'x');
+`);
+  const left = out.pooled[2];
+  try {
+    assert.match(result.stdout, CLEANUP_THREW);
+    assert.match(result.stdout, /OWNED_FIXTURE_CLEANUP_FAILED kind=directory/);
+    assert.equal(fs.readFileSync(path.join(left, 'theirs'), 'utf8'), 'x');
+    for (const dir of [...out.handed, out.pooled[3], out.pooled[4]]) assert.equal(fs.existsSync(dir), false, dir);
+  } finally {
+    fs.rmSync(left, { recursive: true, force: true });
+  }
+});
+
 const owner = 'S-1-5-21-7';
 const proof = (sid = owner) => ({ user: owner, tokenOwner: owner, owner, reparse: false, rules: [{ sid, type: 'Allow', rights: 2032127 }] });
+// Everyone may read: accepted for a shared path, never for a private one.
+const readableByAll = () => ({ ...proof(), rules: [...proof().rules, { sid: 'S-1-1-0', type: 'Allow', rights: 1179817 }] });
+const made = (dirs, output = JSON.stringify(dirs.map(() => proof()))) => {
+  dirs.forEach((dir) => fs.mkdirSync(dir));
+  return { status: 0, stdout: output, stderr: '' };
+};
 // The script names each directory twice, to create it and to prove it.
 const pathsOf = (script) => [...new Set([...script.matchAll(/'([^']*ai-holdem-pool-[0-9a-f]{32})'/g)].map((match) => match[1]))];
 
@@ -157,19 +182,40 @@ test('a batch that is not proved fails and leaves nothing behind', () => {
     ['one proof for someone else too', (dirs) => { dirs.forEach((dir) => fs.mkdirSync(dir)); return { status: 0, stdout: JSON.stringify([proof(), proof('S-1-1-0')]), stderr: '' }; }],
     ['a success that made nothing', () => ({ status: 0, stdout: JSON.stringify([proof(), proof()]), stderr: '' })],
     ['a success that left a directory with something in it', (dirs) => {
-      dirs.forEach((dir) => fs.mkdirSync(dir));
+      const answer = made(dirs);
       fs.writeFileSync(path.join(dirs[1], 'x'), 'x');
-      return { status: 0, stdout: JSON.stringify([proof(), proof()]), stderr: '' };
+      return answer;
+    }],
+    ['complete output from a child that timed out', (dirs) => ({ ...made(dirs), status: null, error: Object.assign(new Error('x'), { code: 'ETIMEDOUT' }) })],
+    ['complete output with something on stderr', (dirs) => ({ ...made(dirs), stderr: 'warning' })],
+    ['one directory everyone may read', (dirs) => made(dirs, JSON.stringify([proof(), readableByAll()]))],
+    ['a success that left a link to a directory', (dirs) => {
+      const answer = made([dirs[0]], JSON.stringify([proof(), proof()]));
+      fs.mkdirSync(path.join(root, 'elsewhere'), { recursive: true });
+      fs.symlinkSync(path.join(root, 'elsewhere'), dirs[1], 'junction');
+      return answer;
     }],
   ];
   for (const [name, answer] of outcomes) {
     let dirs = [];
     const spawn = (_exe, args) => { dirs = pathsOf(args.at(-1)); assert.equal(dirs.length, 2, name); return answer(dirs); };
     assert.throws(() => fixtures.createPrivateBatch(root, 2, { spawn }), /PRIVATE_FIXTURE_BATCH_FAILED/, name);
-    const left = dirs.filter((dir) => fs.existsSync(dir) && fs.readdirSync(dir).length === 0);
+    const left = dirs.filter((dir) => fs.existsSync(dir) && fs.lstatSync(dir).isDirectory() && fs.readdirSync(dir).length === 0);
     assert.deepEqual(left, [], `${name}: empty directories left`);
     for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a batch refused because a name already exists removes nothing: the directory there is not its own', () => {
+  const root = fixtures.createOwnedTempDir('holdem-batch-collision');
+  let theirs;
+  const spawn = (_exe, args) => {
+    [theirs] = pathsOf(args.at(-1));
+    fs.mkdirSync(theirs);
+    return { status: 2, stdout: '', stderr: '' };
+  };
+  assert.throws(() => fixtures.createPrivateBatch(root, 2, { spawn }), /PRIVATE_FIXTURE_BATCH_FAILED/);
+  assert.equal(fs.existsSync(theirs), true);
 });
 
 test('a proved batch is returned with the identity of each directory', () => {

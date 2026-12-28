@@ -34,12 +34,14 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function removeOwnedDirectory(dir) {
+// `emptyOnly`: a directory nobody was given. rmdir keeps whatever was written into it, and the failure is reported.
+function removeOwnedDirectory(dir, { emptyOnly = false } = {}) {
   const deadline = Date.now() + (process.platform === 'win32' ? 10_000 : 0);
   let last;
   for (;;) {
     try {
-      fs.rmSync(dir, { recursive: true, force: false });
+      if (emptyOnly) fs.rmdirSync(dir);
+      else fs.rmSync(dir, { recursive: true, force: false });
       return;
     } catch (error) {
       last = error;
@@ -138,8 +140,11 @@ export function createPrivateBatch(root, count, { spawn = io.spawn } = {}) {
       return { dir, dev: stat.dev, ino: stat.ino };
     });
   } catch (error) {
-    // Only the names of this batch, and only empty ones: rmdir removes nothing that holds anything.
-    for (const dir of dirs) { try { io.rmdir(dir); } catch { /* never made, or not ours to remove */ } }
+    // Only the names of this batch, and only empty ones: rmdir removes nothing that holds anything. A child that found
+    // one of the names taken (status 2) leaves them all: rmdir would not tell that directory from one of its own.
+    if (result?.status !== 2) {
+      for (const dir of dirs) { try { io.rmdir(dir); } catch { /* never made, or not ours to remove */ } }
+    }
     throw new Error(`PRIVATE_FIXTURE_BATCH_FAILED ${error.message}`, { cause: error });
   } finally {
     recordProofEvent({
@@ -286,7 +291,7 @@ after(async () => {
   }
   // What was made and never handed out goes with the rest, under the same identity check.
   for (const pool of pools.values()) {
-    for (const entry of pool.ready.splice(0)) ownedDirs.push({ dir: entry.dir, real: entry.dir, dev: entry.dev, ino: entry.ino });
+    for (const entry of pool.ready.splice(0)) ownedDirs.push({ dir: entry.dir, real: entry.dir, dev: entry.dev, ino: entry.ino, unused: true });
   }
   for (const entry of ownedDirs.reverse()) {
     try {
@@ -295,7 +300,7 @@ after(async () => {
         throw new Error('owned fixture inode changed before cleanup');
       }
       if (current.state === 'owned') {
-        removeOwnedDirectory(entry.dir);
+        removeOwnedDirectory(entry.dir, { emptyOnly: entry.unused });
       }
       if (fs.existsSync(entry.dir)) throw new Error('owned fixture directory remained after cleanup');
       evidence.push({
@@ -314,7 +319,9 @@ after(async () => {
       console.log(cleanupFailureLine({ kind: 'directory', label: entry.real }, error));
       // Win32 delete-pending can outlive the rmdir retry; the tests already
       // passed. Do not fail the file over a leftover runner temp dir.
-      if (process.platform === 'win32' && ['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(error.code)) continue;
+      // An unused pool directory never held anything, so ENOTEMPTY there is somebody's file, not a leftover.
+      if (process.platform === 'win32' && ['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(error.code)
+        && !(entry.unused && error.code === 'ENOTEMPTY')) continue;
       failures.push(error);
     }
   }
