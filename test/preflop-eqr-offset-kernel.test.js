@@ -16,6 +16,8 @@ import { independentModel, jointModel } from '../training/preflop-solver/model.j
 import { startPreflopSolve } from '../tools/lab-solver-preflop.js';
 import { icmUtility, independentTuples, jointTuples, profileOf } from './helpers/preflop-icm.mjs';
 import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
+import { splitSolve } from './helpers/preflop-split.mjs';
+import { offsetShares } from '../training/preflop-solver/eqr-offset.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
 
 let seed = 7;
@@ -310,4 +312,42 @@ test('F1: v1 reads as it did, and a table of corrections has three seats of v1',
   const build = (change) => buildEqrTable({ id: 'x', status: 'test', rule: 'offset', classes: 2, position: 0, playByClass: [0, 0], effects, ...change });
   assert.deepEqual([...build({}).effects[0].ip], [3, 4]);
   for (const bad of [[], [{ name: 'raiser', oop: [1, 2], ip: [3, 4] }], [...effects, ...effects], [{ ...effects[0], oop: [1] }], [{ ...effects[0], oop: [1, 0.5] }], [{ ...effects[0], ip: [1001, 0] }], [effects[0], { name: 'moon', oop: [1, 2], ip: [3, 4] }], null]) assert.throws(() => build({ effects: bad }), { code: 'PREFLOP_SPEC_INVALID' }, JSON.stringify(bad));
+});
+
+test('F8: a unit\'s floor figures are looked at one by one: what no part can compute fails the solve, though the sum would pass', () => {
+  const { spec, tables } = specOf(tableOf(3, 60), { seats: 3, stacks: [3000, 3000, 3000], ante: 100, maxIterations: 50 });
+  const model = jointModel(3, syntheticBundle(3, 33));
+  const run = (change) => splitSolve(spec, tables, model, { threads: 2, tamper: (reply) => (change !== null && reply.kind === 'bestResponse' && reply.iteration === 25 ? change(reply) : reply) });
+  const whole = run(null);
+  while (whole.core.state.t < 25) whole.step(1);
+  assert.equal(whole.core.state.floor.length, 2);
+  const set = (first, second = null) => (reply) => { const [a, b] = reply.units; a.floor = Float64Array.from(first); if (second !== null && b !== undefined) b.floor = Float64Array.from(second); return reply; };
+  for (const change of [set([0.01, 0.02], [0.1, 0]), set([-1e-3, 0]), set([1.1, 0]), set([0.5, -1e-3]), set([NaN, 0]), set([0.1]), (reply) => { delete reply.units[0].floor; return reply; }]) {
+    const broken = run(change);
+    assert.throws(() => { while (broken.core.state.t < 26) broken.step(1); }, { code: 'PREFLOP_WORKER_FAILED' }, String(change));
+    assert.deepEqual([broken.core.state.gains, broken.core.state.ev, broken.core.state.floor], [null, null, null], 'nothing of it is published');
+  }
+});
+
+test('F4: on both sides of the threshold the kernel and the prediction give the pot up alike', () => {
+  // two classes dealt evenly at an even showdown, corrections of a half and a quarter pot: the first to act is worth nothing when the other range holds as much of the one as of the
+  // other, and a hair less when the second comes a hair less often
+  const table = buildEqrTable({ id: 'edge', status: 'test', rule: 'offset', classes: 2, position: 0, playByClass: [0, 0], effects: [{ name: 'base', oop: [-500, -500], ip: [250, -250] }] });
+  const model = jointModel(2, { pair: { ...syntheticBundle(2, 1).pair, weight: () => 1, outcomes: () => [0.5, 0, 0.5] } });
+  const { spec, tables } = specOf(table, { seats: 2, stacks: [2500, 2500], ante: 100 });
+  const tree = buildTree(spec, tables);
+  const end = tree.terminals.find((t) => t.history === '0r250 1c');
+  const { offsets, first } = correctionsOf(tree, table, end);
+  const gone = (p) => {
+    const strategy = profileOf(tree, 2, (node, c, i) => {
+      if (node.history === '') return Number(node.actions[i] === 'r250') * (c === 1 ? p : 1) + Number(node.actions[i] === 'f') * (c === 1 ? 1 - p : 0);
+      return node.history === '0r250' ? Number(node.actions[i] === 'c') : undefined;
+    });
+    const [mass, floored] = evaluateProfile(spec, tables, model, strategy).floor;
+    const { floor } = offsetShares({ classes: 2, W: model.pairW, E: model.pairE, reach: [[1, p], [1, 1]], offsets, first });
+    assert.ok(Math.abs(floored / mass - floor) < 1e-9, `${p}: ${floored / mass} and ${floor}`);
+    return floor;
+  };
+  assert.deepEqual([1 - 1.6e-8, 1 - 4e-9, 1, 1 + 0].map((p) => gone(p) > 0), [true, false, false, false]);
+  assert.ok(gone(0.9) > 0);
 });

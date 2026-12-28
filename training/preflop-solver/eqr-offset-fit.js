@@ -120,3 +120,13 @@ export function fitOffset(pair, situations, form, made = situations.map((one) =>
   const values = names.map((_, k) => [0, 1].map((p) => x.slice(k * N + p * pair.classes, k * N + (p + 1) * pair.classes)));
   return { effects: names.map((name, k) => ({ name, oop: Array.from(values[k][0], signedThousandths), ip: Array.from(values[k][1], signedThousandths) })), values, residual };
 }
+
+/**
+ * The effects of a form (whole thousandths) from situations, as fitOffset has them: the equations have one answer, whatever order they are added up in, so the
+ * fit is made both ways round, and one whose whole numbers read the order is an error. Every table and every score is made of these.
+ */
+export function effectsOfForm(pair, situations, form, made = situations.map((one) => equationsOf(pair, one))) {
+  const [effects, turned] = [fitOffset(pair, situations, form, made), fitOffset(pair, [...situations].reverse(), form, [...made].reverse())].map((fit) => fit.effects);
+  if (effects.some((one, k) => ['oop', 'ip'].some((who) => one[who].some((x, c) => x !== turned[k][who][c])))) throw invalid('the fit reads the order of the situations');
+  return effects;
+}

@@ -1,8 +1,8 @@
 // The additive correction of a two-seat flop end (#498 PR-C2, DESIGN §14.5): the shares of a deal, the floor under a class's share, and the fit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FLOOR, OFFSET_FORMS, offsetShares, offsetsOf, signedThousandths } from '../training/preflop-solver/eqr-offset.js';
-import { fitOffset } from '../training/preflop-solver/eqr-offset-fit.js';
+import { FLOOR, OFFSET_FORMS, effectsAt, offsetShares, offsetsOf, signedThousandths } from '../training/preflop-solver/eqr-offset.js';
+import { effectsOfForm, fitOffset } from '../training/preflop-solver/eqr-offset-fit.js';
 
 let seed = 1;
 const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
@@ -114,6 +114,30 @@ test('the corrections of an end: by its band, who raised last, its kind of pot a
   assert.deepEqual(Object.entries(OFFSET_FORMS).map(([name, list_]) => [name, list_.length * 338]), [['O1', 338], ['O2', 676], ['O3', 1352], ['O4', 1690], ['O5', 1690]]);
   assert.deepEqual([-0.0005, 0.0005, -0.00049, 1.2345, -1.2345].map(signedThousandths), [-1, 1, 0, 1235, -1235]);
   for (const bad of [{ potType: 0, band: 3, side: 1, seats: 6 }, { potType: 1, band: 3, side: 0, seats: 6 }, { potType: 1, band: 7, side: 1, seats: 6 }]) assert.throws(() => offsetsOf(table, bad), { code: 'PREFLOP_SPEC_INVALID' });
+});
+
+test('the effects of each form, at every kind of pot, whoever raised last, of two seats and of more', () => {
+  // (band 3 is an SPR of 3, where an effect counts as it is)
+  const told = (form, potType, side, seats) => effectsAt(OFFSET_FORMS[form], { potType, band: 3, side, seats }).map((x) => x + 0);
+  for (const seats of [2, 6]) for (const [potType, side] of [[0, 0], [1, 1], [1, -1], [2, 1], [2, -1], [3, 1], [3, -1]]) {
+    const [limped, reraised] = [Number(potType === 0), Number(potType === 2 || potType === 3)];
+    const what = `${potType} ${side} ${seats}`;
+    assert.deepEqual(told('O1', potType, side, seats), [1], what);
+    assert.deepEqual(told('O2', potType, side, seats), [1, side], what);
+    assert.deepEqual(told('O3', potType, side, seats), [1, side, limped, reraised], what);
+    assert.deepEqual(told('O4', potType, side, seats), [1, side, limped, reraised, reraised ? side : 0], what);
+    assert.deepEqual(told('O5', potType, side, seats), [1, side, limped, reraised, Number(seats === 2)], what);
+  }
+});
+
+test('F11: a fit whose whole numbers read the order of the situations is an error, not a table', () => {
+  // (one class, an even showdown, three pairs of targets that add up to a tie one way round alone: a review's case)
+  const pair = { classes: 1, W: Float64Array.of(1), E: Float64Array.of(0.5), combos: Float64Array.of(1) };
+  const some = [[0.1, 0.9], [0.6538, 0.3462], [0.7493, 0.2508]].map(([x, y]) => ({ potType: 1, side: 1, band: 3, seats: 2, ranges: [[1], [1]], reach: [[1], [1]], shares: [[x], [y]] }));
+  const [there, back] = [some, [...some].reverse()].map((list_) => fitOffset(pair, list_, 'O1').effects);
+  assert.notDeepEqual(there, back);
+  for (const list_ of [some, [...some].reverse()]) assert.throws(() => effectsOfForm(pair, list_, 'O1'), /reads the order of the situations/);
+  assert.deepEqual(effectsOfForm(pair, some.slice(1), 'O1'), fitOffset(pair, some.slice(1), 'O1').effects);
 });
 
 // ---------------------------------------------------------------- the fit

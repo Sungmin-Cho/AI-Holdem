@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { LIMITS, VALIDATION_MIX, decideForm, endOfHistory, formScorer, groupsOf, sharesBy, takenOf } from '../training/preflop-solver/eqr-forms.js';
+import { FORM_NAMES, LIMITS, VALIDATION_MIX, chooseForm, decideForm, endOfHistory, formScorer, groupsOf, sharesBy, takenOf } from '../training/preflop-solver/eqr-forms.js';
 import { FLOOR, OFFSET_FORMS, offsetsOf } from '../training/preflop-solver/eqr-offset.js';
 import { flopEndsOf, lastRaiser } from '../training/preflop-solver/flop-ends.js';
 import { fitProportional } from '../training/preflop-solver/eqr-fit.js';
@@ -202,6 +202,38 @@ test('F12: what has no answer: v1\'s errors that are not told from the noise sto
   const none = scorerOf(even).score('O1');
   assert.match(none.failed, /nothing to predict/);
   assert.ok(none.beside > 0 && none.besideFailed === null, 'what is beside it does not need the parities');
+});
+
+test('F12: a fit that reads the order of the situations takes its form out of the choice', () => {
+  const one = { classes: 1, W: Float64Array.of(1), E: Float64Array.of(0.5), combos: Float64Array.of(1) };
+  const small = { two: { W: one.W, E: one.E }, more: { m: Float64Array.of(1), E: one.E } };
+  const at = (odd, [x, y]) => ({ name: `${odd} ${x}`, cell: 'raised/b3', potType: 1, band: 3, seats: 2, history: '0r250 1c', ranges: [[1], [1]], reach: [[1], [1]], shares: [[x], [y]], groups: [{ odd, shares: [[x], [y]], halves: [[[x], [y]], [[x], [y]]] }] });
+  // (three pairs of targets that add up to a tie one way round alone: a review's case)
+  const tie = [[0.1, 0.9], [0.6538, 0.3462], [0.7493, 0.2508]].map((two) => at(1, two));
+  const form = formScorer({ situations: [at(0, [0.53, 0.47]), ...tie], pair: one, models: small, v1: () => [[1], [1]] }).score('O1');
+  assert.match(form.failed, /reads the order of the situations/);
+  assert.match(form.besideFailed, /reads the order of the situations/);
+  assert.equal(form.score, null);
+});
+
+test('F12: the whole choice, from the situations to the record: every form is scored, and a reference that does better stops it', () => {
+  assert.deepEqual([...FORM_NAMES], ['P0', 'P1', 'O1', 'O2', 'O3', 'O4', 'O5']);
+  const lines = [];
+  const good = chooseForm({ situations: measured({ noise: 0.02 }), pair, models, v1, log: (line) => lines.push(line) });
+  assert.deepEqual(Object.keys(good.forms), [...FORM_NAMES]);
+  assert.equal(lines.length, 7);
+  assert.deepEqual([good.taken, good.proceed, good.conditions], ['O2', true, [true, true, true, true]], JSON.stringify(good.why));
+  assert.ok(Object.values(good.forms).every((form) => form.score > 0 && form.beside > 0));
+  // shares that a proportional rule of one row for all made: the additive forms come near, one row for all comes nearer
+  const rows = [list(C, (c) => 0.55 + 0.1 * c), list(C, (c) => 1.45 - 0.1 * c)];
+  const by = measured({ noise: 0 }).map((one) => {
+    const shares = sharesBy({ rows }, one, models).shares.map((row) => Array.from(row));
+    return { ...one, shares, groups: one.groups.map(({ odd }) => ({ odd, shares, halves: [shares, shares] })) };
+  });
+  const stopped = chooseForm({ situations: by, pair, models, v1 });
+  assert.ok(stopped.forms.P1.score < stopped.forms[stopped.taken].score && stopped.forms[stopped.taken].score < LIMITS.score, JSON.stringify([stopped.forms.P1.score, stopped.forms[stopped.taken].score]));
+  assert.deepEqual([stopped.conditions, stopped.proceed], [[true, true, true, true], false]);
+  assert.ok(stopped.why.includes('P1, which is no candidate, does better'), stopped.why.join());
 });
 
 // ---- the decision -----------------------------------------------------------------------------------------------------

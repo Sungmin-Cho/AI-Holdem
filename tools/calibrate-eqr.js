@@ -50,7 +50,7 @@ import {
 } from '../training/preflop-solver/eqr-measure.js';
 import { dealWeights, readSituation } from '../training/preflop-solver/eqr-fit.js';
 import { chooseForm, endOfHistory, groupsOf, sharesBy } from '../training/preflop-solver/eqr-forms.js';
-import { fitOffset } from '../training/preflop-solver/eqr-offset-fit.js';
+import { effectsOfForm } from '../training/preflop-solver/eqr-offset-fit.js';
 import { UNIT, errorOf, mayBeValidated, toldError, validationVerdict, wholeOf, widestDraw } from '../training/preflop-solver/eqr-verdict.js';
 import { POT_TYPES, PRODUCT_EQR, RELS, buildEqrTable, offsetDefinition, realization, sprBand } from '../training/preflop-solver/eqr.js';
 import { HAND_CLASSES, cardStr, comboCount } from '../shared/poker-eval.js';
@@ -134,17 +134,16 @@ export const drawnByValidation = (plan, population = flopPopulation) => plan.val
 async function preflopRanges({ out, pass, tablesDir, threads, log, seams }) {
   const { plan, population } = seams;
   if (pass === 'p2') throw usage('the ranges of p2 are taken over (take)');
-  const from = pass === 'p3' ? 'p2' : pass === 'p4' ? 'p3' : candidateOf(out);
   let moved = null;
   if (pass === 'p3') {
     const { proceed, why } = formOf(out, seams, { again: true, log });
     if (!proceed) throw usage(`the measurement does not go on: ${why.join('; ')} (ask)`);
   } else if (pass === 'p4') {
     // (why there is a fourth pass stays with its ranges: the check is the next candidate's by then)
-    moved = movedMost(out, from, seams);
+    moved = movedMost(out, 'p3', seams);
     if (moved <= MOVED) throw usage('p4 is for a candidate whose ranges moved: those of p3 stand still');
   }
-  const { table } = PASSES[pass] === 'calibration' ? lineageOf(out, from, seams) : openedFor(out, pass, seams);
+  const { table } = solvedWith(out, pass, seams);
   const list = plan[PASSES[pass]];
   const games = new Map();
   for (const situation of list) {
@@ -198,7 +197,7 @@ async function preflopRanges({ out, pass, tablesDir, threads, log, seams }) {
   const file = path.join(out, pass, 'ranges.json');
   writeAtomic(file, json({ schema: 1, pass, plan: plan.sha, code: measureCode(), eqr, ...(moved === null ? {} : { moved }), situations }));
   log(`${file}: ${situations.length} situations on table ${eqr.id}`);
-  if (pass === 'check') movedMost(out, from, seams, log);
+  if (pass === 'check') movedMost(out, candidateOf(out), seams, log);
 }
 
 /**
@@ -217,6 +216,18 @@ export function loadRanges(out, pass, { plan, handed = HANDED }) {
   }
   if (ranges.code !== measureCode()) throw new Error(`the ranges of ${pass} were made by other code: they are made again`);
   return { ...ranges, solves: solveCode() };
+}
+/** The table the ranges of a pass are solved with, as lineageOf has it (of a validation, if it is open). */
+function solvedWith(out, pass, seams) {
+  if (PASSES[pass] !== 'calibration') return openedFor(out, pass, seams);
+  return lineageOf(out, pass === 'p3' ? 'p2' : pass === 'p4' ? 'p3' : candidateOf(out), seams);
+}
+/** The ranges of a pass as what comes after them reads them: solved with the table they are to be solved with, and no other. */
+function rangesOf(out, pass, seams) {
+  const table = pass === 'p2' ? null : solvedWith(out, pass, seams).table;
+  const ranges = loadRanges(out, pass, seams);
+  if (table !== null && ranges.eqr.hash !== table.hash) throw new Error(`the ranges of ${pass} were not solved with ${table.id} as it is: they are made again`);
+  return ranges;
 }
 
 // ---- the flops --------------------------------------------------------------------------------------------------------
@@ -245,8 +256,7 @@ const aboutSeconds = ({ situation: { pot, behind }, task }) => { const spr = beh
 
 async function solveFlops({ out, pass, seconds, only, threads, log, seams }) {
   if (pass === 'p2') throw usage('the flops of p2 are taken over (take)');
-  if (PASSES[pass] !== 'calibration') openedFor(out, pass, seams);
-  const ranges = loadRanges(out, pass, seams);
+  const ranges = rangesOf(out, pass, seams);
   return solveWanted(ranges.situations.filter(({ name, cell }) => only === null || `${cell} ${name}`.includes(only)).flatMap((situation) => situation.flops.map(({ k, name }) => ({ situation, k, ...flopTask(situation, name, 'light') }))),
     { out, pass, seconds, threads, log, seams });
 }
@@ -278,7 +288,7 @@ async function solveWanted(wanted, { out, pass, seconds, threads, log, seams }) 
 async function takeOver({ out, from, threads, log, seams }) {
   const { plan, handed = HANDED } = seams;
   if (from === null || !path.isAbsolute(from) || path.resolve(from) === path.resolve(out)) throw usage('--from is the absolute path of another folder');
-  for (const trace of ['validation', 'reserve']) if (fs.existsSync(path.join(from, trace))) throw usage(`${from} has a ${trace}: what was seen of it is no part of a calibration (ask)`);
+  for (const trace of ['validation', 'reserve', 'opened.json']) if (fs.existsSync(path.join(from, trace))) throw usage(`${from} has a ${trace}: what was seen of it is no part of a calibration (ask)`);
   const text = readText(path.join(from, 'p2', 'ranges.json'));
   if (sha256Hex(text) !== handed.ranges) throw new Error('the ranges of p2 are not the ones that were handed over');
   const ranges = JSON.parse(text);
@@ -306,8 +316,7 @@ function leftOut(pass, { plan, population }) {
 const sumsKey = (ranges, without) => sha256Hex(canonicalJson({ code: measureCode(), ranges: ranges.situations.map((one) => one.ranges), without }));
 
 async function makeSums({ out, pass, threads, log, seams }) {
-  if (PASSES[pass] !== 'calibration') openedFor(out, pass, seams);
-  const ranges = loadRanges(out, pass, seams);
+  const ranges = rangesOf(out, pass, seams);
   const without = leftOut(pass, seams);
   const at = performance.now();
   const population = seams.population(without);
@@ -381,7 +390,7 @@ function fitTable({ out, pass, log, seams }) {
   if (!FITTED.includes(pass)) throw usage(`a table is fitted to ${FITTED.join(', ')}`);
   const { form, sha, proceed, why } = formOf(out, seams);
   if (!proceed) throw usage(`the measurement does not go on: ${why.join('; ')} (ask)`);
-  const ranges = loadRanges(out, pass, seams);
+  const ranges = rangesOf(out, pass, seams);
   const { sums } = loadSums(out, pass, ranges, seams);
   const curves = [];
   const situations = ranges.situations.map((situation, s) => {
@@ -407,13 +416,8 @@ function fitTable({ out, pass, log, seams }) {
   onItsOwn(situations, built, log);
   log(`${path.join(out, pass, 'table.json')}: ${form}, ${effects.length} effects, the largest correction ${built.most.toFixed(3)} of the pot, hash ${built.hash}, as v2 ${releaseHash(built)}`);
 }
-/** The effects of a form from the situations of a measured file. The equations have one answer, whatever order they are added up in: another is an error. */
-export function effectsOf(form, situations) {
-  const read = situations.map((one) => ({ ...one, ...readSituation(one), side: endOfHistory(one.history, one.seats).side }));
-  const [effects, turned] = [read, [...read].reverse()].map((list) => fitOffset(pairOf(), list, form).effects);
-  if (JSON.stringify(effects) !== JSON.stringify(turned)) throw new Error('the fit reads the order of the situations');
-  return effects;
-}
+/** The effects of a form from the situations of a measured file. */
+export const effectsOf = (form, situations) => effectsOfForm(pairOf(), situations.map((one) => ({ ...one, ...readSituation(one), side: endOfHistory(one.history, one.seats).side })), form);
 
 // ---- the form ----------------------------------------------------------------------------------------------------------
 /** What a halves.json says of the forms: the record of form.json without its sources. Its whole numbers are all that is read. */
@@ -573,8 +577,7 @@ function judge({ out, pass, log, seams }) {
   const { plan } = seams;
   // (the curves are those of the candidate's own fit: another fit's are refused)
   const { table, curves } = openedFor(out, pass, seams);
-  const ranges = loadRanges(out, pass, seams);
-  if (ranges.eqr.hash !== table.hash) throw new Error(`the ranges of the ${pass} were not solved with the candidate`);
+  const ranges = rangesOf(out, pass, seams);
   const { sums, total } = loadSums(out, pass, ranges, seams);
   const situations = ranges.situations.map((situation, s) => {
     // (the curve of the calibration's first situation of the same cell and group, or of the cell: it has seen none of these flops)
@@ -613,7 +616,7 @@ function checkPlanned(stored, plan, population) {
   list.forEach((situation, s) => {
     const one = stored.situations[s];
     const drawn = flopsOf(situation, stored.pass, { used, population }).map(({ name }) => name);
-    if (one.name !== situationName(situation) || `${POT_TYPES[one.potType]}/b${one.band}` !== situation.cell || one.flops.join() !== drawn.join() || one.draws.length !== drawn.length) throw new Error(`${situationName(situation)}: not the planned situation, or not its draws`);
+    if (one.name !== situationName(situation) || situationName(one) !== one.name || one.cell !== situation.cell || one.group !== situation.group || `${POT_TYPES[one.potType]}/b${one.band}` !== situation.cell || one.flops.join() !== drawn.join() || one.draws.length !== drawn.length) throw new Error(`${situationName(situation)}: not the planned situation, or not its draws`);
   });
 }
 
@@ -658,8 +661,8 @@ export function reportOf(stored, table, verdict) {
 const TREE_CELLS = Object.freeze(['4bet/b2', '3bet/b2']);
 /** The first situation of the two small cells, each on four of its flops, solved on the standard tree too, and how far its class shares move: a limit that is told, not a rule. */
 async function otherTree({ out, pass, seconds, threads, log, seams }) {
-  if (pass !== 'p3' && pass !== 'p4') throw usage('the trees are of p3 or p4');
-  const ranges = loadRanges(out, pass, seams);
+  if (pass !== candidateOf(out)) throw usage('the trees are of the pass the candidate was fitted to');
+  const ranges = rangesOf(out, pass, seams);
   const chosen = TREE_CELLS.map((cell) => ranges.situations.find((one) => one.cell === cell)).map((situation) => ({ situation, flops: situation.flops.length === 8 ? situation.flops.filter(({ k }) => k % 2 === 0) : situation.flops }));
   const wanted = (tree) => chosen.flatMap(({ situation, flops }) => flops.map(({ k, name }) => ({ situation, k, ...flopTask(situation, name, tree) })));
   const left = await solveWanted([...wanted('light'), ...wanted('standard')], { out, pass, seconds, threads, log, seams });

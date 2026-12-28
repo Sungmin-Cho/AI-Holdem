@@ -9,7 +9,7 @@
 // (What the ranges owe to the first pass, which saw all eight flops, is not parted: the score is one of these ranges, and may lean to either side.)
 import { invalid } from './errors.js';
 import { OFFSET_FORMS, offsetShares, offsetsOf } from './eqr-offset.js';
-import { equationsOf, fitOffset } from './eqr-offset-fit.js';
+import { effectsOfForm, equationsOf } from './eqr-offset-fit.js';
 import { dealWeights, fitProportional, predictedShares } from './eqr-fit.js';
 import { lastRaiser } from './flop-ends.js';
 
@@ -72,7 +72,7 @@ export function formScorer({ situations, pair, models, v1, seen = () => {} }) {
   const equations = (item) => { if (!made.has(item)) made.set(item, equationsOf(pair, item.one)); return made.get(item); };
   const tableOf = (name, list, of) => {
     try {
-      if (REFERENCES[name] === undefined) return { effects: fitOffset(pair, list.map(({ one }) => one), name, list.map(equations)).effects };
+      if (REFERENCES[name] === undefined) return { effects: effectsOfForm(pair, list.map(({ one }) => one), name, list.map(equations)) };
       const cell = list.filter(({ one }) => REFERENCES[name](one) === REFERENCES[name](of));
       return cell.length === 0 ? null : { rows: fitProportional(pair, cell.map(({ one }) => one)).map((row) => Float64Array.from(row, (x) => x / 1000)) };
     } catch (error) { throw noFit(error.message); }

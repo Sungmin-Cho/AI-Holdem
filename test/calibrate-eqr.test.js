@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 import { CALIBRATION_FLOPS, HANDED, decisionOf, drawnByValidation, effectsOf, flopsOf, loadPlan, main, measureCode, measureSources, readFlop, releaseHash, reportOf, situationName, taskBy, verdictOf } from '../tools/calibrate-eqr.js';
 import { FLOP_STOP, digestOf, flopTask, solveCode, solveFlop, solveSources } from '../tools/eqr-flop-solve.js';
 import { everyFlop } from '../tools/eqr-flop-sums.js';
-import { HANDS, canonicalFlop, facingOf, flopClasses, flopPopulation, handClass, handIndex, solveRange } from '../training/preflop-solver/eqr-measure.js';
+import { HANDS, canonicalFlop, centred, drawnShares, equitiesOf, facingOf, flopClasses, flopPopulation, handClass, handIndex, solveRange, strengthOf } from '../training/preflop-solver/eqr-measure.js';
 import { UNIT } from '../training/preflop-solver/eqr-verdict.js';
 import { buildTree } from '../training/preflop-solver/tree.js';
 import { lazyTree } from '../training/solver/kernel-tree.js';
@@ -41,7 +41,7 @@ const at = (seats, bb, cell, index, extra = {}) => ({ seats, bb, ante: 100, hist
 const PLAN = Object.freeze({
   sha: 'a plan of the test',
   calibration: ['limped/b4', 'raised/b3', '3bet/b3', '4bet/b2'].flatMap((cell) => [at(2, 25, cell, 0), at(6, 25, cell, 1, { boards: 4 })]),
-  validation: [at(2, 30, 'raised/b3', 0), at(4, 30, 'raised/b3', 1)],
+  validation: [at(2, 30, 'raised/b3', 0, { group: '3IP' }), at(4, 30, 'raised/b3', 1, { group: '2OOP' })], // (a group the calibration has in the cell, though not first; one it has not)
   reserve: [at(2, 50, 'raised/b3', 0)],
 });
 const POTS = { 'limped/b4': [0, 4, 300, 1500], 'raised/b3': [1, 3, 600, 1800], '3bet/b2': [2, 2, 1500, 3000], '3bet/b3': [2, 3, 1500, 4500], '4bet/b2': [3, 2, 3000, 5000] };
@@ -167,6 +167,23 @@ test('E13: from solved flops to the table and the verdict; what the validation m
   await go('verdict', 'validation');
   const stored = read(out, 'validation', 'validation.json');
   assert.equal(fs.readFileSync(file, 'utf8'), tableText);
+  // Each draw is read by the candidate's curve of the same cell and group, or by the first of the cell: worked out again here, and by no other curve is it the same.
+  const { curves } = read(out, 'p3', 'curves.json');
+  assert.deepEqual(curves.map(({ cell, group }) => `${cell} ${group}`).slice(2, 4), ['raised/b3 2IP', 'raised/b3 3IP']);
+  const written = read(out, 'validation', 'ranges.json').situations;
+  const added_ = read(out, 'validation', 'sums.json');
+  const numbers = (text) => { const raw = Buffer.from(text, 'base64'); return new Float64Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.length)); };
+  const drawOf = (s, k, at_) => {
+    const one = written[s];
+    const sums = added_.sums[s].map(({ mass, terms }) => ({ mass: numbers(mass), terms: numbers(terms) }));
+    const { name } = one.flops[k];
+    const cards = canonicalFlop([0, 2, 4].map((i) => cardInt(name.slice(i, i + 2))));
+    const { players } = readFlop(out, flopTask(one, name, 'light'));
+    const equities = equitiesOf(cards, [one.ranges[1], one.ranges[0]]);
+    const { count } = flopClasses().find((flop) => flop.name === name);
+    return centred([0, 1].map((p) => drawnShares(sums[p], added_.total, { count, ...players[p], strength: strengthOf(cards), equity: equities[p] }, curves[at_].curves[p])), one.ranges, sums).shares.map((row) => Array.from(row, (x) => Math.round(x * 1e6)));
+  };
+  for (const [s, right] of [[0, 3], [1, 2]]) for (let at_ = 0; at_ < curves.length; at_ += 1) (at_ === right ? assert.deepEqual : assert.notDeepEqual)(stored.situations[s].draws[0], drawOf(s, 0, at_), `situation ${s} by curve ${at_}`);
   assert.deepEqual(stored.candidate, { id: 'v2-p3', hash: table.hash, release: releaseHash(table) });
   assert.ok(stored.situations.every(({ draws }) => draws.flat(2).some((x) => x % 100 !== 0)), 'the draws are kept to the millionth: a verdict turns on less than a ten-thousandth');
   assert.ok(stored.verdict.v1.squared > stored.verdict.candidate.squared);
@@ -182,7 +199,7 @@ test('E13: from solved flops to the table and the verdict; what the validation m
   assert.throws(() => again_(stored, buildEqrTable(offsetDefinition({ ...bent, id: 'v2' }))), /another table/);
   // of the plan, and of its draws: another plan, a flop that was not drawn, two draws the other way round, one draw fewer
   const change = (make) => { const copy = structuredClone(stored); make(copy.situations[0], copy); return copy; };
-  for (const make of [(one, file) => { file.plan = 'another'; }, (one) => { one.flops[2] = LISTED[0]; }, (one) => { one.flops = [...one.flops].reverse(); }, (one) => { one.draws.pop(); }, (one) => { one.band = 4; }, (one, file) => { file.situations.reverse(); }]) assert.throws(() => again_(change(make)), /not of this plan|not the planned situation/, String(make));
+  for (const make of [(one, file) => { file.plan = 'another'; }, (one) => { one.flops[2] = LISTED[0]; }, (one) => { one.flops = [...one.flops].reverse(); }, (one) => { one.draws.pop(); }, (one) => { one.band = 4; }, (one, file) => { file.situations.reverse(); }, (one) => { one.history = '0l 1r250 0c'; }, (one) => { one.seats = 4; }, (one) => { one.group = '2IP'; }, (one) => { one.cell = 'raised/b4'; }]) assert.throws(() => again_(change(make)), /not of this plan|not the planned situation/, String(make));
   assert.ok(stored.situations.some(({ flops }) => new Set(flops).size < flops.length), 'a flop drawn twice counts twice');
 
   // One draw of one situation changed: that draw's estimate changes, and nothing else of what was estimated.
@@ -242,7 +259,9 @@ test('E13: from solved flops to the table and the verdict; what the validation m
 
   // Ranges that another table was solved with are not judged by, and a draw that is missing makes no verdict.
   fs.writeFileSync(path.join(out, 'validation', 'ranges.json'), JSON.stringify({ ...ranges, eqr: { id: 'v2-p3', hash: 'another' } }));
-  await assert.rejects(go('verdict', 'validation'), /were not solved with the candidate/);
+  const more = [];
+  for (const command of ['flops', 'sums', 'verdict']) await assert.rejects(go(command, 'validation', { solveFlop: standIn(other, more), addUp: async () => { more.push(command); } }), /the ranges of validation were not solved with v2-p3 as it is/, command);
+  assert.deepEqual(more, [], 'nothing was solved or added up for them');
   fs.writeFileSync(path.join(out, 'validation', 'ranges.json'), JSON.stringify(ranges));
   fs.rmSync(target);
   await assert.rejects(go('verdict', 'validation'), /is not solved yet/);
@@ -325,6 +344,10 @@ test('E13: stopped and gone on with is the same table; a file half written, or o
   for (const command of ['flops', 'sums', 'fit']) await assert.rejects(two_.go(command, 'p3', { solveFlop: standIn(truth, asked) }), /the ranges of p3 were made by other code/, command);
   assert.equal(asked.length, 0);
   assert.equal(read(whole, 'p3', 'table.json').source.code, measureCode());
+  // ranges another table was solved with: of a pass of the calibration too
+  fs.writeFileSync(path.join(parts, 'p3', 'ranges.json'), JSON.stringify({ ...ranges, eqr: { id: 'v2-p2', hash: 'another' } }));
+  for (const command of ['flops', 'sums', 'fit', 'trees']) await assert.rejects(two_.go(command, 'p3', { solveFlop: standIn(truth, asked) }), /the ranges of p3 were not solved with v2-p2 as it is/, command);
+  assert.equal(asked.length, 0);
   // ranges of another plan
   fs.writeFileSync(path.join(parts, 'p3', 'ranges.json'), JSON.stringify({ ...ranges, plan: 'another' }));
   await assert.rejects(two_.go('flops', 'p3'), /not of this plan/);
@@ -332,7 +355,7 @@ test('E13: stopped and gone on with is the same table; a file half written, or o
 
 // ---- the adapters ---------------------------------------------------------------------------------------------------------
 /** A preflop solver that has solved nothing: every action of every class has the probability `chance(node, action, class)` before they are made to add up. */
-const preflopStandIn = (chance, { confirmed = true, seen = [] } = {}) => async ({ spec, tables }) => {
+const preflopStandIn = (chance, { confirmed = true, converged = true, seen = [] } = {}) => async ({ spec, tables }) => {
   const tree = buildTree(spec, tables);
   const strategy = new Float64Array(tree.edges * 169);
   for (const node of tree.nodes) for (let c = 0; c < 169; c += 1) {
@@ -341,7 +364,7 @@ const preflopStandIn = (chance, { confirmed = true, seen = [] } = {}) => async (
     all.forEach((x, i) => { strategy[(node.edge0 + i) * 169 + c] = x / total; });
   }
   seen.push(spec);
-  return { step: async () => ({ done: true }), close: async () => ({ confirmed }), result: async () => ({ converged: true, iterations: 25, hashes: { model: { classes: 169 } }, nodes: tree.nodes.map(({ seat, history, actions }) => ({ seat, history, actions: [...actions] })), strategy }) };
+  return { step: async () => ({ done: true }), close: async () => ({ confirmed }), result: async () => ({ converged, iterations: 25, hashes: { model: { classes: 169 } }, nodes: tree.nodes.map(({ seat, history, actions }) => ({ seat, history, actions: [...actions] })), strategy }) };
 };
 const DUEL = Object.freeze({ sha: 'a plan of two seats', calibration: [{ seats: 2, bb: 25, ante: 100, history: '0r250 1c', cell: 'raised/b3', group: '2IP', why: 'most reached', index: 0, boards: 8 }, { seats: 2, bb: 15, ante: 100, history: '0l 1k', cell: 'limped/b4', group: '2', why: 'most reached', index: 0, boards: 8 }], validation: [], reserve: [] });
 
@@ -370,6 +393,9 @@ test('E13: from a preflop result to the ranges of its flop solves: who acts firs
   const close = read(out, 'p3', 'ranges.json').situations[0];
   assert.deepEqual([close.reach[0][5], close.ranges[0][5]], [3450, 0.0034]);
   await assert.rejects(go({ startPreflop: preflopStandIn(chance, { confirmed: false }) }), /was not seen to end/);
+  const before = contents(out);
+  await assert.rejects(go({ startPreflop: preflopStandIn(chance, { converged: false }) }), /did not reach its target/);
+  assert.deepEqual(contents(out), before);
 });
 
 /**
@@ -562,7 +588,14 @@ test('F13: the second pass is taken over whole and as it was, or not at all', as
   await nothing(go('take', null, {}, '--from', out), { exitCode: 2 });
   await nothing(go('take', null, {}, '--from', 'there'), { exitCode: 2 });
   // a folder that has seen anything of a validation
-  for (const trace of ['validation', 'reserve']) { fs.mkdirSync(path.join(from, trace)); await nothing(go('take', null, {}, '--from', from), { exitCode: 2, message: new RegExp(`has a ${trace}`) }); fs.rmdirSync(path.join(from, trace)); }
+  const solved_ = [];
+  for (const [trace, make] of [['validation', (at_) => fs.mkdirSync(at_)], ['reserve', (at_) => fs.mkdirSync(at_)], ['opened.json', (at_) => fs.writeFileSync(at_, '{}')]]) {
+    make(path.join(from, trace));
+    await nothing(go('take', null, { solveFlop: standIn(near, solved_) }, '--from', from), { exitCode: 2, message: new RegExp(`has a ${trace}`) });
+    fs.renameSync(path.join(from, trace), path.join(out, '..', `${path.basename(from)}-${trace}`));
+    t.after(() => fs.rmSync(path.join(out, '..', `${path.basename(from)}-${trace}`), { recursive: true, force: true }));
+  }
+  assert.deepEqual(solved_, [], 'no solve was started for it');
   // other ranges than those named; ranges of another plan
   await nothing(go('take', null, { handed: { ...seams.handed, ranges: 'f'.repeat(64) } }, '--from', from), /not the ones that were handed over/);
   await nothing(go('take', null, { plan: { ...PLAN, sha: 'another' } }, '--from', from), /not of this plan/);
@@ -811,21 +844,26 @@ test('E13: the passes from the preflop solves on: the fourth from the check that
   await refused(solved('p4', 9), /not of the table of p3/);
 });
 
-test('two situations on another tree: four flops of each, and how far the shares move', async (t) => {
-  const out = folder(t);
+test('two situations on another tree, of the candidate\'s pass: four flops of each, and how far the shares move', async (t) => {
   const plan = { ...PLAN, calibration: ['limped/b4', 'raised/b3', '3bet/b2', '4bet/b2'].flatMap((cell) => [at(2, 25, cell, 0), at(6, 25, cell, 1)]) };
-  writeRanges(out, 'p3', plan.calibration, { id: 'v2-p2', hash: 'h' });
+  const { out, go, second, fitted } = measurement(t, near, { plan });
+  await second();
+  await refused(go('trees', 'p2'), /of the pass the candidate was fitted to/);
+  await fitted('p3', 'p2');
   const trees = [];
   // (the standard tree gives the first player more, by the class and by the flop)
   const more = (c, flop) => 0.02 + 0.03 * (scatter(c, 8) - 0.5) + 0.01 * (flop.charCodeAt(0) % 3);
   const solver = async (one) => { trees.push(one.task.tree.bet.length); return standIn((p, c, flop) => 0.5 + (p === 0 ? 1 : -1) * (one.task.tree.bet.length > 1 ? more(c, flop) : 0))(one); };
-  await assert.rejects(main(['trees', '--out', out, '--pass', 'p2'], { log: quiet, plan, population, solveFlop: solver }), { exitCode: 2 });
-  await main(['trees', '--out', out, '--pass', 'p3'], { log: quiet, plan, population, solveFlop: solver });
+  // (once there is a fourth pass its ranges are the ones; the light tree's flops are there already, by another stand-in, and are solved again by this one)
+  await fitted('p4', 'p3');
+  await refused(go('trees', 'p3'), /of the pass the candidate was fitted to/);
+  fs.rmSync(path.join(out, 'flops'), { recursive: true });
+  await go('trees', 'p4', { solveFlop: solver });
   assert.deepEqual([trees.filter((n) => n === 1).length, trees.filter((n) => n > 1).length], [8, 8]);
-  const { situations } = read(out, 'p3', 'trees.json');
+  const { situations } = read(out, 'p4', 'trees.json');
   assert.deepEqual(situations.map(({ cell, flops }) => [cell, flops.length]), [['4bet/b2', 4], ['3bet/b2', 4]]);
   // by hand: a class moves by the mean of what it gains on the four flops, each by what its hands meet there and by what the flop stands for
-  const written = read(out, 'p3', 'ranges.json').situations;
+  const written = read(out, 'p4', 'ranges.json').situations;
   for (const { name, cell, flops, squared, first } of situations) {
     const one = written.find((row) => row.name === name && row.cell === cell);
     assert.deepEqual(flops, one.flops.filter(({ k }) => k % 2 === 0).map((flop) => flop.name));
