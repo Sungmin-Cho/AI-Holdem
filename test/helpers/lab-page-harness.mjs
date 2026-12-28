@@ -16,6 +16,8 @@ export const deferred = () => { let resolve; const promise = new Promise((done) 
 export const turnOver = () => new Promise((resolve) => { setImmediate(resolve); });
 export async function until(predicate, what) {
   for (let round = 0; round < 500; round += 1) { if (predicate()) return; await turnOver(); }
+  // (What answers from another process or over a socket takes longer than turns of this loop.)
+  for (let round = 0; round < 1000; round += 1) { if (predicate()) return; await new Promise((resolve) => { setTimeout(resolve, 5); }); }
   assert.fail(`never: ${what}`);
 }
 

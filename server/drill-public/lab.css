@@ -43,6 +43,9 @@
 .lab-crumb-sep { color: var(--c-text-3); }
 .lab-node { display: grid; gap: var(--sp-3); min-width: 0; }
 .lab-node > .ui-segmented { justify-self: start; }
+/* Three ranges beside the strategy (#521): as many lines as they need, a seat's name in one piece. */
+.lab-node > .lab-seats { flex-wrap: wrap; max-width: 100%; }
+.lab-seats > button { white-space: nowrap; }
 .lab-node-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); font-weight: 600; }
 .lab-actions { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-1); }
 .lab-action { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-height: var(--tap); }
@@ -108,6 +111,13 @@
 .lab .brand { font-size: var(--fs-16); white-space: nowrap; }
 .lab .brand-sub { color: var(--c-text-2); font-weight: 400; }
 .lab .header-spacer { flex: 1; }
+
+/* What each of three players could still gain (#521). */
+.lab-gains { justify-self: start; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.lab-gains caption { caption-side: top; text-align: left; padding-bottom: var(--sp-1); color: var(--c-text-2); }
+.lab-gains th, .lab-gains td { padding: var(--sp-1) var(--sp-2); border-bottom: 1px solid var(--c-line); text-align: right; }
+.lab-gains th:first-child { text-align: left; }
+.lab-gains .is-most th, .lab-gains .is-most td { font-weight: 700; }
 
 /* Push/fold and ICM tabs */
 .lab-stacks { display: grid; gap: var(--sp-2); }
