@@ -44,7 +44,7 @@ export function endOfHistory(history, seats) {
 export function sharesBy(table, { potType, band, seats, history, ranges }, models, { real: two = seats === 2 } = {}) {
   const C = ranges[0].length;
   const { W, E } = two ? models.two : { W: null, E: models.more.E };
-  if (table.rows !== undefined) return { shares: predictedShares('proportional', { classes: C, W, E }, ranges, table.rows, two ? null : models.more.m), floor: 0 };
+  if (table.rows !== undefined) return { shares: predictedShares({ classes: C, W, E }, ranges, table.rows, two ? null : models.more.m), floor: 0 };
   const { side, lowerFirst } = endOfHistory(history, seats);
   const by = (pair) => (lowerFirst ? pair : [pair[1], pair[0]]); // (out of position first, or by the seats: it is its own way back)
   const reach = by(ranges).map((row) => (two ? Float64Array.from(row) : Float64Array.from(row, (x, c) => x * models.more.m[c])));

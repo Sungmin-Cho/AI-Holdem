@@ -46,7 +46,7 @@ import { createIcmSlot, ICM_LIMITS } from './lab-icm-slot.js';
 import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
 import { APART_KIND, apartRow, appendTrainerRow, countApart, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
-import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_EQR, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { labDescriptor, labExpects, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_EQR, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
 import { preflopEstimator } from '../training/preflop-solver/footprint.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
@@ -1854,12 +1854,12 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   }
   /**
    * The finished result of a spec hash: one held, or one of the cache (then held), or null. It is the one asked for (checkResult),
-   * in the utility it was asked in (`utility`: the request's, undefined for chip EV; #498 PR-B2b).
+   * in the utility it was asked in and with the figures its table asks for (labExpects of the lab request as read; #498 PR-B2b, PR-C2).
    */
-  function finishedResult(hash, identity, seats, utility) {
+  function finishedResult(hash, identity, request) {
     const held = preKept.get(hash);
     if (held) { keepResult(hash, held.result); return held.result; }
-    const read = readCachedResult(hash, { expect: { identity, seats, utility }, ...cacheOptions() });
+    const read = readCachedResult(hash, { expect: { identity, ...labExpects(request) }, ...cacheOptions() });
     if (read !== null) keepResult(hash, read);
     return read;
   }
@@ -1896,7 +1896,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     return record;
   }
   function resultOfRecord(record) {
-    const result = finishedResult(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
+    const result = finishedResult(record.specHash, record.identity, record.request);
     if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
     return result;
   }
@@ -1908,7 +1908,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       treeOf(game) { const { spec, tables } = parsedOf(game); return buildTree(spec, tables); },
       find(game) {
         const { request, hash, identity } = parsedOf(game);
-        const result = finishedResult(hash, identity, 2, undefined);
+        const result = finishedResult(hash, identity, request);
         if (result === null) return null;
         if (result.converged !== true) return { reason: 'preflop-unconverged' };
         const held = heldOf(request, result);
@@ -1934,7 +1934,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // A finished result of the request, as a record of a new id (nothing is solved, nothing live is looked at), or null. `limitMs`: null
   // for a hit that took nothing; a start that took the place says the deadline it had (#498 PR-B2b review r5).
   function finishedRecord(parsed, limitMs = null) {
-    const result = finishedResult(parsed.hash, parsed.identity, parsed.request.seats, parsed.utility);
+    const result = finishedResult(parsed.hash, parsed.identity, parsed.request);
     if (result === null) return null;
     const solveId = `${PREFLOP_MARK}${id()}`;
     keepRecord({ solveId, specHash: parsed.hash, request: parsed.request, identity: parsed.identity, limitMs,
@@ -2084,7 +2084,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     if (pastDeadline(entry)) { void endPreflop(entry, 'failed', 'LAB_TIMEOUT'); return; }
     let result = null;
     try { result = decodeResult(bytes); } catch { result = null; }
-    if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, seats: entry.request.seats, utility: entry.utility })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }
+    if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, ...labExpects(entry.request) })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }
     writeCachedResult(entry.specHash, bytes, cacheOptions());
     keepResult(entry.specHash, result);
     void endPreflop(entry, 'done');
@@ -2830,7 +2830,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       const record = pre?.solveId === solveId ? null : preRecords.get(solveId);
       if (record === undefined) throw coded('LAB_NOT_FOUND', 'unknown solve');
       if (record === null || record.state !== 'done') { const payload = { preflop: preflopMetaOf(solveId) }; send(payload); return payload; }
-      const result = finishedResult(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
+      const result = finishedResult(record.specHash, record.identity, record.request);
       if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
       const payload = { preflop: preflopMeta(record), summary: summaryOf(result, record.request) };
       await release([], handing(send, () => send(payload)));

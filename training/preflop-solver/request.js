@@ -6,6 +6,7 @@
 // and 'payouts' of B1 and B2a are no longer told).
 import { isWinnerTakeAll, normalizePayouts } from '../../shared/payouts.js';
 import { ICM_OUTCOME } from './icm-ends.js';
+import { PRODUCT_EQR } from './eqr.js';
 import { PreflopError, invalid } from './errors.js';
 import { specHash } from './identity.js';
 import { tableModelIdentity } from './model.js';
@@ -67,6 +68,11 @@ export function preflopLabRequest(input) {
  * same spec.
  */
 export const labUtilityOf = (prizes) => (prizes === undefined || prizes === null ? undefined : { kind: 'icm', prizes: [...prizes], outcome: ICM_OUTCOME });
+/**
+ * What a result of a request is held to besides its hash and its model (lab-view.js checkResult): its seats, its utility, and whether it tells how much of
+ * the flops was given up (#498 PR-C2: chips on an additive table; in prize money nobody gives up).
+ */
+export const labExpects = ({ seats, prizes, eqr = 'v1' }) => ({ seats, utility: labUtilityOf(prizes), floor: prizes === undefined && PRODUCT_EQR[eqr]().effects !== undefined });
 
 /** The model kind a solve of that many seats reads: the joint models up to three seats, the independent one above. */
 export const labModelKind = (seats) => (seats === 2 ? 'joint2' : seats === 3 ? 'joint3' : 'independent');

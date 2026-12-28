@@ -329,34 +329,59 @@ test('B2b caps: a six-seat result in prize money whose caps keep three seats at 
 });
 
 // ---------------------------------------------------------------- the calibrated table (#498 PR-C2, DESIGN §14.3.8)
-test('C2: what a result on table v2 says of its flop ends: where the numbers come from, how far off they were, what they cannot say', () => {
-  const line = abstractionLine('eqr-v2-calibrated');
-  for (const said of [/표 v2/, /헤즈업 플랍 풀이/, /칩 EV/, /작은 트리/, /같은 스택의 판/, /상황 24개/, /추정했습니다|구별되지 않았습니다/, /팟보다 많이 가져가는 강한 패/, /실제보다 낮게/]) assert.match(line, said);
+const V2 = (extra = {}) => ({ seats: 2, utility: { kind: 'chip' }, abstraction: ['tree-v2', 'eqr-v2-calibrated'], flopFloor: { flopMass: 0.4, flooredMass: 0, flooredShare: 0 }, ...extra });
+const PRIZES = (prizes, extra = {}) => V2({ utility: { kind: 'icm', prizes, outcome: 'icm-outcome-v1' }, flopFloor: undefined, seats: prizes.length, ...extra });
+
+test('C2: what a result on table v2 says of its flop ends: where the numbers come from, how far off they were, and in chips that a strong hand may take more than the pot', () => {
+  const line = abstractionLine('eqr-v2-calibrated', V2());
+  for (const said of [/표 v2/, /헤즈업 플랍 풀이/, /칩 EV/, /작은 트리/, /같은 스택의 판/, /상황 24개/, /추정했습니다|구별되지 않았습니다/, /보정을 더하고 상대의 보정을 뺍니다/, /강한 패의 몫은 팟을 넘을 수 있습니다/]) assert.match(line, said);
   // the numbers are the validation's, and v1's is said to be v1's
   const { situations, v2, v1 } = EQR_V2_FOUND;
   assert.ok(line.includes(`상황 ${situations}개`) && line.includes(`v1은 약 ${v1.points}%p`));
   if (v2.kind !== 'unresolved') assert.ok(line.includes(`RMS ${v2.kind === 'about' ? '약 ' : ''}${v2.points}%p`));
-  assert.doesNotMatch(line, /보정 전|정답|GTO/);
-  assert.doesNotMatch(line, /ICM/);
-  // in prize money: that the fit was in chips
-  const icm = { utility: { kind: 'icm', prizes: [6000, 4000], outcome: 'icm-outcome-v1' }, seats: 2, abstraction: [] };
-  assert.match(abstractionLine('eqr-v2-calibrated', icm), /맞춘 풀이는 칩 EV이고 ICM으로 맞추지 않았습니다/);
+  assert.doesNotMatch(line, /보정 전|정답|GTO|ICM|상금/);
   // v1 is said as it was
   assert.equal(abstractionLine('eqr-v1-uncalibrated'), '플랍까지 간 끝의 실현 에퀴티(EQR)는 표 v1의 값이고, 보정 전입니다.');
 });
 
-test('C2: what of table v2 was not measured is said by labels of their own: a filled band, three seats carried over', () => {
-  assert.match(abstractionLine('flop-bands-filled'), /재지 않은 SPR 구간/);
-  const three = abstractionLine('three-seat-realization-carried');
-  for (const said of [/헤즈업에서 옮긴 값/, /3인 플랍으로 검증하지 않았습니다/, /덧셈 정규화/, /−0\.024보다 작아지지는 않습니다/]) assert.match(three, said);
-  assert.doesNotMatch(three, /0\.057|0\.0084|표 v1/, 'nothing that was measured of v1');
-  // with prizes: cut at 0, how much of the reached mass that was, and what a decomposed solve keeps
-  const icm = (abstraction, clippedShare) => ({ utility: { kind: 'icm', prizes: [5000, 3000, 2000], outcome: 'icm-outcome-v1' }, seats: 4, abstraction, icmClip: { clippedShare } });
-  const cut = abstractionLine('three-seat-realization-carried', icm(['three-way-rank-16'], 0.0123));
-  for (const said of [/헤즈업에서 옮긴 값/, /0에서 잘라 다시 나눕니다/, /1\.23%/, /분해한 선형 부분의 오차/]) assert.match(cut, said);
-  assert.doesNotMatch(abstractionLine('three-seat-realization-carried', icm([], 0)), /분해한/);
-  // (the names do not read as a table's: `eqr-<id>-<status>`)
-  for (const label of ['flop-bands-filled', 'three-seat-realization-carried']) assert.doesNotMatch(label, /^eqr-(.+)-([a-z]+)$/);
+test('C2: what a gain is on table v2 is said of every result in chips; how much was given up only where something was', () => {
+  const meaning = /몫이 0보다 작은 분류는 팟을 포기한 것으로 정산합니다\..*이득은 그 정산을 평균 전략의 것으로 두고 프리플랍 선택만 바꿔 얻는 값이라, 바꾼 뒤 다시 정산한 이득과 다를 수 있습니다\./;
+  const shares = [[0, null], [0.0123, '1.23%'], [0.00004, '0.01% 미만'], [null, null], [undefined, null]];
+  for (const [share, told] of shares) {
+    const line = abstractionLine('eqr-v2-calibrated', V2({ flopFloor: share === undefined ? undefined : { flopMass: share === null ? 0 : 0.4, flooredMass: 0.4 * (share ?? 0), flooredShare: share } }));
+    assert.match(line, meaning, `${share}`);
+    if (told === null) assert.doesNotMatch(line, /가 그렇습니다/, `${share}`); else assert.ok(line.includes(`딜 가운데 ${told}가 그렇습니다.`), line);
+  }
+  assert.match(abstractionLine('eqr-v2-calibrated'), meaning, 'without a summary too');
+});
+
+test('C2: in prize money table v2 says that no share is above the pot and that it was fitted in chips; nobody gives up', () => {
+  for (const prizes of [[6000, 4000], [5000, 3000, 2000]]) {
+    const line = abstractionLine('eqr-v2-calibrated', PRIZES(prizes));
+    assert.match(line, /상금 모드에서는 강한 패의 몫이 팟을 넘지 못합니다\. 맞춘 풀이는 칩 EV이고 ICM으로 맞추지 않았습니다\.$/);
+    assert.doesNotMatch(line, /포기|넘을 수 있습니다|이득은/);
+  }
+  // prizes that change with chips linearly: still no multiple of chip EV, since the shares are cut in prize money alone; on v1 as it was
+  const [two, three] = [[6000, 4000], [5000, 2500, 2500]];
+  for (const prizes of [two, three]) {
+    const line = abstractionLine('icm-outcome-v1', PRIZES(prizes));
+    assert.match(line, /칩 변화에 비례합니다\. 다만 플랍 끝의 몫을 0과 팟 전체 사이로 자르는 것은 상금 모드뿐이라 값이 칩 EV의 상수배와 다를 수 있습니다\.$/);
+    assert.doesNotMatch(line, /상수배입니다/);
+  }
+  const onV1 = (prizes) => abstractionLine('icm-outcome-v1', PRIZES(prizes, { abstraction: ['eqr-v1-uncalibrated'] }));
+  assert.match(onV1(two), /그래서 값은 칩 EV의 상수배입니다\.$/);
+  assert.match(onV1(three), /다만 3인 플랍 끝의 음의 몫은 ICM에서만/);
+  assert.equal(abstractionLine('icm-outcome-v1', PRIZES([5000, 3000, 2000])), abstractionLine('icm-outcome-v1', PRIZES([5000, 3000, 2000], { abstraction: [] })), 'other prizes as they were');
+});
+
+test('C2: three seats on the flop are said to be v1\'s, not calibrated, on table v2 alone', () => {
+  const said = ' 3인 플랍의 값은 표 v2에서도 보정하지 않은 표 v1의 값입니다.';
+  const icm = (abstraction) => PRIZES([5000, 3000, 2000], { abstraction, icmClip: { clippedShare: 0.0123 } });
+  for (const of of [(abstraction) => V2({ seats: 3, abstraction }), icm]) {
+    const [now, old] = [['eqr-v2-calibrated', 'eqr-three-additive'], ['eqr-v1-uncalibrated', 'eqr-three-additive']].map((labels) => abstractionLine('eqr-three-additive', of(labels)));
+    assert.equal(now, `${old}${said}`);
+  }
+  assert.equal(abstractionLine('eqr-three-additive').includes('v2'), false);
 });
 
 test('C2: the EVs that were compared on table v1 say so on a result of v2, and are worded as they were on one of v1', () => {

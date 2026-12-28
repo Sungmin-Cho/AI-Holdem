@@ -376,13 +376,113 @@
       "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
       "bytes": 48
     },
+    "ante, asked for: flop d-1-flop-3": {
+      "sha256": "4a91813b314b40d0b3c507522aa57dbabbe23230925827fa843490f382dbb730",
+      "bytes": 60
+    },
     "ante: turn d-1-turn-6": {
       "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
       "bytes": 48
     },
+    "ante, asked for: turn d-1-turn-6": {
+      "sha256": "4a91813b314b40d0b3c507522aa57dbabbe23230925827fa843490f382dbb730",
+      "bytes": 60
+    },
     "ante: river d-1-river-8": {
       "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
       "bytes": 48
+    },
+    "ante, asked for: river d-1-river-8": {
+      "sha256": "4a91813b314b40d0b3c507522aa57dbabbe23230925827fa843490f382dbb730",
+      "bytes": 60
+    },
+    "ante: the list&ante=1": {
+      "sha256": "19fc52fdf7e73c942a400c4fea2e6eed82105a74570be7c410351ca15c0de1c7",
+      "bytes": 414
+    },
+    "ante: the list&street=flop&ante=1": {
+      "sha256": "cee39a4f70bfedc3a24cdcd7cb6efbef8d3a95ea712ec6ce6600e63f872a81a6",
+      "bytes": 207
+    },
+    "ante at six seats: the list": {
+      "sha256": "ec81d697bbc667cf34e2fe56984ea06f9700c7ffe8c1f78a734e2a641c0b15dd",
+      "bytes": 392
+    },
+    "ante at six seats: the flop's list": {
+      "sha256": "02a824b1693fe307cae77216e79e043497276395ba684be86ed782a2d45fef9b",
+      "bytes": 195
+    },
+    "ante at six seats: flop d-1-flop-7": {
+      "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
+      "bytes": 48
+    },
+    "ante at six seats, asked for: flop d-1-flop-7": {
+      "sha256": "86cd7e7db7067966397fcee8871ac000259997fd9bc7a3ce944dec998b915cbf",
+      "bytes": 2878
+    },
+    "ante at six seats: turn d-1-turn-10": {
+      "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
+      "bytes": 48
+    },
+    "ante at six seats, asked for: turn d-1-turn-10": {
+      "sha256": "fa08c8810f3e1cfa62e5bd05bcdd9e9921f96c317ab161152472f77e0e0bb277",
+      "bytes": 3472
+    },
+    "ante at six seats: river d-1-river-12": {
+      "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
+      "bytes": 48
+    },
+    "ante at six seats, asked for: river d-1-river-12": {
+      "sha256": "7162934e07f3554fe9b1f8afd91c6de183f2a973696b0259e04ce2f695fda74d",
+      "bytes": 3498
+    },
+    "ante at six seats: the list&ante=1": {
+      "sha256": "a46b29765fc93c24821b2ba5cb6acd9f1f132bac24e8fa04e7a77e56e9de72d7",
+      "bytes": 388
+    },
+    "ante at six seats: the list&street=flop&ante=1": {
+      "sha256": "11509d2473905a8fba5fcfb827526a884bf6db3135f1c439484ada0411e4e43f",
+      "bytes": 192
+    },
+    "ante, too shallow: the list": {
+      "sha256": "ec81d697bbc667cf34e2fe56984ea06f9700c7ffe8c1f78a734e2a641c0b15dd",
+      "bytes": 392
+    },
+    "ante, too shallow: the flop's list": {
+      "sha256": "02a824b1693fe307cae77216e79e043497276395ba684be86ed782a2d45fef9b",
+      "bytes": 195
+    },
+    "ante, too shallow: flop d-1-flop-7": {
+      "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
+      "bytes": 48
+    },
+    "ante, too shallow, asked for: flop d-1-flop-7": {
+      "sha256": "4a91813b314b40d0b3c507522aa57dbabbe23230925827fa843490f382dbb730",
+      "bytes": 60
+    },
+    "ante, too shallow: turn d-1-turn-10": {
+      "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
+      "bytes": 48
+    },
+    "ante, too shallow, asked for: turn d-1-turn-10": {
+      "sha256": "4a91813b314b40d0b3c507522aa57dbabbe23230925827fa843490f382dbb730",
+      "bytes": 60
+    },
+    "ante, too shallow: river d-1-river-12": {
+      "sha256": "8379d34a59322a6d858877f2c1422273a78942cfab291f5da19ac965c84adb6a",
+      "bytes": 48
+    },
+    "ante, too shallow, asked for: river d-1-river-12": {
+      "sha256": "4a91813b314b40d0b3c507522aa57dbabbe23230925827fa843490f382dbb730",
+      "bytes": 60
+    },
+    "ante, too shallow: the list&ante=1": {
+      "sha256": "3ae9ee215b638cc4ee0a874cce61383fef126318c6076cebbc629f977eb6f538",
+      "bytes": 444
+    },
+    "ante, too shallow: the list&street=flop&ante=1": {
+      "sha256": "d21f69ab2f2eaae24c596002dab8dab4f07c64417bb148d39c9924e16f0cf96b",
+      "bytes": 220
     },
     "the solve": {
       "sha256": "d4e11c0d7952d067b60fef1c1b84ba6be6cf720af214882a41bb00028a123e22",
@@ -401,20 +501,20 @@
       "bytes": 15267
     },
     "presets": {
-      "sha256": "784937c6c12ae1cb3bbdca27998d8b6092605b2f3c8e1d02d914cf7788e83dbc",
-      "bytes": 10133
+      "sha256": "bb6da80f797eec58e173a1954f79cb5a1496728595551f732686ba8d795ee2da",
+      "bytes": 10115
     },
     "presets?solvedRanges=0": {
-      "sha256": "784937c6c12ae1cb3bbdca27998d8b6092605b2f3c8e1d02d914cf7788e83dbc",
-      "bytes": 10133
+      "sha256": "bb6da80f797eec58e173a1954f79cb5a1496728595551f732686ba8d795ee2da",
+      "bytes": 10115
     },
     "presets?solvedRanges=": {
-      "sha256": "784937c6c12ae1cb3bbdca27998d8b6092605b2f3c8e1d02d914cf7788e83dbc",
-      "bytes": 10133
+      "sha256": "bb6da80f797eec58e173a1954f79cb5a1496728595551f732686ba8d795ee2da",
+      "bytes": 10115
     },
     "presets?other=1": {
-      "sha256": "784937c6c12ae1cb3bbdca27998d8b6092605b2f3c8e1d02d914cf7788e83dbc",
-      "bytes": 10133
+      "sha256": "bb6da80f797eec58e173a1954f79cb5a1496728595551f732686ba8d795ee2da",
+      "bytes": 10115
     }
   }
 }
