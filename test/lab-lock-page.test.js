@@ -550,6 +550,26 @@ test('a hand locked by hand, a class open, whose views went with a failure: the 
   assert.ok(state.more?.extra, 'its values are on the page again');
 });
 
+test('the opponent\'s view of another node of a hand locked by hand, a class open, is read again without the class too: of the hand, not of the locked node (c5)', async (t) => {
+  // (The hand is the one with a locked decision; the node on screen, its root, is not locked — astra c5.)
+  const { page, reads } = await heldHand(t);
+  const { state } = page.controller;
+  await page.controller.back(0);
+  await page.settled();
+  await page.controller.select('AA');
+  await page.settled();
+  assert.deepEqual([page.controller.heldAt([0]), page.controller.heldAt(state.path)].map(Boolean), [true, false], 'the root is not the locked node');
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+  page.press('에퀴티');
+  await page.settled();
+  assert.deepEqual([state.more, state.detail], [null, 'AA'], 'its views went with the failure, the class did not');
+  const before = reads().length;
+  page.press('상대 레인지');
+  await page.settled();
+  assert.deepEqual(reads().slice(before), [{ solveId: 'locked-1', revision: 80, path: [], extra: true }]);
+  assert.deepEqual([Boolean(state.more?.extra), state.detail], [true, null], 'its values are on the page again, no class open');
+});
+
 test('a solve that holds as many locks as it may offers no other: the lock of a node says why, and none is opened or sent (c3)', async (t) => {
   // (The route takes at most 64 decisions; a 65th was sent, and refused for its form — astra c3.)
   const page = await open(t, { svc: lockService() });
