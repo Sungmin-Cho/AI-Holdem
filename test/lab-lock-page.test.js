@@ -433,14 +433,16 @@ const EQUITIES = { classes: [{ cls: 'AA', value: 0.8276 }] };
 const equityCell = (page) => page.$('lab-view').querySelector('[data-lab-cell="node:equity:AA"]')?.getAttribute('aria-label') ?? null;
 const viewsAgain = (page) => page.$('lab-view').querySelector('[data-lab="views-again"]');
 
-test('a decision of the host\'s locked by hand has the views asked of it: another view, or one picked while covered, reads its node again, not compared (c3)', async (t) => {
-  // (Its comparison's views are read beside the comparison; a locked one has none, and was read in the comparison's way: the
-  // answer was dropped, and the read again with it — astra c3.)
+/** A played hand on a service of the views, its host's decision (`[0]`) compared, then locked by hand and solved again (revision 80):
+ * the page, the reads of the locked solve's nodes, and how many comparisons were asked for. */
+async function heldHand(t) {
   const svc = lockService({ presets: { ...LOCKS, labViews: 1 }, answers: PLAYED });
   const node = svc.answers['/api/lab/node'];
+  // (As the service does: the combos of a class only when one is asked for.)
   svc.answers['/api/lab/node'] = (body, query) => {
     const said = node(body, query);
-    return !said.ok ? said : { ...said, ...(body.extra ? { extra: VIEWED } : {}), ...(body.equity ? { equity: EQUITIES } : {}) };
+    return !said.ok ? said : { ...said, ...(body.extra ? { extra: { ...VIEWED, ...(body.detail ? { detail: [{ value: 1.5, made: 'overpair', draws: [] }] } : {}) } } : {}),
+      ...(body.equity ? { equity: { ...EQUITIES, ...(body.detail ? { detail: [0.8276] } : {}) } } : {}) };
   };
   const page = await open(t, { svc, search: `?game=${GAME}&hand=3` });
   await page.settled();
@@ -459,8 +461,15 @@ test('a decision of the host\'s locked by hand has the views asked of it: anothe
   page.svc.at(80, 'done', { locks: lockOf([[0]]) });
   await page.poll();
   await page.settled();
-  const { state } = page.controller;
   const reads = () => page.svc.sent('/api/lab/node').map((request) => request.body).filter((body) => body.solveId === 'locked-1');
+  return { page, reads, grades };
+}
+
+test('a decision of the host\'s locked by hand has the views asked of it: another view, or one picked while covered, reads its node again, not compared (c3)', async (t) => {
+  // (Its comparison's views are read beside the comparison; a locked one has none, and was read in the comparison's way: the
+  // answer was dropped, and the read again with it — astra c3.)
+  const { page, reads, grades } = await heldHand(t);
+  const { state } = page.controller;
   assert.deepEqual(reads(), [{ solveId: 'locked-1', revision: 80, path: [0], extra: true }]);
   assert.ok(state.more?.extra, 'its values are on the page');
   // A view picked while the page is covered: read once it is back. While that read waits its turn (behind another gate
@@ -501,6 +510,28 @@ test('a decision of the host\'s locked by hand has the views asked of it: anothe
   assert.match(page.view(), /고정한 노드는 채점하지 않습니다/);
 });
 
+test('the views owed to another node of a hand locked by hand are read of that node, with the class open there (c4)', async (t) => {
+  // (Read of the host's own decision in its place, or without the class: astra c4.)
+  const { page, reads, grades } = await heldHand(t);
+  const { state } = page.controller;
+  await page.controller.back(0);
+  await page.settled();
+  await page.controller.select('AA');
+  await page.settled();
+  assert.deepEqual(reads().at(-1), { solveId: 'locked-1', revision: 80, path: [], detail: 'AA', extra: true });
+  const before = reads().length;
+  page.hide();
+  page.controller.setView('equity');
+  await page.settled();
+  assert.equal(reads().length, before, 'not read while the page is covered');
+  page.back();
+  await page.settled();
+  assert.deepEqual(reads().slice(before), [{ solveId: 'locked-1', revision: 80, path: [], detail: 'AA', extra: true, equity: true }]);
+  assert.deepEqual([state.path, state.steps, state.detail], [[], [], 'AA']);
+  assert.equal(equityCell(page), 'AA: 승률 83%', page.view());
+  assert.equal(grades(), 1, 'not compared');
+});
+
 test('a solve that holds as many locks as it may offers no other: the lock of a node says why, and none is opened or sent (c3)', async (t) => {
   // (The route takes at most 64 decisions; a 65th was sent, and refused for its form — astra c3.)
   const page = await open(t, { svc: lockService() });
@@ -533,6 +564,27 @@ test('a solve that holds as many locks as it may offers no other: the lock of a 
   await page.settled();
   assert.equal(page.controller.lockDraft(), null, 'nothing opened');
   assert.equal(starts(page).length, sent, 'nothing sent');
+});
+
+test('at the limit of locks a locked decision is let go of as at any other number: the limit is of the others (c4)', async (t) => {
+  const page = await open(t, { svc: lockService() });
+  await riverSolved(page);
+  const others = Array.from({ length: 63 }, (_, i) => [1, i]);
+  const stands = async (iteration, paths) => { page.svc.at(iteration, 'done', { locks: lockOf(paths) }); await page.poll(); await page.settled(); };
+  lockButton(page).click();
+  await page.settled();
+  write(page, ['100', '0']);
+  page.press('고정하고 다시 풀기');
+  await page.settled();
+  await stands(80, [[], ...others]);
+  assert.equal(page.controller.heldLocks().length, 64);
+  assert.equal(page.view().includes(LAB_LOCK_FULL_KO), false, page.view());
+  // (The button of the node, not one of the list of locks.)
+  page.press('이 노드 고정 풀기');
+  await page.settled();
+  assert.deepEqual(starts(page).at(-1).locks, others.map((path) => ({ path, frequencies: null })));
+  await stands(120, others);
+  assert.ok(lockButton(page), 'and may be locked again');
 });
 
 const cellOf = (n, shares) => ({ n, actions: Object.fromEntries(Object.entries(shares).map(([kind, share]) => [kind, { k: Math.round(share * n), share, low: 0, high: 1 }])) });

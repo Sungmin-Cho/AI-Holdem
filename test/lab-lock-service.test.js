@@ -215,7 +215,8 @@ test('a solve with locks that failed says where it stood and nothing it measured
 });
 
 test('a solve with locks whose solver ends after it measured is failed, and says nothing it measured, standing or running (c3)', async (t) => {
-  // The child exits (no failed event): the service marks the solve failed and lets it go, its state as it was (astra c3).
+  // The child exits (no failed event): the service marks the solve failed and lets it go. One that stood keeps the state it
+  // had (`done`), so what it measured is left out by the mark alone (astra c3); one that ran is `failed` by its state too.
   const FAILED = ['decisions', 'elapsedMs', 'hands', 'iteration', 'locks', 'revision', 'running', 'solveId', 'spotId', 'state', 'stopped', 'target'];
   for (const [what, event] of [['standing', { event: 'done', status: status({ iteration: 80, revision: 80, measuredAt: 80, exploitabilityBb: 0.5, exploitabilityShare: 0.1, converged: true }) }],
     ['running', { event: 'progress', status: status({ iteration: 20, revision: 20, measuredAt: 20, exploitabilityBb: 0.5, exploitabilityShare: 0.1, running: true, stopped: null }) }]]) {
