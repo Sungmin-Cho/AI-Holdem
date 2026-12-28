@@ -485,6 +485,48 @@ for (const [says, answer] of Object.entries(GATE_SAYS)) for (const from of [0, 1
   });
 }
 
+test('an "open" too old to count is not followed by another question while the page is out of view', async (t) => {
+  for (const street of ['turn', 'flop']) {
+    const page = await compared(t, street);
+    const early = page.svc.hold('/api/lab/gate');
+    page.checkGate();
+    await early.reached;
+    page.hide();
+    page.endMinute();
+    const asked = page.svc.sent('/api/lab/gate').length;
+    early.go();
+    await page.settled();
+    assert.equal(page.svc.sent('/api/lab/gate').length - asked, 0, `${street}: nobody would see what it lets through`);
+    saysNothing(page, `${street}: out of view`);
+    page.back();
+    await page.settled();
+    assert.deepEqual([page.svc.sent('/api/lab/gate').length - asked, accuracies(page)], [1, [SAID]], `${street}: asked as it comes back`);
+  }
+});
+
+test('nor while a measurement run the large-field lane was told of is being applied: the page is locked, and the next look asks', async (t) => {
+  for (const street of ['turn', 'flop']) {
+    const page = await compared(t, street);
+    const { svc, controller } = page;
+    await controller.setMode('fieldIcm');
+    await page.settled();
+    const early = svc.hold('/api/lab/gate');
+    page.checkGate();
+    await early.reached;
+    svc.locked = 'GRID_LOCKED';
+    svc.refusals['/api/lab/field-icm'] = { ok: false, code: 'GRID_LOCKED' };
+    await controller.icmRun(controller.FIELD_ROUTE, {}, 30_000);
+    const asked = svc.sent('/api/lab/gate').length;
+    early.go();
+    await page.settled();
+    assert.deepEqual([svc.sent('/api/lab/gate').length - asked, controller.state.locked], [0, true], `${street}: what the lane was told stands`);
+    svc.locked = null;
+    page.checkGate();
+    await page.settled();
+    assert.deepEqual([svc.sent('/api/lab/gate').length - asked, controller.state.locked], [1, false], `${street}: the run is over`);
+  }
+});
+
 test('an "open" asked for after the minute counts for a minute itself: not once the machine has slept over it', async (t) => {
   for (const street of ['turn', 'flop']) for (const [run, wake, again] of [[true, 130_000, 1], [true, 400_000, 1], [false, 129_999, 0], [false, 130_000, 1], [false, 400_000, 1]]) {
     const what = `${street} ${wake}${run ? ', a run open' : ''}`;
