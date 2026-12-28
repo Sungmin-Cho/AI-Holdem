@@ -1,10 +1,11 @@
 import { after } from 'node:test';
 import { createHash, randomBytes } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { processStartTime } from '../../engine/process-identity.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createPrivateDirectory } from '../../shared/platform-files.js';
+import { aclProofScript, privateAclAllowed, recordProofEvent, windowsPowerShellEnvironment } from '../../shared/platform-files.js';
 
 const ownedDirs = [];
 const ownedServers = [];
@@ -90,14 +91,105 @@ function directoryState(entry) {
   return { state: 'owned', stat };
 }
 
-export function createOwnedTempDir(prefix = 'ai-holdem-test-') {
+// #520: on Windows one private directory cost two PowerShell children (createPrivateDirectory compiles a P/Invoke to
+// create it, then a second child proves it). One child now creates and proves several with the same DACL; each call
+// renames one to the requested prefix, which keeps its identity, owner and DACL. The first batch holds one directory,
+// so a file that needs one pays for one, and at most 15 empty directories are left by a process that dies.
+export const PRIVATE_BATCH_SIZES = Object.freeze([1, 4, 16]);
+const BATCH_TIMEOUT_MS = 60_000;
+// Taken at import, so a test that later mocks fs or child_process does not reach the pool's own calls.
+const io = { lstat: fs.lstatSync, readdir: fs.readdirSync, rmdir: fs.rmdirSync, rename: fs.renameSync, spawn: spawnSync };
+const pools = new Map(); // batch maker -> { ready: [{ dir, dev, ino }], batches }
+
+// What createPrivateDirectory passes to CreateDirectoryW, then the product's ACL reading of every directory made.
+function batchScript(dirs) {
+  const paths = dirs.map((dir) => `'${dir.replaceAll("'", "''")}'`).join(',');
+  return [
+    "$ErrorActionPreference='Stop'",
+    '$me=[System.Security.Principal.WindowsIdentity]::GetCurrent().User',
+    '$acl=New-Object System.Security.AccessControl.DirectorySecurity',
+    '$acl.SetOwner($me)',
+    '$acl.SetAccessRuleProtection($true,$false)',
+    "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me,'FullControl','ContainerInherit,ObjectInherit','None','Allow')))",
+    `foreach($p in @(${paths})) { if ([System.IO.Directory]::Exists($p)) { exit 2 }; [void][System.IO.Directory]::CreateDirectory($p,$acl) }`,
+    aclProofScript(dirs),
+  ].join('; ');
+}
+
+// `count` new private directories directly under `root`, all proved private, or an error and none of them left.
+export function createPrivateBatch(root, count, { spawn = io.spawn } = {}) {
+  const dirs = Array.from({ length: count }, () => path.join(root, `ai-holdem-pool-${randomBytes(16).toString('hex')}`));
+  const started = performance.now();
+  let result;
+  try {
+    result = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+      ['-NoProfile', '-NonInteractive', '-Command', batchScript(dirs)],
+      { env: windowsPowerShellEnvironment(), encoding: 'utf8', timeout: BATCH_TIMEOUT_MS, maxBuffer: 1024 * 1024, windowsHide: true });
+    if (result.status !== 0 || String(result.stderr ?? '').trim()) {
+      throw new Error(`status=${result.status} error=${result.error?.code ?? 'none'} stderr=${String(result.stderr ?? '').trim().slice(0, 300)}`);
+    }
+    const proofs = JSON.parse(String(result.stdout ?? '').replace(/^\uFEFF/, ''));
+    if (!Array.isArray(proofs) || proofs.length !== count) throw new Error(`proofs ${Array.isArray(proofs) ? proofs.length : typeof proofs}/${count}`);
+    const rejected = proofs.findIndex((proof) => !privateAclAllowed(proof, true));
+    if (rejected !== -1) throw new Error(`acl ${JSON.stringify(proofs[rejected]).slice(0, 400)}`);
+    return dirs.map((dir) => {
+      const stat = io.lstat(dir, { bigint: true });
+      if (!stat.isDirectory() || io.readdir(dir).length) throw new Error(`not an empty directory: ${path.basename(dir)}`);
+      return { dir, dev: stat.dev, ino: stat.ino };
+    });
+  } catch (error) {
+    // Only the names of this batch, and only empty ones: rmdir removes nothing that holds anything.
+    for (const dir of dirs) { try { io.rmdir(dir); } catch { /* never made, or not ours to remove */ } }
+    throw new Error(`PRIVATE_FIXTURE_BATCH_FAILED ${error.message}`, { cause: error });
+  } finally {
+    recordProofEvent({
+      kind: 'fixture-batch',
+      paths: count,
+      ms: Math.round(performance.now() - started),
+      status: result?.status ?? null,
+      timedOut: result?.error?.code === 'ETIMEDOUT',
+    });
+  }
+}
+
+// A virus scanner or indexer can hold a directory just made; the rename is retried like the removal below.
+function renameOwned(from, to) {
+  const deadline = Date.now() + (process.platform === 'win32' ? 10_000 : 0);
+  for (;;) {
+    try {
+      io.rename(from, to);
+      return;
+    } catch (error) {
+      if (!['EPERM', 'EBUSY', 'EACCES'].includes(error.code) || Date.now() >= deadline) throw error;
+      sleepSync(50);
+    }
+  }
+}
+
+function takePooled(prefix, createBatch) {
+  let pool = pools.get(createBatch);
+  if (!pool) pools.set(createBatch, pool = { ready: [], batches: 0 });
+  if (!pool.ready.length) {
+    const size = PRIVATE_BATCH_SIZES[Math.min(pool.batches, PRIVATE_BATCH_SIZES.length - 1)];
+    pool.ready.push(...createBatch(os.tmpdir(), size));
+    pool.batches += 1;
+  }
+  const [entry] = pool.ready;
+  const stat = io.lstat(entry.dir, { bigint: true });
+  if (!stat.isDirectory() || stat.dev !== entry.dev || stat.ino !== entry.ino || io.readdir(entry.dir).length) {
+    throw new Error('pooled owned fixture changed before it was handed out');
+  }
+  const dir = path.join(os.tmpdir(), `${prefix}-${randomBytes(16).toString('hex')}`);
+  renameOwned(entry.dir, dir);
+  pool.ready.shift();
+  return dir;
+}
+
+export function createOwnedTempDir(prefix = 'ai-holdem-test-', { createBatch = process.platform === 'win32' ? createPrivateBatch : null } = {}) {
   if (!/^[a-z0-9][a-z0-9-]{0,48}$/i.test(prefix)) {
     throw new TypeError('owned fixture prefix must be a short safe token');
   }
-  const dir = process.platform === 'win32'
-    ? path.join(os.tmpdir(), `${prefix}-${randomBytes(16).toString('hex')}`)
-    : fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
-  if (process.platform === 'win32') createPrivateDirectory(dir);
+  const dir = createBatch ? takePooled(prefix, createBatch) : fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
   const real = fs.realpathSync(dir);
   const stat = fs.lstatSync(dir, { bigint: true });
   if (path.dirname(real) !== fs.realpathSync(os.tmpdir()) || !stat.isDirectory()) {
@@ -191,6 +283,10 @@ after(async () => {
       evidence.push({ kind: 'process', label: entry.label, pid: entry.pid, dead: false, error: error.message });
       console.log(cleanupFailureLine({ kind: 'process', label: entry.label, pid: entry.pid }, error));
     }
+  }
+  // What was made and never handed out goes with the rest, under the same identity check.
+  for (const pool of pools.values()) {
+    for (const entry of pool.ready.splice(0)) ownedDirs.push({ dir: entry.dir, real: entry.dir, dev: entry.dev, ino: entry.ino });
   }
   for (const entry of ownedDirs.reverse()) {
     try {
