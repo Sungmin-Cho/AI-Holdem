@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { CALIBRATION_FLOPS, HANDED, decisionOf, drawnByValidation, effectsOf, flopsOf, loadPlan, main, measureCode, measureSources, readFlop, releaseHash, reportOf, situationName, taskBy, verdictOf } from '../tools/calibrate-eqr.js';
+import { CALIBRATION_FLOPS, FOURBET, HANDED, RULED, decisionOf, drawnByValidation, effectsOf, flopsOf, fourbetOf, loadPlan, main, measureCode, measureSources, readFlop, releaseHash, reportOf, situationName, taskBy, verdictOf } from '../tools/calibrate-eqr.js';
 import { FLOP_STOP, digestOf, flopTask, solveCode, solveFlop, solveSources } from '../tools/eqr-flop-solve.js';
 import { everyFlop } from '../tools/eqr-flop-sums.js';
 import { HANDS, canonicalFlop, centred, drawnShares, equitiesOf, facingOf, flopClasses, flopPopulation, handClass, handIndex, solveRange, strengthOf } from '../training/preflop-solver/eqr-measure.js';
@@ -44,6 +44,7 @@ const PLAN = Object.freeze({
   calibration: [...['limped/b4', 'raised/b3', '3bet/b3', '4bet/b2'].flatMap((cell) => [at(2, 25, cell, 0), at(6, 25, cell, 1, { boards: 4 })]), at(6, 40, 'raised/b3', 3, { boards: 4 })],
   validation: [at(2, 30, 'raised/b3', 0, { group: '3IP' }), at(4, 30, 'raised/b3', 1, { group: '2OOP' })], // (a group the calibration has in the cell, though not first; one it has not)
   reserve: [at(2, 50, 'raised/b3', 0)],
+  fourbet: [at(2, 80, '4bet/b2', 0), at(6, 80, '4bet/b2', 1, { group: '3OOP' })],
 });
 const POTS = { 'limped/b4': [0, 4, 300, 1500], 'raised/b3': [1, 3, 600, 1800], '3bet/b2': [2, 2, 1500, 3000], '3bet/b3': [2, 3, 1500, 4500], '4bet/b2': [3, 2, 3000, 5000] };
 const OLD = 'd'.repeat(64); // (the code that solved the second pass)
@@ -77,7 +78,7 @@ const addUp = (given, threads) => { const key = createHash('sha256').update(JSON
  * A measurement: `from`, what the older tool left (the second pass's ranges and its flop solves under that code's names), and `go`, a command on `out`.
  * `asked`: what `decide` was given each time it was asked. `opening`: where the opening record of this copy of the code would be.
  */
-function measurement(t, truth, { plan = PLAN, decision = GOES_ON } = {}) {
+function measurement(t, truth, { plan = PLAN, decision = GOES_ON, ruled = null } = {}) {
   const [out, from] = [folder(t), folder(t)];
   const situations = writeRanges(from, 'p2', plan.calibration, { id: 'v2-p1', hash: 'h' }, 'the older code', plan);
   const old = [];
@@ -92,7 +93,7 @@ function measurement(t, truth, { plan = PLAN, decision = GOES_ON } = {}) {
     }
   };
   const asked = [];
-  const seams = { log: quiet, plan, population, handed: { ranges: digest(from, 'p2', 'ranges.json'), solves: OLD }, opening: path.join(from, 'opening.json'), solveFlop: standIn(truth),
+  const seams = { log: quiet, plan, population, handed: { ranges: digest(from, 'p2', 'ranges.json'), solves: OLD }, opening: path.join(from, 'opening.json'), ruled, solveFlop: standIn(truth),
     addUp, decide: (given) => { asked.push(given); return decision; }, startPreflop: async () => { throw new Error('the preflop solver was started'); } };
   const go = (command, pass = null, more = {}, ...argv) => main([command, '--out', out, ...(pass === null ? [] : ['--pass', pass]), '--threads', '1', ...argv], { ...seams, ...more });
   const take = async () => { if (old.length === 0) await store(); await go('take', null, {}, '--from', from); };
@@ -105,6 +106,7 @@ function measurement(t, truth, { plan = PLAN, decision = GOES_ON } = {}) {
   const commit = (pass = 'validation') => fs.copyFileSync(path.join(out, `opening-${pass}.json`), seams.opening);
   return { out, from, old, situations, go, take, store, table, fitted, second, checked, commit, asked, seams };
 }
+const BESIDE = [['7sThJd', '4s9hAd'], ['6s8hTh', '2s2h7s']];
 const STARTED = { message: 'the preflop solver was started' };
 const refused = (promise, why) => assert.rejects(promise, (error) => { assert.match(error.message, why); assert.equal(error.exitCode, 2, error.stack); return true; });
 /** Every file of a folder and what is in it. */
@@ -136,6 +138,16 @@ test('the frozen plan: its hash, its situations, and the flops each is solved on
   // the reserve leaves out what either has seen
   for (const one of plan.reserve) for (const { name } of flopsOf(one, 'reserve', { used: drawn })) assert.ok(!LISTED.includes(name) && !drawn.includes(name), name);
   assert.equal(flopPopulation(LISTED).total, 21980);
+  // The two four-bet pots: of the ends that were reached often enough in the validation's games on v1 (four, of one game), of each side of the last raiser the
+  // one with the smallest digest of its name; and the first and the last flop each is drawn.
+  const least = (list) => [...list].sort((x, y) => { const [a, b] = [x, y].map((history) => createHash('sha256').update(`eqr-v2|fourbet|4|80|100|${history}`).digest('hex')); return a < b ? -1 : 1; })[0];
+  assert.deepEqual(FOURBET.map(({ history }) => history), [least(['0r230 1f 2r920 3r2116 0f 2c', '0f 1r230 2r920 3r2116 1f 2c']), least(['0r230 1r690 2r1587 3f 0f 1c', '0r230 1r690 2f 3f 0r1587 1c'])]);
+  assert.deepEqual(FOURBET.map(({ history, seats }) => endOfHistory(history, seats).side), [1, -1]);
+  assert.deepEqual(FOURBET.map(({ cell, group, boards }) => [cell, group, boards]), [['4bet/b2', '3IP', 8], ['4bet/b2', '3OOP', 8]]);
+  assert.ok(FOURBET.every((one) => !games([one]).has('4|100|100') && v.has(`${one.seats}|${one.bb}|${one.ante}`)), 'a game the validation solves');
+  const beside = FOURBET.map((one) => flopsOf(one, 'fourbet').map(({ name }) => name));
+  assert.deepEqual(beside.map((names) => [names[0], names[7]]), BESIDE);
+  assert.ok(beside.flat().every((name) => !LISTED.includes(name)));
 });
 
 test('E13: from solved flops to the table and the verdict; what the validation measures reaches neither the table nor another draw', async (t) => {
@@ -708,6 +720,41 @@ test('F13: a form that may not go on opens no pass, however often it is asked', 
   for (let k = 0; k < 2; k += 1) for (const [command, pass] of [['fit', 'p2'], ['ranges', 'p3']]) await refused(go(command, pass), /does not go on: P1, which is no candidate, does better \(ask\)/);
 });
 
+test('F13: the one form.json that was ruled on goes on, though it says not to: it, and no other; what it says stays, and the opening says by which ruling', async (t) => {
+  const decision = { ...GOES_ON, proceed: false, conditions: [true, true, true, false], why: ['the bias is above its limits'] };
+  const { out, go, take, seams, fitted, checked } = measurement(t, near, { decision });
+  await take();
+  await go('sums', 'p2');
+  await go('forms');
+  const file = path.join(out, 'p2', 'form.json');
+  const text = fs.readFileSync(file, 'utf8');
+  const ruling = { form: digest(file), code: measureCode(), failed: 'one condition', ruling: 'a ruling' };
+  await refused(go('fit', 'p2'), /does not go on/);
+  for (const other of [{ ...ruling, form: 'f'.repeat(64) }, null]) await refused(go('fit', 'p2', { ruled: other }), /does not go on/);
+  // (made by the code the ruling names, whatever code this is; by another it is refused)
+  await assert.rejects(go('fit', 'p2', { ruled: { ...ruling, code: 'e'.repeat(64) } }), /by other code/);
+  const older = text.replace(measureCode(), 'a'.repeat(64));
+  fs.writeFileSync(file, older);
+  const ruledOlder = { ...ruling, form: digest(file), code: 'a'.repeat(64) };
+  await assert.rejects(go('fit', 'p2', { ruled: ruling }), /by other code/);
+  await go('fit', 'p2', { ruled: ruledOlder });
+  const lines = [];
+  await assert.rejects(go('ranges', 'p3', { ruled: ruledOlder, log: (line) => lines.push(line) }), STARTED);
+  assert.ok(lines.some((line) => /says not to go on \(the bias is above its limits\); it goes on by a ruling: a ruling/.test(line)), lines.join());
+  // it is still worked out again: a ruling is of what halves.json says
+  await assert.rejects(go('ranges', 'p3', { ruled: ruledOlder, decide: () => ({ ...decision, taken: 'O3' }) }), /is not what halves.json says/);
+  assert.equal(fs.readFileSync(file, 'utf8'), older, 'what it says is not touched');
+  Object.assign(seams, { ruled: ruledOlder });
+  await fitted('p3', 'p2');
+  checked('p3');
+  await go('open', 'validation');
+  const record = read(out, 'opening-validation.json');
+  assert.deepEqual([record.form, record.ruled], [ruledOlder.form, ruledOlder]);
+  // the tool's own ruling is of one file, by its whole digest
+  assert.match(RULED.form, /^[0-9a-f]{64}$/);
+  assert.match(RULED.failed, /8\.4 points.*limit is 5/);
+});
+
 test('F13: the second pass\'s table is no candidate; the third\'s is, when it does well on its own data and its ranges stand still; the fourth\'s, once, when they do not', async (t) => {
   const { out, go, second, fitted, checked, table, commit } = measurement(t, near);
   await second();
@@ -792,13 +839,15 @@ test('F13: without the record of its opening in this copy of the code, or with a
   await refused(go('open', 'p3'), /the validation or the reserve/);
   await go('open', 'validation');
   const record = read(out, 'opening-validation.json');
-  assert.deepEqual(record, { schema: 1, pass: 'validation', of: 'p3', plan: PLAN.sha, code: contentsOf(measureSources()), form: digest(out, 'p2', 'form.json'), candidate: releaseHash(table('p3')), curves: digest(out, 'p3', 'curves.json'), effects: table('p3').definition.effects });
+  assert.deepEqual(record, { schema: 1, pass: 'validation', of: 'p3', plan: PLAN.sha, code: contentsOf(measureSources()), form: digest(out, 'p2', 'form.json'), candidate: releaseHash(table('p3')), curves: digest(out, 'p3', 'curves.json'), effects: table('p3').definition.effects,
+    fourbet: PLAN.fourbet.map((one) => ({ situation: situationName(one), cell: '4bet/b2', group: one.group, flops: flopsOf(one, 'fourbet', { population }).map(({ name }) => name) })) });
   await refused(go('open', 'validation'), /it is not opened again/);
+  await refused(go('open', 'fourbet'), /the validation or the reserve/);
   writeRanges(out, 'validation', PLAN.validation, { id: 'v2-p3', hash: table('p3').hash });
   const started = [];
   const all = async (why) => {
     const before = contents(out);
-    for (const command of ['ranges', 'flops', 'sums', 'verdict']) await refused(go(command, 'validation', { solveFlop: standIn(near, started), startPreflop: async () => { started.push(command); } }), why);
+    for (const pass of ['validation', 'fourbet']) for (const command of ['ranges', 'flops', 'sums', 'verdict']) await refused(go(command, pass, { solveFlop: standIn(near, started), startPreflop: async () => { started.push(command); } }), why);
     assert.deepEqual([contents(out), started], [before, []]);
   };
   await all(/is not opened in this copy of the code/);
@@ -807,6 +856,10 @@ test('F13: without the record of its opening in this copy of the code, or with a
   bent.effects[1].ip[3] += 1;
   fs.writeFileSync(seams.opening, JSON.stringify(bent));
   await all(/was opened for another effects/);
+  const redrawn = structuredClone(record);
+  redrawn.fourbet[1].flops.reverse();
+  fs.writeFileSync(seams.opening, JSON.stringify(redrawn));
+  await all(/was opened for another fourbet/);
   fs.writeFileSync(seams.opening, JSON.stringify({ ...record, pass: 'reserve' }));
   await all(/the opening record is of the reserve/);
   commit();
@@ -814,6 +867,21 @@ test('F13: without the record of its opening in this copy of the code, or with a
   await go('flops', 'validation');
   await go('sums', 'validation');
   await go('verdict', 'validation');
+  // the four-bet pots, opened with it: their ranges are the candidate's, their flops drawn, their errors told; the validation is not read again, nor written
+  const judged = contents(path.join(out, 'validation'));
+  await assert.rejects(go('ranges', 'fourbet'), STARTED);
+  writeRanges(out, 'fourbet', PLAN.fourbet, { id: 'v2-p3', hash: table('p3').hash });
+  const wrong = (p) => (p === 0 ? 0.55 : 0.45); // (the table says 0.4 of the first player, v1 says more)
+  for (const command of ['flops', 'sums', 'verdict']) await go(command, 'fourbet', { solveFlop: standIn(wrong) });
+  assert.deepEqual(contents(path.join(out, 'validation')), judged);
+  const told = read(out, 'fourbet', 'fourbet.json');
+  assert.deepEqual([told.pass, told.verdict, told.told.adopted, told.told.conditions, told.situations.map(({ name }) => name)], ['fourbet', undefined, undefined, undefined, PLAN.fourbet.map(situationName)]);
+  for (const { bias, candidate } of told.told.rows) assert.ok(Math.abs(bias / UNIT + 0.15) < 0.03 && candidate > 0, `${bias}`);
+  const { told: numbers_, ...stored } = told;
+  assert.deepEqual(fourbetOf(stored, table('p3'), PLAN, { population }), numbers_, 'told again from the whole numbers that are kept');
+  assert.throws(() => verdictOf(stored, table('p3'), PLAN, { population }), /another table/, 'and no verdict can be made of it');
+  assert.throws(() => fourbetOf({ ...stored, pass: 'validation' }, table('p3'), PLAN, { population }), /another table/);
+  assert.throws(() => fourbetOf({ ...stored, situations: [...stored.situations].reverse() }, table('p3'), PLAN, { population }), /not the planned situation/);
   // with the record in the copy another is not made, even where the folder has none
   fs.rmSync(path.join(out, 'opening-validation.json'));
   await refused(go('open', 'validation'), /it is not opened again/);

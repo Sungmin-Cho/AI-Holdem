@@ -13,13 +13,19 @@
 //   node tools/calibrate-eqr.js trees   --out DIR --pass p3|p4 [--seconds N]   DIR/P/trees.json: two situations of the pass the validation was opened
 //                                                                   for, on the standard tree as well
 //
-//   passes: p2, p3, p4 (calibration), check (the calibration's ranges on the candidate), validation, reserve
+//   passes: p2, p3, p4 (calibration), check (the calibration's ranges on the candidate), validation, reserve, fourbet (opened with the validation; reported,
+//   and in no verdict: `verdict --pass fourbet` writes DIR/fourbet/fourbet.json)
 //   --tables: the folder that holds allin3-v1.bin (default: the solver cache)    --threads: the workers of a solve (default 5)
 //
 // The order is DESIGN §14.5.6's and is held to, and with it which table a pass is solved with: p2 is taken over; `sums` and `forms` of p2, `fit` p2; p3 on
 // the table of p2, and only if form.json says to go on (it is worked out again first); `check` on the candidate, the table of p3; p4 on the table of p3, only
 // when the check finds a range moved, and then the check again, on the candidate it makes; `open`; the validation. The validation's games are not solved
 // before the candidate has done well enough on what it was fitted to and its ranges stand still.
+//
+// The form did not pass its own conditions: of four, one failed (the largest bias of a situation, less its noise, is 8.4 points of the pot where 5 is the
+// limit; the situation is of a four-bet pot, a cell the validation has none of). The third pass was opened all the same, by a ruling made after the scores
+// were seen (RULED). form.json says what it said. What the validation is of, its flops and its conditions are as they were; the four-bet pots it says
+// nothing of are measured beside it on flops of their own (FOURBET).
 //
 // A validation is opened once. That is so because the opening is registered outside this machine's folders before the validation starts, not because the
 // tool sees to it: what the tool refuses is a mistake. The four commands of a validation do nothing unless this copy of the code has the opening record and
@@ -72,7 +78,23 @@ const OPENING_FILE = path.join(ROOT, 'training/preflop-solver/eqr-v2-opening.jso
 export const HANDED = Object.freeze({ ranges: 'e7725152aa9d1e3d8b04963a29648ce84072611fd3e9b0fb3b6022a1504d1695', solves: 'd11ee2304e223138b45bdd34a8d3ff2f0f05116be5a75ed099f36cdb9fad91b6' });
 /** The first eight flops of the list issue 577 drew up to stand for all of them (its draft of 2026-12-28), copied: the calibration's flops. */
 export const CALIBRATION_FLOPS = Object.freeze(['Jc8c4d', '9c7d3h', 'AcQdTc', 'Kc4d4h', 'Qc5d2d', 'AcTd5h', 'JcJd7c', 'KcTd5c']);
-const PASSES = Object.freeze({ p2: 'calibration', p3: 'calibration', p4: 'calibration', check: 'calibration', validation: 'validation', reserve: 'reserve' });
+/**
+ * The choice of the form that goes on although form.json says not to: the sha256 of that form.json, the code that made it, and why. Any other form.json is
+ * held to what it says.
+ */
+export const RULED = Object.freeze({ form: '36a471bc1e3ef8ae73052b935f9dc607e52904a799ec1ac6cffdd4cec3ac1a6c', code: '03fe202832ba450f06a0358d06e984eef158d0a32a4de3d2928a06342791269e',
+  failed: 'the bias is above its limits: 8.4 points of the pot in one situation of a four-bet pot (4bet/b2, 6|100|100|0f 1r230 2f 3f 4r920 5f 1r2116 4c), a cell the validation has none of; the limit is 5',
+  ruling: 'msg_99e25553c1d0, 2026-12-29, after the scores were seen: the third pass is opened as an exception of this one condition; the validation decides as it was to decide, and any later condition that fails ends it' });
+/**
+ * The two four-bet pots that are measured beside the validation, on flops drawn as its are (`eqr-v2|fourbet|<situation>|<k>`). Of the validation's games,
+ * solved on table v1, the ends of a four-bet pot with two seats that are reached in a hundredth of a percent of hands or more (there are four); of those whose
+ * last raiser is in position, and of those whose is not, the one whose `eqr-v2|fourbet|<situation>` has the smallest sha256. No flop solve was looked at.
+ */
+export const FOURBET = Object.freeze([
+  { seats: 4, bb: 80, ante: 100, history: '0f 1r230 2r920 3r2116 1f 2c', cell: '4bet/b2', group: '3IP', why: 'drawn', index: 0, boards: 8 },
+  { seats: 4, bb: 80, ante: 100, history: '0r230 1r690 2r1587 3f 0f 1c', cell: '4bet/b2', group: '3OOP', why: 'drawn', index: 1, boards: 8 },
+].map((one) => Object.freeze(one)));
+const PASSES = Object.freeze({ p2: 'calibration', p3: 'calibration', p4: 'calibration', check: 'calibration', validation: 'validation', reserve: 'reserve', fourbet: 'fourbet' });
 const FITTED = Object.freeze(['p2', 'p3', 'p4']);
 
 const usage = (message) => Object.assign(new Error(message), { exitCode: 2 });
@@ -110,13 +132,15 @@ export function loadPlan(file = PLAN_FILE) {
   return Object.freeze({ sha: sha256Hex(text), ...JSON.parse(text) });
 }
 export const situationName = ({ seats, bb, ante, history }) => `${seats}|${bb}|${ante}|${history}`;
+/** The situations of a pass. */
+const listOf = (pass, plan) => (pass === 'fourbet' ? plan.fourbet ?? FOURBET : plan[PASSES[pass]]);
 const flopCards = (name) => canonicalFlop([name.slice(0, 2), name.slice(2, 4), name.slice(4, 6)]);
 const flopNamed = (name) => flopCards(name).map(cardStr).join('');
 
 /**
  * The flops a situation is solved on in a pass, as `{ k, name }` (canonical names). A calibration takes the listed flops: all eight, or every other
- * one of them for a situation of a cell with three or more. A validation draws eight from the flops the calibration did not take, the reserve from those
- * neither took (`used`: what the validation drew).
+ * one of them for a situation of a cell with three or more. A validation, and what is measured beside it, draws eight from the flops the calibration did not
+ * take, the reserve from those neither took (`used`: what the validation drew).
  */
 export function flopsOf(situation, pass, { used = [], population = flopPopulation } = {}) {
   const listed = CALIBRATION_FLOPS.map(flopNamed);
@@ -145,7 +169,7 @@ async function preflopRanges({ out, pass, tablesDir, threads, log, seams }) {
     if (moved <= MOVED) throw usage('p4 is for a candidate whose ranges moved: those of p3 stand still');
   }
   const { table } = solvedWith(out, pass, seams);
-  const list = plan[PASSES[pass]];
+  const list = listOf(pass, plan);
   const games = new Map();
   for (const situation of list) {
     const name = `${situation.seats}|${situation.bb}|${situation.ante}`;
@@ -449,17 +473,20 @@ function chooseOnce({ out, log, seams }) {
     given: 'the scores are of the ranges of the second pass, which were solved with a table of the first: that saw all eight flops, and the scores may lean to either side', ...decision }));
   log(`${file}: ${decision.taken ?? 'no form'}; ${decision.proceed ? 'the measurement goes on' : `the measurement does not go on: ${decision.why.join('; ')} (ask)`}`);
 }
-/** The chosen form: { form, sha (of form.json), proceed, why }. `again`: it is worked out again from halves.json and has to be the same. */
+/** The chosen form: { form, sha (of form.json), proceed (what it says, or what was ruled of this very file), why }. `again`: it is worked out again from halves.json and has to be the same. */
 function formOf(out, seams, { again = false, log = () => {} } = {}) {
   const file = path.join(out, 'p2', 'form.json');
   if (!fs.existsSync(file)) throw usage('no form is chosen (forms)');
   const text = readText(file);
   const { schema: _schema, halves, plan, code, given: _given, ...decision } = JSON.parse(text);
-  if (plan !== seams.plan.sha || code !== measureCode()) throw new Error('the form was chosen for another plan or by other code');
+  const sha = sha256Hex(text);
+  const ruled = sha === seams.ruled?.form;
+  if (plan !== seams.plan.sha || code !== (ruled ? seams.ruled.code : measureCode())) throw new Error('the form was chosen for another plan or by other code');
   const halvesText = readText(path.join(out, 'p2', 'halves.json'));
   if (sha256Hex(halvesText) !== halves) throw new Error('halves.json is not what the form was chosen by');
   if (again && canonicalJson(JSON.parse(JSON.stringify(decisionOf(JSON.parse(halvesText), { decide: seams.decide, log })))) !== canonicalJson(decision)) throw new Error('form.json is not what halves.json says');
-  return { form: decision.taken, sha: sha256Hex(text), proceed: decision.proceed === true, why: decision.why };
+  if (ruled) log(`form.json says not to go on (${decision.why.join('; ')}); it goes on by a ruling: ${seams.ruled.ruling}`);
+  return { form: decision.taken, sha, proceed: decision.proceed === true || ruled, why: decision.why };
 }
 
 /** The hash a table has once it is the product's v2: the same definition by that name. What is judged is what is taken in. */
@@ -529,10 +556,15 @@ function movedMost(out, pass, seams, log = () => {}) {
   log(`the most a range moved: ${((100 * most) / ALL_HANDS).toFixed(4)} points of all hands`);
   return most;
 }
-/** What a validation is opened for: the plan, the code, the choice of the form, the candidate by the hash it has as v2, its curves, and its numbers. */
+/**
+ * What a validation is opened for: the plan, the code, the choice of the form (and the ruling it goes on by), the candidate by the hash it has as v2, its
+ * curves, and its numbers; and with it the situations and the flops that are measured beside it.
+ */
 function openedAs(out, pass, of, seams) {
   const { table, curvesSha } = lineageOf(out, of, seams);
-  return { schema: 1, pass, of, plan: seams.plan.sha, code: measureCode(), form: formOf(out, seams).sha, candidate: releaseHash(table), curves: curvesSha, effects: table.definition.effects };
+  const { sha } = formOf(out, seams);
+  return { schema: 1, pass, of, plan: seams.plan.sha, code: measureCode(), form: sha, ...(sha === seams.ruled?.form ? { ruled: seams.ruled } : {}), candidate: releaseHash(table), curves: curvesSha, effects: table.definition.effects,
+    ...(pass === 'validation' ? { fourbet: listOf('fourbet', seams.plan).map((one) => ({ situation: situationName(one), cell: one.cell, group: one.group, flops: flopsOf(one, 'fourbet', seams).map(({ name }) => name) })) } : {}) };
 }
 /**
  * Makes the opening record of a validation (or of the reserve) under `out`: of a candidate that does well enough on what it was fitted to and whose ranges
@@ -540,7 +572,7 @@ function openedAs(out, pass, of, seams) {
  * reserve is for another candidate than the one that was validated.
  */
 function openOnce({ out, pass, log, seams }) {
-  if (PASSES[pass] === 'calibration') throw usage('what is opened is the validation or the reserve');
+  if (pass !== 'validation' && pass !== 'reserve') throw usage('what is opened is the validation or the reserve');
   const file = path.join(out, `opening-${pass}.json`);
   const before = fs.existsSync(seams.opening) ? readJson(seams.opening) : null;
   if (fs.existsSync(file) || before?.pass === pass) throw usage(`the ${pass} is opened: it is not opened again (ask)`);
@@ -562,7 +594,8 @@ function openOnce({ out, pass, log, seams }) {
   log('register these before the validation starts; it runs from a copy of the commit that has this file as training/preflop-solver/eqr-v2-opening.json');
 }
 /** The candidate of an opened validation, as lineageOf has it. Every command of a validation begins here: without the record in this copy, or with another candidate, form, plan or code than it names, none does anything. */
-function openedFor(out, pass, seams) {
+function openedFor(out, asked, seams) {
+  const pass = asked === 'fourbet' ? 'validation' : asked; // (opened with it)
   if (!fs.existsSync(seams.opening)) throw usage(`the ${pass} is not opened in this copy of the code (open)`);
   const record = readJson(seams.opening);
   const of = candidateOf(out);
@@ -574,7 +607,7 @@ function openedFor(out, pass, seams) {
 
 // ---- the verdict -----------------------------------------------------------------------------------------------------
 function judge({ out, pass, log, seams }) {
-  if (PASSES[pass] === 'calibration') throw usage('a verdict is of the validation or the reserve');
+  if (PASSES[pass] === 'calibration') throw usage('a verdict is of the validation or the reserve (or what is told of the four-bet pots)');
   const { plan } = seams;
   // (the curves are those of the candidate's own fit: another fit's are refused)
   const { table, curves } = openedFor(out, pass, seams);
@@ -591,6 +624,7 @@ function judge({ out, pass, log, seams }) {
       moved: draws.map(({ moved }) => whole(moved, 1e6)), draws: draws.map(({ shares }) => shares.map((row) => Array.from(row, (x) => whole(x, 1e6)))) };
   });
   const stored = { schema: 1, pass, plan: plan.sha, candidate: { id: table.id, hash: table.hash, release: releaseHash(table) }, situations };
+  if (pass === 'fourbet') { tellFourbet({ out, stored, table, log, seams }); return; }
   const verdict = verdictOf(stored, table, plan, seams);
   const report = reportOf(stored, table, verdict);
   writeAtomic(path.join(out, pass, 'validation.json'), json({ ...stored, verdict, report }));
@@ -611,7 +645,7 @@ function readValidation(stored) {
 }
 /** Whether a stored validation is the plan's, whole: its situations, and of each its cell and every flop in the order of the draws. */
 function checkPlanned(stored, plan, population) {
-  const list = plan[stored.pass];
+  const list = listOf(stored.pass, plan);
   if (stored.plan !== plan.sha || stored.situations.length !== list.length) throw new Error('the validation is not of this plan');
   const used = stored.pass === 'reserve' ? drawnByValidation(plan, population) : [];
   list.forEach((situation, s) => {
@@ -621,9 +655,25 @@ function checkPlanned(stored, plan, population) {
   });
 }
 
+/** What a stored measurement of the four-bet pots says of a table and of v1, by the verdict's own arithmetic: the errors and biases, and no verdict. */
+export function fourbetOf(stored, table, plan, { population = flopPopulation } = {}) {
+  if (stored.pass !== 'fourbet' || stored.candidate.release !== releaseHash(table)) throw new Error('the four-bet pots are of another table');
+  checkPlanned(stored, plan, population);
+  const v1 = PRODUCT_EQR.v1();
+  const { rows, v1: before, candidate, bias } = validationVerdict(readValidation(stored).map((one) => ({ name: one.name, draws: one.draws, weights: one.weights, v1: productShares(v1, one), candidate: productShares(table, one) })),
+    { situations: stored.situations.map(({ name }) => name), draws: 8 });
+  return { rows, v1: before, candidate, bias };
+}
+function tellFourbet({ out, stored, table, log, seams }) {
+  const told_ = fourbetOf(stored, table, seams.plan, seams);
+  writeAtomic(path.join(out, 'fourbet', 'fourbet.json'), json({ ...stored, told: told_ }));
+  for (const row of told_.rows) log(`${row.name}: v1 ${toldPoints({ squared: row.v1, se: row.se.v1 })}, candidate ${toldPoints({ squared: row.candidate, se: row.se.candidate })}, bias ${points(row.biasV1)} and ${points(row.bias)}`);
+  log(`four-bet pots, in no verdict: v1 ${toldPoints(told_.v1)}, candidate ${toldPoints(told_.candidate)}`);
+}
+
 /** The verdict on a stored validation, from its whole numbers alone. `table`: the candidate, by its own name or as the product's v2. */
 export function verdictOf(stored, table, plan, { population = flopPopulation } = {}) {
-  if (stored.candidate.release !== releaseHash(table)) throw new Error('the validation is of another table');
+  if (!['validation', 'reserve'].includes(stored.pass) || stored.candidate.release !== releaseHash(table)) throw new Error('the validation is of another table');
   checkPlanned(stored, plan, population);
   const v1 = PRODUCT_EQR.v1();
   return validationVerdict(readValidation(stored).map((one) => ({ name: one.name, draws: one.draws, weights: one.weights, v1: productShares(v1, one), candidate: productShares(table, one) })), { situations: plan[stored.pass].map(situationName), draws: 8 });
@@ -692,10 +742,10 @@ async function otherTree({ out, pass, seconds, threads, log, seams }) {
 // ---- the command line -------------------------------------------------------------------------------------------------
 const COMMANDS = Object.freeze({ take: takeOver, forms: chooseOnce, ranges: preflopRanges, flops: solveFlops, sums: makeSums, fit: fitTable, trees: otherTree, open: openOnce, verdict: judge });
 /**
- * `seams` (tests): another `plan` ({ sha, calibration, validation, reserve }), `solveFlop`, `startPreflop` (the preflop solver), `population` of flops, what is
- * `handed` over, `decide` (chooseForm), `addUp` (everyFlop), or the file of the `opening` record.
+ * `seams` (tests): another `plan` ({ sha, calibration, validation, reserve, fourbet }), `solveFlop`, `startPreflop` (the preflop solver), `population` of flops, what is
+ * `handed` over, `decide` (chooseForm), `addUp` (everyFlop), what is `ruled`, or the file of the `opening` record.
  */
-export async function main(argv, { log = (line) => process.stdout.write(`${line}\n`), plan = null, solveFlop: solve = solveFlop, startPreflop = startPreflopSolve, population = flopPopulation, handed = HANDED, decide = chooseForm, addUp = everyFlop, opening = OPENING_FILE } = {}) {
+export async function main(argv, { log = (line) => process.stdout.write(`${line}\n`), plan = null, solveFlop: solve = solveFlop, startPreflop = startPreflopSolve, population = flopPopulation, handed = HANDED, decide = chooseForm, addUp = everyFlop, opening = OPENING_FILE, ruled = RULED } = {}) {
   const [command, ...rest] = argv;
   const options = { out: null, pass: null, from: null, tables: null, threads: '5', seconds: 'Infinity', only: null };
   for (let i = 0; i < rest.length; i += 2) {
@@ -711,7 +761,7 @@ export async function main(argv, { log = (line) => process.stdout.write(`${line}
   if (!Number.isInteger(threads) || threads < 1 || threads > 16) throw usage('--threads is a whole number from 1 to 16');
   const seconds = Number(options.seconds);
   if (!(seconds > 0)) throw usage('--seconds is more than nothing');
-  const seams = { plan: plan ?? loadPlan(), solveFlop: solve, startPreflop, population, handed, decide, addUp, opening };
+  const seams = { plan: plan ?? loadPlan(), solveFlop: solve, startPreflop, population, handed, decide, addUp, opening, ruled };
   return COMMANDS[command]({ out: options.out, pass: options.pass, from: options.from, tablesDir: options.tables, only: options.only, seconds, threads, log, seams });
 }
 
