@@ -1,0 +1,442 @@
+// The files of the precomputed library (#577): one a hash in a folder of the user's cache, read back only when everything about it
+// holds, replaced when it does not, removed when the folder is full, and nothing outside the folder ever read, written or removed.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { LIBRARY_STORE, createLibraryStore, fileBytes, libraryDir } from '../tools/library-store.js';
+import { solverCacheDir } from '../tools/solver-cache-dir.js';
+import { LIBRARY_LIMITS, encodeItem } from '../training/solver/library/item.js';
+import { childSpawnOptions } from '../shared/child-spawn-options.js';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { madeUpItem, presetItem } from './helpers/library-item.mjs';
+
+const WINDOWS = process.platform === 'win32';
+const root = createOwnedTempDir('library-store');
+let made = 0;
+/** A library folder of its own, and beside it one that is no part of it. */
+const fresh = () => { made += 1; const base = path.join(root, `s${made}`); fs.mkdirSync(path.join(base, 'outside'), { recursive: true }); return { dir: path.join(base, 'library'), outside: path.join(base, 'outside') }; };
+
+const A = presetItem();
+const B = presetItem({ board: ['Tc', '8d', '3c'] });
+const C = presetItem({ board: ['Ac', 'Qd', 'Tc'] });
+const content = madeUpItem(A);
+const other = madeUpItem(A, { seed: 5 });
+const sha = (bytes) => crypto.createHash('sha256').update(bytes).digest();
+/** A file around `text`, its envelope consistent with it: only the checks inside can refuse it. */
+const envelope = (hash, text, { magic = 'P8L1', length = text.length } = {}) => {
+  const size = Buffer.alloc(4); size.writeUInt32LE(length);
+  return Buffer.concat([Buffer.from(magic, 'latin1'), Buffer.from(hash, 'hex'), sha(text), size, Buffer.from(text)]);
+};
+const GOOD = envelope(A.hash, encodeItem(content));
+const fileOf = (dir, hash) => path.join(dir, 'v1', 'items', hash.slice(0, 2), `${hash}.bin`);
+const place = (dir, hash, bytes) => { const file = fileOf(dir, hash); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); return file; };
+/** Every name below a folder with what it is and holds: equal before and after means nothing was touched. */
+const picture = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, withFileTypes: true }).map((entry) => {
+  const file = path.join(entry.parentPath ?? entry.path, entry.name);
+  const stat = fs.lstatSync(file);
+  return [path.relative(dir, file), entry.isDirectory() ? 'folder' : stat.isSymbolicLink() ? `link ${fs.readlinkSync(file)}` : stat.isFile() ? `${stat.mtimeMs} ${sha(fs.readFileSync(file)).toString('hex')}` : 'other'];
+}).sort(([a], [b]) => (a < b ? -1 : 1)) : null);
+const linked = (target, at, type = 'file') => { try { fs.symlinkSync(target, at, type); return true; } catch (error) { if (WINDOWS && error.code === 'EPERM') return false; throw error; } };
+
+test('an item is written under its address and read back; the same content is the same bytes', () => {
+  const { dir } = fresh();
+  const store = createLibraryStore({ dir });
+  assert.equal(store.read(A.hash), null);
+  assert.equal(fs.existsSync(dir), false, 'a read makes no folder');
+  assert.equal(store.write(A.hash, content), true);
+  assert.deepEqual(store.read(A.hash), content);
+  assert.deepEqual(fs.readFileSync(fileOf(dir, A.hash)), GOOD);
+  assert.deepEqual(picture(dir).filter(([, what]) => what !== 'folder').map(([name]) => name), [path.join('v1', 'items', A.hash.slice(0, 2), `${A.hash}.bin`)], 'and nothing else is left');
+  assert.equal(fileBytes(content), GOOD.length);
+  assert.equal(store.read(B.hash), null);
+});
+
+test('the folder is one for each platform, whatever the environment says', () => {
+  const saved = { ...process.env };
+  const said = [];
+  try {
+    for (const env of [{}, { XDG_CACHE_HOME: path.join(root, 'x'), LOCALAPPDATA: path.join(root, 'l'), HOME: path.join(root, 'h'), USERPROFILE: path.join(root, 'u') }]) {
+      for (const key of ['XDG_CACHE_HOME', 'LOCALAPPDATA', 'HOME', 'USERPROFILE']) delete process.env[key];
+      Object.assign(process.env, env);
+      said.push(libraryDir());
+    }
+  } finally { for (const key of ['XDG_CACHE_HOME', 'LOCALAPPDATA', 'HOME', 'USERPROFILE']) { delete process.env[key]; if (key in saved) process.env[key] = saved[key]; } }
+  assert.equal(said[0], said[1]);
+  assert.equal(said[0], path.join(solverCacheDir({ env: {}, home: os.userInfo().homedir }), 'library'));
+  const home = path.resolve(root, 'home');
+  assert.deepEqual(['darwin', 'win32', 'linux'].map((platform) => path.relative(home, libraryDir({ platform, home })).split(path.sep).join('/')),
+    ['Library/Caches/ai-holdem/solver/library', 'AppData/Local/ai-holdem/solver/library', '.cache/ai-holdem/solver/library']);
+});
+
+test('a file that is damaged in any way is no item, is left as it is, and is whole again once the item is written', () => {
+  const { dir } = fresh();
+  const store = createLibraryStore({ dir });
+  const text = encodeItem(content);
+  const nested = Buffer.from('['.repeat(400_000) + ']'.repeat(400_000));
+  const json = (change) => { const copy = structuredClone(content); change(copy); return Buffer.from(JSON.stringify(copy)); };
+  const cases = {
+    empty: Buffer.alloc(0), 'the magic alone': GOOD.subarray(0, 4), 'cut in the envelope': GOOD.subarray(0, 71), 'the envelope alone': GOOD.subarray(0, 72), 'cut short': GOOD.subarray(0, GOOD.length - 1), 'one byte more': Buffer.concat([GOOD, Buffer.from(' ')]),
+    'another magic': envelope(A.hash, text, { magic: 'P8L2' }), 'another address': envelope(B.hash, text), 'a length that is not so': envelope(A.hash, text, { length: text.length + 1 }), 'a length of nothing': envelope(A.hash, text, { length: 0 }), 'the largest length': envelope(A.hash, text, { length: 0xffffffff }),
+    'too large': Buffer.concat([GOOD, Buffer.alloc(LIBRARY_LIMITS.contentBytes)]), 'another item of the library': envelope(A.hash, encodeItem(madeUpItem(B))), nested: envelope(A.hash, nested), 'no JSON': envelope(A.hash, Buffer.from('{')),
+    'a solve that had not ended': envelope(A.hash, json((c) => { c.end = { gapShare: 3001, iterations: 40 }; })),
+    'decisions that do not follow from each other': envelope(A.hash, json((c) => { c.nodes[1][0] += 100; c.nodes[3][0] -= 100; })),
+  };
+  let reads = 0;
+  let open = 0;
+  const watched = createLibraryStore({ dir, fsApi: { ...fs, readSync: (...args) => { reads += 1; return fs.readSync(...args); }, openSync: (...args) => { const fd = fs.openSync(...args); open += 1; return fd; }, closeSync: (fd) => { open -= 1; fs.closeSync(fd); } } });
+  for (const [name, bytes] of Object.entries(cases)) {
+    place(dir, A.hash, bytes);
+    const before = picture(dir);
+    reads = 0;
+    assert.equal(watched.read(A.hash), null, name);
+    assert.equal(open, 0, `${name}: closed again`);
+    if (name === 'too large') assert.equal(reads, 0, 'its size alone refuses it');
+    assert.equal(store.read(A.hash), null, name);
+    assert.deepEqual(picture(dir), before, `${name}: a read removes and changes nothing`);
+    assert.equal(store.write(A.hash, content), true, name);
+    assert.deepEqual(fs.readFileSync(fileOf(dir, A.hash)), GOOD, name);
+  }
+});
+
+test('one bit changed anywhere in a file is noticed', () => {
+  // (Read through one descriptor's worth of a file system in memory: tens of thousands of files need not be written.)
+  const { dir } = fresh();
+  const file = place(dir, A.hash, GOOD);
+  let bytes = GOOD;
+  const fsApi = { ...fs, readSync: (fd, into, offset, length, position) => bytes.copy(into, offset, position, position + length) };
+  const store = createLibraryStore({ dir, fsApi });
+  assert.notEqual(store.read(A.hash), null, 'the file itself');
+  for (let at = 0; at < GOOD.length; at += 1) for (const bit of at < 80 ? [0, 1, 2, 3, 4, 5, 6, 7] : [at % 8]) {
+    bytes = Buffer.from(GOOD);
+    bytes[at] ^= 1 << bit;
+    assert.equal(store.read(A.hash), null, `byte ${at} bit ${bit}`);
+  }
+  assert.deepEqual(fs.readFileSync(file), GOOD);
+});
+
+test('bytes made up to do harm inside a true envelope: no item or one of the right shape, soon, and nothing outside is touched', () => {
+  const { dir, outside } = fresh();
+  fs.writeFileSync(path.join(outside, 'own.txt'), 'own');
+  const before = picture(outside);
+  const store = createLibraryStore({ dir });
+  const text = encodeItem(content).toString === undefined ? '' : Buffer.from(encodeItem(content)).toString();
+  const many = `[${'0,'.repeat(LIBRARY_LIMITS.contentBytes / 2 - 2)}0]`;
+  const bad = ['['.repeat(LIBRARY_LIMITS.contentBytes / 2) + ']'.repeat(LIBRARY_LIMITS.contentBytes / 2), many, '1e999', text.replace(/"nodes":\[\[\d+/, '"nodes":[[1e999'), '{"__proto__":{"end":1,"nodes":[],"spec":1}}', text.replace('"raise":[]', '"raise":[0.3,0.6,0.9]'),
+    text.replace('"stack":2.5', '"stack":1000'), text.replace(/"nodes":\[\[\d+,\[\d+/, '"nodes":[[1000000,[10001')];
+  const started = performance.now();
+  for (const made of bad) { assert.notEqual(made, text); place(dir, A.hash, envelope(A.hash, Buffer.from(made))); assert.equal(store.read(A.hash), null, made.slice(0, 60)); }
+  // Values at the ends of their range, and none at all: an item like any other.
+  for (const value of [1_000_000_000, null]) {
+    const ends = structuredClone(content);
+    for (const [, , classes] of ends.nodes) for (const row of classes) { row[2] = value; row[4] = row[4].map(() => value); }
+    place(dir, A.hash, envelope(A.hash, encodeItem(ends)));
+    assert.deepEqual(store.read(A.hash), ends);
+  }
+  assert.ok(performance.now() - started < 10_000);
+  assert.deepEqual(picture(outside), before);
+});
+
+test('what stands at the address but is no plain file of one name is no item, and what it leads to is not touched', { skip: WINDOWS && 'no FIFO and no link without a right on Windows' }, () => {
+  const { dir, outside } = fresh();
+  const store = createLibraryStore({ dir });
+  const real = path.join(outside, 'real.bin');
+  fs.writeFileSync(real, GOOD);
+  fs.utimesSync(real, 1000, 1000);
+  const before = picture(outside);
+  const file = fileOf(dir, A.hash);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // A link to a whole item elsewhere.
+  fs.symlinkSync(real, file);
+  assert.equal(store.read(A.hash), null);
+  assert.equal(store.write(A.hash, content), true, 'the link itself is replaced');
+  assert.equal(fs.lstatSync(file).isFile(), true);
+  assert.deepEqual(picture(outside), before);
+  // A second name of a file elsewhere: reading it would set that file's time as well.
+  fs.unlinkSync(file);
+  fs.linkSync(real, file);
+  assert.equal(store.read(A.hash), null);
+  assert.deepEqual(picture(outside), before);
+  assert.equal(store.write(A.hash, content), true);
+  assert.deepEqual(picture(outside), before);
+  // A FIFO: opening one waits for a writer.
+  fs.unlinkSync(file);
+  assert.equal(spawnSync('mkfifo', [file], childSpawnOptions()).status, 0);
+  assert.equal(store.read(A.hash), null);
+  assert.equal(store.write(A.hash, content), true);
+  assert.deepEqual(store.read(A.hash), content);
+  // A folder: nothing can be put in its place.
+  fs.unlinkSync(file);
+  fs.mkdirSync(file);
+  assert.equal(store.read(A.hash), null);
+  assert.equal(store.write(A.hash, content), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)], 'and the temporary file is gone');
+});
+
+test('a file that became a link between the look and the open is no item, whatever numbers the two files have', () => {
+  const { dir, outside } = fresh();
+  const file = place(dir, A.hash, GOOD);
+  const real = path.join(outside, 'real.bin');
+  fs.writeFileSync(real, GOOD);
+  const old = new Date(1_000_000);
+  fs.utimesSync(real, old, old);
+  let looks = 0;
+  const times = [];
+  const reads = [];
+  // Opening gives the other file, as it does where a link cannot be refused, with the first one's inode (another volume may have
+  // the same number); only the second look at the path sees a link.
+  const inode = fs.lstatSync(file, { bigint: true }).ino;
+  const as = (stat, change) => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, change);
+  const fsApi = { ...fs,
+    lstatSync: (at, options) => { const stat = fs.lstatSync(at, options); if (at !== file) return stat; looks += 1; return looks % 2 === 1 ? stat : Object.assign(as(stat), { isFile: () => false, isSymbolicLink: () => true }); },
+    openSync: (at, ...rest) => fs.openSync(at === file ? real : at, ...rest),
+    fstatSync: (fd, options) => as(fs.fstatSync(fd, options), { ino: inode }),
+    readSync: (...args) => { reads.push(args.length); return fs.readSync(...args); }, futimesSync: (...args) => { times.push(args); return fs.futimesSync(...args); } };
+  assert.equal(createLibraryStore({ dir, fsApi }).read(A.hash), null);
+  assert.equal(looks, 2);
+  assert.deepEqual([reads, times], [[], []], 'nothing of it was read, and its time is its own');
+});
+
+test('a file whose path and whose descriptor give another device is an item (Windows may say so); another inode is not', () => {
+  const { dir } = fresh();
+  place(dir, A.hash, GOOD);
+  const as = (stat, change) => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, change);
+  const store = (change) => createLibraryStore({ dir, fsApi: { ...fs, fstatSync: (fd, options) => { const stat = fs.fstatSync(fd, options); return as(stat, change(stat)); } } });
+  assert.deepEqual(store((stat) => ({ dev: stat.dev + 1n })).read(A.hash), content);
+  assert.equal(store((stat) => ({ ino: stat.ino + 1n })).read(A.hash), null);
+  // Replaced before it was opened, or after.
+  for (const which of [1, 2]) {
+    let looks = 0;
+    const fsApi = { ...fs, lstatSync: (at, options) => { const stat = fs.lstatSync(at, options); if (at !== fileOf(dir, A.hash)) return stat; looks += 1; return looks === which ? as(stat, { ino: stat.ino + 1n }) : stat; } };
+    assert.equal(createLibraryStore({ dir, fsApi }).read(A.hash), null, `look ${which}`);
+    assert.equal(looks, 2);
+  }
+});
+
+test('a file is opened so that neither a link is followed nor a FIFO waited for, where the system can', () => {
+  const { dir } = fresh();
+  place(dir, A.hash, GOOD);
+  const flags = [];
+  assert.notEqual(createLibraryStore({ dir, fsApi: { ...fs, openSync: (at, how, ...rest) => { flags.push(how); return fs.openSync(at, how, ...rest); } } }).read(A.hash), null);
+  const { O_NOFOLLOW = 0, O_NONBLOCK = 0, O_RDONLY, O_RDWR } = fs.constants;
+  assert.deepEqual(flags, [WINDOWS ? O_RDWR : O_RDONLY | O_NOFOLLOW | O_NONBLOCK]);
+});
+
+test('a file that grows while it is read is no item; one whose time cannot be set, or whose end of reading fails, is', () => {
+  const { dir } = fresh();
+  const file = place(dir, A.hash, GOOD);
+  let grown = false;
+  assert.equal(createLibraryStore({ dir, fsApi: { ...fs, readSync: (...args) => { if (!grown) { grown = true; fs.appendFileSync(file, ' '); } return fs.readSync(...args); } } }).read(A.hash), null);
+  fs.writeFileSync(file, GOOD);
+  fs.utimesSync(file, 1000, 1000);
+  const refuse = () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); };
+  assert.deepEqual(createLibraryStore({ dir, fsApi: { ...fs, futimesSync: refuse, closeSync: (fd) => { fs.closeSync(fd); refuse(); } } }).read(A.hash), content);
+});
+
+test('a folder of the library that is a link is neither read, written nor cleared', () => {
+  for (const depth of [0, 1, 2, 3]) {
+    const { dir, outside } = fresh();
+    const levels = [dir, path.join(dir, 'v1'), path.join(dir, 'v1', 'items'), path.join(dir, 'v1', 'items', A.hash.slice(0, 2))];
+    // The rest of the way, whole, in the folder outside.
+    const rest = path.relative(levels[depth], fileOf(dir, A.hash));
+    fs.mkdirSync(path.dirname(path.join(outside, rest)), { recursive: true });
+    fs.writeFileSync(path.join(outside, rest), GOOD);
+    fs.utimesSync(path.join(outside, rest), 1000, 1000);
+    fs.mkdirSync(path.dirname(levels[depth]), { recursive: true });
+    if (!linked(outside, levels[depth], WINDOWS ? 'junction' : 'dir')) return;
+    const before = picture(outside);
+    const store = createLibraryStore({ dir });
+    assert.equal(store.read(A.hash), null, `level ${depth}`);
+    assert.equal(store.write(A.hash, content), false, `level ${depth}`);
+    assert.equal(store.makeRoom({ keep: new Set(), hash: B.hash, incoming: 10, maxBytes: 10 }), true, `level ${depth}`);
+    assert.deepEqual(picture(outside), before, `level ${depth}`);
+  }
+});
+
+test('the user\'s cache folder may itself be a link', { skip: WINDOWS && 'links need a right on Windows' }, () => {
+  const { dir, outside } = fresh();
+  fs.symlinkSync(outside, path.join(path.dirname(dir), 'cache'));
+  const store = createLibraryStore({ dir: path.join(path.dirname(dir), 'cache', 'library') });
+  assert.equal(store.write(A.hash, content), true);
+  assert.deepEqual(store.read(A.hash), content);
+});
+
+test('an address that is none reads nothing and writes nothing', () => {
+  const { dir } = fresh();
+  const touched = [];
+  const seen = (name) => (...args) => { touched.push([name, args[0]]); return fs[name](...args); };
+  const store = createLibraryStore({ dir, fsApi: { ...fs, openSync: seen('openSync'), mkdirSync: seen('mkdirSync'), lstatSync: seen('lstatSync'), unlinkSync: seen('unlinkSync') } });
+  for (const hash of ['', '../../outside', `${A.hash}/x`, A.hash.toUpperCase(), A.hash.slice(1), `${A.hash}0`, null, 7]) {
+    assert.equal(store.read(hash), null);
+    assert.equal(store.write(hash, content), false);
+    assert.deepEqual(touched, [], 'nothing is even looked at');
+  }
+  assert.equal(store.write(B.hash, content), false, 'the content of another address');
+  assert.equal(store.write(A.hash, { ...content, end: { iterations: 40, gapShare: 9000 } }), false, 'a solve that had not ended');
+  assert.equal(store.write(A.hash, { ...content, nodes: undefined }), false);
+  assert.equal(picture(dir)?.some(([, what]) => what !== 'folder') ?? false, false, 'no file is left');
+});
+
+test('a whole item is not written again; its time moves at most once a day, and only once it was read whole', () => {
+  const { dir } = fresh();
+  const file = place(dir, A.hash, GOOD);
+  const day = 24 * 3600 * 1000;
+  const start = Date.parse('2027-01-10T00:00:00Z');
+  const set = (at) => fs.utimesSync(file, new Date(at), new Date(at));
+  let now = start;
+  let writes = 0;
+  const store = createLibraryStore({ dir, now: () => now, fsApi: { ...fs, writeSync: (...args) => { writes += 1; return fs.writeSync(...args); } } });
+  set(start - day + 60_000);
+  assert.notEqual(store.read(A.hash), null);
+  assert.equal(Math.round(fs.statSync(file).mtimeMs), start - day + 60_000, 'less than a day');
+  now = start + 120_000;
+  assert.notEqual(store.read(A.hash), null);
+  assert.equal(Math.round(fs.statSync(file).mtimeMs), now, 'more than a day');
+  assert.equal(store.write(A.hash, content), true);
+  assert.equal(store.write(A.hash, other), true, 'whole is whole: what is there stays');
+  assert.equal(writes, 0);
+  assert.deepEqual(fs.readFileSync(file), GOOD);
+  fs.writeFileSync(file, GOOD.subarray(0, 100));
+  set(start - 9 * day);
+  assert.equal(store.read(A.hash), null);
+  assert.equal(Math.round(fs.statSync(file).mtimeMs), start - 9 * day, 'a damaged one keeps its time');
+});
+
+test('a write that fails leaves what was there, and no temporary file of its own; one that lost its file tries once more', () => {
+  const failing = (name, error, { times = Infinity, before = () => {} } = {}) => { let left = times; return { ...fs, [name]: (...args) => { if (left > 0) { left -= 1; before(...args); throw Object.assign(new Error(error), { code: error }); } return fs[name](...args); } }; };
+  const damaged = GOOD.subarray(0, 200);
+  for (const [name, error] of [['writeSync', 'ENOSPC'], ['renameSync', 'EPERM'], ['closeSync', 'EIO']]) {
+    const { dir } = fresh();
+    const file = place(dir, A.hash, damaged);
+    assert.equal(createLibraryStore({ dir, fsApi: failing(name, error, name === 'closeSync' ? { before: (fd) => fs.closeSync(fd) } : {}) }).write(A.hash, content), false, name);
+    assert.deepEqual(fs.readFileSync(file), damaged, name);
+    assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)], name);
+  }
+  // Another service reads or put the same item there meanwhile: the rename is refused, and a whole item is in place.
+  const { dir } = fresh();
+  assert.equal(createLibraryStore({ dir, fsApi: failing('renameSync', 'EPERM', { before: () => { fs.writeFileSync(fileOf(dir, A.hash), GOOD); } }) }).write(A.hash, content), true);
+  assert.deepEqual(fs.readdirSync(path.dirname(fileOf(dir, A.hash))), [`${A.hash}.bin`]);
+  // The temporary file was cleared away (the user emptied the folder): written once more, and only once.
+  for (const [times, wrote] of [[1, true], [2, false]]) {
+    const place2 = fresh().dir;
+    const vanish = failing('renameSync', 'ENOENT', { times, before: (from) => { fs.unlinkSync(from); } });
+    assert.equal(createLibraryStore({ dir: place2, fsApi: vanish }).write(A.hash, content), wrote);
+    assert.deepEqual(fs.readdirSync(path.dirname(fileOf(place2, A.hash))), wrote ? [`${A.hash}.bin`] : []);
+  }
+});
+
+test('what is put in place was read back first: bytes the disk did not keep never replace anything', () => {
+  const { dir } = fresh();
+  const file = place(dir, A.hash, GOOD.subarray(0, 200));
+  // A disk that drops the end of what it was given, and says it did not.
+  const fsApi = { ...fs, writeSync: (fd, bytes, at, length) => { fs.writeSync(fd, bytes, at, Math.max(1, length - 10)); return length; } };
+  assert.equal(createLibraryStore({ dir, fsApi }).write(A.hash, content), false);
+  assert.deepEqual(fs.readFileSync(file), GOOD.subarray(0, 200));
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [path.basename(file)]);
+});
+
+test('a write is done once its file is in place, whatever becomes of it then', () => {
+  const { dir } = fresh();
+  const fsApi = { ...fs, renameSync: (from, to) => { fs.renameSync(from, to); fs.unlinkSync(to); } };
+  const store = createLibraryStore({ dir, fsApi });
+  assert.equal(store.write(A.hash, content), true, 'another service cleared it to make room');
+  assert.equal(store.read(A.hash), null);
+});
+
+test('an item removed while it is read is whole or none', () => {
+  const { dir } = fresh();
+  for (const when of ['openSync', 'readSync']) {
+    const file = place(dir, A.hash, GOOD);
+    let done = false;
+    const fsApi = { ...fs, [when]: (...args) => { if (!done) { done = true; try { fs.unlinkSync(file); } catch { /* Windows keeps an open one */ } } return fs[when](...args); } };
+    const read = createLibraryStore({ dir, fsApi }).read(A.hash);
+    if (read !== null) assert.deepEqual(read, content);
+    if (when === 'openSync') assert.equal(read, null);
+  }
+});
+
+test('past the limit the ones used longest ago go, never one of the bundle being solved', () => {
+  const { dir } = fresh();
+  const store = createLibraryStore({ dir });
+  const hashes = ['1', '2', '3', '4'].map((digit) => digit.repeat(64));
+  // (Counted and removed by name alone: a damaged file of the library is the library's as well.)
+  hashes.forEach((hash, k) => { const file = place(dir, hash, Buffer.alloc(100)); const at = new Date(1e12 + [3, 1, 2, 0][k] * 1000); fs.utimesSync(file, at, at); });
+  const left = () => hashes.filter((hash) => fs.existsSync(fileOf(dir, hash))).map((hash) => hash[0]).join('');
+  const room = (options) => store.makeRoom({ keep: new Set(), hash: A.hash, incoming: 0, maxBytes: 400, ...options });
+  assert.equal(room({}), true);
+  assert.equal(left(), '1234', 'exactly the limit is within it');
+  assert.equal(room({ incoming: 1 }), true);
+  assert.equal(left(), '123', 'the oldest one went');
+  assert.equal(room({ incoming: 200, keep: new Set([hashes[1]]) }), true);
+  assert.equal(left(), '12', 'the oldest that may go');
+  assert.equal(room({ incoming: 201, keep: new Set([hashes[1]]) }), true);
+  assert.equal(left(), '2');
+  assert.equal(room({ incoming: 301, keep: new Set([hashes[1]]) }), false, 'the bundle alone is past it');
+  assert.equal(left(), '2');
+  // The file at the address that is about to be written is replaced: it is not counted, and not removed either.
+  assert.equal(room({ hash: hashes[1], incoming: 400 }), true);
+  assert.equal(room({ hash: hashes[1], incoming: 401 }), false);
+  assert.equal(left(), '2');
+  assert.equal(LIBRARY_STORE.maxBytes, 20e9);
+});
+
+test('what is not named as an item is neither counted nor removed', () => {
+  const { dir } = fresh();
+  const store = createLibraryStore({ dir });
+  const old = new Date(1e12);
+  const put = (...names) => { const file = path.join(dir, ...names); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, Buffer.alloc(1000)); fs.utimesSync(file, old, old); };
+  put('v1', 'items', '11', `.${'1'.repeat(64)}.abcdef.tmp`);
+  put('v1', 'items', '11', 'notes.txt');
+  put('v1', 'items', '22', `${'1'.repeat(64)}.bin`);
+  put('v1', 'items', `${'1'.repeat(64)}.bin`);
+  put('v1', 'items', 'zz', `${'1'.repeat(64)}.bin`);
+  put('v2', 'items', '11', `${'1'.repeat(64)}.bin`);
+  fs.mkdirSync(path.join(dir, 'v1', 'items', '33', `${'3'.repeat(64)}.bin`), { recursive: true });
+  const before = picture(dir);
+  assert.equal(store.makeRoom({ keep: new Set(), hash: A.hash, incoming: 10, maxBytes: 10 }), true);
+  assert.deepEqual(picture(dir), before);
+});
+
+test('a file that cannot be removed still counts; one that is gone already does not', () => {
+  const { dir } = fresh();
+  const [first, second] = ['1', '2'].map((digit) => digit.repeat(64));
+  for (const [hash, at] of [[first, 1e12], [second, 2e12]]) { const file = place(dir, hash, Buffer.alloc(100)); fs.utimesSync(file, new Date(at), new Date(at)); }
+  const stuck = { ...fs, unlinkSync: (file) => { if (file.includes(first)) throw Object.assign(new Error('EPERM'), { code: 'EPERM' }); return fs.unlinkSync(file); } };
+  assert.equal(createLibraryStore({ dir, fsApi: stuck }).makeRoom({ keep: new Set(), hash: A.hash, incoming: 100, maxBytes: 200 }), true);
+  assert.deepEqual([first, second].map((hash) => fs.existsSync(fileOf(dir, hash))), [true, false], 'the next one goes instead');
+  assert.equal(createLibraryStore({ dir, fsApi: stuck }).makeRoom({ keep: new Set(), hash: A.hash, incoming: 101, maxBytes: 200 }), false);
+  const gone = { ...fs, unlinkSync: (file) => { fs.unlinkSync(file); throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); } };
+  assert.equal(createLibraryStore({ dir, fsApi: gone }).makeRoom({ keep: new Set(), hash: A.hash, incoming: 101, maxBytes: 200 }), true);
+  const unread = { ...fs, readdirSync: () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); } };
+  assert.equal(createLibraryStore({ dir, fsApi: unread }).makeRoom({ keep: new Set(), hash: A.hash, incoming: 0, maxBytes: 200 }), false, 'what cannot be counted is not within a limit');
+});
+
+test('two processes that write the same item at once leave one whole file', async () => {
+  const { dir } = fresh();
+  const script = `
+    import { createLibraryStore } from ${JSON.stringify(new URL('../tools/library-store.js', import.meta.url).href)};
+    import { madeUpItem, presetItem } from ${JSON.stringify(new URL('./helpers/library-item.mjs', import.meta.url).href)};
+    const item = presetItem(); const content = madeUpItem(item);
+    const store = createLibraryStore({ dir: ${JSON.stringify(dir)} });
+    process.stdout.write('ready');
+    await new Promise((resolve) => { process.stdin.once('data', resolve); });
+    let wrong = 0;
+    for (let k = 0; k < 200; k += 1) { if (!store.write(item.hash, content)) wrong += 1; if (k % 5 === 0) store.makeRoom({ keep: new Set(), hash: '0'.repeat(64), incoming: 1, maxBytes: 1 }); }
+    process.stdout.write(String(wrong)); process.exit(0);`;
+  const { spawn } = await import('node:child_process');
+  const children = [0, 1].map(() => spawn(process.execPath, ['--input-type=module', '-e', script], childSpawnOptions({ stdio: ['pipe', 'pipe', 'inherit'], timeout: 60_000 })));
+  const said = children.map((child) => { let text = ''; child.stdout.setEncoding('utf8'); child.stdout.on('data', (part) => { text += part; child.emit('said'); }); return () => text; });
+  await Promise.all(children.map((child, k) => new Promise((resolve) => { const look = () => { if (said[k]().startsWith('ready')) resolve(); }; child.on('said', look); child.once('exit', resolve); look(); })));
+  const ends = children.map((child) => new Promise((resolve) => { child.once('close', (code) => resolve(code)); }));
+  for (const child of children) child.stdin.write('go');
+  assert.deepEqual(await Promise.all(ends), [0, 0]);
+  // (On Windows a rename onto a file the other has open may be refused: such a write fails and is told, and harms nothing.)
+  if (!WINDOWS) assert.deepEqual(said.map((text) => text()), ['ready0', 'ready0']);
+  const store = createLibraryStore({ dir });
+  assert.equal(store.write(A.hash, content), true);
+  assert.deepEqual(fs.readdirSync(path.dirname(fileOf(dir, A.hash))), [`${A.hash}.bin`]);
+  assert.deepEqual(fs.readFileSync(fileOf(dir, A.hash)), GOOD);
+});
