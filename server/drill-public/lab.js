@@ -18,7 +18,8 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_EDIT_EXPIRE
   ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
   ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisAxes, analysisBounds, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
-  PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView } from './lab-format.js';
+  PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
+  LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -35,6 +36,10 @@ const REPLY_MS = 40_000;
 const GATE_MS = 30_000;
 // Content is shown for at most this long after the gate last said, conclusively, that it may be.
 const VIEW_LIMIT_MS = 2 * GATE_MS;
+// How many pairs of a game and a seat the tendency count takes (tools/lab-service.js TENDENCY_SEATS), and how many played games
+// the panel lists to add seats from (the replay library's page of games at its largest).
+const TENDENCY_PICKS = 20;
+const TENDENCY_GAME_PAGE = 50;
 
 /**
  * The page's state machine, without a DOM. `api(path, { method, body })`
@@ -152,7 +157,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // picked at), what a trainer answer's hand says besides its grade (`feedbackMore`), why a played flop decision has no
     // comparison (`mineRefused`), a played hand's flop decisions as the gate let them through (`flopHand`), and why a turn or river
     // spot was refused (`spotRefused`, an answer with its reason).
-    more: null, filter: null, feedbackMore: null, mineRefused: null, flopHand: null, spotRefused: null, equityRefused: null };
+    more: null, filter: null, feedbackMore: null, mineRefused: null, flopHand: null, spotRefused: null, equityRefused: null,
+    // Locks set by hand (#487 PR-C): the lock being written for the node on screen ({ at, path, percents, error, revision,
+    // iteration, gapShare, filled }), and an opponent's observed tendencies ({ gameId, seats, picked, result, error, reading }).
+    lockDraft: null, tendency: { gameId: null, seats: null, picked: [], games: null, gamesError: null, result: null, error: null, reading: false } };
   let queue = Promise.resolve();
   let gateWaiting = null; // the gate check that has not had its turn yet
   let gatePeriod = 0;     // moves each time the page comes back into view
@@ -366,7 +374,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
 
   const NO_CONTENT = { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false, retryContent: null,
-    questionClosed: null, recorded: null, botSummary: null, more: null, feedbackMore: null, mineRefused: null, equityRefused: null };
+    questionClosed: null, recorded: null, botSummary: null, lockBases: null, more: null, feedbackMore: null, mineRefused: null, equityRefused: null };
   // Whatever was being read for the screen as it was is no longer wanted: a read still waiting is skipped, and the
   // retry and the notice of one that failed go with it (so a retry that is on offer is always one that still applies).
   function supersede() {
@@ -430,6 +438,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // A measurement run is open (or the drill's state cannot be read): everything comes off the screen.
   function lockScreen(code) {
     unwatch();
+    dropReachRefusal();
     clearContent();
     dropFlopHand();
     clearHistory();
@@ -789,7 +798,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // Starts, continues or replaces the solve of the spot on screen. A flop solve goes on (`going`: its id) by its id and its new
   // target alone; a turn's or a river's goes on as it is started, by its spot.
-  async function begin({ iterations, replace, going = null }) {
+  async function begin({ iterations, replace, going = null, locks = null, basis = null }) {
     const spotId = state.spot.spotId;
     const flop = isFlop();
     // (What waits to be retried holds for the spot it was asked of; of a flop, a start as `flopStartable` says, going on as
@@ -814,13 +823,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const bot = flop ? null : state.spot.exploit ?? null;
     const body = going !== null ? { spotId, solveId: going, ...(iterations ? { iterations } : {}) } : { spotId, ...(iterations ? { iterations } : {}),
       ...(asked?.threads == null ? {} : { threads: asked.threads }), ...(asked?.memoryShare == null ? {} : { memoryShare: asked.memoryShare }), ...(named ? { replace: named } : {}),
-      ...(bot ? { exploit: { policyId: bot.policyId, side: bot.side } } : {}) };
+      ...(bot ? { exploit: { policyId: bot.policyId, side: bot.side } } : {}), ...(locks ? { locks } : {}), ...(basis ? { basis } : {}) };
     const hear = hearing(flop);
     const { answer: started, current } = hear(await ask('/api/lab/solve', { method: 'POST', ...patience(state.spot.spec?.street, { queued: true }), body }));
     state.starting = false;
     if (started.code === 'DISPOSED') return;
-    // (Asked again as it was asked: a start with the settings as they are by then, going on with that same solve.)
-    const again = () => (going === null ? solve({ iterations, replace }) : goOn(going, iterations));
+    // (Asked again as it was asked: a start with the settings as they are by then, going on with that same solve. A start with
+    // locks is asked again with them, and its basis: without them it would be another solve — #487 PR-C.)
+    const again = () => (going !== null ? goOn(going, iterations) : locks ? change(() => state.spot?.spotId === spotId, () => begin({ iterations, replace, locks, basis }))
+      : solve({ iterations, replace }));
     if (!started.ok) {
       if (started.code === 'LAB_OCCUPIED') {
         state.occupied = started.solve ?? {};
@@ -841,7 +852,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         Object.assign(state, { error: started.code, retry: { again, valid, about: 'spot' } });
         lose(started.code);
       } else if (flop) refuseFlop({ answer: started, current }, again, valid);
-      else refuse(started.code, again, valid);
+      else {
+        refuse(started.code, again, valid);
+        // (Why locks were refused, as the service said: #487 PR-C.)
+        if (locks && !retryable(started.code) && typeof started.reason === 'string') state.spotRefused = started;
+        if (state.veiled || state.locked) dropReachRefusal();
+      }
       // A solve that was not continued is still what it was: followed if it runs (another tab may have continued
       // it), shown if it stands.
       // (As an operation of its own: a gate check that was waiting has its turn first.)
@@ -887,7 +903,165 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       // A solve that never iterated goes on to the default target; any other one to about twice what it has done.
       const iterations = (state.solve.iteration ?? 0) < 1 ? undefined
         : Math.min(maxIterationsOf(state.presets, state.spot.spec?.street), Math.max(state.solve.iteration * 2, state.solve.target + 100));
-      return begin({ iterations, going: isFlop() ? id : null });
+      // A solve with locks set by hand goes on as itself only when asked with those locks, all kept, and its id (#487 PR-C).
+      const held = heldLocks();
+      return begin({ iterations, going: isFlop() ? id : null, ...(held.length > 0 ? { locks: held.map((path) => ({ path, frequencies: null })), replace: id } : {}) });
+    });
+  }
+  // ---- locks set by hand (#487 PR-C) ----------------------------------------------------------------------------
+  // The decisions the solve on screen holds locked by hand (its progress says them), as paths.
+  const heldLocks = () => (Array.isArray(state.solve?.locks?.paths) ? state.solve.locks.paths : []);
+  const samePath = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const heldAt = (path) => heldLocks().some((held) => samePath(held, path));
+  // A played hand whose decision of the host's is locked by hand: it has no comparison, and its nodes are read as a spot's are,
+  // with the views asked of them (#487 PR-C, astra c3).
+  const heldHero = () => Boolean(state.spot?.hero) && !state.mine && !state.mineRefused && heldAt(state.spot.hero.path);
+  // Whether the node on screen may be locked: a turn or river solve in chips, of no bot, standing with content.
+  // (Only of a service that takes locks: an older one says nothing of them and would refuse the request — #487 PR-C.)
+  const lockable = () => state.presets?.locks === 1 && !isFlop() && !tournament() && !state.spot?.exploit && !state.solve?.exploit && readable();
+  /** Opens the lock of the node on screen, filled with its overall frequencies now. */
+  function openLock() {
+    const node = state.node;
+    // (A solve that holds as many locks as it may takes no other: the request would be refused for its form — astra c3.)
+    if (!lockable() || node?.kind !== 'decision' || heldAt(state.path) || heldLocks().length >= LAB_LOCK_NODES) return;
+    // (A line too rare to show a strategy of has none to start from: its inputs start empty — cd2.)
+    const percents = lockPercents(node.overall);
+    state.lockDraft = { at: lockKey(), path: [...state.path], percents: percents ? percents.map(String) : node.actions.map(() => ''), error: null, filled: null,
+      revision: state.solve.revision, iteration: state.solve.iteration ?? null, gapShare: state.solve.exploitabilityShare ?? null };
+    emit();
+  }
+  const lockKey = () => `${state.solve?.solveId}|${state.solve?.revision}|${JSON.stringify(state.path)}`;
+  // Why a lock was refused, when it says something of the basis's reaches (no hand of it reaches the decision, how long the
+  // decision's equities would take): content, as a refusal of the views is (`dropViews`). It goes with a cover or a lock, and
+  // one heard while the page is covered or locked is not put on the screen (c2).
+  const reachRefusal = (answer) => answer?.reason === 'lock-unreached' || answer?.reason === 'equity-cost';
+  function dropReachRefusal() {
+    if (!reachRefusal(state.spotRefused)) return;
+    if (state.error === state.spotRefused.code) state.error = null;
+    state.spotRefused = null;
+  }
+  // The lock being written, while it is of the node on screen, of the solve and revision it was opened on.
+  const lockDraft = () => (state.lockDraft && state.lockDraft.at === lockKey() ? state.lockDraft : null);
+  function closeLock() { state.lockDraft = null; emit(); }
+  function setLockPercent(a, text) { const draft = lockDraft(); if (!draft) return; draft.percents[a] = text; draft.error = null; draft.filled = null; }
+  // The tendency read is no longer the one a lock being written was filled from (seats picked or let go of, a reading again,
+  // refused or not): the numbers stay as they are, and are no longer said to be of it (c2).
+  function tendencyGone() { if (state.lockDraft) state.lockDraft.filled = null; }
+  /** Fills the lock being written with the opponent's observed tendency (design 4.7): an input, to be changed before it is set. */
+  function fillLock() {
+    const draft = lockDraft();
+    if (!draft || !state.tendency.result || state.node?.kind !== 'decision') return;
+    const filled = tendencyFill(state.tendency.result, state.node, draft.path);
+    if (filled.error) { draft.error = filled.error; draft.filled = null; }
+    else { draft.percents = filled.percents.map(String); draft.error = null; draft.filled = { scope: filled.scope, n: filled.cell.n }; }
+    emit();
+  }
+  /** Locks the node on screen at the frequencies written, and solves again (the solve on screen is the basis, and is replaced). */
+  function lockNode() {
+    const draft = lockDraft();
+    if (!draft) return Promise.resolve();
+    const made = lockFrequencies(draft.percents);
+    if (made.error) { draft.error = made.error; emit(); return Promise.resolve(); }
+    const spotId = state.spot.spotId;
+    const id = state.solve.solveId;
+    const kept = heldLocks().map((path) => ({ path, frequencies: null }));
+    const { path, revision } = draft;
+    return change(() => state.spot?.spotId === spotId && state.solve?.solveId === id && state.solve.revision === revision && lockable(), () => {
+      state.lockDraft = null;
+      return begin({ locks: [...kept, { path, frequencies: made.frequencies }], basis: { revision }, replace: id });
+    });
+  }
+  /** Lets go of the lock at `path`: the solve is solved again with the others, or with none. */
+  function unlockNode(path) {
+    const spotId = state.spot?.spotId;
+    const id = state.solve?.solveId;
+    if (!spotId || !id || !heldAt(path)) return Promise.resolve();
+    const rest = heldLocks().filter((held) => !samePath(held, path)).map((held) => ({ path: held, frequencies: null }));
+    return change(() => state.spot?.spotId === spotId && state.solve?.solveId === id && state.solve.state === 'done' && heldAt(path), () => {
+      return begin({ replace: id, ...(rest.length > 0 ? { locks: rest } : {}) });
+    });
+  }
+  // The iterations of the solve the lock at `path` was made from, as the service keeps them with the lock.
+  const lockedFrom = (path) => {
+    const at = Array.isArray(state.lockBases) ? state.lockBases.find((one) => samePath(one.path, path))?.iteration : null;
+    return Number.isSafeInteger(at) ? at : null;
+  };
+  // ---- an opponent's observed tendencies (#487 PR-C) --------------------------------------------------------------
+  // Pairs of a game and one of its seats, of one game or several (design 4.7): a pick stays as another game's seats are looked
+  // at, and a result is of the pairs it was read for, so it goes when they change. What restricts the page is heard whatever
+  // was asked for since, and only an answer the gate let through renews the minute (`opened`).
+  const pickedKey = (picked) => JSON.stringify(picked.map(({ gameId, playerId }) => [gameId, playerId]));
+  /** The played games of the replay library, to add another game's seats from (design 4.7; the replay page's own list). */
+  function tendencyGames() {
+    const t = state.tendency;
+    t.gamesError = null;
+    emit();
+    return enqueue(async () => {
+      // (Not the lab's: the list is not said through its gate, and renews nothing.)
+      const answer = usable(await ask(`/api/replays/games?offset=0&limit=${TENDENCY_GAME_PAGE}`));
+      if (!answer.ok) { t.gamesError = answer; emit(); return; }
+      // Those that have finished hands (a game the library cannot read has no count).
+      t.games = (Array.isArray(answer.games) ? answer.games : []).filter((game) => game.completedHandCount > 0)
+        .map(({ gameId, savedAt, completedHandCount }) => ({ gameId, savedAt, hands: completedHandCount }));
+      emit();
+    });
+  }
+  /** The seats of a played game one may count, for the tendency panel. */
+  function tendencyGame(gameId) {
+    const t = state.tendency;
+    Object.assign(t, { gameId, seats: null, error: null });
+    emit();
+    if (!gameId) return Promise.resolve();
+    return enqueue(async () => {
+      if (t.gameId !== gameId) return;
+      const answer = usable(await ask(`/api/lab/tendency-seats?game=${encodeURIComponent(gameId)}`));
+      if (!answer.ok && hidesContent(answer.code)) { failure(answer.code); emit(); }
+      if (t.gameId !== gameId) return;
+      if (!answer.ok) { t.error = answer; emit(); return; }
+      opened();
+      t.seats = { list: answer.seats, hands: answer.hands, running: answer.running === true };
+      emit();
+    });
+  }
+  function pickTendencySeat(playerId, on) {
+    const t = state.tendency;
+    const seat = t.seats?.list.find((one) => one.playerId === playerId);
+    if (!t.gameId || !seat) return;
+    const rest = t.picked.filter((one) => !(one.gameId === t.gameId && one.playerId === playerId));
+    if (on && rest.length >= TENDENCY_PICKS) return;
+    t.picked = on ? [...rest, { gameId: t.gameId, playerId, name: seat.name }] : rest;
+    t.result = null;
+    tendencyGone();
+    emit();
+  }
+  function dropTendencySeat(gameId, playerId) {
+    const t = state.tendency;
+    t.picked = t.picked.filter((one) => !(one.gameId === gameId && one.playerId === playerId));
+    t.result = null;
+    tendencyGone();
+    emit();
+  }
+  /** Counts the public actions of the seats picked (POST /api/lab/tendency). */
+  function readTendency() {
+    const t = state.tendency;
+    if (t.picked.length === 0 || t.reading) return Promise.resolve();
+    const seats = t.picked.map(({ gameId, playerId }) => ({ gameId, playerId }));
+    const key = pickedKey(t.picked);
+    t.reading = true;
+    t.error = null;
+    emit();
+    return enqueue(async () => {
+      try {
+        const answer = usable(await ask('/api/lab/tendency', { method: 'POST', body: { seats } }));
+        if (!answer.ok && hidesContent(answer.code)) failure(answer.code);
+        if (pickedKey(t.picked) !== key) return;
+        // (A reading again that is refused takes off the one before: the game may have been resumed since — c2.)
+        tendencyGone();
+        if (!answer.ok) { t.error = answer; t.result = null; return; }
+        opened();
+        const { ok: _ok, ...result } = answer;
+        t.result = result;
+      } finally { t.reading = false; emit(); }
     });
   }
   function stop() {
@@ -1027,6 +1201,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (!state.node) await (away ? back() : goNow(state.spot.hero.path, state.spot.hero.line.map((step) => stepLabel(step)), null, latest));
         return;
       }
+      // (A decision of the host's that is locked by hand is not compared: its strategy was set, not solved — #487 PR-C. Its node
+      // is read instead.)
+      if (heldAt(state.spot.hero.path)) {
+        if (!state.node) await goNow(state.spot.hero.path, state.spot.hero.line.map((step) => stepLabel(step)), null, latest);
+        // (Its views not all there — a view picked while the page was covered, or gone with a failure: read now, as a spot's are.)
+        else if (viewsMissing()) await goNow(state.path, state.steps, state.view !== 'opponent' ? state.detail : null, latest);
+        return;
+      }
       if (!state.mine) {
         await compareNow(latest, { views: !away });
         if (away && (state.mine || state.mineRefused) && latest()) await back();
@@ -1152,6 +1334,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!state.stalled) state.readError = null;
     // (What a solve against a bot found comes with every content answer of it, and is shown with that content.)
     if (answer.exploit) state.botSummary = answer.exploit;
+    // (And of a solve with locks set by hand, which solve each lock was made from: #487 PR-C.)
+    if (Array.isArray(answer.lockBases)) state.lockBases = answer.lockBases;
     // Put on screen in this very turn, the one in which it was found usable and still wanted, and painted in it too:
     // nothing (a refused keepalive, another tab, the page closing) can come in between, and a refusal heard later
     // never paints it first.
@@ -1248,8 +1432,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** The views of the node on screen read, when they are not all there: a view picked, or the view's own "read again". */
   function readViews() {
     if (!viewsMissing()) return Promise.resolve();
-    return state.spot?.hero ? selection((latest) => moreNow(state.path, latest), refusalKey(state.path, state.view !== 'opponent' ? state.detail : null))
-      : go(state.path, state.steps, state.detail);
+    // (A played hand's comparison has its views read beside it; a hand whose decision of the host's is locked has none: its nodes
+    // are read again, as a spot's — on the opponent's view without the class open, which that view has none of: asked with it,
+    // nothing is read; sol c4.)
+    return state.spot?.hero && !heldHero() ? selection((latest) => moreNow(state.path, latest), refusalKey(state.path, state.view !== 'opponent' ? state.detail : null))
+      : go(state.path, state.steps, heldHero() && state.view === 'opponent' ? null : state.detail);
   }
   // What a `show` waiting in the queue reads of the views on screen: those of the spot tab's node, or of a played decision's
   // compared node, when they are not all there — under the conditions `show` reads them under, as the page stands: not on a page
@@ -1258,7 +1445,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function shownViews() {
     if (state.stalled || !readable() || !visible() || state.retryContent) return null;
     if (owed?.valid()) return owed.waiting?.() ? null : owed.about ?? null;
-    return (state.mode === 'spot' || (state.mode === 'mine' && state.mine && !state.mineRefused)) && viewsMissing()
+    return (state.mode === 'spot' || (state.mode === 'mine' && ((state.mine && !state.mineRefused) || heldHero()))) && viewsMissing()
       ? refusalKey(state.path, state.view !== 'opponent' ? state.detail : null) : null;
   }
   // Whether what the lab's views say of the node on screen is not all there: what its hands are worth and hold, its class's
@@ -1391,7 +1578,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // Three states: saved (the service said so), not saved, and not said (worded as neither).
         state.recorded = logged ? (graded.recorded === true ? true : graded.recorded === false ? false : null) : null;
         state.results = [...state.results, { comparable: graded.grade.comparable && graded.grade.alternatives >= 2 && !graded.grade.outside,
-          converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0, icm: tournament(), ...(state.solve.exploit ? { locked: true } : {}) }];
+          converged: state.solve.converged === true, gapShare: graded.grade.gapShare ?? 0, icm: tournament(), ...(state.solve.exploit || state.solve.locks ? { locked: true } : {}) }];
       };
       // Answered elsewhere, or no longer answerable: this question is over; the next one is what is left.
       // (A retry of it that a busy service left on offer goes too: it would be refused the same way.)
@@ -1774,6 +1961,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Asks whether content may still be shown; another tab may have opened a measurement run. */
   function cover() {
     revokeEditor();
+    dropReachRefusal();
     clearHistory();
     clearPfContent();
     clearPreContent();
@@ -2803,6 +2991,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const refusal = () => (authLost() ? lostBy : null);
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
     readViews, readHand, viewWait, viewsMissing,
+    lockable, heldLocks, heldAt, lockedFrom, lockDraft, openLock, closeLock, setLockPercent, fillLock, lockNode, unlockNode, tendencyGames, tendencyGame, pickTendencySeat,
+    dropTendencySeat, readTendency,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
     loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, saysAnalysis: anHas, flopStartable, estimateAgain, setFilter, viewsOn, flopTab, relistFlop,
@@ -3629,9 +3819,12 @@ export function mountLab({ doc = document, location = window.location, history =
     const head = el('p', null, 'lab-node-head');
     head.append(cards(node.board), el('span', ` ${who} 차례 · 팟 ${bb(node.pot)}BB${node.toCall > 0 ? ` · 콜 ${bb(node.toCall)}BB` : ''}`));
     box.append(head);
-    // (A decision of the bot a solve is against: its strategy is the bot's, laid on the tree, not solved.)
-    const held = botNodeLine(node);
-    if (held) box.append(el('p', held, 'ui-caption lab-bot-node'));
+    // (A decision of the bot a solve is against: its strategy is the bot's, laid on the tree, not solved. One locked by hand is
+    // said as what it is: no bot, no sizes moved — #487 PR-C.)
+    const manual = !state.solve?.exploit && controller.heldLocks().length > 0;
+    const held = manual ? manualNodeLine(node, controller.lockedFrom(state.path)) : botNodeLine(node);
+    if (held) box.append(el('p', held, `ui-caption ${manual ? 'lab-lock-node' : 'lab-bot-node'}`));
+    if (key === 'node') renderLock(box, node);
     if (!node.reached) {
       box.append(el('p', '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 보여 줄 전략이 없습니다.', 'ui-banner ui-banner--warn'));
       // (A line that rare still has its reaches: the lab's views show its hands' categories and equities. Of a strategy, a
@@ -3675,6 +3868,174 @@ export function mountLab({ doc = document, location = window.location, history =
       if (views && controller.viewsMissing()) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       renderDetail(box, node, picked, { more, unit, filter: views ? state.filter : null });
     } else box.append(el('p', '칸에 초점을 두거나 마우스를 올리면 그 패가 상대 레인지에서 차지하는 비율을 읽을 수 있습니다.', 'ui-caption'));
+  }
+  // The lock of the node on screen (#487 PR-C design 4.8): a decision of a turn or river solve in chips, of no bot. One that is
+  // locked is said so, with the way to let go of it; another may be locked at frequencies written here, filled with its overall
+  // frequencies now (and, on asking, with an opponent's observed tendency).
+  function renderLock(box, node) {
+    if (node.kind !== 'decision' || !controller.lockable()) return;
+    const panel = el('div', null, 'lab-lock');
+    panel.dataset.lab = 'lock';
+    if (controller.heldAt(state.path)) {
+      panel.append(el('p', '고정한 노드', 'ui-pill lab-lock-held'));
+      const b = button('이 노드 고정 풀기', () => controller.unlockNode(state.path), 'ui-btn ui-btn--secondary');
+      b.dataset.lab = 'unlock';
+      panel.append(b);
+      box.append(panel);
+      return;
+    }
+    const draft = controller.lockDraft();
+    // (A solve that holds as many locks as it may: why there is no lock to open here.)
+    if (!draft && controller.heldLocks().length >= LAB_LOCK_NODES) {
+      panel.append(el('p', LAB_LOCK_FULL_KO, 'ui-caption lab-lock-full'));
+      box.append(panel);
+      return;
+    }
+    if (!draft) {
+      const b = button('이 노드 고정', () => controller.openLock(), 'ui-btn ui-btn--secondary');
+      b.dataset.lab = 'lock-open';
+      panel.append(b);
+      box.append(panel);
+      return;
+    }
+    panel.append(el('h3', '이 노드 고정', 'ui-h3'));
+    panel.append(el('p', `기준 풀이: 반복 ${draft.iteration ?? '—'}회 · ${draft.gapShare == null ? '균형까지 측정 전' : `균형까지 팟의 ${pct(draft.gapShare, 2)}`}`, 'ui-caption'));
+    const list = el('div', null, 'lab-lock-inputs');
+    node.actions.forEach((action, a) => {
+      const label = el('label', null, 'lab-lock-input');
+      const input = doc.createElement('input');
+      input.type = 'number';
+      input.min = '0';
+      input.max = '100';
+      input.step = '0.1';
+      input.value = draft.percents[a] ?? '';
+      input.dataset.lab = `lock-pct-${a}`;
+      input.addEventListener('input', () => controller.setLockPercent(a, input.value));
+      label.append(el('span', actionLabel(action, node)), input, el('span', '%'));
+      list.append(label);
+    });
+    panel.append(list);
+    if (draft.filled) panel.append(el('p', `관측 성향으로 채웠습니다(${draft.filled.scope === 'headsUp' ? '헤즈업' : '멀티웨이 포함'}, ${draft.filled.n}번).`, 'ui-caption'));
+    if (draft.error) panel.append(el('p', draft.error, 'ui-banner ui-banner--warn'));
+    panel.append(el('p', '이 빈도를 강도 순으로 패에 채워 고정합니다: 강한 패부터 공격, 그다음 콜·체크, 약한 패가 폴드합니다(블러프 없음). 빈도는 이 풀이의 도달 기준입니다.', 'ui-caption'));
+    const row = el('div', null, 'ui-row');
+    if (state.tendency.result) {
+      const f = button('관측 성향으로 채우기', () => controller.fillLock(), 'ui-btn ui-btn--quiet');
+      f.dataset.lab = 'lock-fill';
+      row.append(f);
+    }
+    const go = button('고정하고 다시 풀기', () => controller.lockNode(), 'ui-btn ui-btn--primary');
+    go.dataset.lab = 'lock-go';
+    row.append(go, button('닫기', () => controller.closeLock(), 'ui-btn ui-btn--quiet'));
+    panel.append(row);
+    box.append(panel);
+  }
+  // The locks the solve on screen holds, with the way to let go of each, and an opponent's observed tendencies (#487 PR-C).
+  function renderLocks(parent) {
+    const held = controller.heldLocks();
+    const box = el('div', null, 'lab-locks');
+    box.dataset.lab = 'locks';
+    if (held.length > 0) {
+      box.append(el('h2', `고정한 노드 ${held.length}개`, 'ui-h3'));
+      box.append(el('p', LAB_LOCK_HONESTY_KO, 'ui-caption'));
+      const list = el('ul', null, 'lab-lock-list');
+      held.forEach((path, k) => {
+        const item = el('li', null, 'lab-lock-item');
+        item.append(el('span', `고정 ${k + 1}: ${path.length === 0 ? '첫 결정' : path.join(' → ')}`), button('고정 풀기', () => controller.unlockNode(path), 'ui-btn ui-btn--quiet'));
+        list.append(item);
+      });
+      box.append(list);
+      for (const line of manualSummaryLines(state.botSummary, state.spot?.context?.positions)) box.append(el('p', line));
+    }
+    if (state.presets?.tendency === true && controller.lockable()) renderTendency(box);
+    if (box.children.length > 0) parent.append(box);
+  }
+  // A played game as the list names it: when it was last saved (local time) and the start of its id.
+  function tendencyGameLabel({ gameId, savedAt }) {
+    const at = new Date(savedAt);
+    const when = Number.isFinite(at.getTime()) ? `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')} ${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` : '저장 시각 모름';
+    return `${when} · ${gameId.slice(0, 8)}`;
+  }
+  function renderTendency(box) {
+    const t = state.tendency;
+    const panel = el('details', null, 'lab-tendency');
+    panel.dataset.lab = 'tendency';
+    if (t.gameId || t.result || t.games || t.gamesError || t.picked.length > 0) panel.open = true;
+    panel.append(el('summary', '상대의 관측 성향'));
+    panel.append(el('p', LAB_TENDENCY_NOTE_KO, 'ui-caption'));
+    const pick = el('div', null, 'ui-row');
+    const game = doc.createElement('input');
+    game.type = 'text';
+    game.placeholder = '게임 id';
+    game.value = t.gameId ?? state.hand?.gameId ?? '';
+    game.dataset.lab = 'tendency-game';
+    const look = button('좌석 보기', () => controller.tendencyGame(game.value.trim()), 'ui-btn ui-btn--quiet');
+    look.dataset.lab = 'tendency-seats';
+    // Another game's seats are added from the replay library's list (design 4.7).
+    const others = button('다른 게임 목록', () => controller.tendencyGames(), 'ui-btn ui-btn--quiet');
+    others.dataset.lab = 'tendency-games';
+    pick.append(game, look, others);
+    panel.append(pick);
+    if (t.gamesError) panel.append(el('p', labError(t.gamesError.code, t.gamesError), 'ui-banner ui-banner--warn'));
+    if (t.games) {
+      const list = el('div', null, 'ui-row');
+      list.dataset.lab = 'tendency-game-list';
+      if (t.games.length === 0) list.append(el('p', '끝난 핸드가 있는 게임이 없습니다.', 'ui-caption'));
+      for (const one of t.games) {
+        const b = button(`${tendencyGameLabel(one)} · 핸드 ${one.hands}개`, () => controller.tendencyGame(one.gameId), 'ui-btn ui-btn--quiet');
+        b.dataset.lab = 'tendency-pick-game';
+        b.setAttribute('aria-pressed', String(one.gameId === t.gameId));
+        list.append(b);
+      }
+      panel.append(list);
+    }
+    if (t.seats) {
+      if (t.seats.running) panel.append(el('p', '이 게임은 진행 중이라 행동을 세지 않습니다. 게임을 멈추거나 끝낸 뒤 읽어 주세요.', 'ui-banner ui-banner--warn'));
+      panel.append(el('p', `끝난 핸드 ${t.seats.hands}개`, 'ui-caption'));
+      for (const seat of t.seats.list) {
+        const label = el('label', null, 'lab-tendency-seat');
+        const box2 = doc.createElement('input');
+        box2.type = 'checkbox';
+        box2.checked = t.picked.some((one) => one.gameId === t.gameId && one.playerId === seat.playerId);
+        box2.disabled = !box2.checked && t.picked.length >= TENDENCY_PICKS;
+        box2.addEventListener('change', () => controller.pickTendencySeat(seat.playerId, box2.checked));
+        label.append(box2, el('span', seat.name));
+        panel.append(label);
+      }
+    }
+    if (t.picked.length > 0) {
+      panel.append(el('p', `고른 좌석 ${t.picked.length}개${t.picked.length >= TENDENCY_PICKS ? ` (최대 ${TENDENCY_PICKS}개)` : ''}`, 'ui-caption'));
+      const chosen = el('ul', null, 'lab-tendency-picked');
+      chosen.dataset.lab = 'tendency-picked';
+      for (const one of t.picked) {
+        const item = el('li', `${one.name} · 게임 ${one.gameId.slice(0, 8)}`);
+        const drop = button('빼기', () => controller.dropTendencySeat(one.gameId, one.playerId), 'ui-btn ui-btn--quiet');
+        drop.dataset.lab = 'tendency-drop';
+        item.append(drop);
+        chosen.append(item);
+      }
+      panel.append(chosen);
+    }
+    const read = button(t.reading ? '읽는 중' : '성향 읽기', () => controller.readTendency(), 'ui-btn ui-btn--secondary');
+    read.dataset.lab = 'tendency-read';
+    read.disabled = t.reading || t.picked.length === 0;
+    panel.append(read);
+    if (t.error) panel.append(el('p', labError(t.error.code, t.error), 'ui-banner ui-banner--warn'));
+    if (t.result) {
+      panel.append(el('p', `${t.result.seats.map((seat) => seat.name).join(', ')} · 게임 ${t.result.games}개 · 핸드 ${t.result.hands}개${t.result.skipped > 0 ? ` · 세지 않은 핸드 ${t.result.skipped}개` : ''}`, 'ui-caption'));
+      const table = el('table', null, 'lab-tendency-table');
+      table.dataset.lab = 'tendency-table';
+      const head = el('tr');
+      head.append(el('th', '스트리트'), el('th', '상황'), el('th', '범위'), el('th', '표본'), el('th', '빈도(95% 구간)'));
+      table.append(head);
+      for (const row of tendencyRows(t.result)) {
+        const tr = el('tr', null, row.low ? 'lab-tendency-low' : '');
+        tr.append(el('td', row.street), el('td', row.situation), el('td', row.scope), el('td', `${row.n}${row.low ? ' (기준 미만)' : ''}`), el('td', row.actions));
+        table.append(tr);
+      }
+      panel.append(table);
+    }
+    box.append(panel);
   }
   function renderRareViews(box, node, { picked, select, key }) {
     const more = state.more;
@@ -4513,7 +4874,8 @@ export function mountLab({ doc = document, location = window.location, history =
     $('icm-form').hidden = state.mode !== 'icm' || !pfOffered;
     $('pf-form').hidden = state.mode !== 'pushfold' || !pfOffered;
     $('help-pf').hidden = !pfMode;
-    $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : fiMode ? FIELD_ICM_NOTE_KO : preMode ? PREFLOP_HONESTY_KO : anMode ? ANALYSIS_HONESTY_KO : state.solve?.exploit ? `${LAB_HONESTY_KO} ${LAB_BOT_HONESTY_KO}` : LAB_HONESTY_KO;
+    $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : fiMode ? FIELD_ICM_NOTE_KO : preMode ? PREFLOP_HONESTY_KO : anMode ? ANALYSIS_HONESTY_KO
+      : state.solve?.exploit ? `${LAB_HONESTY_KO} ${LAB_BOT_HONESTY_KO}` : controller.heldLocks().length > 0 ? `${LAB_HONESTY_KO} ${LAB_LOCK_HONESTY_KO}` : LAB_HONESTY_KO;
     $('f-side-field').hidden = state.mode !== 'trainer';
     // After a refused authorization nothing more can be asked of the service from this page.
     const asking = !controller.authLost();
@@ -4647,6 +5009,8 @@ export function mountLab({ doc = document, location = window.location, history =
       for (const line of botSummaryLines(state.botSummary)) found.append(el('p', line));
       summary.append(found);
     }
+    // Locks set by hand, and an opponent's observed tendencies to set them by (#487 PR-C): of the solve on screen, while it is the spot's.
+    if (!bot && !state.veiled && state.solve?.spotId === state.spot.spotId) renderLocks(summary);
     if (state.mode === 'spot' && !state.spot.hero && state.spot.context.origin === 'preset' && state.presets?.edit && !controller.authLost()) summary.append(editorToggle());
     lab.append(summary);
     // (Nothing is asked on the flop.)
@@ -4723,6 +5087,12 @@ export function mountLab({ doc = document, location = window.location, history =
       const held = el('p', null, 'lab-node-head');
       held.append(el('span', '내 패 '), cards(state.spot.hero.hand));
       lab.append(held, el('p', labError(state.mineRefused.code, state.mineRefused), 'ui-banner ui-banner--warn'));
+    }
+    // A decision of the host's that is locked by hand is not compared (design 4.5): said so, above its node (c2).
+    if (state.spot.hero && controller.heldAt(state.spot.hero.path)) {
+      const held = el('p', null, 'lab-node-head');
+      held.append(el('span', '내 패 '), cards(state.spot.hero.hand));
+      lab.append(held, el('p', LAB_LOCK_UNGRADED_KO, 'ui-banner lab-lock-ungraded'));
     }
     if (state.mine) {
       const held = el('p', null, 'lab-node-head');

@@ -123,8 +123,13 @@ function readRawBody(req, res) {
 }
 // What a refusal of the lab says besides its code, by what it is about: these names, and no other a thrown error carries.
 const LAB_REASONS = Object.freeze({
-  LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'], 'policy-calls': [] }),
+  LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'], 'policy-calls': [],
+    // (#487 PR-C) more locks than a solve takes, and played games past the reading budget
+    locks: [], 'tendency-size': [] }),
   LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [], exploit: [], 'exploit-spot': [],
+    // (#487 PR-C) locks set by hand: beside a bot, on a spot that takes none, not of the form, of ranges that block each other,
+    // at a decision no hand reaches; an opponent's observed tendencies: not of the form, the host's seat, a game that may run
+    'lock-bot': [], 'lock-spot': [], locks: [], 'lock-blocking': [], 'lock-unreached': [], tendency: [], 'tendency-seat': [], 'tendency-running': [],
     // An equity that would take longer than its limit (#445 PR-D): about how long, and the limit, in ms.
     'equity-cost': ['needed', 'limit'],
     // A tournament spot's inputs (training/solver/presets.js, spot.js).
@@ -132,6 +137,8 @@ const LAB_REASONS = Object.freeze({
   // (#498 PR-B1) what a preflop solve does not take yet, and a finished result that is no longer held or cached
   PREFLOP_UNSUPPORTED: Object.freeze({ stacks: [], payouts: [] }),
   LAB_NOT_FOUND: Object.freeze({ gone: [] }),
+  // (#487 PR-C) the solve locks set by hand were to be made from is no longer as the request saw it
+  LAB_STALE: Object.freeze({ 'lock-basis': [] }),
 });
 function labReason(code, error) {
   const reasons = Object.hasOwn(LAB_REASONS, code) ? LAB_REASONS[code] : {};
@@ -246,6 +253,16 @@ const labTree = (value) => string(16)(value) || (value !== null && typeof value 
 // A solve against a bot (#487): a persona of the catalog by its name and the side it plays. The form only; which names
 // there are, the lab says.
 const labExploit = (value) => labObject(value) && Object.keys(value).sort().join() === 'policyId,side' && string(32)(value.policyId) && side(value.side);
+// Locks set by hand (#487 PR-C): a decision by its path, and the frequencies of its actions or null (kept as it is). The form
+// only; which decisions there are and what the numbers must sum to, the lab says.
+const labLocks = (value) => Array.isArray(value) && value.length >= 1 && value.length <= 64 && value.every((lock) => labObject(lock)
+  && Object.keys(lock).sort().join() === 'frequencies,path' && labPath(lock.path)
+  && (lock.frequencies === null || (Array.isArray(lock.frequencies) && lock.frequencies.length >= 1 && lock.frequencies.length <= 16
+    && lock.frequencies.every((x) => typeof x === 'number' && Number.isFinite(x) && x >= 0 && x <= 1))));
+const labBasis = (value) => labObject(value) && Object.keys(value).join() === 'revision' && revision(value.revision);
+// The seats whose public actions are counted: a played game's id and one of its seats, at most 20.
+const labSeats = (value) => Array.isArray(value) && value.length >= 1 && value.length <= 20
+  && value.every((seat) => labObject(seat) && Object.keys(seat).sort().join() === 'gameId,playerId' && string(64)(seat.gameId) && string(64)(seat.playerId));
 // What a flop solve may be asked to take of the machine.
 const LAB_SETTINGS = { threads: (value) => Number.isInteger(value) && value >= 1 && value <= 1024, memoryShare: (value) => finiteNumber(value) && value <= 1 };
 const LAB_FIELDS = {
@@ -276,7 +293,10 @@ const LAB_FIELDS = {
   'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
   // (`solveId`: a flop solve to go on, by its id and its new target alone.)
-  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: anySolveId, solveId: labId, exploit: labExploit, ...LAB_SETTINGS }, ['spotId']],
+  solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: anySolveId, solveId: labId, exploit: labExploit,
+    locks: labLocks, basis: labBasis, ...LAB_SETTINGS }, ['spotId']],
+  // An opponent seat's observed tendencies (#487 PR-C).
+  tendency: [{ seats: labSeats }, ['seats']],
   estimate: [{ spotId: labId, ...LAB_SETTINGS }, ['spotId']],
   stop: [{ solveId: labId }, ['solveId']],
   // (`extra`, `equity`: what the lab's views read besides the node, asked for by name; with either, `revision` is required.)
@@ -329,6 +349,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
   let disposed = false;
   const labOf = () => (disposed ? fail('NOT_FOUND') : lab ??= createLabService({ storeDir, proof: () => beforeRequest(),
     readHand: replayEnabled ? async (gameId, handNo) => (await library()).readHand(gameId, handNo) : null,
+    // (#487 PR-C) the library itself: an opponent seat's observed tendencies read its games whole, as the play report does.
+    replays: replayEnabled ? library : null,
     // (Every reading of a whole game has a budget of its own.)
     readGame: replayEnabled ? async (gameId, { signal }) => {
       const reader = await library();
@@ -426,6 +448,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
               if (!isPreflopId(id)) fail('USAGE');
               await labOf().preflopStatus(id, send); return;
             }
+            // An opponent's seats in a played game, for its observed tendencies (#487 PR-C): said inside the gate.
+            if (route === 'tendency-seats') { await labOf().tendencySeats({ gameId: one('game') }, send); return; }
             if (route === 'hand') {
               const flop = url.searchParams.has('street');
               if (flop && one('street') !== 'flop') fail('USAGE');
