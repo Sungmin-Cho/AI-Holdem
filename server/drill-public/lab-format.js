@@ -4,7 +4,10 @@
 // solve of a simplified game.
 import { chartClassAt } from './spot-chart.js';
 
-export const LAB_HONESTY_KO = '이 풀이는 입력한 레인지와 벳 크기만 있는 단순화한 게임의 균형 근사입니다. 레인지는 기준표와 공개 행동으로 추정한 값이고(보정되지 않음. 레인지 편집으로 고쳤다면 직접 고친 값), 실제 상대는 이대로 플레이하지 않습니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가에 들어가지 않습니다.';
+const BOUNDS_KO = '레인지는 기준표와 공개 행동으로 추정한 값이고(보정되지 않음. 레인지 편집으로 고쳤다면 직접 고친 값), 실제 상대는 이대로 플레이하지 않습니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가에 들어가지 않습니다.';
+export const LAB_HONESTY_KO = `이 풀이는 입력한 레인지와 벳 크기만 있는 단순화한 게임의 균형 근사입니다. ${BOUNDS_KO}`;
+/** Of a spot of three players (#521): what solves it is not known to come to an equilibrium. */
+export const LAB_THREE_HONESTY_KO = `이 풀이는 입력한 레인지와 벳 크기만 있는 단순화한 3인 게임의 근사입니다. 3인 게임은 이 방법이 균형에 이른다는 보장이 없습니다. ${BOUNDS_KO}`;
 export const LAB_CHIP_EV_KO = '값은 칩(BB) 기준입니다. 토너먼트 핸드에서도 상금 가치(ICM)는 반영하지 않습니다.';
 /** In its place where the service solves a played hand for the prizes of its game (`labHandPrizes`). */
 export const LAB_HAND_PRIZES_KO = '토너먼트 핸드는 상금 구조가 여러 자리이고 그 스택에 적용할 수 있으면 상금으로 풉니다. 그 밖에는 칩(BB) 기준이고 상금 가치(ICM)는 반영하지 않습니다. 어느 쪽으로 풀었는지는 스팟마다 적습니다.';
@@ -48,6 +51,7 @@ const ERRORS = {
   LAB_NOT_FOUND: '풀이가 만료되었습니다. 스팟을 다시 만들어 주세요.',
   // (The page's own: a flop solve or its spot is gone, and the flop's place is back to where a spot is made.)
   FLOP_LOST: '이 플랍 풀이나 스팟을 더 쓸 수 없습니다(풀이가 실패했거나, 15분 동안 보지 않아 내려갔거나, 다른 창에서 다른 풀이를 시작했거나, 스팟을 많이 만들었거나, 연구실이 닫혔을 수 있습니다). 폼에 남은 입력으로 스팟을 다시 만들어 주세요(무작위 보드면 새 보드가 나오고, 고친 레인지는 다시 고쳐야 합니다).',
+  THREE_LOST: '이 3인 풀이나 스팟을 더 쓸 수 없습니다(풀이가 실패했거나, 15분 동안 보지 않아 내려갔거나, 다른 창에서 다른 풀이를 시작했거나, 스팟을 많이 만들었거나, 연구실이 닫혔을 수 있습니다). 폼에 남은 입력으로 스팟을 다시 만들어 주세요(무작위 보드면 새 보드가 나오고, 고친 레인지는 다시 고쳐야 합니다).',
   LAB_NOT_READY: '아직 풀고 있습니다. 풀이가 멈춘 뒤에 볼 수 있습니다.',
   LAB_STALE: '풀이가 더 진행되어 이전 내용과 맞지 않습니다. 다시 불러옵니다.',
   LAB_NO_QUESTION: '이번에는 그 자리의 결정이 뽑히지 않았습니다. 다시 시도해 주세요.',
@@ -63,6 +67,7 @@ const ERRORS = {
   USAGE: '요청 형식이 올바르지 않습니다.',
   // (The page's own: a refusal about a flop that came when the flop was not on the screen any more is not said.)
   FLOP_LATE: '플랍 화면을 떠나 있는 동안 거절된 요청이 있습니다. 이유를 보려면 다시 시도해 주세요.',
+  THREE_LATE: '3인 스팟 화면을 떠나 있는 동안 거절된 요청이 있습니다. 이유를 보려면 "스팟 풀이" 탭에서 다시 시도해 주세요.',
   LAB_HISTORY_MISMATCH: '요청한 기간과 다른 기록이 와서 보여 주지 않았습니다. 다시 불러와 주세요.',
   NOT_FOUND: '이 학습 서비스에서는 쓸 수 없는 기능입니다.',
   UNAUTHORIZED: '접속 토큰이 만료되었거나 유효하지 않습니다. 학습실 링크를 다시 열어 주세요.',
@@ -79,8 +84,11 @@ export const streetLabel = (street) => STREETS[street] ?? street;
 export const lineLabel = (line) => LINES[line] ?? line;
 export const treeLabel = (tree) => TREES[tree] ?? tree;
 export const reasonText = (reason) => REASONS[reason] ?? REASONS.evidence;
-/** A failed request in words. `answer`, when it is the one that failed, may say why (`reason`) and in what numbers. */
-export const labError = (code, answer = null) => (answer?.code === code ? reasonOf(answer) : null) ?? ERRORS[code] ?? '요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.';
+/**
+ * A failed request in words. `answer`, when it is the one that failed, may say why (`reason`) and in what numbers, and what was
+ * asked for (`asked`: { players, street, tree, takes }, of a request about three players; `takes` as threeTakesText has it).
+ */
+export const labError = (code, answer = null) => (answer?.code === code ? (answer.asked?.players === 3 ? threeReasonOf(answer) : reasonOf(answer)) : null) ?? ERRORS[code] ?? '요청을 처리하지 못했습니다. 잠시 뒤 다시 시도해 주세요.';
 // What only a flop is refused for (#445): the shape of its tree, its memory, and what the lab does not do on a flop.
 function reasonOf({ code, reason, actions, maxActions, depth, needed, limit }) {
   if (code === 'LAB_TOO_LARGE' && reason === 'shape') {
@@ -302,11 +310,12 @@ export function actionSlots(actions) {
 /**
  * The 13x13 view of a decision node: one cell per hand class, with the share
  * of each action, how much of the class is still here and an accessible
- * label. `mode` is 'strategy' (the acting range) or 'opponent' (who it faces).
+ * label. `mode` is 'strategy' (the acting range) or 'opponent' (who it faces; of three players, the range `rows` of the seat
+ * `name`).
  */
-export function matrixModel(node, mode = 'strategy') {
+export function matrixModel(node, mode = 'strategy', { rows = node.opponent, name = '상대' } = {}) {
   const slots = actionSlots(node.actions);
-  const classes = new Map((mode === 'opponent' ? node.opponent : node.classes).map((row) => [row.cls, row]));
+  const classes = new Map((mode === 'opponent' ? rows : node.classes).map((row) => [row.cls, row]));
   const top = Math.max(0, ...[...classes.values()].map((row) => row.share));
   const cells = [];
   for (let row = 0; row < 13; row += 1) {
@@ -317,7 +326,7 @@ export function matrixModel(node, mode = 'strategy') {
       // Faint for a class that is a small part of the range here, so the eye goes to what matters.
       const weight = top > 0 ? 0.25 + 0.75 * Math.sqrt(entry.share / top) : 1;
       if (mode === 'opponent') {
-        cells.push({ cls, row, col, present: true, weight, segments: [], label: `${cls}: 상대 레인지의 ${pct(entry.share, 1)}` });
+        cells.push({ cls, row, col, present: true, weight, segments: [], label: `${cls}: ${name} 레인지의 ${pct(entry.share, 1)}` });
         continue;
       }
       const segments = entry.freq.map((share, a) => ({ slot: slots[a], share })).filter((segment) => segment.share > 0.0005);
@@ -367,6 +376,7 @@ export function solveLine(solve, { stopping = false, untold = false } = {}) {
   if (stopping) return '멈추는 중입니다. 진행 중인 반복이 끝나면 멈춥니다.';
   if (solve.state === 'unseen') return LAB_FLOP_UNSEEN_KO;
   if (solve.state === 'starting') return '풀이를 시작하는 중입니다. 메모리를 잡고 스레드를 준비합니다.';
+  if (solve.players === 3) return threeSolveLine(solve);
   // (A tournament spot's is the mean of the two players' shares, each of what the starting pot is worth to that player: both are said.)
   const shares = solve.icm?.gainShares;
   const gap = untold ? LAB_PRIZE_UNTOLD_KO : solve.exploitabilityShare == null ? '측정 전' : Array.isArray(shares) && shares.length === 2
@@ -455,6 +465,157 @@ export function flopEstimateNotes({ icm = false } = {}) {
     ...(icm ? ['토너먼트($EV) 스팟의 시간은 칩보다 거친 추정이고 실제보다 길게 나올 수 있습니다.',
       '기준 컴퓨터에서 잰 토너먼트 스팟(JavaScript)의 반복 시간은 플랍이 WebAssembly로 푼 칩 스팟의 약 4배, 턴·리버가 JavaScript로 푼 칩 스팟의 약 1.3~1.6배였습니다.'] : [])];
 }
+
+// ---- three players (#521) -------------------------------------------------------------------------------------
+export const LAB_THREE_LOCKED_KO = '측정 실행 중에는 3인 풀이를 보이지 않습니다. 그 실행이 끝나면 다시 보입니다.';
+export const LAB_THREE_ELSEWHERE_KO = '3인 풀이의 상태는 "스팟 풀이" 탭에서 봅니다.';
+export const LAB_THREE_STREET_NOTE_KO = '3인 스팟은 "스팟 풀이" 탭에서만 씁니다. 트레이너는 두 명이 남은 팟에서만 씁니다.';
+export const LAB_THREE_NO_TRAINER_KO = '지금 만들어 둔 것은 3인 스팟입니다. "스팟 풀이" 탭에서 봅니다. 트레이너는 두 명이 남은 팟에서만 씁니다.';
+/** What a small gain says and what it does not, next to the number. */
+export const LAB_THREE_GAIN_NOTE_KO = '이득이 작다는 것은 혼자 전략을 바꿔 더 얻을 것이 적다는 뜻입니다. 다른 근사해가 없다는 뜻은 아닙니다.';
+/** That the sizes of a tree are where it starts from: the choices themselves are the node's (threeway-tree.js). */
+export const LAB_THREE_ALLIN_KO = '기본 크기입니다. 남은 스택이 팟에 비해 깊지 않은 자리에서는 이 크기가 올인으로 바뀌거나 올인이 따로 들어갈 수 있습니다. 올인의 한도는 이 스팟을 시작할 때 세 사람에게 남은 스택 가운데 가장 작은 것이고, 그 사람이 접어도 그대로입니다. 전략을 보여 주는 노드에서 실제 선택지를 확인할 수 있습니다.';
+export const LAB_THREE_NO_COMBO_KO = '가질 수 없는 콤보이거나, 함께 올 수 있는 다른 두 사람의 패가 너무 적어 값을 내지 않은 콤보입니다.';
+const THREE_TREES = { small: '작은 트리', medium: '중간 트리', large: '큰 트리' };
+const THREE_LINES = { xx: '세 명 모두 체크', 'bet33-call': '오픈한 사람이 벳 33%, 두 명 모두 콜', 'bet75-call': '오픈한 사람이 벳 75%, 두 명 모두 콜' };
+const STREET_TOPICS = { flop: '플랍은', turn: '턴은', river: '리버는' };
+export const threeLineLabel = (line) => THREE_LINES[line] ?? line;
+export const threeTrioLabel = ({ opener, caller }) => `${opener} 오픈 · ${caller} 콜 · BB 콜`;
+export const threeTreeName = (tree) => THREE_TREES[tree] ?? tree;
+/** A tree with its sizes, as the service gives them: { 3: { bet, raise, maxRaises }, 2: { … } }, by how many are still in. */
+export function threeTreeLabel(tree, sizes) {
+  const [three, two] = [sizes?.[3], sizes?.[2]];
+  if (!three || !two) return threeTreeName(tree);
+  const raises = ({ raise, maxRaises }) => (raise.length === 0 || maxRaises === 0 ? null : [sizesLabel(raise), `${maxRaises}회`]);
+  const [a, b] = [raises(three), raises(two)];
+  const bets = [sizesLabel(three.bet), sizesLabel(two.bet)];
+  const bet = bets[0] === bets[1] ? `벳 ${bets[0]}` : `벳 세 명 ${bets[0]}·두 명 ${bets[1]}`;
+  const raise = a === null && b === null ? '레이즈 없음'
+    : a === null ? `레이즈는 두 명일 때만 ${b.join(' ')}`
+      : b === null ? `레이즈는 세 명일 때만 ${a.join(' ')}`
+        : a[0] !== b[0] ? `레이즈 세 명 ${a.join(' ')}·두 명 ${b.join(' ')}`
+          : a[1] === b[1] ? `레이즈 ${a.join(' ')}` : `레이즈 ${a[0]} 세 명 ${a[1]}·두 명 ${b[1]}`;
+  return `${threeTreeName(tree)} · ${bet}, ${raise}`;
+}
+// Stacks as a list, those next to each other in what is offered as one stretch: "5~20BB·60BB".
+function depthsText(chosen, offered) {
+  const runs = [];
+  for (const depth of offered) {
+    if (!chosen.includes(depth)) { runs.push(null); continue; }
+    if (runs.at(-1)) runs.at(-1).push(depth); else runs.push([depth]);
+  }
+  return runs.filter(Boolean).map((run) => (run.length === 1 ? `${run[0]}BB` : `${run[0]}~${run.at(-1)}BB`)).join('·');
+}
+/**
+ * What is solved of a street and a tree, in a sentence. `takes`: { all, some, depths } — the starting stacks of which every spot
+ * is, those of which some are, and those that are offered — or null from a service that does not say. `refused`: it is said of
+ * a spot that was refused for its tree.
+ */
+export function threeTakesText({ street, tree, takes }, { refused = false } = {}) {
+  const topic = `3인 ${STREET_TOPICS[street] ?? street}`;
+  const first = `${topic} 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다.`;
+  if (!takes) return first;
+  if (takes.all.length === 0 && takes.some.length === 0) return `${topic} ${threeTreeName(tree)}로 풀지 않습니다. 목표 시간 안에 풀리는 것을 확인한 크기가 없습니다.`;
+  const all = depthsText(takes.all, takes.depths);
+  const some = depthsText(takes.some, takes.depths);
+  const range = all === '' ? `${some} 가운데 팟이 큰 일부를` : some === '' ? `${all}를` : `${all}와, ${some} 가운데 팟이 큰 일부를`;
+  return `${first}${refused ? ' 이 스팟의 트리는 그보다 큽니다.' : ''} ${threeTreeName(tree)}는 시작 스택 ${range} 받습니다.`;
+}
+// (A duration ends in minutes or in seconds.)
+const byDuration = (label, minutes, seconds) => `${label}${label.endsWith('분') ? minutes : seconds}`;
+const shortTime = (ms) => (ms < 100 ? '0.1초 미만' : `약 ${durationLabel(ms)}`);
+// What a request about three players is refused for, in its own words; null where the words for any request say it. None of them
+// says that another setting would be solved. `estimated`: the threads of the estimate that says so (a refused start does not tell).
+function threeReasonOf({ code, reason, asked, needed, limit, hands, mostHands, solveBound, solveMs, limitMs, estimated = null }) {
+  if (code === 'LAB_RANGE_EMPTY') return '이 보드에서는 세 레인지를 함께 나눠 줄 수 없거나, 나눌 수 있는 경우가 너무 적습니다(한 사람에게 남는 패가 없거나 서로 겹칩니다).';
+  if (code === 'LAB_TOO_LARGE') {
+    if (reason === 'threeway-tree') return threeTakesText(asked, { refused: true });
+    if (reason === 'threeway-game') return '게임이 진행 중인 동안에는 3인 플랍 풀이를 시작하지 않습니다.';
+    if (reason === 'memory') return `스레드 하나로도 필요한 메모리 ${bytesLabel(needed)}가 한도 ${limitLabel(limit)}를 넘어 시작하지 않습니다.`;
+    if (reason === 'threeway-time' && solveBound === 'at-least') {
+      return `세 레인지의 손이 모두 ${count(hands)}개라 시작하지 않습니다. 목표 시간 안에 풀리는 것을 확인한 계산량으로 셈하면 이 트리에서는 ${count(mostHands)}개까지입니다.`;
+    }
+    if (reason === 'threeway-time') {
+      const [takes, may] = [durationLabel(solveMs), durationLabel(limitMs)];
+      const told = estimated === null ? '' : ` 스레드 ${estimated}개로 낸 예상입니다.`;
+      return `${takes === may ? `다 푸는 데 시한 ${byDuration(may, '을', '를')} 조금 넘을 것으로 예상되어 시작하지 않습니다.`
+        : `다 푸는 데 약 ${byDuration(takes, '으로', '로')} 예상되어 시한 ${byDuration(may, '을', '를')} 넘으므로 시작하지 않습니다.`}${told}`;
+    }
+    return '이 3인 스팟은 풀이 한도를 넘습니다.';
+  }
+  if (code !== 'LAB_SPEC_INVALID') return null;
+  if (reason === 'side-pot') return '이 스트리트를 시작할 때 세 사람에게 남은 스택 가운데 작은 두 개의 차이가 1BB를 넘어 풀지 않습니다. 사이드팟은 다루지 않습니다.';
+  if (reason === 'depth') return '앞 스트리트의 벳과 콜 뒤에 남는 스택이 없거나 너무 적어 만들 수 없습니다.';
+  if (reason === 'threeway-line') return '이 세 자리나 이전 라인으로는 3인 스팟을 만들 수 없습니다.';
+  if (reason === 'icm-stacks') return '좌석별 스택이 맞지 않습니다. 세 사람 가운데 가장 작은 스택이 시작 스택과 같아야 하고, 다른 자리도 블라인드·앤티를 내고 0.01BB 이상 남아야 합니다. 핸드를 시작할 때의 스택은 어느 자리든 2,000BB 이하여야 합니다.';
+  if (reason === 'icm-flat') return '팟을 따도 세 사람 가운데 누군가의 상금 가치가 거의 달라지지 않아 토너먼트($EV)로 풀 수 없습니다.';
+  return reason === 'icm-payouts' || reason === 'icm-chip' ? reasonOf({ code, reason }) : null;
+}
+/**
+ * What a solve of three takes, line by line, with what each is: 'need' (memory), 'size', 'time' (not said of a size that was not
+ * solved in time: what there is of it is a least), 'refused' (why it is not started) or 'note'. `asked` as labError has it.
+ */
+export function threeEstimateLines(estimate, asked, { icm = false } = {}) {
+  const timed = estimate.solveBound === 'about';
+  return [
+    { kind: 'need', text: `필요한 메모리 ${bytesLabel(estimate.bytes)} · 한도 ${limitLabel(estimate.limit)} · 스레드 ${estimate.threads}개` },
+    { kind: 'size', text: `끝 노드 ${count(estimate.ends)}개 · 세 레인지의 손 ${count(estimate.hands)}개${timed ? ` · 반복 한 번에 ${shortTime(estimate.perIterationMs)}` : ''}` },
+    ...(timed ? [{ kind: 'time', text: `다 푸는 데 ${shortTime(estimate.solveMs)} · 시한 ${durationLabel(estimate.limitMs)}(반복이 끝날 때마다 확인하고, 넘으면 그 자리에서 멈춥니다)` }] : []),
+    ...(estimate.fits ? [] : [{ kind: 'refused', text: threeReasonOf({ ...estimate, code: 'LAB_TOO_LARGE', asked, needed: estimate.bytes, estimated: estimate.threads }) }]),
+    { kind: 'note', text: flopEstimateNotes()[0] },
+    ...(icm ? [{ kind: 'note', text: '토너먼트($EV) 스팟의 시간은 칩보다 거친 추정입니다.' }] : []),
+  ];
+}
+// Where a solve of three stands. What each player could gain is measured now and then: what was measured before the last iteration
+// is said with when. "Not solved as far as shown" is said of one that is over, and only where its last iteration was measured.
+function threeSolveLine(solve) {
+  const measured = Array.isArray(solve.gainShares) && Number.isFinite(solve.maxGainShare);
+  const gap = `플레이어별 최적 대응 이득 ${measured ? `최대 ${solve.icm ? '팟 값의' : '팟의'} ${pct(solve.maxGainShare, 2)}${solve.measuredAt === solve.iteration ? '' : `(반복 ${solve.measuredAt}에서 잰 값)`}` : '측정 전'}`;
+  if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}${Number.isFinite(solve.limitMs) ? timeLeft(solve) : ''}`;
+  return `${ENDED[solve.stopped] ?? '완료'} · 반복 ${solve.iteration} · ${gap}${solve.converged === false ? ' · 덜 풀림' : ''}`;
+}
+/**
+ * The table of what each of the three could gain by changing alone: { head, rows: [{ seat, gain, share, most }], note }, or null where
+ * nothing was measured. `most` is the largest share, which is what a solve ends by (in prize money another may have the largest gain).
+ */
+export function gainTable(solve, positions, unit = 'BB') {
+  if (solve?.players !== 3 || !Array.isArray(solve.gains) || !Array.isArray(solve.gainShares)) return null;
+  const top = solve.gainShares.indexOf(Math.max(...solve.gainShares));
+  const base = solve.icm ? '비율은 시작 팟을 그 사람이 혼자 가졌을 때와 나머지 둘이 똑같이 나눠 가졌을 때의 상금 가치 차이(더 거는 칩 없이)에 대한 것입니다.' : '비율은 시작 팟에 대한 것입니다.';
+  return { head: ['자리', '이득', solve.icm ? '팟 값 대비' : '팟 대비'],
+    rows: solve.gains.map((gain, p) => ({ seat: positions[p], gain: fineAmount(gain, unit), share: `${pct(solve.gainShares[p], 2)}${p === top ? ' · 최대' : ''}`, most: p === top })),
+    note: `한 사람만 전략을 바꿔 더 얻을 수 있는 최대치입니다. 반복 ${solve.measuredAt}에서 쟀고, 이 풀이 전체의 수치이지 손패 하나의 오차가 아닙니다. ${base}` };
+}
+/** The spot of three in lines: who, in which order, how much, which sizes, whose ranges, and the cautions that hold of it. `trees`: the sizes, as the service gives them. */
+export function threeSpotLines(spec, context, trees = {}) {
+  const roles = context.positions.map((seat) => `${seat}(${seat === context.opener ? '오픈' : '콜'})`);
+  const { stacks } = spec;
+  const behind = stacks.every((stack) => stack === stacks[0]) ? `${bb(stacks[0])}BB` : context.positions.map((seat, p) => `${seat} ${bb(stacks[p])}BB`).join(' · ');
+  const icm = spec.utility != null;
+  const lines = [`${context.seated}인 · ${potTypeLabel(context.potType)} · 3명이 남은 ${streetLabel(spec.street)}`, `행동 순서: ${roles.join(' → ')}`, `시작 팟 ${bb(spec.pot)}BB · 남은 스택 ${behind}`,
+    `${threeTreeLabel(context.tree, trees[context.tree])}${trees[context.tree]?.[3]?.maxRaises === 0 ? ' · 세 명이 남아 있으면 벳에 콜과 폴드만 합니다' : ''}`, LAB_THREE_ALLIN_KO,
+    `시작 스택 ${bb(context.depth)}BB${icm ? '(세 사람 가운데 가장 작은 쪽)' : ''}${context.ante ? ' · 빅블라인드 앤티 1BB' : ''}`];
+  if (context.lines.length > 0) lines.push(`이전 라인: ${context.lines.map((entry) => `${streetLabel(entry.street)} — ${threeLineLabel(entry.line)}`).join(' · ')}`);
+  const estimated = '기준표 v3 + 공개 행동 휴리스틱(보정되지 않은 추정)';
+  const edited = Array.isArray(context.edited) ? context.edited : [false, false, false];
+  const own = edited.filter(Boolean).length;
+  lines.push(`레인지: ${own === 3 ? '세 자리 모두 직접 고침' : own === 0 ? estimated : context.positions.map((seat, p) => `${seat} ${edited[p] ? '직접 고침' : estimated}`).join(' · ')}`);
+  if (own < 3 && (context.depth !== 100 || context.ante || icm)) lines.push(own === 0 ? LAB_RANGE_CAVEAT_KO : `고치지 않은 자리의 ${LAB_RANGE_CAVEAT_KO}`);
+  if (context.ranges?.overcall) lines.push('BB의 레인지는 오픈에만 콜하는 기준표 칸입니다. 앞사람의 콜은 반영하지 않은 추정입니다.');
+  // (By the ten-thousandth of a big blind, as the solver has it: training/solver/threeway-spot.js.)
+  const [low, next] = stacks.map((stack) => Math.round(stack * 10_000)).sort((a, b) => a - b);
+  if (next > low) lines.push('스택이 달라 사이드팟이 생길 수 있지만, 가장 작은 스택까지만 거는 게임으로 근사했습니다.');
+  lines.push(icm ? '토너먼트($EV) 스팟입니다. 행동 값은 상금 등가 BB이고, 0은 스팟을 시작할 때 팟을 셋이 똑같이 나눈 상태입니다. 폴드도 0이 아닐 수 있습니다.' : '행동 값은 이 결정부터의 기대 칩 변화(BB)이고 폴드가 0입니다.',
+    '3인 게임은 이 방법이 균형에 이른다는 보장이 없습니다. 보이는 전략은 여러 근사해 가운데 하나일 수 있습니다.');
+  return lines;
+}
+/** The range of a seat at a node of three: { classes, folded }, by who it is (the one who acts has the node's own). */
+export function seatRange(node, seat) {
+  if (seat === node.player) return { classes: node.classes, folded: false };
+  return node.opponents.find((other) => other.player === seat) ?? { classes: [], folded: false };
+}
+/** What the range of a seat that folded is. */
+export const threeFoldedText = (seat) => `지금 보드와 여기까지의 행동을 전제로, 폴드한 ${seat}${/[N1]$/.test(seat) ? '이' : '가'} 들고 있었을 패입니다. 이 카드들은 남은 사람들이 가질 수 없어 계산에 들어갑니다.`;
 
 // ---- the lab's views (#445 PR-D) -----------------------------------------------------------------------------------
 export const ICM_UNIT_KO = ' 상금 등가 BB';

@@ -9,7 +9,7 @@ import { chartForKey } from '../training/ranges/charts-v3.js';
 import { reweightRange } from '../training/ranges/coach-estimate.js';
 import { STREET_LINES, presetOptions } from '../training/solver/presets.js';
 import { rangeFromFrequencies } from '../training/solver/ranges.js';
-import { threewayHands } from '../training/solver/threeway-limits.js';
+import * as limits from '../training/solver/threeway-limits.js';
 import { editedThreewayContext, threewayPresetKeys, threewayPresetOptions, threewayPresetSpot, threewayTrios } from '../training/solver/threeway-presets.js';
 import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES, threewayShape } from '../training/solver/threeway-tree.js';
@@ -196,24 +196,93 @@ test('every three of every table have a range each, and only a small blind that 
   assert.equal(looked, 84);
 });
 
+/** Whether a spot's tree is of a size that is solved on its street (its ranges, the threads and the memory are not asked about). */
+const sized = new Map();
+function solvable(street, { pot, stacks }, tree) {
+  const stack = Math.min(...stacks);
+  const key = `${street} ${pot} ${stack} ${tree}`;
+  if (!sized.has(key)) sized.set(key, limits.threewayHands({ street, tree, ends: threewayShape({ street, pot, stack, tree }).ends }) > 0);
+  return sized.get(key);
+}
+const round4 = (x) => Math.round(x * 10_000) / 10_000;
+/**
+ * The pot and what the three have behind when the street begins, in the order they act, counted here: each called 2.5, a small
+ * blind that is not in left its half, the big blind paid the ante, and each bet of the line was called twice. null: a bet of
+ * the line leaves one of them less than 0.01. `more`: what the big blind, the first and the second of the others (in the order
+ * they act) have above the depth. (A preset itself is slow to make by the thousand: it weighs three ranges on every board.)
+ */
+function counted({ depth, caller, ante, flopLine, turnLine }, more = [0, 0, 0]) {
+  let pot = 7.5 + (caller === 'SB' ? 0 : 0.5) + (ante === 'bb' ? 1 : 0);
+  let stacks = more.map((extra, k) => round4(depth + extra - 2.5 - (k === 0 && ante === 'bb' ? 1 : 0)));
+  for (const line of [flopLine, turnLine]) {
+    const bet = round4((STREET_LINES[line] ?? 0) * pot);
+    if (bet === 0) continue;
+    if (round4(Math.min(...stacks) - bet) < 0.01) return null;
+    pot = round4(pot + 3 * bet);
+    stacks = stacks.map((stack) => round4(stack - bet));
+  }
+  const [bb, first, second] = stacks;
+  return { pot, stacks: caller === 'SB' ? [first, bb, second] : [bb, first, second] };
+}
+/** The same of the preset itself; null where it is refused for the depth. */
+function presetOf(change) {
+  try { const { spec: { pot, stacks } } = made(change); return { pot, stacks }; } catch (error) { assert.equal(error.reason, 'depth', error.message); return null; }
+}
+const linesOf = (street) => (street === 'flop' ? [{}] : LINES.flatMap((flopLine) => (street === 'turn' ? [{ flopLine }] : LINES.map((turnLine) => ({ flopLine, turnLine })))));
+
 test('the lab solves the presets the limits were set for, by the tree of the very spot', () => {
   // The pot and what can be bet depend on nothing else than whether the small blind called, the ante, the depth and the lines.
   const taken = {};
   for (const street of ['flop', 'turn', 'river']) {
-    const lines = street === 'flop' ? [{}] : LINES.flatMap((flopLine) => (street === 'turn' ? [{ flopLine }] : LINES.map((turnLine) => ({ flopLine, turnLine }))));
     for (const depth of threewayPresetOptions().depths[street]) {
-      for (const [opener, caller] of [['BTN', 'SB'], ['CO', 'BTN']]) for (const ante of [null, 'bb']) for (const line of lines) {
-        let spec;
-        try { ({ spec } = made({ street, depth, opener, caller, ante, ...line })); } catch (error) { assert.equal(error.reason, 'depth'); continue; }
+      for (const [opener, caller] of [['BTN', 'SB'], ['CO', 'BTN']]) for (const ante of [null, 'bb']) for (const line of linesOf(street)) {
+        const spot = presetOf({ street, depth, opener, caller, ante, ...line });
+        assert.deepEqual(spot, counted({ depth, caller, ante, ...line }), `${street} ${depth} ${caller} ${ante} ${JSON.stringify(line)}`);
+        if (spot === null) continue;
         for (const tree of Object.keys(THREEWAY_TREES)) {
-          const { ends } = threewayShape({ street, pot: spec.pot, stack: Math.min(...spec.stacks), tree });
           const cell = ((taken[street] ??= {})[tree] ??= {})[depth] ??= [0, 0];
-          cell[threewayHands({ street, tree, ends }) > 0 ? 0 : 1] += 1;
+          cell[solvable(street, spot, tree) ? 0 : 1] += 1;
         }
       }
     }
   }
   assert.deepEqual(taken, TAKEN);
+  // What the page is told: the depths at which every one of them is, and those at which some are.
+  const depthsWhere = (cells, holds) => Object.entries(cells).filter(([, [yes, no]]) => holds(yes, no)).map(([depth]) => Number(depth));
+  const takes = Object.fromEntries(Object.entries(taken).map(([street, trees]) => [street, Object.fromEntries(Object.entries(trees).map(([tree, cells]) => [tree,
+    { all: depthsWhere(cells, (yes, no) => yes > 0 && no === 0), some: depthsWhere(cells, (yes, no) => yes > 0 && no > 0) }]))]));
+  assert.deepEqual(limits.THREEWAY_TAKES, takes);
+});
+
+test('where every preset of a depth is said to be solved, or none, that holds of tournaments too: whatever the three stacks that make no side pot', () => {
+  // What the big blind and the two others have above the depth: the big blind more, the two others more, one of the others less.
+  const ways = [0, 0.0001, 0.25, 0.5, 0.75, 0.9999, 1].flatMap((more) => [[more, 0, 0], [0, more, more], [more, 0, more]]);
+  const payouts = [5000, 3000, 2000];
+  const wrong = [];
+  let [looked, compared] = [0, 0];
+  for (const street of ['flop', 'turn', 'river']) for (const depth of threewayPresetOptions().depths[street]) for (const [opener, caller] of [['BTN', 'SB'], ['CO', 'BTN']]) for (const ante of [null, 'bb']) {
+    for (const line of linesOf(street)) for (const way of ways) {
+      const spot = counted({ depth, caller, ante, ...line }, way);
+      // The count is the preset's: on every flop, and after a bet where it leaves the least.
+      if (street === 'flop' || (depth === 5 && line.flopLine === 'bet33-call' && (line.turnLine ?? 'xx') === 'xx')) {
+        const [bb, first, second] = way.map((more) => depth + more);
+        const stacks = caller === 'SB' ? [30, 25, depth + 10, second, first, bb] : [30, 25, first, second, 8, bb];
+        assert.deepEqual(presetOf({ street, depth, opener, caller, ante, ...line, icm: { stacks, payouts } }), spot, `${street} ${depth} ${caller} ${ante} ${way}`);
+        compared += 1;
+      }
+      if (spot === null) continue;
+      const [least, next] = [...spot.stacks].sort((a, b) => a - b);
+      if (round4(next - least) > 1) continue; // (a side pot: no spot of the lab)
+      for (const tree of Object.keys(THREEWAY_TREES)) {
+        looked += 1;
+        const { all, some } = limits.THREEWAY_TAKES[street][tree];
+        const said = all.includes(depth) ? true : some.includes(depth) ? null : false;
+        if (said !== null && said !== solvable(street, spot, tree)) wrong.push(`${street} ${tree} ${depth} ${caller} ${ante} ${JSON.stringify(line)} ${way}`);
+      }
+    }
+  }
+  assert.deepEqual([...new Set(wrong)], []);
+  assert.ok(looked > 15_000 && compared > 600, `${looked} ${compared}`);
 });
 // By street, tree and depth: how many of the spots are solved, and how many are refused for their tree. A flop is solved with
 // little behind only. A turn of the large tree is solved from 40 and 60 big blinds where a bet on the flop left as little to

@@ -19,7 +19,9 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_PRIZES
   ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisAxes, analysisBounds, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
-  LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows } from './lab-format.js';
+  LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows,
+  LAB_THREE_ALLIN_KO, LAB_THREE_ELSEWHERE_KO, LAB_THREE_GAIN_NOTE_KO, LAB_THREE_HONESTY_KO, LAB_THREE_LOCKED_KO, LAB_THREE_NO_COMBO_KO, LAB_THREE_NO_TRAINER_KO, LAB_THREE_STREET_NOTE_KO,
+  gainTable, seatRange, threeEstimateLines, threeFoldedText, threeLineLabel, threeSpotLines, threeTakesText, threeTreeLabel, threeTreeName, threeTrioLabel } from './lab-format.js';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -95,6 +97,8 @@ function newAn() {
 // The items of the help that are about postflop solves (their values count a fold as 0, their distance is a share of the pot): not
 // shown on the preflop tab.
 const POSTFLOP_HELP = ['help-post-solve', 'help-post-edit', 'help-post-flop', 'help-post-distance', 'help-post-value', 'help-post-gap', 'help-post-novalue', 'help-post-mine'];
+// What it says of a spot of three players (#521), in their place.
+const THREE_HELP = ['help-three-solve', 'help-three-gain', 'help-three-value', 'help-three-use'];
 // A preflop solve in one of these states is live: it is polled, and it can be stopped.
 const PRE_LIVE = new Set(['starting', 'running', 'finishing']);
 function newPf() {
@@ -102,6 +106,8 @@ function newPf() {
   // (`misses`: { setup, key, cls, kind, label } — the solve's request it was missed in, the node, the hand class.)
 }
 
+// The street whose limits a solve of the spot goes by: a spot of three players by a flop's, whatever its street (#521).
+const boundsStreet = (spot) => (spot?.spec?.kind === 'threeway' ? 'flop' : spot?.spec?.street);
 // How many iterations a solve of that street may be asked for (the street's own number, from a service that says it).
 const maxIterationsOf = (presets, street) => presets?.limits?.streets?.[street]?.maxIterations ?? presets?.limits?.maxIterations ?? 1000;
 
@@ -152,6 +158,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // A flop spot's solve before it is started: the settings the user gave it (null: the service's own) and what a solve
     // of the spot takes with them.
     flop: { threads: null, memoryShare: null, estimate: null, estimating: false, error: null },
+    // Of a spot of three players (#521), whose range the view `opponent` shows (any of the three, the one who acts too).
+    seat: 0,
     // The large-field tab (see "the large-field lane" below): `icm` is content that came through the gate ({ route, answer, refusal }), `icmUi` is
     // the request on its way and the notice of a request that failed.
     icm: null, icmUi: { busy: false, error: null },
@@ -518,13 +526,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // The same of a change about a flop. Why it was refused was said of the flop, and goes with it (`unseeFlop`); if the
   // flop has left the screen since (`current`), only that it was refused is said, with the way to ask again.
-  function refuseFlop({ answer, current }, again, valid) {
+  // (`asked`: of a request about three players, what it asked for: threeAsked.)
+  function refuseFlop({ answer, current, asked = null }, again, valid) {
     const { code } = answer;
     if (code === 'LAB_NOT_FOUND') { failureAbout(code); return; }
     if (retryable(code) || hidesContent(code) || serviceLost(code)) { refuse(code, again, valid); return; }
-    if (!current) { state.error = 'FLOP_LATE'; state.retry = { again, valid: valid ?? (() => true), about: 'spot' }; return; }
+    if (!current) { state.error = asked ? 'THREE_LATE' : 'FLOP_LATE'; state.retry = { again, valid: valid ?? (() => true), about: 'spot' }; return; }
     failure(code);
-    state.refused = answer;
+    state.refused = asked ? { ...answer, asked } : answer;
     // (It came through the gate just now, and is on the screen for as long as what the gate let through may be.)
     opened();
   }
@@ -558,17 +567,24 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // (Another view or another node of a flop that is on the screen is no such step: the node goes, and is read again.)
   // Of a turn or river solve nothing of this is so: it goes by the rules it had.
   // (A flop that was refused is on the screen by what the refusal said, whatever spot there is, or none.)
-  const isFlop = () => state.spot?.spec?.street === 'flop';
+  const isThree = () => state.spot?.spec?.kind === 'threeway';
+  // What a flop's rules are for: a flop spot, and one of three players whatever its street (#521).
+  const isFlop = () => isThree() || state.spot?.spec?.street === 'flop';
   const saysFlop = () => isFlop() || state.refused !== null;
   const isUnseen = () => state.solve?.state === 'unseen';
   const goesOn = (solve) => solve?.state === 'running' || solve?.state === 'starting';
   // Whether the service offers the lab's views (#445 PR-D): the views of a node, the flop's trainer and played decisions,
   // tournament spots from the form. A page served by an older service (which reads the same files) asks for none of it.
   const viewsOn = () => state.presets?.labViews === 1;
+  // Whether a node of the spot on screen has them: one of three players has none (the service refuses them of it), so none is asked
+  // for, waited for or drawn.
+  const nodeViews = () => viewsOn() && !isThree();
   // The tab a flop is on the screen from: a played hand's on its own tab under its hand, a preset's on the spot tab and, with the
   // lab's views, the trainer's. (Three tabs hold what a flop solve said: the node, a trainer question, a played decision's
   // comparison. Whatever takes the flop off the screen takes all of it: unseeFlop.)
-  const flopTab = () => (state.spot?.hero ? state.mode === 'mine' && ofListedHand() : state.mode === 'spot' || (viewsOn() && state.mode === 'trainer'));
+  // (`three`: a spot of three players is on the spot tab only, as the form that makes one is.)
+  const presetTab = (three) => state.mode === 'spot' || (!three && viewsOn() && state.mode === 'trainer');
+  const flopTab = () => (state.spot?.hero ? state.mode === 'mine' && ofListedHand() : presetTab(isThree()));
   const flopShown = () => flopTab() && !state.veiled && !state.locked;
   // Whether a solve of the flop spot on screen may be started from this page: one with the settings as they are was told to
   // fit. Every way to start one asks this, and only this (the button, the one that takes another solve's place, a start that
@@ -619,15 +635,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /**
    * Taken as a request is sent: what hears its answer, in the turn of whoever uses it (as `usable` does). It gives
    * { answer, current }, `current` when the answer may be shown: of a turn or river solve always, of a flop as said above.
+   * `onTab`: whether the page is on the tab the request is of — the one that shows the spot on screen, or, of a request that makes
+   * a spot, the one with its form (the spot on screen, if any, is another's: a played hand's, say).
    */
-  function hearing(flop) {
+  function hearing(flop, onTab = flopTab) {
     if (!flop) return (raw) => ({ answer: usable(raw), current: true });
     const gen = flopGen;
     return (raw) => {
       const answer = usable(raw);
       // It came through the gate just now: a run that had locked the page is over.
-      if (answer.ok && gen === flopGen && flopTab() && !state.veiled) { opened(); unlock(); }
-      return { answer, current: gen === flopGen && flopShown() };
+      if (answer.ok && gen === flopGen && onTab() && !state.veiled) { opened(); unlock(); }
+      return { answer, current: gen === flopGen && onTab() && !state.veiled && !state.locked };
     };
   }
   // Whether the solve on the page may be asked about on a timer. A flop's only from its place on the screen, neither from
@@ -657,7 +675,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // made again from what it holds (a random board is drawn again; edited ranges are edited again). Whichever request heard of
   // it, this is what is done, and all of it. What this page holds of that solve goes with it — its id as the page's own, a
   // push/fold notice that names it — and nothing else: another solve of the page's, a turn's or a river's, is still its own.
-  function flopLost(notice = 'FLOP_LOST') {
+  function flopLost(notice = isThree() ? 'THREE_LOST' : 'FLOP_LOST') {
     if (!isFlop()) return;
     const lost = state.solve?.solveId ?? null;
     if (lost !== null && ownSolveId === lost) ownSolveId = null;
@@ -688,9 +706,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (Other settings since, or the flop has left the screen: it is asked for again as it is wanted.)
     if (!current || mine !== flopAsked) return;
     state.flop.estimating = false;
-    if (!answer.ok) { state.flop.error = answer; if (serviceLost(answer.code)) lose(answer.code); return; }
+    if (!answer.ok) { state.flop.error = isThree() ? { ...answer, asked: threeOnScreen() } : answer; if (serviceLost(answer.code)) lose(answer.code); return; }
     state.flop.estimate = answer.estimate;
   }
+  // What a request about three players asks for, for the words of its refusal: the street and the tree, and what is solved of them
+  // (null from a service that does not say: threeTakesText).
+  function threeAsked(street, tree) {
+    const { takes, depths } = state.presets?.threeway ?? {};
+    const taken = takes?.[street]?.[tree];
+    return { players: 3, street, tree, takes: taken ? { ...taken, depths: depths[street] } : null };
+  }
+  const threeOnScreen = () => (isThree() ? threeAsked(state.spot.spec.street, state.spot.context.tree) : null);
   const settingsGiven = () => ({ ...(state.flop.threads === null ? {} : { threads: state.flop.threads }), ...(state.flop.memoryShare === null ? {} : { memoryShare: state.flop.memoryShare }) });
   /** Asks once more what a solve of the flop spot takes, after that was refused. */
   function estimateAgain() {
@@ -711,6 +737,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const flopAsStarted = () => flopSettings !== null && flopSettings.threads === state.flop.threads && flopSettings.memoryShare === state.flop.memoryShare;
   // How long a request about a solve of that street may take: what the service itself waits for its solver, and for a
   // solve's turn when one is asked for. (A service that does not say so waits no longer than the page always did.)
+  // (Of three players every request the solver answers waits for a turn too: one may stand behind another that takes minutes.)
   function patience(street, { queued = false } = {}) {
     const limits = state.presets?.limits;
     const replyMs = limits?.streets?.[street]?.replyMs;
@@ -752,6 +779,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       } finally { state.busy = false; }
     });
   }
+  // The settings of `state.flop` are those of a solve of `flopFor` players, whatever became of the spot they were given for; the other
+  // number's wait here (#521).
+  let flopFor = 2;
+  let flopOther = { threads: null, memoryShare: null };
   // A new spot takes the screen: nothing of the one before it stays, and its solve is no longer followed.
   function install(spot) {
     unwatch();
@@ -763,6 +794,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const { estimate = null, ...made } = spot;
     clearEstimate();
     flopWanted = null;
+    // A spot of another number of players: its solve's settings are those last given for as many, and what was picked of the nodes
+    // (a view, a seat) is not carried over.
+    const players = made.spec?.kind === 'threeway' ? 3 : 2;
+    if (players !== flopFor) {
+      const { threads, memoryShare } = state.flop;
+      Object.assign(state.flop, flopOther);
+      flopOther = { threads, memoryShare };
+      flopFor = players;
+      Object.assign(state, { view: 'strategy', seat: 0 });
+    }
     Object.assign(state, { spot: made, solve: null, starting: false, stopping: null, occupied: null, locked: false, notice: '', progressError: null, editor: null, filter: null });
     // (What it takes as the service would solve it by itself: with settings of the user's own it is asked for again.)
     if (isFlop() && state.flop.threads === null && state.flop.memoryShare === null) state.flop.estimate = estimate;
@@ -777,8 +818,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return change(() => true, async () => {
       state.notice = '스팟을 만들고 있습니다.';
       emit();
-      const flop = form.street === 'flop';
-      const hear = hearing(flop);
+      // (`three`: what is asked for of three players. It is made, and why it was refused is said, on the form's own tab.)
+      const three = form.players === 3 ? threeAsked(form.street, form.tree) : null;
+      const flop = three !== null || form.street === 'flop';
+      const onTab = () => presetTab(three !== null);
+      const hear = hearing(flop, onTab);
       // (A bot to solve against is the solve's, not the spot's: it is not sent with the spot.)
       const { exploit = null, ...spotForm } = form;
       const { answer: made, current } = hear(await ask('/api/lab/spot', { method: 'POST', body: spotForm }));
@@ -788,7 +832,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!made.ok) {
         const again = () => build(form);
         // (Making a spot names none: that the lab is closed is heard as on main.)
-        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current }, again);
+        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current, asked: three }, again, three ? onTab : undefined);
         else {
           refuse(made.code, again);
           // (Why a turn or river spot was refused, as the service said: a tournament spot's stacks or prizes, its depth.)
@@ -806,6 +850,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function begin({ iterations, replace, going = null, locks = null, basis = null }) {
     const spotId = state.spot.spotId;
     const flop = isFlop();
+    const three = threeOnScreen();
     // (What waits to be retried holds for the spot it was asked of; of a flop, a start as `flopStartable` says, going on as
     // `flopGoesOn` says.)
     const valid = () => state.spot?.spotId === spotId && (!flop || (going === null ? flopStartable() : flopGoesOn(going)));
@@ -830,7 +875,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       ...(asked?.threads == null ? {} : { threads: asked.threads }), ...(asked?.memoryShare == null ? {} : { memoryShare: asked.memoryShare }), ...(named ? { replace: named } : {}),
       ...(bot ? { exploit: { policyId: bot.policyId, side: bot.side } } : {}), ...(locks ? { locks } : {}), ...(basis ? { basis } : {}) };
     const hear = hearing(flop);
-    const { answer: started, current } = hear(await ask('/api/lab/solve', { method: 'POST', ...patience(state.spot.spec?.street, { queued: true }), body }));
+    const { answer: started, current } = hear(await ask('/api/lab/solve', { method: 'POST', ...patience(boundsStreet(state.spot), { queued: true }), body }));
     state.starting = false;
     if (started.code === 'DISPOSED') return;
     // (Asked again as it was asked: a start with the settings as they are by then, going on with that same solve. A start with
@@ -856,7 +901,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // service may have started for this spot, or starts it.
         Object.assign(state, { error: started.code, retry: { again, valid, about: 'spot' } });
         lose(started.code);
-      } else if (flop) refuseFlop({ answer: started, current }, again, valid);
+      } else if (flop) refuseFlop({ answer: started, current, asked: three }, again, valid);
       else {
         refuse(started.code, again, valid);
         // (Why locks were refused, as the service said: #487 PR-C.)
@@ -907,7 +952,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return change(() => state.spot?.spotId === spotId && state.solve?.solveId === id && state.solve.state === 'done' && onItsTab(), () => {
       // A solve that never iterated goes on to the default target; any other one to about twice what it has done.
       const iterations = (state.solve.iteration ?? 0) < 1 ? undefined
-        : Math.min(maxIterationsOf(state.presets, state.spot.spec?.street), Math.max(state.solve.iteration * 2, state.solve.target + 100));
+        : Math.min(maxIterationsOf(state.presets, boundsStreet(state.spot)), Math.max(state.solve.iteration * 2, state.solve.target + 100));
       // A solve with locks set by hand goes on as itself only when asked with those locks, all kept, and its id (#487 PR-C).
       const held = heldLocks();
       return begin({ iterations, going: isFlop() ? id : null, ...(held.length > 0 ? { locks: held.map((path) => ({ path, frequencies: null })), replace: id } : {}) });
@@ -1081,7 +1126,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (flop) { state.stopping = id; emit(); }
       try {
         const hear = hearing(flop);
-        const { answer: stopped, current } = hear(await ask('/api/lab/stop', { method: 'POST', ...(flop ? patience('flop') : {}), body: { solveId: id } }));
+        const { answer: stopped, current } = hear(await ask('/api/lab/stop', { method: 'POST', ...(flop ? patience('flop', { queued: isThree() }) : {}), body: { solveId: id } }));
         if (stopped.code === 'DISPOSED') return;
         // (A flop's says where the solve stands, as the answer to a look does; a turn's or a river's next look says it.)
         if (state.stopping === id) state.stopping = null;
@@ -1107,7 +1152,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // One look at where the solve stands. One lost request does not end the watch; after several in a row the page
   // stops asking by itself and says so (`stalled`), with a way to look again that nothing else takes away.
   async function progress(id, failures, { thenShow = true, quiet = false } = {}) {
-    if (state.solve?.solveId !== id || state.stalled) return false;
+    // (Whoever wants it asked — a start whose answer was lost, a look asked for by hand that waited its turn —: not from elsewhere.)
+    if (state.solve?.solveId !== id || state.stalled || !watched()) return false;
     const flop = isFlop();
     // (A notice up now may be taken down by the answer itself, however little it says.)
     const noticed = state.lost || state.progressError !== null;
@@ -1261,7 +1307,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     owed = null;
     const flop = isFlop();
     const hear = hearing(flop);
-    const { answer, current } = hear(await ask(route, { method: 'POST', body, about: solveId, ...(flop ? patience('flop') : {}) }));
+    const { answer, current } = hear(await ask(route, { method: 'POST', body, about: solveId, ...(flop ? patience('flop', { queued: isThree() }) : {}) }));
     const release = () => { if (grading && gradingFor === grading) { gradingFor = null; state.grading = false; } };
     if (answer.code === 'DISPOSED') return null;
     // Content reads are sent only on an uncovered page, and nothing lifts a cover while one is on its way (only a gate
@@ -1398,7 +1444,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // With the lab's views every node read says what the node's hands are worth and what they hold (`extra`), and the equity view
     // asks for the equities too, unless they were refused at this node for what they would take: then the node is read without
     // them, and the refusal is said in their place (design 3.2).
-    const views = viewsOn();
+    const views = nodeViews();
     const key = refusalKey(path, detail);
     const equity = views && state.view === 'equity' && state.equityRefused?.at !== key && refused?.at !== key;
     const body = reading({ path, ...(detail ? { detail } : {}), ...(views ? { extra: true } : {}), ...(equity ? { equity: true } : {}) });
@@ -1429,13 +1475,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Opens a node of the solution. `steps` are the labels of the path, for the breadcrumb. */
   const go = (path, steps, detail = null) => selection((latest) => goNow(path, steps, detail, latest), refusalKey(path, detail));
   // A click on a node that has just left the screen goes nowhere.
-  const descend = (index) => (state.node?.actions?.[index] ? go([...state.path, index], [...state.steps, actionLabel(state.node.actions[index], state.node)]) : Promise.resolve());
+  // (Of three players a step says whose it is: the action alone does not.)
+  const stepTaken = (index) => `${isThree() ? `${state.spot.context.positions[state.node.player]} ` : ''}${actionLabel(state.node.actions[index], state.node)}`;
+  const descend = (index) => (state.node?.actions?.[index] ? go([...state.path, index], [...state.steps, stepTaken(index)]) : Promise.resolve());
   const dealCard = (card) => (state.node ? go([...state.path, card], [...state.steps, `${card} 딜`]) : Promise.resolve());
   const back = (length) => go(state.path.slice(0, length), state.steps.slice(0, length));
   const pickClass = (cls) => go(state.path, state.steps, cls === state.detail ? null : cls);
-  function setView(view) {
-    if (isFlop() && view !== state.view) {
-      state.view = view;
+  // (`seat`: of three players, whose range `opponent` shows. The view is the two of them: another seat's range is another view.)
+  function setView(view, seat = 0) {
+    if (isFlop() && (view !== state.view || seat !== state.seat)) {
+      Object.assign(state, { view, seat });
       // The other view is a node of its own to be read (the solver may be gone since this one was); one on its way is not it.
       // So is everything else a flop solve said on any tab — a trainer question and its grade, a played decision's comparison
       // (design 10): read again, a question dealt anew.
@@ -1473,7 +1522,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // Whether what the lab's views say of the node on screen is not all there: what its hands are worth and hold, its class's
   // combos one by one when a class is open, and in the equity view the equities (unless refused there for what they take).
   // (Only a decision has them: a deal or the hand's end has nothing more to read.)
-  const viewsMissing = () => viewsOn() && state.node?.kind === 'decision' && (!state.more?.extra || (state.detail !== null && state.view !== 'opponent' && !state.more.extra.detail)
+  const viewsMissing = () => nodeViews() && state.node?.kind === 'decision' && (!state.more?.extra || (state.detail !== null && state.view !== 'opponent' && !state.more.extra.detail)
     || (state.view === 'equity' && (!state.more?.equity || (state.detail !== null && !state.more.equity.detail)) && state.equityRefused?.at !== refusalKey(state.path, state.detail)));
   /**
    * The lab's views of the node of a played decision's comparison: what its hands are worth and hold (`extra`) and, in the
@@ -1826,7 +1875,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   function editorFor(spotId) {
     if (state.editor?.spotId !== spotId) {
-      state.editor = { spotId, open: false, shown: false, side: editorSide, brush: editorBrush, draft: null, installed: null, defaults: null, gen: 0, waiting: null, error: null };
+      state.editor = { spotId, open: false, shown: false, side: editorSide < (state.spot.context.positions?.length ?? 2) ? editorSide : 0, brush: editorBrush, draft: null, installed: null, defaults: null, gen: 0, waiting: null, error: null };
     }
     return state.editor;
   }
@@ -1889,7 +1938,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   function setEditorSide(side) {
     const editor = editing();
-    if (!editor || (side !== 0 && side !== 1)) return;
+    if (!editor || !Number.isInteger(side) || side < 0 || side >= editor.draft.length) return;
     editor.side = editorSide = side;
     emit();
   }
@@ -1921,7 +1970,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // The draft says something else than the ranges the spot on screen was made with.
   const draftChanged = (editor = state.editor) => Boolean(editor?.draft && editor.installed)
-    && !(sameDraft(editor.draft[0], editor.installed[0]) && sameDraft(editor.draft[1], editor.installed[1]));
+    && editor.draft.some((range, side) => !sameDraft(range, editor.installed[side]));
   /** Solves the draft: a new spot from the one on screen, made by the service and then solved in its place. */
   function submitEdit() {
     const editor = editing();
@@ -3028,7 +3077,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     dropTendencySeat, readTendency,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab, forPrizes, accuracy,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
-    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, saysAnalysis: anHas, flopStartable, estimateAgain, setFilter, viewsOn, flopTab, relistFlop,
+    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, saysAnalysis: anHas, flopStartable, estimateAgain, setFilter, viewsOn, nodeViews, isFlop, isThree, threeAsked, threeOnScreen, flopTab, relistFlop,
     pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
     preStart, preStop, preDescend, preBack, prePick, preRecheck, preAgain,
     anChoose, anMoreGames, anRead, anReadAll, anView, anStart, anStop, anRecheck,
@@ -3197,6 +3246,9 @@ export function mountLab({ doc = document, location = window.location, history =
     board: $('f-board'), random: $('f-random'), tree: $('f-tree'), side: $('f-side'),
     depth: $('f-depth'), bet: $('f-bet'), raise: $('f-raise'), raises: $('f-raises'), bot: $('f-bot'), botSide: $('f-bot-side') };
   const flopForm = { threads: $('flop-threads'), memory: $('flop-memory') };
+  // Spots of three players (#521) have fields of their own; the table, the street, the board and the utility are both forms'.
+  const threeForm = { players: $('f-players'), pair: $('f-three-pair'), flopLine: $('f-three-flop'), turnLine: $('f-three-turn'), tree: $('f-three-tree'), depth: $('f-three-depth'),
+    ante: $('f-three-ante'), stacks: $('f-three-stacks'), why: $('f-three-why'), moved: $('f-three-moved') };
   const option = (value, text) => { const o = el('option', text); o.value = value; return o; };
   // The form is filled from the presets by the first paint after they arrive, and by every paint after it until a fill
   // has gone through (a fill that fails is a paint that fails: it is reported, and made again next time). The links to
@@ -3231,11 +3283,13 @@ export function mountLab({ doc = document, location = window.location, history =
     form.street.value = streets.includes('turn') ? 'turn' : streets[0];
     for (const select of [form.flopLine, form.turnLine]) select.replaceChildren(...presets.lines.map((line) => option(line, lineLabel(line))));
     if (flopOffered()) fillFlop();
+    fillThree();
     // The bots of a service that solves against them (#487); none is picked to begin with.
     const bots = Array.isArray(presets.exploit?.policies) ? presets.exploit.policies : [];
     form.bot.replaceChildren(option('', '없음(균형 풀이)'), ...bots.map((id) => option(id, botLabel(id))));
     form.bot.value = '';
     fillPairs();
+    fillTrios();
     fillIcmForm();
     syncForm();
   }
@@ -3273,6 +3327,77 @@ export function mountLab({ doc = document, location = window.location, history =
     const wanted = pairs.find((pair) => pair.opener === 'BTN' && pair.defender === 'BB') ?? pairs[0];
     if (wanted) form.pair.value = `${wanted.opener}:${wanted.defender}`;
   }
+  // ---- three players (#521): offered by a service that solves them ----------------------------------------------------
+  const isThreeForm = () => Boolean(state.presets?.threeway) && threeForm.players.value === '3';
+  function fillThree() {
+    const { threeway } = state.presets;
+    $('f-players-field').hidden = !threeway;
+    threeForm.players.value = '2';
+    // (What the page and its help say is solved: a service of before three players solves two only.)
+    for (const [two, three] of [['intro-two', 'intro-three'], ['help-solve-two', 'help-solve-three']]) { $(two).hidden = Boolean(threeway); $(three).hidden = !threeway; }
+    if (!threeway) return;
+    for (const select of [threeForm.flopLine, threeForm.turnLine]) { select.replaceChildren(...threeway.lines.map((line) => option(line, threeLineLabel(line)))); select.value = threeway.lines[0]; }
+    $('f-three-tree-note').textContent = LAB_THREE_ALLIN_KO;
+    threeForm.tree.replaceChildren();
+  }
+  function fillTrios() {
+    const trios = state.presets.threeway?.trios[form.seated.value] ?? [];
+    const values = trios.map(({ opener, caller }) => `${opener}:${caller}`);
+    const kept = threeForm.pair.value;
+    threeForm.pair.replaceChildren(...trios.map((trio, k) => option(values[k], threeTrioLabel(trio))));
+    threeForm.pair.value = [kept, 'CO:BTN'].find((value) => values.includes(value)) ?? values[0] ?? '';
+  }
+  // The sizes and the stacks to pick from, for the street and the tree picked, each marked by whether spots of it are solved (which
+  // the service says, or does not: threeAsked). One that is not solved cannot be picked, and why is said below. What was picked and
+  // cannot be any more is moved, the tree before the stack, and that is said until the user picks again; the first time the form is
+  // at three players it is only set.
+  const UNTAKEN = ' (받지 않음)';
+  function fillTaken() {
+    const { trees, depths } = state.presets.threeway;
+    const street = form.street.value;
+    const names = Object.keys(trees);
+    const taken = (tree) => controller.threeAsked(street, tree).takes;
+    const none = (tree) => { const takes = taken(tree); return takes !== null && takes.all.length + takes.some.length === 0; };
+    const first = threeForm.tree.children.length === 0;
+    const moved = [];
+    let tree = first ? names[0] : threeForm.tree.value;
+    if (none(tree)) {
+      const to = names.find((name) => !none(name));
+      if (to !== undefined) { moved.push(`${threeTreeName(tree)}는 이 스트리트에서 받지 않아 ${threeTreeName(to)}로 바꿨습니다.`); tree = to; }
+    }
+    const takes = taken(tree);
+    const mark = (depth) => (!takes || takes.all.includes(depth) ? '' : takes.some.includes(depth) ? ' (일부만 받음)' : UNTAKEN);
+    const offered = depths[street];
+    const able = offered.filter((depth) => mark(depth) !== UNTAKEN);
+    let depth = first ? (street === 'flop' ? offered[0] : 100) : Number(threeForm.depth.value);
+    if (!able.includes(depth) && able.length > 0) {
+      const to = able.includes(100) && !mark(100) ? 100 : Math.max(...(takes.all.length > 0 ? takes.all : takes.some));
+      moved.push(`시작 스택 ${depth}BB는 이 스트리트와 트리에서 받지 않아 ${to}BB로 바꿨습니다.`);
+      depth = to;
+    }
+    const choice = (value, text, said) => { const o = option(value, `${text}${said}`); o.disabled = said === UNTAKEN; return o; };
+    threeForm.tree.replaceChildren(...names.map((name) => choice(name, threeTreeLabel(name, trees[name]), none(name) ? UNTAKEN : '')));
+    threeForm.tree.value = tree;
+    threeForm.depth.replaceChildren(...offered.map((value) => choice(String(value), `${value}BB`, mark(value))));
+    threeForm.depth.value = String(depth);
+    const why = [...(offered.some((value) => mark(value) !== '') ? [tree] : []), ...names.filter((name) => name !== tree && none(name))].map((name) => threeTakesText(controller.threeAsked(street, name)));
+    threeForm.why.replaceChildren(...why.map((line) => el('p', line)));
+    threeForm.why.hidden = why.length === 0;
+    threeForm.moved.textContent = first ? '' : moved.join(' ');
+  }
+  // Whether what a list says is one of its choices, and may be picked.
+  const offers = (select) => [...select.children].some((choice) => choice.value === select.value && !choice.disabled);
+  // Each number of players has its own fields: the other's are off the form, with what they say left in them.
+  function syncThree() {
+    const three = isThreeForm();
+    $('f-three').hidden = !three;
+    for (const id of ['f-pot-field', 'f-pair-field', 'f-tree-field', 'f-ante-field']) $(id).hidden = three;
+    if (three) for (const id of ['f-flop-field', 'f-turn-field', 'f-depth-field', 'f-bot-field']) $(id).hidden = true;
+    $('f-three-flop-field').hidden = isFlopForm();
+    $('f-three-turn-field').hidden = form.street.value !== 'river';
+    for (const control of [form.potType, form.pair, form.flopLine, form.turnLine, form.tree, form.depth, form.bet, form.raise, form.raises, form.bot, form.botSide, spotIcm.depth, spotIcm.ante]) control.disabled = three;
+    for (const control of [threeForm.pair, threeForm.flopLine, threeForm.turnLine, threeForm.tree, threeForm.depth, threeForm.ante]) control.disabled = !three;
+  }
   function syncForm() {
     syncIcmForm();
     fillTrees();
@@ -3286,8 +3411,9 @@ export function mountLab({ doc = document, location = window.location, history =
     form.board.disabled = form.random.checked;
     form.board.placeholder = { flop: 'Ks 9d 4c', river: 'Ks 9d 4c 7h 2s' }[form.street.value] ?? 'Ks 9d 4c 7h';
     syncTree();
+    syncThree();
   }
-  function syncTree() { $('f-custom').hidden = !(isFlopForm() && form.tree.value === 'custom'); }
+  function syncTree() { $('f-custom').hidden = isThreeForm() || !(isFlopForm() && form.tree.value === 'custom'); }
   // ---- a tournament spot from the form (#445 PR-D design 5): offered by a service with the lab's views ----------------
   const ICM_PAYOUTS = [['sng-50-30-20', '3인 입상 50/30/20'], ['mtt-ft-9', '9인 결승 테이블'], ['custom', '직접 입력']];
   const spotIcm = { utility: $('f-utility'), depth: $('f-street-depth'), stacks: $('f-icm-stacks'), payouts: $('f-icm-payouts'), custom: $('f-icm-custom'), ante: $('f-ante') };
@@ -3305,57 +3431,78 @@ export function mountLab({ doc = document, location = window.location, history =
     fillIcmStacks();
   }
   // One stack per seat, in the order the service takes them (the preflop order); what was typed stays where the seat does.
+  // (The two players' form and the three's have a list each: a seat that comes to the table has the starting stack of its own form.)
   function fillIcmStacks() {
+    fillStacks(spotIcm.stacks, 'f-icm-stack', formDepth(), !isIcmForm() || isThreeForm());
+    if (state.presets.threeway) fillStacks(threeForm.stacks, 'f-three-stack', Number(threeForm.depth.value), !isIcmForm() || !isThreeForm());
+  }
+  function fillStacks(box, id, depth, off) {
     const seats = state.presets.positions?.[form.seated.value] ?? [];
-    const old = new Map([...spotIcm.stacks.querySelectorAll('input')].map((input) => [input.dataset.seat, input.value]));
+    const old = new Map([...box.querySelectorAll('input')].map((input) => [input.dataset.seat, input.value]));
     const rows = seats.map((seat, k) => {
       const row = el('div', null, 'lab-stack-row');
       const label = el('label', `${seat} 스택(BB)`, 'ui-label');
       const input = el('input', null, 'ui-input');
-      input.id = `f-icm-stack-${k}`;
+      input.id = `${id}-${k}`;
       input.type = 'number';
       input.inputMode = 'decimal';
       // (Any positive number of big blinds, as the service takes them: it keeps four decimals. Off under chip EV, where the form
       // has no stacks to check.)
       input.step = 'any';
-      input.disabled = !isIcmForm();
+      input.disabled = off;
       input.dataset.seat = seat;
-      input.value = old.get(seat) ?? String(formDepth() || 100);
+      input.value = old.get(seat) ?? String(depth || 100);
       label.htmlFor = input.id;
       row.append(label, input);
       return row;
     });
-    spotIcm.stacks.replaceChildren(...rows);
+    box.replaceChildren(...rows);
   }
   function syncIcmForm() {
     const icm = isIcmForm();
+    const three = isThreeForm();
     $('f-icm').hidden = !icm;
     // (A control that is hidden is still checked on submit unless it is off: under chip EV none of them is the form's.)
-    for (const control of [...spotIcm.stacks.querySelectorAll('input'), spotIcm.payouts, spotIcm.custom]) control.disabled = !icm;
-    $('f-street-depth-field').hidden = isFlopForm();
+    for (const control of [spotIcm.payouts, spotIcm.custom]) control.disabled = !icm;
+    for (const input of spotIcm.stacks.querySelectorAll('input')) input.disabled = !icm || three;
+    for (const input of threeForm.stacks.querySelectorAll('input')) input.disabled = !icm || !three;
+    spotIcm.stacks.hidden = three;
+    threeForm.stacks.hidden = !icm || !three;
+    $('f-three-depth-label').textContent = icm ? '시작 스택(세 사람 가운데 가장 작은 쪽)' : '시작 스택';
+    $('f-street-depth-field').hidden = isFlopForm() || three;
     $('f-icm-custom-field').hidden = spotIcm.payouts.value !== 'custom';
     $('f-icm-note').textContent = icm ? LAB_RANGE_CAVEAT_KO : '';
   }
-  function readIcmForm(input) {
+  // The stacks of the list `box` and the prizes, or null (and a notice).
+  function readIcmTable(box) {
     const error = $('f-icm-error');
-    const stacks = [...spotIcm.stacks.querySelectorAll('input')].map((box) => Number(box.value));
+    const stacks = [...box.querySelectorAll('input')].map((input) => Number(input.value));
     if (!stacks.length || stacks.some((value) => !Number.isFinite(value) || value <= 0)) { error.textContent = '좌석마다 0보다 큰 스택(BB)을 적어 주세요.'; return null; }
     let payouts = spotIcm.payouts.value;
     if (payouts === 'custom') { payouts = readShares(spotIcm.custom, error); if (!payouts) return null; }
     error.textContent = '';
-    return { ...input, ...(isFlopForm() ? {} : { depth: formDepth() }), icm: { stacks, payouts }, ...(spotIcm.ante.checked ? { ante: 'bb' } : {}) };
+    return { stacks, payouts };
+  }
+  function readIcmForm(input) {
+    const icm = readIcmTable(spotIcm.stacks);
+    return icm && { ...input, ...(isFlopForm() ? {} : { depth: formDepth() }), icm, ...(spotIcm.ante.checked ? { ante: 'bb' } : {}) };
   }
   spotIcm.utility.addEventListener('change', () => { syncIcmForm(); syncSubmit(); });
   spotIcm.payouts.addEventListener('change', syncIcmForm);
-  $('f-icm-equal').addEventListener('click', () => { for (const input of spotIcm.stacks.querySelectorAll('input')) input.value = String(formDepth()); });
+  // (Of the list on the form.)
+  $('f-icm-equal').addEventListener('click', () => {
+    const [box, depth] = isThreeForm() ? [threeForm.stacks, threeForm.depth.value] : [spotIcm.stacks, String(formDepth())];
+    for (const input of box.querySelectorAll('input')) input.value = depth;
+  });
   // What the form's button does: a flop spot is made first, and solved once what that takes was seen.
   function syncSubmit() {
-    const flop = isFlopForm();
+    const three = isThreeForm();
+    const flop = three || isFlopForm();
     const trainer = state.mode === 'trainer';
     $('spot-submit').textContent = flop ? '스팟 만들기' : trainer ? '새 보드로 풀고 연습' : '스팟 만들어 풀기';
-    $('f-street-note').textContent = LAB_FLOP_STREET_NOTE_KO;
-    // (A service with the lab's views asks questions on the flop too.)
-    const closed = flop && trainer && !controller.viewsOn();
+    $('f-street-note').textContent = three ? LAB_THREE_STREET_NOTE_KO : LAB_FLOP_STREET_NOTE_KO;
+    // (A service with the lab's views asks questions on the flop too; of three players none asks any.)
+    const closed = flop && trainer && (three || !controller.viewsOn());
     $('f-street-note').hidden = !closed;
     $('spot-submit').disabled = state.busy || controller.authLost() || closed;
   }
@@ -3366,7 +3513,26 @@ export function mountLab({ doc = document, location = window.location, history =
     $('f-custom-error').textContent = bet && raise ? '' : '크기는 팟 대비 %를 쉼표로 나눠 씁니다(예: 33, 75).';
     return bet && raise ? { bet, raise, maxRaises: Number(form.raises.value) } : null;
   }
+  // The board typed in, undefined for a random one, or null (and a notice).
+  function readBoard(street) {
+    const board = form.random.checked ? undefined : parseBoard(form.board.value, state.presets.boardCards[street]);
+    $('f-board-error').textContent = board === null ? `보드는 서로 다른 카드 ${state.presets.boardCards[street]}장입니다(예: ${form.board.placeholder}).` : '';
+    return board;
+  }
+  function readThree() {
+    if (state.mode !== 'spot' || ![threeForm.pair, threeForm.tree, threeForm.depth].every(offers)) return null;
+    const [opener, caller] = threeForm.pair.value.split(':');
+    const street = form.street.value;
+    const board = readBoard(street);
+    if (board === null) return null;
+    const icm = isIcmForm() ? readIcmTable(threeForm.stacks) : undefined;
+    if (icm === null) return null;
+    return { players: 3, seated: Number(form.seated.value), opener, caller, street, tree: threeForm.tree.value, depth: Number(threeForm.depth.value),
+      ...(street === 'flop' ? {} : { flopLine: threeForm.flopLine.value }), ...(street === 'river' ? { turnLine: threeForm.turnLine.value } : {}),
+      ...(board ? { board } : {}), ...(threeForm.ante.checked ? { ante: 'bb' } : {}), ...(icm ? { icm } : {}) };
+  }
   function readForm() {
+    if (isThreeForm()) return readThree();
     const [opener, defender] = form.pair.value.split(':');
     const street = form.street.value;
     const flop = isFlopForm();
@@ -3376,17 +3542,18 @@ export function mountLab({ doc = document, location = window.location, history =
     const input = { seated: Number(form.seated.value), potType: form.potType.value, opener, defender, street, ...(flop ? { depth: Number(form.depth.value) } : { flopLine: form.flopLine.value }), tree,
       ...(street === 'river' ? { turnLine: form.turnLine.value } : {}),
       ...(!flop && form.bot.value !== '' ? { exploit: { policyId: form.bot.value, side: Number(form.botSide.value) } } : {}) };
-    if (!form.random.checked) {
-      const board = parseBoard(form.board.value, state.presets.boardCards[street]);
-      if (!board) { $('f-board-error').textContent = `보드는 서로 다른 카드 ${state.presets.boardCards[street]}장입니다(예: ${form.board.placeholder}).`; return null; }
-      input.board = board;
-    }
-    $('f-board-error').textContent = '';
+    const board = readBoard(street);
+    if (board === null) return null;
+    if (board) input.board = board;
     return isIcmForm() ? readIcmForm(input) : input;
   }
-  form.seated.addEventListener('change', () => { fillPairs(); if (controller.viewsOn()) fillIcmStacks(); });
+  // (Going to three players says nothing of an earlier move; what has to be moved then is said.)
+  threeForm.players.addEventListener('change', () => { syncForm(); syncSubmit(); threeForm.moved.textContent = ''; if (isThreeForm()) fillTaken(); });
+  threeForm.tree.addEventListener('change', fillTaken);
+  threeForm.depth.addEventListener('change', () => { threeForm.moved.textContent = ''; });
+  form.seated.addEventListener('change', () => { fillPairs(); fillTrios(); if (controller.viewsOn()) fillIcmStacks(); });
   form.random.addEventListener('change', syncForm);
-  form.street.addEventListener('change', () => { syncForm(); syncSubmit(); });
+  form.street.addEventListener('change', () => { syncForm(); syncSubmit(); if (isThreeForm()) fillTaken(); });
   form.tree.addEventListener('change', syncTree);
   form.bot.addEventListener('change', syncForm);
   flopForm.threads.addEventListener('change', () => controller.setFlop('threads', flopForm.threads.value === '' ? null : Number(flopForm.threads.value)));
@@ -3573,14 +3740,15 @@ export function mountLab({ doc = document, location = window.location, history =
   // ---- rendering -------------------------------------------------------------------------------------------
   // The matrix is one tab stop: the arrow keys move inside it, and every cell, clickable or not, can be reached and
   // read (its label says what the colours show). `key` tells this matrix from another one on the page.
+  // `range` ({ rows, name }): of three players, whose range `opponent` draws.
   // `values` (a Map of class to value) and `unit` draw the value views; `kept` (a Set of classes, or null) is the filter: the other
   // classes are drawn dimmed.
-  function renderMatrix(box, node, view, { picked = null, select = null, key = 'node', values = null, unit = 'BB', kept = null } = {}) {
+  function renderMatrix(box, node, view, { picked = null, select = null, key = 'node', values = null, unit = 'BB', kept = null, range = null } = {}) {
     const valued = view === 'ev' || view === 'equity';
-    const model = valued ? valueMatrixModel(node, values ?? new Map(), view, { unit }) : matrixModel(node, view);
+    const model = valued ? valueMatrixModel(node, values ?? new Map(), view, { unit }) : matrixModel(node, view, range ?? {});
     const grid = el('div', null, 'lab-matrix');
     grid.setAttribute('role', 'group');
-    grid.setAttribute('aria-label', `${view === 'opponent' ? '상대 레인지' : valued ? `행동하는 쪽 레인지의 ${VIEW_LABELS[view]}` : '행동하는 쪽의 레인지와 전략'}. 화살표 키로 칸을 옮깁니다.`);
+    grid.setAttribute('aria-label', `${view === 'opponent' ? `${range?.name ?? '상대'} 레인지` : valued ? `행동하는 쪽 레인지의 ${VIEW_LABELS[view]}` : '행동하는 쪽의 레인지와 전략'}. 화살표 키로 칸을 옮깁니다.`);
     const cells = [];
     const own = view !== 'opponent';
     for (const cell of model.cells) {
@@ -3628,7 +3796,7 @@ export function mountLab({ doc = document, location = window.location, history =
   // built when an opening of the editor is granted and otherwise brought up to date in place, so a click or the
   // focus inside it survives. It holds weights only while the controller's grant holds.
   // What the editor's submit does: a flop spot of the ranges is made (and solved when told, as any flop spot); another is solved.
-  const editMakesSpot = () => state.spot?.spec.street === 'flop';
+  const editMakesSpot = () => controller.isFlop();
   const editSubmitLabel = (editor) => (editMakesSpot()
     ? (editor.waiting?.kind === 'submit' ? '고친 레인지로 스팟을 만들고 있습니다' : '고친 레인지로 스팟 만들기')
     : (editor.waiting?.kind === 'submit' ? '고친 레인지로 풀 준비를 하고 있습니다' : '고친 레인지로 풀기'));
@@ -3648,7 +3816,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const sides = el('div', null, 'ui-segmented');
     sides.setAttribute('role', 'group');
     sides.setAttribute('aria-label', '고칠 쪽');
-    for (const side of [0, 1]) {
+    for (const side of editor.draft.keys()) {
       const b = button(`${positions[side]}${side === 0 ? '(먼저 행동)' : ''}`, () => controller.setEditorSide(side), '');
       b.dataset.labEdit = `side:${side}`;
       sides.append(b);
@@ -3700,7 +3868,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const focused = doc.activeElement;
     const inCard = Boolean(focused?.dataset?.labEdit) && controls.get(focused.dataset.labEdit) === focused;
     const pending = Boolean(editor.waiting);
-    for (const side of [0, 1]) { const b = at(`side:${side}`); b.setAttribute('aria-pressed', String(editor.side === side)); b.disabled = pending; }
+    for (const side of editor.draft.keys()) { const b = at(`side:${side}`); b.setAttribute('aria-pressed', String(editor.side === side)); b.disabled = pending; }
     for (const weight of EDITOR_BRUSHES) { const b = at(`brush:${weight}`); b.setAttribute('aria-pressed', String(editor.brush === weight)); b.disabled = pending; }
     for (const cell of editorCells(editor.draft[editor.side])) {
       const b = at(`cell:${cell.cls}`);
@@ -3715,7 +3883,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const same = sameDraft(editor.draft[editor.side], editor.defaults[editor.side]);
     at('summary').textContent = `${sideName} 레인지 크기 ${pct(rangeSize(editor.draft[editor.side]), 1)}(1,326 조합 대비, 보드 무시) · 기본값과 ${same ? '같음' : '다름'}`;
     at('reset-side').disabled = pending || same;
-    at('reset-all').disabled = pending || (same && sameDraft(editor.draft[1 - editor.side], editor.defaults[1 - editor.side]));
+    at('reset-all').disabled = pending || editor.draft.every((range, side) => sameDraft(range, editor.defaults[side]));
     at('submit').disabled = pending || state.busy || !controller.draftChanged(editor);
     at('submit').textContent = editSubmitLabel(editor);
     // A control the focus is on that can no longer be used (a reset once its side is back to the defaults, the
@@ -3754,7 +3922,7 @@ export function mountLab({ doc = document, location = window.location, history =
     row.append(b);
     // An opening that is waiting can be called off from here (its card does not exist yet).
     if (loading) { const cancel = button('취소', () => controller.closeEditor(), 'ui-btn ui-btn--quiet'); cancel.dataset.labEdit = 'cancel'; row.append(cancel); }
-    if (editor?.error) row.append(el('p', labError(editor.error), 'ui-error'));
+    if (editor?.error) row.append(el('p', labError(editor.error, { code: editor.error, asked: controller.threeOnScreen() }), 'ui-error'));
     return row;
   }
   function renderLegend(box, node, { navigate }) {
@@ -3772,7 +3940,9 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   // With the lab's views (`more`), each combo also says what its mix is worth, its equity when read, and what it holds on the board;
   // a filter keeps the combos of its category only.
+  // Of three players a combo without a strategy is not said to be one that cannot be held: the answer does not tell the two apart.
   function renderDetail(box, node, picked, { more = null, unit = 'BB', filter = null } = {}) {
+    const three = controller.isThree();
     if (!node.detail) return;
     const rows = more?.extra?.detail ?? null;
     const equities = more?.equity?.detail ?? null;
@@ -3810,7 +3980,7 @@ export function mountLab({ doc = document, location = window.location, history =
       // (A hand without a strategy here — on a line too rare to show, or one that meets too little of the opponent's range for
       // its strategy to be shown — that the board leaves its cards still has its categories and equity, as the views said.)
       const valued = !combo.reached && Boolean(kinds?.made);
-      if (!combo.reached && !valued) { const td = el('td', '이 자리에서 가질 수 없음'); td.colSpan = node.actions.length + (rows ? 2 : 0) + (equities ? 1 : 0); tr.append(td); table.append(tr); return; }
+      if (!combo.reached && !valued) { const td = el('td', three ? '전략·값 없음' : '이 자리에서 가질 수 없음'); td.colSpan = node.actions.length + (rows ? 2 : 0) + (equities ? 1 : 0); tr.append(td); table.append(tr); return; }
       if (valued) { const td = el('td', node.reached === false ? '드문 라인 · 전략 없음' : '전략 없음'); td.colSpan = node.actions.length; tr.append(td); }
       else combo.freq.forEach((share, a) => tr.append(el('td', `${pct(share)} · ${combo.ev[a] === null ? '값 없음' : combo.ev[a].toFixed(2)}`, 'ui-num')));
       if (rows) {
@@ -3822,6 +3992,7 @@ export function mountLab({ doc = document, location = window.location, history =
       table.append(tr);
     });
     box.append(table);
+    if (three && node.detail.some((combo) => !combo.reached)) box.append(el('p', LAB_THREE_NO_COMBO_KO, 'ui-caption'));
   }
   // The hand categories of the acting range at the node, as filters: one picked dims the other classes and keeps its combos.
   function renderFilters(box, extra) {
@@ -3860,8 +4031,11 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     if (node.kind !== 'decision') { box.append(el('p', node.kind === 'fold' ? '폴드로 핸드가 끝났습니다.' : '쇼다운으로 핸드가 끝났습니다.', 'lab-node-head')); return; }
     const who = state.spot.context.positions?.[node.player] ?? (node.player === 0 ? '선' : '후');
+    // (Of three players: who folded, the ranges of all three to pick from, and which one is picked.)
+    const seats = controller.isThree() ? state.spot.context.positions : null;
+    const gone = seats ? seats.filter((_, seat) => seatRange(node, seat).folded) : [];
     const head = el('p', null, 'lab-node-head');
-    head.append(cards(node.board), el('span', ` ${who} 차례 · 팟 ${bb(node.pot)}BB${node.toCall > 0 ? ` · 콜 ${bb(node.toCall)}BB` : ''}`));
+    head.append(cards(node.board), el('span', ` ${who} 차례 · 팟 ${bb(node.pot)}BB${node.toCall > 0 ? ` · 콜 ${bb(node.toCall)}BB` : ''}${gone.map((seat) => ` · ${seat} 폴드`).join('')}`));
     box.append(head);
     // (A decision of the bot a solve is against: its strategy is the bot's, laid on the tree, not solved. One locked by hand is
     // said as what it is: no bot, no sizes moved — #487 PR-C.)
@@ -3873,20 +4047,22 @@ export function mountLab({ doc = document, location = window.location, history =
       box.append(el('p', '모델에서는 이 라인이 거의 나오지 않아(이 보드에서 0.1% 미만) 보여 줄 전략이 없습니다.', 'ui-banner ui-banner--warn'));
       // (A line that rare still has its reaches: the lab's views show its hands' categories and equities. Of a strategy, a
       // value or the opponent's range it has nothing, as before.)
-      if (controller.viewsOn() && key === 'node') renderRareViews(box, node, { picked, select, key });
+      if (controller.nodeViews() && key === 'node') renderRareViews(box, node, { picked, select, key });
       return;
     }
     box.append(el('p', `이 보드에서 이 라인이 나오는 비율 ${pct(node.lineShare, 1)}`, 'ui-caption'));
     renderLegend(box, node, { navigate });
     // The lab's views are the browser's (the node on screen); a trainer answer's node shows its strategy as before.
-    const views = controller.viewsOn() && key === 'node';
+    const views = controller.nodeViews() && key === 'node';
     const more = views ? state.more : null;
     const view = views || state.view === 'strategy' || state.view === 'opponent' ? state.view : 'strategy';
     const unit = unitOnScreen();
-    const toggle = el('div', null, 'ui-segmented');
-    for (const [name, text] of views ? Object.entries(VIEW_LABELS) : [['strategy', '전략'], ['opponent', '상대 레인지']]) {
-      const b = button(text, () => controller.setView(name), '');
-      b.setAttribute('aria-pressed', String(view === name));
+    const toggle = el('div', null, `ui-segmented${seats ? ' lab-seats' : ''}`);
+    const choices = views ? Object.entries(VIEW_LABELS) : seats ? [['strategy', '전략'], ...seats.map((seat, p) => ['opponent', `${seat} 레인지${gone.includes(seat) ? '(폴드)' : ''}`, p])]
+      : [['strategy', '전략'], ['opponent', '상대 레인지']];
+    for (const [name, text, seat = 0] of choices) {
+      const b = button(text, () => controller.setView(name, seat), '');
+      b.setAttribute('aria-pressed', String(view === name && (!seats || name !== 'opponent' || state.seat === seat)));
       toggle.append(b);
     }
     box.append(toggle);
@@ -3904,14 +4080,33 @@ export function mountLab({ doc = document, location = window.location, history =
       renderDetail(box, node, picked, { more, unit, filter: state.filter });
       return;
     }
-    renderMatrix(box, node, view, { picked, select, key, kept });
+    const seat = seats && view === 'opponent' ? seats[state.seat] : null;
+    if (seat !== null && gone.includes(seat)) box.append(el('p', threeFoldedText(seat), 'ui-caption'));
+    renderMatrix(box, node, view, { picked, select, key, kept, range: seat === null ? null : { rows: seatRange(node, state.seat).classes, name: seat } });
     if (view === 'strategy') {
       box.append(el('p', '칸을 누르면 그 패의 콤보별 전략과 값을 봅니다. 흐린 칸은 이 자리에 드물게 오는 패입니다.', 'ui-caption'));
       // (What the views add here — the categories to filter by, the open class's value and categories — not on the page: that
       // they are on their way, or why not, with their own way to read them again, r7.)
       if (views && controller.viewsMissing()) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       renderDetail(box, node, picked, { more, unit, filter: views ? state.filter : null });
-    } else box.append(el('p', '칸에 초점을 두거나 마우스를 올리면 그 패가 상대 레인지에서 차지하는 비율을 읽을 수 있습니다.', 'ui-caption'));
+    } else box.append(el('p', `칸에 초점을 두거나 마우스를 올리면 그 패가 ${seat ?? '상대'} 레인지에서 차지하는 비율을 읽을 수 있습니다.`, 'ui-caption'));
+  }
+  // What each of three players could still gain, under the spot: while its solve runs or stands, once that was measured (#521).
+  function renderGains(box) {
+    const { solve, spot } = state;
+    if (solve?.spotId !== spot.spotId || !['running', 'done'].includes(solve.state)) return;
+    const gains = gainTable(solve, spot.context.positions, unitOnScreen());
+    if (!gains) return;
+    const table = el('table', null, 'lab-gains');
+    const head = el('tr');
+    head.append(...gains.head.map((text) => el('th', text)));
+    table.append(el('caption', '플레이어별 최적 대응 이득'), head);
+    for (const { seat, gain, share, most } of gains.rows) {
+      const row = el('tr', null, most ? 'is-most' : '');
+      row.append(el('th', seat), el('td', gain), el('td', share));
+      table.append(row);
+    }
+    box.append(table, el('p', gains.note, 'ui-caption lab-gains-note'));
   }
   // The lock of the node on screen (#487 PR-C design 4.8): a decision of a turn or river solve in chips, of no bot. One that is
   // locked is said so, with the way to let go of it; another may be locked at frequencies written here, filled with its overall
@@ -4846,7 +5041,10 @@ export function mountLab({ doc = document, location = window.location, history =
     flopForm.memory.value = memoryShare === null ? '' : String(memoryShare);
     for (const select of [flopForm.threads, flopForm.memory]) select.disabled = !asking || state.busy;
     const warn = 'ui-banner ui-banner--warn';
-    const lines = estimate ? [...flopEstimateLines(estimate).map((line, k) => [line, k === 2 ? warn : null]),
+    const three = controller.threeOnScreen();
+    flopBoxes.panel.setAttribute('aria-label', three ? '3인 풀이 시작' : '플랍 풀이 시작');
+    const lines = estimate && three ? threeEstimateLines(estimate, three, { icm: tournament() }).map(({ kind, text }) => [text, { refused: warn, note: 'ui-caption' }[kind] ?? null])
+      : estimate ? [...flopEstimateLines(estimate).map((line, k) => [line, k === 2 ? warn : null]),
       ...(estimate.perIterationMs == null ? [] : flopEstimateNotes({ icm: tournament() }).map((line) => [line, 'ui-caption']))]
       : estimating ? [['이 풀이에 드는 메모리와 시간을 계산하고 있습니다.', 'ui-muted']] : error ? [[labError(error.code, error), warn], [LAB_FLOP_ESTIMATE_AGAIN_KO, 'ui-muted']] : [];
     // (Written anew only when it says something else: it is read out as it changes, and the page is painted every second.)
@@ -4915,12 +5113,16 @@ export function mountLab({ doc = document, location = window.location, history =
     $('help-pre').hidden = !preMode;
     // (What the help says of postflop solves is not said of the preflop tab: its values are counted from the starting stack. Nor of an
     // analysis: some of its decisions are of a push/fold game, and its losses are in prize money too.)
-    for (const id of POSTFLOP_HELP) $(id).hidden = preMode || anMode;
+    // (Of a spot of three players the help is its own: the two players' says a distance from equilibrium, and of tabs that show none.)
+    const three = controller.isThree();
+    const threeHere = three && controller.onItsTab();
+    for (const id of POSTFLOP_HELP) $(id).hidden = preMode || anMode || threeHere;
+    for (const id of THREE_HELP) $(id).hidden = !threeHere;
     $('icm-form').hidden = state.mode !== 'icm' || !pfOffered;
     $('pf-form').hidden = state.mode !== 'pushfold' || !pfOffered;
     $('help-pf').hidden = !pfMode;
     $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : fiMode ? FIELD_ICM_NOTE_KO : preMode ? PREFLOP_HONESTY_KO : anMode ? ANALYSIS_HONESTY_KO
-      : state.solve?.exploit ? `${LAB_HONESTY_KO} ${LAB_BOT_HONESTY_KO}` : controller.heldLocks().length > 0 ? `${LAB_HONESTY_KO} ${LAB_LOCK_HONESTY_KO}` : LAB_HONESTY_KO;
+      : threeHere ? LAB_THREE_HONESTY_KO : state.solve?.exploit ? `${LAB_HONESTY_KO} ${LAB_BOT_HONESTY_KO}` : controller.heldLocks().length > 0 ? `${LAB_HONESTY_KO} ${LAB_LOCK_HONESTY_KO}` : LAB_HONESTY_KO;
     $('f-side-field').hidden = state.mode !== 'trainer';
     // After a refused authorization nothing more can be asked of the service from this page.
     const asking = !controller.authLost();
@@ -4944,18 +5146,18 @@ export function mountLab({ doc = document, location = window.location, history =
     $('pre-line').textContent = preMode && preSolve ? preflopStateLine(preSolve) : '';
     $('pre-stop').hidden = !(preMode && PRE_LIVE.has(preSolve?.state));
     $('pre-submit').disabled = state.pre.starting || !asking || state.locked || state.veiled || PRE_LIVE.has(preSolve?.state);
-    const flop = state.spot?.spec?.street === 'flop';
+    const flop = controller.isFlop();
     // (Of a flop solve nothing is known while it starts, after it failed, and until its status comes again.)
     const measured = !flop || solve?.state === 'running' || solve?.state === 'done';
     const stopping = Boolean(solve) && state.stopping === solve.solveId;
-    $('solve-line').textContent = !solve ? '' : flop && state.locked && state.error !== 'STUDY_BUSY' && !stopping ? LAB_FLOP_LOCKED_KO
-      : flop && !controller.flopTab() && !stopping ? (controller.viewsOn() ? LAB_FLOP_ELSEWHERE_VIEWS_KO : LAB_FLOP_ELSEWHERE_KO) : flop && state.starting && !stopping ? solveLine({ state: 'starting' })
+    $('solve-line').textContent = !solve ? '' : flop && state.locked && state.error !== 'STUDY_BUSY' && !stopping ? (three ? LAB_THREE_LOCKED_KO : LAB_FLOP_LOCKED_KO)
+      : flop && !controller.flopTab() && !stopping ? (three ? LAB_THREE_ELSEWHERE_KO : controller.viewsOn() ? LAB_FLOP_ELSEWHERE_VIEWS_KO : LAB_FLOP_ELSEWHERE_KO) : flop && state.starting && !stopping ? solveLine({ state: 'starting' })
         : flop && state.stalled && !stopping ? LAB_FLOP_STALLED_KO : [botPhaseLine(solve), solveLine(solve, { stopping, untold: controller.forPrizes() })].filter(Boolean).join(' · ');
-    $('solve-note').textContent = solve && measured ? (botWaits ? LAB_BOT_UNREAD_KO : unread ? LAB_NOTHING_SOLVED_KO : EXPLOITABILITY_NOTE_KO) : '';
+    $('solve-note').textContent = solve && measured ? (botWaits ? LAB_BOT_UNREAD_KO : unread ? LAB_NOTHING_SOLVED_KO : three ? LAB_THREE_GAIN_NOTE_KO : EXPLOITABILITY_NOTE_KO) : '';
     $('solve-stop').hidden = !(solve?.state === 'running' || solve?.state === 'starting' || solve?.runs);
     $('solve-stop').disabled = !asking || stopping;
     // (A solve against a bot that has ended has nothing to go on with.)
-    $('solve-more').hidden = solve?.state !== 'done' || state.starting || !shown || solve.iteration >= maxIterationsOf(state.presets, state.spot?.spec?.street) || solve.exploit?.phase === 'done';
+    $('solve-more').hidden = solve?.state !== 'done' || state.starting || !shown || solve.iteration >= maxIterationsOf(state.presets, boundsStreet(state.spot)) || solve.exploit?.phase === 'done';
     $('solve-more').disabled = state.busy || !asking;
     $('solve-recheck').hidden = !state.stalled || !asking;
     // The help says what this service does with trainer answers (an older service, still running, keeps none).
@@ -5025,7 +5227,7 @@ export function mountLab({ doc = document, location = window.location, history =
     }
     // A played hand's spot is shown on its own tab, a preset spot on the other two.
     if (Boolean(state.spot.hero) !== (state.mode === 'mine')) {
-      lab.append(el('p', state.spot.hero ? '지금 풀어 둔 것은 플레이한 핸드의 스팟입니다. "내 핸드" 탭에서 봅니다.' : state.hand ? '위에서 결정을 고르면 그 스팟을 풉니다. 지금 풀어 둔 프리셋 스팟은 "스팟 풀이"' + (flop && !controller.viewsOn() ? '' : '·"트레이너"') + ' 탭에 있습니다.' : '', 'ui-muted'));
+      lab.append(el('p', state.spot.hero ? '지금 풀어 둔 것은 플레이한 핸드의 스팟입니다. "내 핸드" 탭에서 봅니다.' : state.hand ? '위에서 결정을 고르면 그 스팟을 풉니다. 지금 풀어 둔 프리셋 스팟은 "스팟 풀이"' + (three || (flop && !controller.viewsOn()) ? '' : '·"트레이너"') + ' 탭에 있습니다.' : '', 'ui-muted'));
       if (records) lab.append(historyCard());
       return;
     }
@@ -5035,18 +5237,25 @@ export function mountLab({ doc = document, location = window.location, history =
       const listed = state.hand && origin && origin.gameId === state.hand.gameId && origin.handNo === state.hand.handNo;
       if (!listed) { lab.append(el('p', state.hand ? `지금 풀어 둔 것은 다른 핸드(핸드 ${origin?.handNo ?? '?'})의 결정입니다. 위에서 이 핸드의 결정을 고르면 그 스팟을 풉니다.` : '', 'ui-muted')); return; }
     }
+    // (A spot of three players is on the spot tab only: here it is said to be there, and nothing of it is shown.)
+    if (three && !threeHere) {
+      lab.append(el('p', LAB_THREE_NO_TRAINER_KO, 'ui-muted'));
+      if (records) lab.append(historyCard());
+      return;
+    }
     const summary = el('div', null, 'lab-summary ui-card');
     const edited = Array.isArray(state.spot.context.edited) && state.spot.context.edited.some(Boolean);
     if (edited) summary.append(el('span', LAB_EDITED_BADGE_KO, 'ui-pill lab-edited'));
     summary.append(cards(state.spot.spec.board));
-    for (const line of spotLines(state.spot.spec, state.spot.context)) summary.append(el('p', line));
+    for (const line of three ? threeSpotLines(state.spot.spec, state.spot.context, state.presets.threeway?.trees) : spotLines(state.spot.spec, state.spot.context)) summary.append(el('p', line));
     // (A tournament spot's values are in prize-equivalent big blinds; its ranges, and those of an ante or another depth, are not
     // fitted to it. What a played hand of a tournament was solved for is said at the head of the comparison, below.)
-    if (tournament()) summary.append(el('p', unitOnScreen() === ICM_UNIT_KO ? LAB_ICM_SPOT_KO : LAB_PRIZE_SPOT_KO, 'ui-caption'));
-    if (tournament() || (!state.spot.hero && (state.spot.context.ante !== undefined || (Number.isFinite(state.spot.context.depth) && state.spot.context.depth !== 100)))) {
+    // (The lines of a spot of three players say all of that themselves.)
+    if (tournament() && !three) summary.append(el('p', unitOnScreen() === ICM_UNIT_KO ? LAB_ICM_SPOT_KO : LAB_PRIZE_SPOT_KO, 'ui-caption'));
+    if (!three && (tournament() || (!state.spot.hero && (state.spot.context.ante !== undefined || (Number.isFinite(state.spot.context.depth) && state.spot.context.depth !== 100))))) {
       summary.append(el('p', LAB_RANGE_CAVEAT_KO, 'ui-caption'));
     }
-    if (tournament() && Array.isArray(state.solve?.icm?.gainShares)) summary.append(el('p', LAB_EXPLOIT_SHARES_KO, 'ui-caption'));
+    if (tournament() && !three && Array.isArray(state.solve?.icm?.gainShares)) summary.append(el('p', LAB_EXPLOIT_SHARES_KO, 'ui-caption'));
     // About the solve, not the spot: said only while the solve on screen is this spot's.
     if (edited && state.solve?.spotId === state.spot.spotId) summary.append(el('p', LAB_EDITED_NOTE_KO, 'ui-caption'));
     // The bot it is solved against (#487), and what that found: content, read with the solution and shown with it.
@@ -5063,6 +5272,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (!bot && !state.veiled && state.solve?.spotId === state.spot.spotId) renderLocks(summary);
     if (state.mode === 'spot' && !state.spot.hero && state.spot.context.origin === 'preset' && state.presets?.edit && !controller.authLost()) summary.append(editorToggle());
     lab.append(summary);
+    if (three) renderGains(lab);
     // (Nothing is asked on the flop.)
     if (flop && state.mode === 'trainer' && !controller.viewsOn()) {
       lab.append(el('p', LAB_FLOP_NO_TRAINER_KO, 'ui-muted'));

@@ -24,7 +24,7 @@ import { CONVERGED_SHARE, DISPLAY_BANDS, nodeAt, SOLUTION_LIMITS } from '../trai
 import { pairMass } from '../training/solver/cfr.js';
 import { checkBlocking, FILL_SUM, LOCK_LIMITS, lockDigest } from '../training/solver/locks.js';
 import { checkPolicyCalls, EXPLOIT_POLICY_IDS, exploitRequestHash, policyCalls, replayOf, seedPlan } from '../training/solver/exploit.js';
-import { admitThreeway, THREEWAY_DEADLINES, threewayMostEnds } from '../training/solver/threeway-limits.js';
+import { admitThreeway, THREEWAY_DEADLINES, THREEWAY_TAKES, threewayMostEnds } from '../training/solver/threeway-limits.js';
 import { editedThreewayContext, threewayPresetOptions, threewayPresetSpot } from '../training/solver/threeway-presets.js';
 import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
@@ -2038,7 +2038,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         // The bots a turn or river solve may be asked against (#487): personas of the catalog, by name.
         exploit: { policies: [...EXPLOIT_POLICY_IDS] },
         // Spots of three players (#521): what one may be made of, and how long its solve may last. A service without it makes none.
-        threeway: { ...threewayPresetOptions(), deadlineMs: { ...THREEWAY_DEADLINES } },
+        threeway: { ...threewayPresetOptions(), deadlineMs: { ...THREEWAY_DEADLINES }, takes: THREEWAY_TAKES },
         // The preflop tab (#498 PR-B1): what a request may name and how long a solve may take. A service without it has no tab.
         preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: LAB_STACK_BB.min, max: LAB_STACK_BB.max }, ante: { min: LAB_ANTE_PERCENT.min, max: LAB_ANTE_PERCENT.max },
           deadlines: { headsUp: preLimits.deadlineMs.headsUp, more: preLimits.deadlineMs.more, graceMs: preLimits.graceMs } } };
