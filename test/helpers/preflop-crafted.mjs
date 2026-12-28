@@ -43,6 +43,8 @@ export function craftedResult(body, { chance = uneven, converged = true, abstrac
     iterations: 100, converged, gainTarget, stopReason: converged ? 'converged' : 'maxIterations', gains: Array(body.seats).fill(0.005), ev: Array(body.seats).fill(0),
     abstraction: abstraction ?? ['tree-v2', ...(body.seats > 3 ? ['independent-seats'] : []), `eqr-${tables.eqr.id}-${tables.eqr.status}`, ...(body.seats > 2 ? ['no-equilibrium-guarantee'] : [])],
     nodes: tree.nodes.map((node) => ({ seat: node.seat, history: node.history, actions: [...node.actions] })), ...icm,
+    // (chips on a calibrated table, #498 PR-C2: how much of the flops was given up)
+    ...(tables.eqr.effects === undefined || request.prizes !== undefined ? {} : { flopFloor: { flopMass: 0.5, flooredMass: 0, flooredShare: 0 } }),
     strategy, ownReach: cells(0.5), cfMass: cells(0.5), classValue: cells(0.25),
   };
   change?.(result);
