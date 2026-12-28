@@ -807,9 +807,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
   const dismiss = (entry) => { if (entry.flop && entry.failed && entry.pending.size === 0) void retire(entry, 'failed'); };
   // What a solver of three players says, with what it says of its solve looked at (threewayStatus), or null when that, or its
   // place, is none it could have. Its start is answered before anything else is told, and an event is the one its status is told with;
-  // that it has heard of a game is the one word that says nothing of its solve. A solve comes to stand, and fails, by an event alone;
-  // one that stands sets out when it is told to go on, and no event is told of it but that it failed. So any other answer says
-  // what was said last. A node is of one that stands.
+  // that it has heard of a game is the one word that says nothing of its solve. A solve comes to stand, and fails, by an event;
+  // one that stands sets out when it is told to go on, and no event is told of it but that it failed; of one that runs an answer may
+  // say how far it is and that it has a new target. Any other answer says what was said last. A node is of one that stands.
+  // A refusal says nothing of the solve, but for one: that it failed, which may come before the event of it.
   function heardOfThree(entry, message) {
     if (message.event === 'heard') return { event: 'heard', notices: message.notices };
     if (message.event) {
@@ -818,7 +819,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
       return status !== null && message.event === threewayEvent(status) ? { ...message, status } : null;
     }
     const waiter = entry.pending.get(message.id);
-    if (!waiter || !message.ok) return message;
+    if (!waiter) return message;
+    if (!message.ok) return refusalOf(message).code === 'LAB_FAILED' ? null : message;
     const { type } = waiter;
     const status = threewayStatus(message.result?.status, entry.status, entry.facts);
     if (status === null || (type === 'node' && (status.running || !isRecord(message.result.node)))) return null;
@@ -830,7 +832,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, p
     entry.worker.on('message', (told) => {
       if (entry.retired || !told || typeof told !== 'object') return;
       const message = entry.three ? heardOfThree(entry, told) : told;
-      if (message === null) { entry.failed = 'LAB_FAILED'; void retire(entry, 'the solver said what none of three players says'); return; }
+      if (message === null) { entry.failed = 'LAB_FAILED'; void retire(entry, 'its solve failed, or the solver said what none of three players says'); return; }
       // How many notices it has heard: never more than were sent.
       if (Number.isSafeInteger(message.notices) && message.notices > entry.heard && message.notices <= entry.notices) entry.heard = message.notices;
       if (message.event) {

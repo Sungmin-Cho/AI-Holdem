@@ -571,10 +571,10 @@ test('what a solver of three says of its solve is looked at as it is heard: one 
     'two gains': said('done', ({ gains }) => ({ gains: gains.slice(1) })),
     'four gains, and their shares': said('done', ({ gains, gainShares }) => ({ gains: [...gains, 0], gainShares: [...gainShares, NaN], maxGainShare: NaN, converged: false })),
     'two gains, and their shares': said('done', () => ({ gains: [pot, pot], gainShares: [1, 1], maxGainShare: 1, converged: false })),
-    'a gain that is no number': said('done', () => ({ gains: [null, 0, 0], gainShares: [0, 0, 0], maxGainShare: 0, converged: true })),
+    ...Object.fromEntries([0, 1, 2].map((p) => [`a gain that is no number, of player ${p}`, said('done', () => ({ gains: [0, 0, 0].with(p, null), gainShares: [0, 0, 0], maxGainShare: 0, converged: true }))])),
     'no gains, and when they were measured': said('done', () => ({ gains: null })),
     // (A list with a place left empty, as the channel between the two processes keeps one.)
-    'a gain that is not there': said('done', () => { const [gains, gainShares] = [[0, 0, 0], [0, 0, 0]]; delete gains[1]; delete gainShares[1]; return { gains, gainShares, maxGainShare: NaN, converged: false }; }),
+    ...Object.fromEntries([0, 1, 2].map((p) => [`a gain that is not there, of player ${p}`, said('done', () => { const [gains, gainShares] = [[0, 0, 0], [0, 0, 0]]; delete gains[p]; delete gainShares[p]; return { gains, gainShares, maxGainShare: NaN, converged: false }; })])),
     'gains without their shares': said('done', () => ({ gainShares: null })),
     'the shares of two, the largest among them': said('done', ({ gainShares }) => ({ gainShares: [...gainShares].sort((a, b) => b - a).slice(0, 2) })),
     'nothing of what it found': said('done', () => none(undefined)),
@@ -627,12 +627,15 @@ test('what a solver of three says of its solve is looked at as it is heard: one 
   };
   for (const [label, edit] of Object.entries(ofPrizes)) { change = said('done', edit); await failed(label, icm, made.length); }
   // A gain that is a number, and too large for its share to be one: as text it would be said to be null, of a solve that converged.
-  change = said('done', ({ icm: { potValues } }) => {
-    assert.ok(potValues.every((worth) => worth > 0 && worth < 0.001), String(potValues));
-    const gains = [-Number.MAX_VALUE, 0, 0];
-    return { gains, gainShares: gains.map((gain, p) => gain / potValues[p]), maxGainShare: 0, converged: true };
-  });
-  await failed('a gain whose share is no number', await few(FLAT), made.length);
+  const flat = await few(FLAT);
+  for (const p of [0, 1, 2]) {
+    change = said('done', ({ icm: { potValues } }) => {
+      assert.ok(potValues.every((worth) => worth > 0 && worth < 0.001), String(potValues));
+      const gains = [0, 0, 0].with(p, -Number.MAX_VALUE);
+      return { gains, gainShares: gains.map((gain, k) => gain / potValues[k]), maxGainShare: 0, converged: true };
+    });
+    await failed(`a gain whose share is no number, of player ${p}`, flat, made.length);
+  }
   // What it says besides, as it ends or as it answers, is not told, and takes nothing away from the rest.
   const besides = (status) => ({ ...status, exploitabilityBb: 1, secret: 'x', ...(status.icm ? {} : { icm: { potValues: [1, 2, 3] } }) });
   change = (message) => (message.status ? { ...message, status: besides(message.status) } : message.result?.status ? { ...message, result: { ...message.result, status: besides(message.result.status) } } : message);
@@ -656,6 +659,7 @@ test('a node is told, and its charts go on record, only when the solver answers 
   const status = (edit) => ({ result, ...message }) => ({ ...message, result: { ...result, status: edit(result.status) } });
   const cases = {
     'a node that is null': ({ result, ...message }) => ({ ...message, result: { ...result, node: null } }),
+    'no node, for its solver broke': ({ id }) => ({ id, ok: false, code: 'SOLVER_INTERNAL' }),
     'no node': ({ result, ...message }) => ({ ...message, result: { status: result.status } }),
     'not a node': ({ result, ...message }) => ({ ...message, result: { ...result, node: 'check' } }),
     'no word of the solve': status(() => undefined),
@@ -763,6 +767,46 @@ test('one that runs is not said to stand by an answer, and no node of it is one'
     change = null;
     await until(() => made[k].terminated, route);
   }
+});
+
+test('a refusal that is told as a failure is heard as the failure of the solve, before its solver says so: nothing it found is told from then on', async (t) => {
+  let open;
+  let gate;
+  const { json, few, solved, made } = await served(t, { workers: { pause: () => gate } });
+  const spotId = await few();
+  const { solveId } = await solved(spotId, { iterations: 1 });
+  gate = new Promise((resolve) => { open = resolve; });
+  await json('POST', 'solve', { spotId, iterations: 21 });
+  const node = async () => (await json('POST', 'node', { solveId, path: [], revision: 1 })).code;
+  const told = async () => { const { solve } = await json('GET', `solve?id=${solveId}`); return [solve.state, solve.iteration, FOUND.filter((key) => Object.hasOwn(solve, key))]; };
+  // It runs, and a node is not to be had: what it found before is told all the same.
+  assert.deepEqual([await node(), await told()], ['LAB_NOT_READY', ['running', 1, FOUND]]);
+  // Between two iterations a worker is lost: its solver says so once it comes to the next, and until then to whoever asks.
+  made[0].threes.made[0].emit('exit', 1);
+  assert.deepEqual([await node(), made[0].said.some(({ event }) => event === 'failed')], ['LAB_FAILED', false]);
+  assert.deepEqual(await told(), ['failed', 1, []]);
+  open();
+  await until(() => made[0].terminated);
+});
+
+test('a stop that waits for the last iteration is answered once the solve has come to stand, and takes nothing from it', async (t) => {
+  let stop = null;
+  const { json, service, few, solved, over, made } = await served(t, { workers: { faults: [{ before: () => { const ask = stop; stop = null; ask?.(); } }] } });
+  const spotId = await few();
+  const { solveId } = await solved(spotId, { iterations: 1 });
+  let stopped;
+  stop = () => { stopped = service.stop(solveId, () => {}); };
+  await json('POST', 'solve', { spotId, iterations: 2 });
+  const done = await over(solveId);
+  assert.deepEqual([done.state, done.iteration, done.measuredAt, done.gains.length], ['done', 2, 2, 3]);
+  await stopped;
+  const { posted, said } = made[0];
+  const answer = said.findIndex(({ id }) => id === posted.find(({ type }) => type === 'stop').id);
+  assert.deepEqual([said.findLastIndex(({ event }) => event === 'done') < answer, said[answer].result.status.stopped], [true, done.stopped]);
+  assert.deepEqual((await json('GET', `solve?id=${solveId}`)).solve, done);
+  // Nor does an answer to nothing that was asked.
+  for (const none of [{ ok: true, result: {} }, { ok: false, code: 'LAB_FAILED' }]) made[0].emit('message', { id: 999, ...none });
+  assert.deepEqual((await json('GET', `solve?id=${solveId}`)).solve, done);
 });
 
 test('a solve of three that ran out of time stands at what it came to, measured and read, and goes on', async (t) => {
