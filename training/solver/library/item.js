@@ -66,7 +66,8 @@ export const itemHash = (spec) => hashCanonical(spec);
 /**
  * The decisions of a flop, first to last, each before those below it, in the order of its actions: { path, player, pot, toCall,
  * commit, base, actions: [{ kind, to }], from: the decision above it (or -1), by: which of its actions led here }. Read from the
- * pot, the stack and the tree alone, by the code the solver kernel makes its own tree with.
+ * pot, the stack and the tree alone, by the code the solver kernel makes its own tree with. The spot is an item's (itemSpec): a tree
+ * that does not name all of its settings is another tree.
  */
 export function flopLines({ pot, stack, tree }) {
   // (The cards of the deck do not matter to the flop's own decisions: only how many are dealt from it later.)

@@ -23,7 +23,7 @@ export function shapeOf({ cards }) {
   // Which two cards share a suit: high and middle, high and low, middle and low.
   const suited = suit !== 'two' ? null : a.suit === b.suit ? 'hm' : a.suit === c.suit ? 'hl' : 'ml';
   const held = new Set([a.rank, b.rank, c.rank]);
-  // Of the ten straights, those that need two cards more (made) and three (draws).
+  // Of the ten straights, those that need two cards more (made: at most three) and three (draws: at most five).
   let made = 0;
   let draws = 0;
   for (let low = -1; low <= 8; low += 1) {
@@ -42,13 +42,13 @@ function features({ ranks, suit, pair, suited, made, draws }) {
     suit === 'mono' ? 0.9 : 0, suit === 'two' ? 0.6 : 0, suit === 'rainbow' ? 0.6 : 0,
     suited === 'hm' ? 0.2 : 0, suited === 'hl' ? 0.2 : 0, suited === 'ml' ? 0.2 : 0,
     pair !== 'none' ? 0.9 : 0, pair === 'trips' ? 0.6 : 0, pair === 'pair' && high === middle ? 0.3 : 0,
-    0.35 * Math.min(made, 3) / 1.5, 0.1 * Math.min(draws, 6) / 2,
+    0.35 * made / 1.5, 0.1 * draws / 2,
   ];
 }
 const highGroup = (rank) => (rank === 12 ? 0 : rank === 11 ? 1 : rank === 10 ? 2 : rank >= 8 ? 3 : 4);
 function marks({ ranks, suit, pair, made }) {
   const paired = pair === 'none' ? 0 : 1;
-  return [suit, paired, highGroup(ranks[0]), `${suit} ${paired}`, Math.floor(ranks[1] / 3), Math.min(made, 3)];
+  return [suit, paired, highGroup(ranks[0]), `${suit} ${paired}`, Math.floor(ranks[1] / 3), made];
 }
 
 function kernelOf(flops) {

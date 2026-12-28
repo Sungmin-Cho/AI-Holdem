@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { labChart } from '../tools/drill-cli.js';
 import { flopSetsSource, planLines } from '../tools/solver-library.js';
 import { childSpawnOptions } from '../shared/child-spawn-options.js';
+import { hashCanonical } from '../shared/decision-observation.js';
 import { flopShape } from '../training/solver/flop-limits.js';
 import { presetSpot } from '../training/solver/presets.js';
 import { allFlops, flopOf } from '../training/solver/library/flops.js';
@@ -25,6 +26,7 @@ test('every flop there is falls on one of 1,755, as many of them as it counts, w
   const all = allFlops();
   assert.equal(all.length, 1755);
   assert.deepEqual(new Map(all.map(({ id, count }) => [id, count])), new Map([...counted].sort(([x], [y]) => (x < y ? -1 : 1))));
+  assert.deepEqual(all.map(({ id }) => id), [...counted.keys()].sort(), 'in the order of their ids');
   assert.equal(all.reduce((sum, { count }) => sum + count, 0), 22_100);
   for (const { id, cards } of all) assert.deepEqual(flopOf(cards), { id, cards: id.match(/../g), count: counted.get(id) }, 'the normal form of a normal form is itself');
 });
@@ -80,6 +82,9 @@ test('a bundle solves the first 25 flops of every configuration before the rest 
   const base = bundleItems(bundleOf('base'), labChart).map(({ hash }) => hash);
   assert.equal(base.length, 735);
   assert.deepEqual(bundleItems(bundleOf('base-95'), labChart).slice(0, 735).map(({ hash }) => hash), base, 'the larger one goes on from the base');
+  // Every address there is, in this order. A change here means that what was solved so far is not found any more (item.js SOLVE).
+  const all = new Set(BUNDLES.flatMap((bundle) => bundleItems(bundle, labChart).map(({ hash }) => hash)));
+  assert.deepEqual([all.size, hashCanonical([...all])], [1621, '15e1d64192ec119d854a5376d61dffcc3a156a3615d78bce61685cb01ec299d8']);
 });
 
 test('a configuration is the lab\'s own preset spot on that flop, one the lab would make', () => {
