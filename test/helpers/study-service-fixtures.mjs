@@ -100,10 +100,12 @@ export async function launchWithDiagnostics(t, options = {}, storeDir = undefine
 
 // A step of a test that asks a launched service something. A service that stopped by itself first answers with a refused
 // connection and no more, so a failure is thrown with what the service said on its stderr (`appended`, of
-// launchWithDiagnostics): its STUDY_CHILD_STOPPED line names the reason (#586).
+// launchWithDiagnostics): its STUDY_CHILD_STOPPED line names the reason (#586). Other services may write to the same file on
+// CI: the line of this one is told by its instance, and the end of the file only when there is none.
 export async function askingService({ handle, appended }, step, ask) {
   try { return await ask(); } catch (error) {
-    const said = appended('log').trim().slice(-2000);
+    const log = appended('log').trim();
+    const said = log.split('\n').filter((line) => line.includes(`instance=${handle.instanceId}`)).join('\n') || log.slice(-2000);
     throw new Error(`${step}: ${error?.message ?? error} (cause ${error?.cause?.code ?? 'none'}); the service (pid ${handle.pid}) said: ${said || 'nothing'}`, { cause: error });
   }
 }

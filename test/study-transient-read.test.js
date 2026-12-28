@@ -11,13 +11,15 @@ import path from 'node:path';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { studyBudget } from './helpers/platform.js';
 import { openRun } from './helpers/lab-flop-worker.mjs';
-import { descriptorPath, launch, lockPath, serveChild, service, until, WIN32 } from './helpers/study-service-fixtures.mjs';
+import { CONVERGE_MS, descriptorPath, launch, lockPath, serveChild, service, until, WIN32 } from './helpers/study-service-fixtures.mjs';
 import { acquireOwnedLock, releaseOwnedLock, readOwnedLock } from '../engine/state.js';
 import { createPrivateDirectory } from '../shared/platform-files.js';
 
 const PRELOAD = new URL('./helpers/refuse-own-files-preload.mjs', import.meta.url).href;
 const BUDGET = studyBudget({ coldStarts: 1, warmCalls: 8, extraMs: 60_000 });
 const WAIT_MS = 4000;
+// How long a test waits for a service to give its files up: the wait comes on top of what any other step may take.
+const GIVES_UP_MS = WAIT_MS + CONVERGE_MS;
 const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
 const absent = (file) => { try { fs.lstatSync(file); return false; } catch (error) { return error.code === 'ENOENT'; } };
 
@@ -134,7 +136,7 @@ test('#586: a service whose own files are refused for a moment stays, and answer
 test('#586: a service whose own lock stays refused stops by itself, with nobody asking, after about four seconds', { timeout: BUDGET }, async (t) => {
   const it = await serve(t);
   it.refuse('read:lock', 'EBUSY');
-  await until(() => it.stopped() !== null);
+  await until(() => it.stopped() !== null, GIVES_UP_MS);
   it.lift();
   const { code, err } = await it.closed;
   assert.match(err, /^STUDY_CHILD_STOPPED checkpoint STUDY_DESCRIPTOR_CORRUPT .*fs=EBUSY/m);
@@ -151,7 +153,7 @@ test('#586: a request that waits for a service that gives up is refused, not lef
   const it = await serve(t);
   it.refuse('read:descriptor', 'EPERM');
   const waiting = it.ask('/api/health');
-  await until(() => it.stopped() !== null);
+  await until(() => it.stopped() !== null, GIVES_UP_MS);
   it.lift();
   const { status } = await waiting.done;
   assert.notEqual(status, 200);

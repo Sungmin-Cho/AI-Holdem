@@ -68,10 +68,10 @@ test('#586: only a Windows pending deletion or sharing violation is a moment; el
   const said = (error) => ['win32', 'darwin', 'linux'].map((platform) => isMomentaryRefusal(error, platform));
   assert.deepEqual(said(refused('EPERM')), [true, false, false]);
   assert.deepEqual(said(refused('EBUSY')), [true, false, false]);
-  for (const error of [refused('EACCES'), refused('EIO'), refused('ENOENT'), foreign(), refused(undefined), new Error('EPERM'),
+  for (const error of [refused('EACCES'), refused('EIO'), refused('ENOENT'), foreign(), refused('EPERM', { fsCode: undefined }), new Error('EPERM'),
     Object.assign(new Error('x'), { code: 'EPERM' }), Object.assign(new Error('x'), { code: 'EBUSY' }),
     // Another process is taking this very lock over: never waited for, whatever else the failure says.
-    refused(undefined, { reclaimPending: true }), refused('EPERM', { reclaimPending: true }),
+    refused('EPERM', { fsCode: undefined, reclaimPending: true }), refused('EPERM', { reclaimPending: true }),
     // A spent budget says nothing of a file.
     Object.assign(new Error('x'), { code: 'STUDY_DESCRIPTOR_CORRUPT', budgetSpent: true }), null, undefined]) {
     assert.deepEqual(said(error), [false, false, false], String(error?.message));
