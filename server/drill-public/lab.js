@@ -1836,9 +1836,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (!hasContent() && !state.veiled && !state.locked) return;
       // The view this check is for, and until when its answer counts: one to a check sent before the page last came back, or before
       // the minute was over and heard after it, does not uncover the page; the gate is asked again. (Both are settled as it is
-      // sent, whatever is heard meanwhile. The answer to a check sent after the minute counts, however late it comes.)
+      // sent, whatever is heard meanwhile. The answer to a check sent after the minute counts for a minute from then.)
       const period = gatePeriod;
-      const until = minuteOver() ? Infinity : lastOpen + VIEW_LIMIT_MS;
+      const until = (minuteOver() ? now() : lastOpen) + VIEW_LIMIT_MS;
       const gate = usable(await ask(GATE), GATE);
       if (gate.code === 'DISPOSED') return;
       // "Locked", or a failure that says the same (a measurement run is open, the drill's state cannot be read).

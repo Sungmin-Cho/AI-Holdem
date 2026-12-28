@@ -465,6 +465,40 @@ test('until when an "open" counts is settled as it is asked for: in whatever ord
   assert.deepEqual(wrong, []);
 });
 
+test('an "open" asked for after the minute counts for a minute itself: not once the machine has slept over it', async (t) => {
+  for (const street of ['turn', 'flop']) for (const [run, wake, again] of [[true, 130_000, 1], [true, 400_000, 1], [false, 129_999, 0], [false, 130_000, 1], [false, 400_000, 1]]) {
+    const what = `${street} ${wake}${run ? ', a run open' : ''}`;
+    let at = 0;
+    const page = await compared(t, street, playing(street, { answers: { '/api/lab/field-icm': () => ({ ok: true, fieldIcm: null }) } }), { now: () => at });
+    const { svc, controller } = page;
+    await controller.setMode('fieldIcm');
+    await page.settled();
+    const field = svc.hold('/api/lab/field-icm');
+    const heard = controller.icmRun(controller.FIELD_ROUTE, {}, 30_000);
+    await field.reached;
+    // The minute is over, and the page covered; an answer of the large-field lane begins another. Then the machine sleeps: neither
+    // the limit of the request nor the timer of that minute has come round as it wakes.
+    at = 70_000;
+    const old = svc.hold('/api/lab/gate');
+    page.checkGate();
+    await old.reached;
+    assert.equal(controller.state.veiled, true, what);
+    at = 71_000;
+    field.go();
+    await heard;
+    if (run) { svc.locked = 'GRID_LOCKED'; svc.answers['/api/lab/hand'] = () => ({ ok: false, code: 'LOCKED' }); }
+    const [asked, drawn] = [svc.sent('/api/lab/gate').length, page.views.length];
+    at = wake;
+    old.go();
+    await page.settled();
+    assert.equal(svc.sent('/api/lab/gate').length - asked, again, `${what}: asked again`);
+    await controller.setMode('mine');
+    await page.settled();
+    if (run) for (const frame of [...page.views.slice(drawn), page.view()]) assert.doesNotMatch(frame, NOTHING_OF_IT, what);
+    assert.deepEqual([controller.state.locked, accuracies(page)], [run, run ? [] : [SAID]], what);
+  }
+});
+
 test('how it ended is of the solve as it stands: one that went on and got no further is read again', async (t) => {
   for (const street of ['turn', 'flop']) {
     const page = await compared(t, street);
