@@ -20,15 +20,19 @@ import { FLOP_STREETS, replayDecisionRows, replaySpot } from '../training/solver
 import { BOARD_CARDS } from '../training/solver/tree.js';
 import { admitFlop, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopShape, kernelShape, perIterationMs } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { CONVERGED_SHARE, DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
+import { CONVERGED_SHARE, DISPLAY_BANDS, nodeAt, SOLUTION_LIMITS } from '../training/solver/solution.js';
+import { pairMass } from '../training/solver/cfr.js';
+import { checkBlocking, FILL_SUM, LOCK_LIMITS, lockDigest } from '../training/solver/locks.js';
 import { checkPolicyCalls, EXPLOIT_POLICY_IDS, exploitRequestHash, policyCalls, replayOf, seedPlan } from '../training/solver/exploit.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
+import { resolveCurrentSession } from '../engine/session-catalog.js';
+import { emptyTendency, observeTendency, tendencyView } from '../training/exploit/observed.js';
 import { PAYOUT_SCALE, prizeForPlace } from '../shared/payouts.js';
 import { startLabSolver } from './lab-solver-process.js';
 import { createPushFoldLab } from './pushfold-lab-service.js';
 import { loadVerifiedPushFoldTables, pushFoldTablesStatus, TRIPLE_FILE } from './pushfold-tables.js';
 import { icmCalculator } from '../training/pushfold/pf-lab-icm.js';
-import { admitExploit, admitLab } from './lab-solver-job.js';
+import { admitExploit, admitLab, admitLocks } from './lab-solver-job.js';
 import { LAB_MEMORY_BOUNDS_MB } from '../training/pushfold/pf-lab-job.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 import { PUSHFOLD_LIMITS } from './pushfold-lab-service.js';
@@ -190,9 +194,18 @@ const lockedOf = (value) => (value != null && Object.keys(value).sort().join() =
 // What the progress of a solve against a bot says: the fields a solve's progress has always had, of the forms they have, and
 // what the service itself knows of the bot. Nothing else the solver's status carries leaves with it (its locked strategies
 // and their values are content: they pass the gate with a content answer only).
+// The observed tendencies (#487 PR-C): how many seats one request may pool, the host's own seat (never counted), how many
+// hands of a game are looked through for one whose replay names its seats, and what a game's id looks like.
+const TENDENCY_SEATS = 20;
+const HOST_SEAT = 'user';
+const TENDENCY_ROSTER_HANDS = 500;
+// The most the replay library reads for one hand of a game (tools/replay-library.js: its state, 2 MiB at most, and the hand's
+// record, 256 KiB at most): what the roster of each game a tendency is counted from holds of the request's budget.
+export const ROSTER_READ_BYTES = 2 * 1024 * 1024 + 256 * 1024;
+const GAME_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const PROGRESS_FIELDS = ['iteration', 'revision', 'target', 'running', 'stopped', 'exploitabilityBb', 'exploitabilityShare', 'measuredAt', 'converged', 'elapsedMs', 'decisions'];
 const BOT_PHASES = ['convert', 'solve', 'done'];
-function botStatus(status, bot) {
+function toldOf(status) {
   const told = {};
   for (const key of PROGRESS_FIELDS) {
     const value = status?.[key];
@@ -200,8 +213,21 @@ function botStatus(status, bot) {
   }
   const { hands } = status ?? {};
   if (Array.isArray(hands) && hands.length === 2 && hands.every(Number.isSafeInteger)) told.hands = [...hands];
+  return told;
+}
+function botStatus(status, bot) {
   const phase = status?.exploit?.phase;
-  return { ...told, exploit: { policyId: bot.policyId, side: bot.side, seeds: bot.seeds, phase: BOT_PHASES.includes(phase) ? phase : null } };
+  return { ...toldOf(status), exploit: { policyId: bot.policyId, side: bot.side, seeds: bot.seeds, phase: BOT_PHASES.includes(phase) ? phase : null } };
+}
+// What the progress of a solve with locks set by hand says (#487 PR-C): the same fields, and what the service itself knows of
+// its locks: the decisions they are at (places on the tree the user picked) and how many. Their frequencies and strategies
+// are not said; nothing else the solver's status carries leaves with it. Of one that failed, nothing it measured either: a
+// revision it measured may never have become one to read (cd3) — what is left is where it stood and when.
+const MEASURED_FIELDS = ['exploitabilityBb', 'exploitabilityShare', 'measuredAt', 'converged'];
+function lockStatus(status, locks, failed) {
+  const told = toldOf(status);
+  if (failed) for (const key of MEASURED_FIELDS) delete told[key];
+  return { ...told, locks: { paths: structuredClone(locks.paths), nodes: locks.nodes } };
 }
 
 // What the service keeps of a spot is its own: a caller of these methods in the same process (a test, a host) that
@@ -269,10 +295,12 @@ function sameRange(a, b) {
 }
 
 /**
- * createLabService({ storeDir, readHand, proof })
+ * createLabService({ storeDir, readHand, readGame, replays, proof })
  *   readHand(gameId, handNo)  the replay library's hand DTO (or absent: played hands are not offered)
  *   readGame(gameId, { signal })  the replay library's readReportGame (or absent: no tournament is analysed)
  *   readTerms(gameId)             the replay library's readTournamentTerms (goes with readGame)
+ *   replays()                 the replay library itself (tools/replay-library.js; absent like readHand): an opponent seat's
+ *                             observed tendencies read whole games of it (#487 PR-C)
  *   proof()                   proves, at once (no promise), that the service still owns its store; called inside
  *                             the gate at every release, with the drill lock held
  * The remaining options are seams for tests (`preset` makes a preset spot, as training/solver/presets.js does;
@@ -284,7 +312,8 @@ function sameRange(a, b) {
  * `constrained()` in bytes). `gainTarget` is the gain a preflop solve stops at (not taken over HTTP; a measurement gives
  * another), `preflopCacheDir` the folder of the preflop result cache (tools/preflop-cache.js; tests give their own),
  * `monotonic()` the clock a preflop solve's deadline is counted on and `preflopTableStatus(options)` what a preflop start reads of
- * the all-in tables before it reckons what it is let have (tools/pushfold-tables.js pushFoldTablesStatus).
+ * the all-in tables before it reckons what it is let have (tools/pushfold-tables.js pushFoldTablesStatus). `current()` is the
+ * store's current game, as engine/session-catalog.js resolveCurrentSession says it.
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
@@ -293,13 +322,13 @@ function sameRange(a, b) {
  * `status` and `stop` take `send` as well. `send.refuse(error)`, when there is one, is called with a refusal inside the
  * lock; the method throws it as well.
  */
-export function createLabService({ storeDir, readHand = null, readGame = null, readTerms = null, proof = () => {}, chart = labChart, gate = labGate,
+export function createLabService({ storeDir, readHand = null, readGame = null, readTerms = null, replays = null, proof = () => {}, chart = labChart, gate = labGate,
   createWorker = startLabSolver, threads = lookUpSolverThreads, memory = solverMemory, playing = () => gameRunning(storeDir),
   maxThreads = os.availableParallelism(), totalMemory = os.totalmem, pushFold = null, pushFoldTablesDir = undefined, icmSlot = null, icmMachine = {},
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot, digestOf = specDigest,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS,
   gainTarget = DEFAULT_GAIN_TARGET, preflopCacheDir = undefined, monotonic = () => performance.now(), preflopTableStatus = pushFoldTablesStatus,
-  makeAnalysisThread = startAnalysisWorker } = {}) {
+  makeAnalysisThread = startAnalysisWorker, current = () => resolveCurrentSession(storeDir) } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -767,6 +796,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       return reasoned(code, 'equity-cost', { needed: message.needed, limit: message.limit });
     }
     if (code === 'LAB_SPEC_INVALID' && message.reason === 'flop-hand') return reasoned(code, 'flop-hand');
+    // (A decision no hand of the basis reaches has no strategy to make of frequencies: #487 PR-C.)
+    if (code === 'LAB_SPEC_INVALID' && message.reason === 'lock-unreached') return reasoned(code, 'lock-unreached');
     return coded(code);
   }
   // One long read of a solve (an equity, a flop solve's question) is out at a time: the next waits here, not in the solver's
@@ -812,6 +843,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     // (What the time of one that runs may come to: each time it is told to go on it is given the whole of it again.)
     const limited = entry.flop && !entry.failed && entry.state === 'running' && entry.status ? { limitMs: entry.stoodMs + entry.bounds.deadlineMs } : {};
     if (entry.bot) return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...botStatus(entry.status, entry.bot) };
+    if (entry.locks) return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...lockStatus(entry.status, entry.locks, Boolean(entry.failed)) };
     return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...entry.status, ...limited };
   };
   // The solve that keeps another from starting, as anyone may be told of it: of a flop solve, only which it is.
@@ -882,7 +914,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
    * its turn comes, before anything is done for it, here and nowhere else. (What is done after a wait of its own, for the old
    * solver to be gone say, comes after a gate again: `clearPlace`, `startFlop` and the makers of another solve below.)
    */
-  const turnOf = (flop, send, run) => inTurn(flop ? async () => { await passes(send, () => {}); return run(); } : run);
+  // (`judge`: what keeps it out, looked at in that hold of the gate and said as it is by then.)
+  const turnOf = (flop, send, run, judge = () => {}) => inTurn(flop ? async () => { await passes(send, judge); return run(); } : run);
   // Makes a solver for a spot and owns it: nothing that can still fail comes between the two. (The id first, as in main.) A
   // solver that cannot be made throws as main's did (the HTTP route answers it as an internal error).
   function own(spotId, entry, state, bot = null) {
@@ -890,7 +923,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     const solveId = idOn(entry.spec.street);
     const worker = createWorker();
     const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state, status: null, failed: null, retired: false, gone: null,
-      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0, stoodMs: 0, bot, locked: null,
+      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0, stoodMs: 0, bot, locked: null, locks: null,
       long: Promise.resolve(), longWaiting: 0 };
     owned.add(fresh);
     attach(fresh);
@@ -912,9 +945,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     let answered;
     try { answered = await going; } catch (error) { live.moving = false; throw error; }
     live.moving = false;
-    // A bot's solve with nothing left to go on with (one that has ended) says so: it stays done, and nothing waits for a
-    // done. (A solve without a bot is told to run as in main.)
-    if (live.bot && answered?.status?.running === false) return;
+    // A bot's solve with nothing left to go on with (one that has ended) says so, and so does an exact best response to locks
+    // set by hand: it stays done, and nothing waits for a done. (A solve without either is told to run as in main.)
+    if ((live.bot || live.locks) && answered?.status?.running === false) return;
     live.state = 'running';
     watch(live);
   }
@@ -979,13 +1012,13 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     return say(entry.entry.spotKeys, send, () => ({ ...shape(result, entry), solve: progress(entry) }),
       () => { judge(); unchanged(entry, revision ?? result.status.revision)(); });
   }
-  // A content answer of a solve against a bot leaves only when it says it was read from the strategies the finished solve
-  // said it locked: otherwise the solve is let go of (LAB_FAILED). Every content request (node, grade, deal, and a node's
-  // views) asks here. `long`: a long read (longRead).
+  // A content answer of a solve against a bot, or of one with locks set by hand (#487 PR-C), leaves only when it says it was
+  // read from the strategies the solve said it locked: otherwise the solve is let go of (LAB_FAILED). Every content request
+  // (node, grade, deal, a node's views, and a fill) asks here. `long`: a long read (longRead).
   async function answered(entry, type, body, long = false) {
     let result;
     try { result = await (long ? longRead(entry, () => ask(entry, type, body)) : ask(entry, type, body)); } catch (error) { throw translate(error); }
-    if (!entry.bot) return result;
+    if (!entry.bot && !entry.locks) return result;
     const locked = lockedOf(result?.locked);
     if (!locked || !entry.locked || locked.nodes !== entry.locked.nodes || locked.hash !== entry.locked.hash) {
       entry.failed = 'LAB_FAILED';
@@ -994,8 +1027,13 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     }
     return result;
   }
-  // What a content answer of a solve against a bot carries besides (content: it passes the gate with it).
-  const botFacts = (entry, result) => (entry.bot ? { locked: { ...entry.locked }, exploit: handed(result.exploit) } : {});
+  // What a content answer of a solve against a bot, or of one with locks set by hand, carries besides (content: it passes the
+  // gate with it). Of the latter, what the exact best response to its locks is worth when it is one.
+  // Of each lock, the solve it was made from: how far that one had gone (its iterations and gap as they were then), so a page says
+  // of a locked decision which reach its frequencies were of, whenever it is opened (cd2). Content: it leaves with content only.
+  const botFacts = (entry, result) => (entry.bot ? { locked: { ...entry.locked }, exploit: handed(result.exploit) }
+    : entry.locks ? { locked: { ...entry.locked }, ...(result.exploit ? { exploit: handed(result.exploit) } : {}),
+      lockBases: entry.locks.paths.map((path, k) => ({ path: handed(path), ...entry.locks.bases[k] })) } : {});
   /**
    * The answer to a question a flop solve issued (its id is a flop's): everything said of it is said inside the gate, from
    * the solve and the question as they stand then. Its lifetime is a turn or river question's: graded and recorded only
@@ -1108,13 +1146,161 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     });
   }
 
+  // ---- an opponent seat's observed tendencies (#487 PR-C, design §4.7) -----------------------------------------
+  // Whether a game's loop may be running: the store's loop lock is there and the current game is that one, or cannot be
+  // told (no selector, or one that cannot be read).
+  const gameLive = (gameId) => {
+    if (!playing()) return false;
+    try { const now = current(); return now === null || now.gameId === gameId; } catch { return true; }
+  };
+  let tendencyReading = false;
+  // The seats a request names: 1–20 of them, each a game and one of its seats, not twice, never the host's.
+  function readSeats(seats) {
+    const bad = () => reasoned('LAB_SPEC_INVALID', 'tendency');
+    if (!Array.isArray(seats) || seats.length < 1 || seats.length > TENDENCY_SEATS) throw bad();
+    const seen = new Set();
+    return seats.map((seat) => {
+      if (seat === null || typeof seat !== 'object' || Array.isArray(seat) || Object.keys(seat).sort().join() !== 'gameId,playerId'
+        || !GAME_ID.test(seat.gameId) || typeof seat.playerId !== 'string' || seat.playerId.length < 1 || seat.playerId.length > 64) throw bad();
+      if (seat.playerId === HOST_SEAT) throw reasoned('LAB_SPEC_INVALID', 'tendency-seat');
+      const key = `${seat.gameId}\n${seat.playerId}`;
+      if (seen.has(key)) throw bad();
+      seen.add(key);
+      return { gameId: seat.gameId, playerId: seat.playerId };
+    });
+  }
+  // A game's seats as its replay shows them (the names the host sees there), from the first of its hands that could be read
+  // (`handNo`, or none: no seats). One hand is read, once.
+  async function rosterOf(gameId, handNo) {
+    if (handNo === undefined) return [];
+    try {
+      const { game } = await readHand(gameId, handNo);
+      return game.seats.filter((seat) => seat.playerId !== HOST_SEAT).map((seat) => ({ playerId: seat.playerId, name: seat.name }));
+    } catch (error) {
+      if (error?.code === 'REPLAY_LIMIT_EXCEEDED') throw reasoned('LAB_TOO_LARGE', 'tendency-size');
+      return [];
+    }
+  }
+  // What the replay library's refusal of a game is to the lab: a game too large to read within the budget, or one that is not there.
+  const unreadable = (error) => (error?.code === 'REPLAY_LIMIT_EXCEEDED' ? reasoned('LAB_TOO_LARGE', 'tendency-size')
+    : typeof error?.code === 'string' && error.code.startsWith('REPLAY_') ? reasoned('LAB_SPEC_INVALID', 'tendency') : error);
+
+  // ---- locks set by hand (#487 PR-C, design §4.2–4.6) ----------------------------------------------------------
+  /**
+   * The locks a request to solve sets by hand, read before it waits for its turn and before anything of the live solve is
+   * touched: a turn or river spot in chips and no bot, `[{ path, frequencies }]` (a decision each; frequencies of its
+   * actions, or null: the lock the solve named in `replace` holds there), at most one with frequencies and then a basis
+   * revision, within LOCK_LIMITS, of ranges that do not block each other too much (the child's own check, here before any
+   * solve is let go of). { items: [{ path, frequencies, key }], fresh (the index of the one with frequencies, or -1),
+   * revision }. `key` is the decision's place in the spot's tree.
+   */
+  function readManualLocks(entry, given, basis, exploit) {
+    if (exploit !== null) throw reasoned('LAB_SPEC_INVALID', 'lock-bot');
+    if (entry.spec.street === 'flop' || entry.spec.utility !== undefined) throw reasoned('LAB_SPEC_INVALID', 'lock-spot');
+    const bad = () => reasoned('LAB_SPEC_INVALID', 'locks');
+    if (!Array.isArray(given) || given.length < 1) throw bad();
+    if (given.length > LOCK_LIMITS.nodes) throw reasoned('LAB_TOO_LARGE', 'locks');
+    const { tree, hands } = prepareSpot(entry.spec);
+    const seen = new Set();
+    let cells = 0;
+    let fresh = -1;
+    const items = given.map((one, k) => {
+      if (one === null || typeof one !== 'object' || Array.isArray(one) || Object.keys(one).sort().join() !== 'frequencies,path') throw bad();
+      let node;
+      try { node = nodeAt(tree, one.path); } catch { throw bad(); }
+      if (node.type !== 'decision' || seen.has(node.id)) throw bad();
+      seen.add(node.id);
+      cells += node.actions.length * hands[node.player].c1.length;
+      const { frequencies } = one;
+      if (frequencies !== null) {
+        if (fresh >= 0 || !Array.isArray(frequencies) || frequencies.length !== node.actions.length
+          || !frequencies.every((x) => typeof x === 'number' && x >= 0 && x <= 1)
+          || !(Math.abs(frequencies.reduce((sum, x) => sum + x, 0) - 1) <= FILL_SUM)) throw bad();
+        fresh = k;
+      }
+      return { path: structuredClone(one.path), frequencies: frequencies === null ? null : [...frequencies], key: node.id };
+    });
+    if (cells > LOCK_LIMITS.cells) throw reasoned('LAB_TOO_LARGE', 'locks');
+    // A basis revision when there are frequencies to make a strategy of, and only then.
+    if (fresh >= 0 ? !(basis !== null && typeof basis === 'object' && !Array.isArray(basis) && Object.keys(basis).join() === 'revision'
+      && Number.isSafeInteger(basis.revision) && basis.revision >= 1) : basis !== null) throw bad();
+    try { checkBlocking(hands, pairMass(hands)); } catch { throw reasoned('LAB_SPEC_INVALID', 'lock-blocking'); }
+    return { items, fresh, revision: fresh >= 0 ? basis.revision : null };
+  }
+  // Whether a request's locks, all kept as they are, are those of the live solve (the same decisions).
+  const sameLocks = (held, items) => items.every((item) => item.frequencies === null) && items.length === held.keys.size
+    && items.every((item) => held.keys.has(item.key));
+  /**
+   * The locks of the solve a request asks for (design §4.3): the solve named in `replace` is its basis, and must stand as the
+   * request saw it (LAB_STALE `lock-basis` otherwise, and nothing changes). The one with frequencies is made a strategy by
+   * the basis's solver (`fill`), past the gate: what it says, a refusal included, is of the basis's reaches, and leaves only
+   * as content does. The others are the basis's own. Then whether the solve fits (admitLocks, asked as the child asks it).
+   * { list: [{ path, strategy }] as the start carries them, keys, paths, nodes, hash, limit }.
+   */
+  async function lockPlan(entry, manual, replace, send) {
+    const basis = alive();
+    const stands = () => {
+      if (!basis || solve !== basis || basis.retired || basis.failed || basis.solveId !== replace || basis.entry !== entry
+        || basis.bot || basis.moving || basis.state !== 'done' || (manual.fresh >= 0 && basis.status?.revision !== manual.revision)
+        || manual.items.some((item) => item.frequencies === null && !basis.locks?.byKey.has(item.key))) throw reasoned('LAB_STALE', 'lock-basis');
+    };
+    stands();
+    let made = null;
+    // What the basis had come to as the request saw it (its progress): of the lock made from it now.
+    const { iteration: thenAt, exploitabilityShare: thenGap } = basis.status ?? {};
+    const madeBasis = { iteration: Number.isSafeInteger(thenAt) ? thenAt : null, gapShare: Number.isFinite(thenGap) ? thenGap : null };
+    if (manual.fresh >= 0) {
+      const { path, frequencies, key } = manual.items[manual.fresh];
+      await passes(send, stands);
+      let result;
+      try {
+        stands();
+        result = await answered(basis, 'fill', { path, frequencies, revision: manual.revision }, true);
+      } catch (error) {
+        if (said.has(error)) throw error;
+        return refuse(send, translate(error), stands);
+      }
+      // A strategy of the decision's shape, from the revision asked for: anything else is not this solver's answer.
+      const { tree, hands } = prepareSpot(entry.spec);
+      const node = nodeAt(tree, path);
+      const n = hands[node.player].c1.length;
+      const { strategy } = result ?? {};
+      if (result?.status?.revision !== manual.revision || !Array.isArray(strategy) || strategy.length !== node.actions.length
+        || !strategy.every((row) => Array.isArray(row) || types.isTypedArray(row)) || !strategy.every((row) => row.length === n && Array.prototype.every.call(row, (x) => typeof x === 'number'))) {
+        basis.failed = 'LAB_FAILED';
+        void retire(basis, 'the solver did not fill the decision');
+        throw coded('LAB_FAILED', 'the solve failed');
+      }
+      made = { key, lock: Object.freeze({ path, strategy: strategy.map((row) => Array.from(row)) }) };
+    }
+    const list = manual.items.map((item) => (item.key === made?.key ? made.lock : basis.locks.byKey.get(item.key)));
+    const bases = manual.items.map((item) => (item.key === made?.key ? madeBasis : basis.locks.bases[basis.locks.keyIndex.get(item.key)]));
+    const limit = memory();
+    let admitted;
+    try { admitted = admitLocks(entry.spec, list, { limit }); } catch (error) { throw translate(error); }
+    // (Said inside the gate: after a fill that succeeded, a measurement run that opened since is told GRID_LOCKED, and nothing
+    // tells that the fill was made — cd3.)
+    if (!admitted.fits) return refuse(send, reasoned('LAB_TOO_LARGE', 'memory', { needed: admitted.bytes, limit }), stands);
+    // The decision to let the basis go is made inside the gate (cd2): a measurement run that opened while the strategy was
+    // made, or while it was admitted, keeps the basis as it is and is told so (GRID_LOCKED). The wait for its end is outside.
+    await passes(send, stands);
+    return { list, bases, keys: manual.items.map((item) => item.key), paths: list.map((lock) => lock.path), nodes: list.length, hash: lockDigest(list), limit };
+  }
+  // What a solve with locks set by hand holds of them: the service's own copies (frozen), by their decisions too.
+  function heldLocks(plan) {
+    const list = Object.freeze(plan.list.map((lock) => Object.freeze({ path: frozenCopy(lock.path), strategy: frozenCopy(lock.strategy) })));
+    return Object.freeze({ list, keys: new Set(plan.keys), byKey: new Map(plan.keys.map((key, k) => [key, list[k]])),
+      keyIndex: new Map(plan.keys.map((key, k) => [key, k])), bases: frozenCopy(plan.bases), paths: frozenCopy(plan.paths), nodes: plan.nodes, hash: plan.hash });
+  }
+
   // The solve method, for a flop spot.
-  async function solveFlop({ spotId, iterations, replace, solveId = null, exploit = null, ...asked }, send) {
+  async function solveFlop({ spotId, iterations, replace, solveId = null, exploit = null, locks = null, basis = null, ...asked }, send) {
     let judge;
     const mine = send?.turn ?? (turns += 1);
     try {
-      // A flop is not solved against a bot (#487: the turn and the river).
+      // A flop is not solved against a bot (#487: the turn and the river), nor with locks set by hand (#487 PR-C).
       if (exploit !== null) throw reasoned('LAB_SPEC_INVALID', 'exploit-spot');
+      if (locks !== null || basis !== null) throw reasoned('LAB_SPEC_INVALID', 'lock-spot');
       // A flop solve goes on by its id and its new target alone: the threads and the memory are those it was started with.
       if (solveId !== null && (!namesFlop(solveId) || replace !== null || asked.threads != null || asked.memoryShare != null)) throw coded('USAGE', 'a flop solve goes on by its id and its target alone');
       const entry = spotFor(spotId);
@@ -1618,6 +1804,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
           flopShape: { maxActions: FLOP_MAX_ACTIONS, deepFrom: FLOP_DEEP_FROM }, queueMs: limits.queueMs },
         limitsVersion: LIMITS_VERSION,
         replay: readHand !== null,
+        // Locks set by hand on a node (#487 PR-C): a page offers them only to a service that says so (an older one refuses `locks`).
+        locks: 1,
+        // An opponent seat's observed tendencies (#487 PR-C): offered where played games are (said only there: elsewhere the
+        // presets are main's and `locks`).
+        ...(readHand !== null && replays !== null ? { tendency: true } : {}),
         // The push/fold and ICM tabs: which all-in tables there are (a size check; nothing is read). No chart content.
         pushFold: { tables: pushFoldTablesStatus({ ...(pushFoldTablesDir === undefined ? {} : { dir: pushFoldTablesDir }) }) },
         // The large-field ICM tab: the deadlines the page waits for (no chart content).
@@ -1862,15 +2053,17 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
      * bot, or with none, is another solve too, so a solve goes on only when the spot and the bot are both its own. Every
      * request about it names the same bot (the page sends it with each).
      */
-    async solve({ spotId, iterations, replace = null, threads: count = null, memoryShare = null, solveId = null, exploit: given = null }, send) {
+    async solve({ spotId, iterations, replace = null, threads: count = null, memoryShare = null, solveId = null, exploit: given = null, locks: lockGiven = null, basis = null }, send) {
       open();
-      if (namesFlop(spotId)) return solveFlop({ spotId, iterations, replace, solveId, threads: count, memoryShare, exploit: given }, send);
+      if (namesFlop(spotId)) return solveFlop({ spotId, iterations, replace, solveId, threads: count, memoryShare, exploit: given, locks: lockGiven, basis }, send);
       // (Only a flop solve goes on by its id.)
       if (solveId !== null) throw coded('USAGE', 'a flop solve goes on by its id and its target alone');
       const entry = spotFor(spotId);
       settingsOf(entry.spec.street, { threads: count, memoryShare });
       const exploit = readExploit(given);
       // Counted before the live solve is touched: a request refused here changes nothing.
+      if (lockGiven === null && basis !== null) throw reasoned('LAB_SPEC_INVALID', 'locks');
+      const manual = lockGiven === null ? null : readManualLocks(entry, lockGiven, basis, exploit);
       const bot = exploit === null ? null : botOf(entry, exploit);
       const target = Math.min(limits.maxIterations, iterations ?? limits.defaultIterations[entry.spec.street]);
       const forFlop = namesFlop(replace);
@@ -1878,29 +2071,43 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       const turn = () => turnOf(forFlop, send, async () => {
         open();
         const live = alive();
-        if (live && live.spotId === spotId && sameBot(live.bot, exploit)) {
+        // A solve goes on when it is the one asked for: the same spot, the same bot or none, and no locks set by hand — or,
+        // asked with locks all kept, the very solve named in `replace` with those locks (design §4.3: its locks are what the
+        // request keeps, and another tab may have put others in its place).
+        const same = live && live.spotId === spotId && (manual === null ? sameBot(live.bot, exploit) && live.locks === null
+          : manual.fresh < 0 && replace === live.solveId && live.locks !== null && sameLocks(live.locks, manual.items));
+        if (same) {
           touch();
           if (goesOn(live, target)) await goOn(live, target);
           return progress(live);
         }
+        // Locks set by hand: made and admitted from the solve in `replace` before it goes (lockPlan).
+        const plan = manual === null ? null : await lockPlan(entry, manual, replace, send);
         // (One against a bot that would not fit ends nothing; one that fits is started with the limit it was let in with.)
-        const admitted = bot ? fitsBot(entry.spec, bot) : null;
+        const admitted = bot ? fitsBot(entry.spec, bot) : plan ? plan.limit : null;
         await clearPlace(replace, send);
         // (The flop's solver took its time to be gone.)
         if (forFlop) await passes(send, () => {});
         // (Looked at in the very step in which the solver is made: a lab that closes owns none it does not know of.)
         open();
         const fresh = own(spotId, entry, 'running', bot);
+        if (plan) fresh.locks = heldLocks(plan);
         try {
           fresh.workers = threadsNow();
           fresh.active = playing() ? 1 : fresh.workers;
           const started = await ask(fresh, 'start', { spec: entry.spec, target, goal: limits.goalShare, deadlineMs: limits.deadlineMs, workers: fresh.workers, active: fresh.active, maxBytes: admitted ?? memory(),
-            ...(bot ? { exploit: handed(bot.request) } : {}) });
+            ...(bot ? { exploit: handed(bot.request) } : {}), ...(plan ? { locks: plan.list } : {}) });
           // A solver that took the start of a solve against a bot says so, with the digest of what it was asked and how many
           // decisions it locks: one that answers otherwise (main's, which would solve the spot without the bot) is let go of.
           if (bot) {
             const locked = lockedOf(started?.locked);
             if (!locked || locked.nodes !== bot.nodes || locked.hash !== bot.hash) throw coded('LAB_FAILED', 'the solver did not take the bot');
+          }
+          // So does one that took locks set by hand, and every content answer of it says the same (answered).
+          if (plan) {
+            const locked = lockedOf(started?.locked);
+            if (!locked || locked.nodes !== plan.nodes || locked.hash !== plan.hash) throw coded('LAB_FAILED', 'the solver did not take the locks');
+            fresh.locked = locked;
           }
         } catch (error) {
           await retire(fresh, 'failed to start');
@@ -1991,7 +2198,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       await release(entry.entry.spotKeys, handing(send, () => {
         const question = handed(result.question);
         // (An answer against a bot is not one of the trainer record's: its question has no id to answer it by.)
-        if ((recordable(entry.entry) && !entry.bot) || (apart === true && recordableApart(entry.entry))) question.questionId = issue(entry, result.question, asked);
+        // (Nor is one of a solve with locks set by hand, whatever spot it is of.)
+        if (((recordable(entry.entry) && !entry.bot) || (apart === true && recordableApart(entry.entry))) && !entry.locks) question.questionId = issue(entry, result.question, asked);
         payload = { question, ...botFacts(entry, result), solve: progress(entry) };
         send(payload);
       }), unchanged(entry, asked));
@@ -2066,6 +2274,89 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     },
 
     /** The trends of the trainer record (no chart content: nothing is recorded as viewed). */
+    /**
+     * An opponent seat's observed tendencies (#487 PR-C, design §4.7): the public actions of the chosen seats (`[{ gameId,
+     * playerId }]`, 1–20, never the host's), counted from the host's replay of every completed hand of their games, each game
+     * read once with one budget for the request (the play report's). A game whose loop may be running is refused, as it is
+     * found before the reading, just before and just after each game is read (a game may run and stop between two looks at
+     * the others: c2), after the reading, and as the answer leaves. Nothing is written, and no chart is read: what leaves, a
+     * refusal included, passes the gate as content does. One reading at a time.
+     */
+    async tendency({ seats } = {}, send) {
+      open();
+      let games = [];
+      const still = () => { if (games.some(gameLive)) throw reasoned('LAB_SPEC_INVALID', 'tendency-running'); };
+      let answer;
+      let mine = false;
+      try {
+        if (!replays || !readHand) throw coded('NOT_FOUND', 'played games are not offered');
+        const chosen = readSeats(seats);
+        games = [...new Set(chosen.map((seat) => seat.gameId))];
+        still();
+        if (tendencyReading) throw coded('LAB_BUSY', 'another reading of played games is under way');
+        tendencyReading = true;
+        mine = true;
+        const library = await replays();
+        // One budget for the request, the play report's: what the roster's one hand may read of each game (its state and that
+        // hand, at their largest) is held from it before anything is read (cd2), so all the request reads stays within it.
+        const budget = { used: games.length * ROSTER_READ_BYTES, limit: library.reportReadBytes };
+        if (budget.used > budget.limit) throw reasoned('LAB_TOO_LARGE', 'tendency-size');
+        const counts = emptyTendency();
+        const names = new Map();
+        for (const gameId of games) {
+          still();
+          let read;
+          try { read = await library.readReportGame(gameId, { budget }); } catch (error) { throw unreadable(error); }
+          still();
+          const replaysOf = read.hands.map((hand) => hand.replay);
+          const roster = await rosterOf(gameId, replaysOf[0]?.handNo);
+          const ofGame = chosen.filter((one) => one.gameId === gameId);
+          for (const seat of ofGame) {
+            const known = roster.find((one) => one.playerId === seat.playerId);
+            if (!known) throw reasoned('LAB_SPEC_INVALID', 'tendency-seat');
+            names.set(seat, known.name);
+          }
+          // Each hand once, whatever seats of it are chosen; a hand the library could not read is one not counted (cd3).
+          observeTendency(replaysOf, ofGame.map((seat) => seat.playerId), counts);
+          if (Number.isSafeInteger(read.unreadable) && read.unreadable > 0) counts.skipped += read.unreadable;
+          await yieldTurn();
+        }
+        still();
+        answer = { seats: chosen.map((seat) => ({ name: names.get(seat) })), games: games.length, ...tendencyView(counts) };
+      } catch (error) {
+        if (said.has(error)) throw error;
+        return refuse(send, error, still);
+      } finally {
+        if (mine) tendencyReading = false;
+      }
+      return say([], send, () => answer, still);
+    },
+
+    /** The seats of a played game one may count (all but the host's), by their names in its replay; whether its loop may run. */
+    async tendencySeats({ gameId } = {}, send) {
+      open();
+      let answer;
+      try {
+        if (!replays || !readHand) throw coded('NOT_FOUND', 'played games are not offered');
+        if (!GAME_ID.test(gameId ?? '')) throw reasoned('LAB_SPEC_INVALID', 'tendency');
+        const library = await replays();
+        const handNos = [];
+        let completed = 0;
+        for (let offset = 0; offset < TENDENCY_ROSTER_HANDS && handNos.length === 0; offset += 100) {
+          let page;
+          try { page = await library.listHands(gameId, { offset, limit: 100 }); } catch (error) { throw unreadable(error); }
+          completed = page.game.completedHandCount ?? 0;
+          handNos.push(...page.hands.filter((hand) => hand.available).map((hand) => hand.handNo));
+          if (page.nextOffset === null) break;
+        }
+        answer = { gameId, seats: await rosterOf(gameId, handNos[0]), hands: completed, running: gameLive(gameId) };
+      } catch (error) {
+        if (said.has(error)) throw error;
+        return refuse(send, error);
+      }
+      return say([], send, () => ({ ...answer, running: gameLive(gameId) }));
+    },
+
     async trainerHistory({ period } = {}, send) {
       open();
       if (!TRAINER_PERIODS.includes(period)) throw coded('LAB_SPEC_INVALID', 'period');
@@ -2236,10 +2527,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       open();
       let mine = null;
       try {
+        // What holds the place is told inside the gate its turn passes, as it stands then: a solve with locks set by hand that
+        // failed while this waited for the gate has nothing it measured to say (#487 PR-C design 4.3).
+        const free = () => { const held = occupied(replace); if (held) throw held; };
         return await turnOf(true, send, async () => {
           open();
-          const held = occupied(replace);
-          if (held) throw held;
           const { planned, savedAt, game } = await plannedGame(gameId, send);
           await clearPlace(replace, send, true);
           return say([], send, () => {
@@ -2259,7 +2551,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
             run = mine;
             return { run: runRecord(mine) };
           });
-        });
+        }, free);
       } finally { if (mine !== null) void driveRun(mine); }
     },
 
