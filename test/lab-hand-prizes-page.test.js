@@ -188,7 +188,7 @@ test('the line of such a solve says how far it got and where the rest is; the re
     svc.stand(20, 'running');
     svc.solve = { ...svc.solve, target };
     await page.poll();
-    assert.match(page.line().replace(`20/${target}`, '20/300'), /^푸는 중 · 반복 20\/300 · 정확도는 결과와 함께 보입니다/);
+    assert.ok(page.line().startsWith(`푸는 중 · 반복 20/${target} · 정확도는 결과와 함께 보입니다`), page.line());
     assert.equal(page.$('solve-stop').hidden, false);
     saysNothing(page, 'as it runs');
     svc.stand(40);
@@ -377,7 +377,7 @@ test('nor one that is heard once the minute is over by the clock, before its tim
       for (const frame of page.views.slice(drawn)) assert.doesNotMatch(frame, NOTHING_OF_IT, `${street} ${away}: never drawn again`);
       saysNothing(page, `${street} ${away}`);
       assert.deepEqual([page.controller.state.locked, page.svc.sent('/api/lab/gate').length - asked], [true, 1], `${street} ${away}: asked again, once`);
-      // Where the gate still says "open", that one more answer uncovers it, however long after the minute it comes: it is over once.
+      // Where the gate still says "open", that one more answer uncovers it, though it comes after the minute too: it was asked for after it.
       at = 0;
       const late = await compared(t, street, playing(street), { now: () => at });
       at = 59_990;
@@ -410,17 +410,21 @@ test('nor one that is heard once the minute is over by the clock, before its tim
 // What the large-field lane says of a small field (the service's own answer, worked out once).
 const FIELD_SAID = { kind: 'field', ...estimateFieldIcm({ players: 100, totalChips: 10000, table: { stacks: [300, 150, 80, 120, 60, 90], hero: 0 }, prizes: [3000, 2000, 1200, 800, 500, 300, 200, 100] }) };
 
-test('until when an "open" counts is settled as it is asked for: in whatever order the clock, its timer and another answer come', async (t) => {
-  const orders = (events) => (events.length < 2 ? [events] : events.flatMap((event, k) => orders([...events.slice(0, k), ...events.slice(k + 1)]).map((rest) => [event, ...rest])));
-  // `gate`: the "open" that was asked for ten milliseconds before the minute was over is heard. `timer`: that of the minute comes round
-  // (left out: it has not yet). `field`: an answer of the large-field lane, which passed the gate, is heard.
-  const each = [['gate'], ...orders(['gate', 'timer']), ...orders(['gate', 'field']), ...orders(['gate', 'timer', 'field'])];
-  const wrong = [];
-  let count = 0;
-  for (const street of ['turn', 'flop']) for (const away of [true, false]) for (const run of [true, false]) for (const first of [59_995, 60_000, 60_001, 60_010]) {
-    for (const order of each) {
+// What the answer to a check of the gate says, asked for ten milliseconds before the minute was over; and where the page's clock begins
+// (one with fractions does not say the same by a subtraction as by an addition).
+const GATE_SAYS = { open: null, 'ask again': { ok: true, locked: false, retry: true }, 'no answer': { ok: false, code: 'CONNECTION' } };
+for (const [says, answer] of Object.entries(GATE_SAYS)) for (const from of [0, 10_000.4]) {
+  test(`what a check of the gate leaves on screen does not depend on the order the clock, its timer and another answer come in: "${says}", from ${from}`, async (t) => {
+    const orders = (events) => (events.length < 2 ? [events] : events.flatMap((event, k) => orders([...events.slice(0, k), ...events.slice(k + 1)]).map((rest) => [event, ...rest])));
+    // `gate`: that answer is heard. `timer`: that of the minute comes round (left out: it has not yet). `field`: an answer of the
+    // large-field lane, which passed the gate, is heard.
+    const each = [['gate'], ...orders(['gate', 'timer']), ...orders(['gate', 'field']), ...orders(['gate', 'timer', 'field'])];
+    const end = from + 60_000;
+    const wrong = [];
+    let count = 0;
+    for (const street of ['turn', 'flop']) for (const away of [true, false]) for (const run of [true, false]) for (const first of [59_995, 60_000, 60_001, 60_010]) for (const order of each) {
       count += 1;
-      let at = 0;
+      let at = from;
       let asked = 0;
       const page = await compared(t, street, playing(street, { answers: { '/api/lab/field-icm': () => ({ ok: true, fieldIcm: FIELD_SAID }),
         // (A page that asks without end hears that a run is open, and stops.)
@@ -435,39 +439,51 @@ test('until when an "open" counts is settled as it is asked for: in whatever ord
         heard = controller.icmRun(controller.FIELD_ROUTE, {}, 30_000);
         await field.reached;
       }
-      at = 59_990;
+      at = end - 10;
+      if (answer) svc.refusals['/api/lab/gate'] = answer;
       const old = svc.hold('/api/lab/gate');
       if (away) { page.hide(); page.back(); } else page.checkGate();
       await old.reached;
       // The run opens now: what was answered was answered before it. (The list of the hand's flop decisions would not tell of it.)
       if (run) { svc.locked = 'GRID_LOCKED'; svc.answers['/api/lab/hand'] = () => ({ ok: false, code: 'LOCKED' }); }
       const [before, minute] = [asked, page.minutes()];
-      let drawn = 0;
-      let over = false;
-      at = first;
+      let [drawn, over, anew] = [0, false, false];
+      at = from + first;
       for (const event of order) {
         if (event === 'timer') {
-          at = Math.max(at, 60_000);
+          at = Math.max(at, end);
           // (A minute that was begun anew since has a timer of its own, which is not due.)
           if (page.minutes() === minute) { page.endMinute(); over = true; }
         }
         if (event === 'field') { field.go(); await heard; }
-        if (event === 'gate') { [drawn, over] = [page.views.length, over || at >= 60_000]; old.go(); await page.settled(); if (!over) drawn = null; }
+        if (event === 'gate') { [drawn, over, anew] = [page.views.length, over || at >= end, page.minutes() !== minute]; old.go(); await page.settled(); if (!over) drawn = null; }
         at += 10;
       }
       await page.settled();
       const again = asked - before;
       if (field) { await controller.setMode('mine'); await page.settled(); }
       const what = `${street} ${away ? 'came back' : 'stayed'} ${first} ${order.join(' ')}`;
-      // Heard after the minute, it lets nothing be seen while the run is open; and where none is, the page is open in the end.
-      if (run && drawn !== null && [...page.views.slice(drawn), page.view()].some((frame) => NOTHING_OF_IT.test(frame))) wrong.push(`${what}: seen with a run open`);
-      if (!run && (controller.state.locked || controller.state.veiled || accuracies(page)[0] !== SAID)) wrong.push(`${what}: stayed shut`);
+      const seen = (since) => [...page.views.slice(since), page.view()].some((frame) => NOTHING_OF_IT.test(frame));
+      // Heard after the minute, it lets nothing be seen while the run is open. (An answer that says nothing for certain leaves the minute
+      // that a large-field answer began before it as it is.)
+      if (run && drawn !== null && !(answer && anew) && seen(drawn)) wrong.push(`${what}: seen with a run open`);
       if (again > 2) wrong.push(`${what}: asked ${again} times`);
+      if (answer) {
+        // What it leaves on screen goes with the minute it is of, and the next check is as good as any.
+        if (!controller.state.veiled && !controller.state.locked) { page.endMinute(); await page.settled(); }
+        if (accuracies(page).length) wrong.push(`${what}: on screen past its minute`);
+        at += 30_000;
+        page.checkGate();
+        await page.settled();
+        if (run && !controller.state.locked) wrong.push(`${what}: not locked by the next check`);
+      }
+      // Where no run is open, the page is open in the end.
+      if (!run && (controller.state.locked || controller.state.veiled || accuracies(page)[0] !== SAID)) wrong.push(`${what}: stayed shut`);
     }
-  }
-  assert.equal(count, 352);
-  assert.deepEqual(wrong, []);
-});
+    assert.equal(count, 352);
+    assert.deepEqual(wrong, []);
+  });
+}
 
 test('an "open" asked for after the minute counts for a minute itself: not once the machine has slept over it', async (t) => {
   for (const street of ['turn', 'flop']) for (const [run, wake, again] of [[true, 130_000, 1], [true, 400_000, 1], [false, 129_999, 0], [false, 130_000, 1], [false, 400_000, 1]]) {
@@ -500,6 +516,53 @@ test('an "open" asked for after the minute counts for a minute itself: not once 
     await page.settled();
     if (run) for (const frame of [...page.views.slice(drawn), page.view()]) assert.doesNotMatch(frame, NOTHING_OF_IT, what);
     assert.deepEqual([controller.state.locked, accuracies(page)], [run, run ? [] : [SAID]], what);
+  }
+});
+
+test('an answer that says nothing for certain leaves on screen only what the minute still covers, though its timer has not come round', async (t) => {
+  const UNSURE = { 'ask again': { ok: true, locked: false, retry: true }, 'no answer': { ok: false, code: 'CONNECTION' } };
+  for (const street of ['turn', 'flop']) for (const [what, answer] of Object.entries(UNSURE)) for (const [heard, over] of [[59_999, false], [60_000, true], [60_010, true]]) {
+    let at = 0;
+    const page = await compared(t, street, playing(street), { now: () => at });
+    const { svc, controller } = page;
+    at = 59_990;
+    svc.refusals['/api/lab/gate'] = answer;
+    const old = svc.hold('/api/lab/gate');
+    page.checkGate();
+    await old.reached;
+    svc.locked = 'GRID_LOCKED';
+    at = heard;
+    old.go();
+    await page.settled();
+    const which = `${street} ${what} ${heard}`;
+    assert.deepEqual([controller.state.veiled, controller.state.gateUnknown, accuracies(page)], [over, true, over ? [] : [SAID]], which);
+    if (over) saysNothing(page, which);
+  }
+});
+
+test('the end of the minute is one number, whichever way it is asked for: a clock with fractions leaves nothing on screen while the gate is asked again', async (t) => {
+  for (const street of ['turn', 'flop']) {
+    // (70000.4 is not a minute after 10000.4 by a subtraction, and is by an addition.)
+    assert.deepEqual([70_000.4 - 10_000.4 >= 60_000, 70_000.4 >= 10_000.4 + 60_000], [false, true]);
+    let at = 10_000.4;
+    const page = await compared(t, street, playing(street), { now: () => at });
+    const { svc, controller } = page;
+    await controller.checkGate();
+    await page.settled();
+    at = 69_990;
+    const old = svc.hold('/api/lab/gate');
+    page.checkGate();
+    await old.reached;
+    svc.locked = 'GRID_LOCKED';
+    const again = svc.hold('/api/lab/gate');
+    at = 70_000.4;
+    old.go();
+    await Promise.race([again.reached, page.settled()]);
+    assert.equal(controller.state.veiled, true, street);
+    saysNothing(page, street);
+    again.go();
+    await page.settled();
+    assert.equal(controller.state.locked, true, street);
   }
 });
 

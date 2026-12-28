@@ -1819,7 +1819,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     deadline = setDeadline(() => { deadline = null; if (hasContent()) { gatePeriod += 1; cover(); } }, VIEW_LIMIT_MS);
   }
   // Whether that minute is over by the clock, whose timer may not have come round yet.
-  const minuteOver = () => now() - lastOpen >= VIEW_LIMIT_MS;
+  const minuteOver = () => now() >= lastOpen + VIEW_LIMIT_MS;
   // Whether there is anything on the page the gate has to have let through.
   const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || preHas() || anHas() || state.icm || state.flopHand);
   /**
@@ -1850,6 +1850,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       const stale = period !== gatePeriod || now() >= until;
       // (Nor does any answer while the page is out of view: nobody would see what it shows.)
       // (A measurement restriction heard on the large-field lane is being applied in the queue behind this check: the cover stays.)
+      // (One that says nothing for certain keeps nothing on screen: what is there goes as its minute does, by the clock too.)
+      if (!open && hasContent() && minuteOver()) cover();
       if (open && stale && !away && !restricting) void checkGate();
       if (!open || stale || away || restricting) return;
       opened();

@@ -55,7 +55,7 @@ export async function playScriptedHands(storeDir, { aiCount = 5, startStack = 50
   const records = [];
   const positions = [];
   for (const hand of hands) {
-    // (`stacks`: what each has as every hand begins; with `carry`, as the first one does.)
+    // (`stacks`: what each has as every hand begins; with `carry`, as the first one does. The button is put for each hand on its own.)
     if (stacks && !(carry && records.length)) for (const seat of state.seats) if (stacks[seat.playerId] != null) seat.stack = stacks[seat.playerId];
     // Put the button where the host gets the wanted position.
     let chosen = null;
