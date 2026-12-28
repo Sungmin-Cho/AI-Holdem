@@ -11,6 +11,8 @@ import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { GAME, PRESETS, buildPage, open, service } from './helpers/lab-page-harness.mjs';
 import { LAB_CHIP_EV_KO, LAB_HONESTY_KO, LAB_MINE_CHIP_ONLY_KO, LAB_SOLVED_HONESTY_KO, LAB_WINDOW_ONLY_KO, abstractionLine, rangeSourceTexts, reasonText } from '../server/drill-public/lab-format.js';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
+import { threewayPresetOptions } from '../training/solver/threeway-presets.js';
+import { THREEWAY_TAKES } from '../training/solver/threeway-limits.js';
 
 const ID = `preflop-${'a'.repeat(24)}`;
 const CAPABLE = { ...PRESETS, labViews: 1, solvedRanges: 1, preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: 15, max: 100 }, ante: { min: 10, max: 100 }, deadlines: { headsUp: 60_000, more: 480_000, graceMs: 60_000 } } };
@@ -742,4 +744,46 @@ test('S9: a played hand says both the sizes it had and those that were solved, o
   assert.match(flop, /BTN 레이즈 2\.3BB → SB 폴드 → BB 콜/);
   const chart = rangeSourceTexts({ origin: 'preset', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], lines: [], tree: 'light' }, spec);
   assert.deepEqual([chart.solved, chart.honesty, chart.help, chart.kept, chart.simplified], [false, LAB_HONESTY_KO, null, null, []]);
+});
+
+test('S9, #521: the ranges of a solve are of two players: a form that was at three asks for the solve\'s spot, and is at three again once the chart is back, with what may be picked of the street as it is by then', async (t) => {
+  const { svc } = solvedService({ presets: { ...CAPABLE, threeway: { ...threewayPresetOptions(), takes: THREEWAY_TAKES } } });
+  const page = await open(t, { svc });
+  const THREE = ['f-three', 'f-three-flop-field'];
+  const seen = (ids) => ids.map((id) => !page.$(id).hidden);
+  page.pick('f-street', 'river');
+  page.pick('f-players', '3');
+  assert.deepEqual([seen(THREE), seen(['f-players-field', 'f-pot-field', 'f-pair-field', 'f-tree-field'])], [[true, true], [true, false, false, false]]);
+  const offered = () => [...page.$('f-three-tree').children].map(({ value, disabled }) => `${value}${disabled ? ' (not taken)' : ''}`).concat([...page.$('f-three-depth').children].map(({ value, disabled }) => `${value}${disabled ? ' (not taken)' : ''}`));
+  const river = offered();
+  await preflopTab(page);
+  page.press('이 레인지로 플랍부터 풀기');
+  await page.settled();
+  // of two players, whatever was picked: its own fields but for the ones the solve says, and none of the three's
+  assert.deepEqual([seen(['f-three']), seen(['f-players-field', 'f-pot-field', 'f-pair-field', 'f-seated-field', 'f-depth-field', 'f-utility-field'])], [[false], [false, false, false, false, false, false]]);
+  assert.deepEqual([seen(['f-tree-field', 'f-source']), page.$('f-tree').disabled, page.$('f-three-tree').disabled], [[true, true], false, true]);
+  page.pick('f-street', 'flop');
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  const [asked] = svc.sent('/api/lab/spot');
+  assert.deepEqual(Object.keys(asked.body), ['preflop', 'street', 'tree']);
+  // on the trainer's tab too it is a form of two
+  page.controller.setMode('trainer');
+  await page.settled();
+  assert.equal(page.$('spot-submit').disabled, false);
+  page.controller.setMode('spot');
+  await page.settled();
+  assert.equal(page.$('lab-honesty').textContent, LAB_SOLVED_HONESTY_KO);
+  page.$('f-source-clear').dispatch('click');
+  await page.settled();
+  assert.deepEqual([seen(THREE), seen(['f-players-field', 'f-pot-field', 'f-pair-field', 'f-seated-field', 'f-tree-field'])], [[true, false], [true, false, false, true, false]], 'at three again, on the flop');
+  assert.notDeepEqual(offered(), river, 'what is taken on the flop is not what is on the river');
+  const fresh = offered();
+  page.pick('f-street', 'turn');
+  page.pick('f-street', 'flop');
+  assert.deepEqual(offered(), fresh);
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  const last = svc.sent('/api/lab/spot').at(-1).body;
+  assert.deepEqual([last.players, last.street, Object.hasOwn(last, 'preflop')], [3, 'flop', false]);
 });

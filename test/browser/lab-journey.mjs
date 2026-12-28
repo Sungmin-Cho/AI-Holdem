@@ -3,7 +3,8 @@
 // what it takes was shown, and read down to a turn decision; then the preflop tab (#498): the refusal of prizes that pay every
 // seat the same in its own words, a heads-up solve of two stacks (PR-B2a) by the real service and child from an empty result
 // cache, read down an action, the same request to a new service, answered from the cache on disk, and the same stacks solved
-// in prize money (PR-B2b), its values in prize-equivalent big blinds.
+// in prize money (PR-B2b), its values in prize-equivalent big blinds; and last a river of three players (#521) on a service with a
+// played hand: what it takes, its solve, what each could gain, the range of each, a node below, its own help, and a narrow window.
 import { finishJourney, selfTestJourney, cleanupJourney } from './journey-exit.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -13,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { startDrillServer } from '../../tools/drill-server.js';
 import { createLabService } from '../../tools/lab-service.js';
 import { createBrowserWorkspace, runOwnedCommand } from '../helpers/learning-browser-fixture.mjs';
+import { playScriptedHands } from '../helpers/solver-replay-fixture.mjs';
 
 export const requiredJourneyChecks = Object.freeze([
   'lab-form-ready',
@@ -33,6 +35,16 @@ export const requiredJourneyChecks = Object.freeze([
   'preflop-result-cached',
   'preflop-cache-hit-from-disk',
   'preflop-icm-solve-in-prize-money',
+  'three-players-introduced',
+  'three-estimate-shown',
+  'three-solve-finishes',
+  'three-gains-of-each',
+  'three-ranges-of-each',
+  'three-node-after-an-action',
+  'three-help-is-its-own',
+  'three-nothing-reaches-over',
+  'three-said-from-a-played-hand',
+  'three-depths-not-taken',
   'no-uncaught-errors',
   'owned-cleanup',
 ]);
@@ -73,6 +85,29 @@ const PRE_SUBMIT = (seats, stacks, payouts, custom = '') => `(() => { const seat
 // The files of the result cache, under any subfolder.
 const cacheFiles = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
   .map((entry) => path.join(entry.parentPath ?? entry.path, entry.name));
+// One hand of six at cash, two of them to the river: enough for the page to have a played hand to speak of.
+const PLAYED = { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
+  script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check']], BTN: [['check']] }, turn: { BB: [['check']], BTN: [['check']] }, river: { BB: [['check']], BTN: [['check']] } } }] };
+// What the page says of a spot of three, with the names a reader hears, as far as it is drawn: words that hold of two players only
+// are in none of it.
+const HEADS_UP = /균형까지|균형 근사|착취|(?<!다른 )두 사람|두 레인지|두 쪽|상대 레인지|한쪽|수렴했|균형에 도달/;
+const THREE_EXPRESSION = `JSON.stringify((() => {
+  const q = (selector) => document.querySelector(selector);
+  const drawn = (node) => node !== null && node.getClientRects().length > 0;
+  const text = (selector) => (drawn(q(selector)) ? q(selector).innerText : '');
+  const named = [...document.querySelectorAll('#lab-view, #lab-view *, #flop-panel, #flop-panel *')].filter(drawn).map((node) => [node.getAttribute('aria-label'), node.getAttribute('title')]).flat().filter(Boolean);
+  const box = (node) => node.getBoundingClientRect();
+  return { hand: [...document.querySelectorAll('#hand-panel .lab-decisions button')].filter((node) => drawn(node) && !node.disabled).length, intro: text('.lab-setup > p.ui-muted'), offered: drawn(q('#f-players')), panel: q('#flop-panel')?.getAttribute('aria-label') ?? '', line: text('#solve-line'),
+    said: ['#solve-line', '#solve-note', '#flop-estimate', '#lab-view', '#lab-status', '#lab-honesty', ...[...document.querySelectorAll('[id^="help-three-"]')].map((node) => '#' + node.id), ...[...document.querySelectorAll('[id^="f-three-"][id$="-field"]')].map((node) => '#' + node.id)].map(text).concat(named).join('\\n'),
+    gains: [...document.querySelectorAll('#lab-view .lab-gains tr')].map((row) => [...row.children].map((cell) => cell.textContent)),
+    seats: [...document.querySelectorAll('#lab-view .lab-node .ui-segmented button')].map((node) => [node.textContent, node.getAttribute('aria-pressed') === 'true']),
+    cells: [...document.querySelectorAll('#lab-view .lab-node .lab-cell')].map((node) => node.getAttribute('aria-label')),
+    shown: [...document.querySelectorAll('.lab-explain > li')].filter(drawn).map((node) => node.id || node.querySelector('strong')?.textContent),
+    depths: [...(q('#f-three-depth')?.options ?? [])].map((node) => [node.value, node.textContent, node.disabled]), depth: q('#f-three-depth')?.value ?? null, why: text('#f-three-why'), moved: text('#f-three-moved'),
+    view: text('#lab-view'), width: innerWidth, page: document.documentElement.scrollWidth,
+    over: [...document.querySelectorAll('#lab-view .lab-gains, #lab-view .lab-gains td, #lab-view .lab-node .ui-segmented button')].filter((node) => box(node).right > innerWidth + 1 || node.scrollWidth > node.clientWidth + 1).map((node) => node.textContent),
+    drawnGains: drawn(q('#lab-view .lab-gains')) };
+})())`;
 const total = (actions) => actions.reduce((sum, [, share]) => sum + Number.parseFloat(share), 0);
 const isStrategy = (ui) => ui.actions.length > 1 && ui.cells > 0 && Math.abs(total(ui.actions) - 100) < 0.5;
 
@@ -84,7 +119,7 @@ export async function runLabJourney(outDir) {
   const session = `solver-lab-${randomUUID()}`;
   const token = randomBytes(16).toString('hex');
   const redact = (text) => String(text ?? '').replaceAll(token, '[redacted]');
-  let workspace; let cacheSpace; let server; let browserStarted = false; let failure;
+  let workspace; let cacheSpace; let handSpace; let server; let browserStarted = false; let failure;
   async function browser(args) {
     const receipt = await runOwnedCommand('npx', ['--yes', 'agent-browser@0.36.0', '--session', session, '--json', ...args], { timeoutMs: 45_000 });
     assert.equal(receipt.exitCode, 0, `agent-browser ${args[0]} failed (timeout=${receipt.timedOut}): ${redact(receipt.stdout).slice(0, 2000)}`);
@@ -256,6 +291,85 @@ export async function runLabJourney(outDir) {
     check('preflop-icm-solve-in-prize-money', { line: icm.line, claim: icm.claim, seats: icm.seats, abstraction: icm.abstraction });
     await browser(['screenshot', path.join(outDir, 'preflop-icm.png')]);
 
+    // Three players (#521), on a service with a played hand, which the page reads before anything else.
+    assert.deepEqual((await browser(['errors']))?.errors, []);
+    await server.close();
+    server = null;
+    handSpace = createBrowserWorkspace();
+    const { gameId } = await playScriptedHands(handSpace.root, PLAYED);
+    server = await startDrillServer({ storeDir: handSpace.root, token });
+    const three = async (accept, label, timeoutMs) => waitUi(accept, label, timeoutMs, async () => JSON.parse(await evaluate(THREE_EXPRESSION)));
+    const press = async (selector) => assert.equal(await evaluate(`(() => { const node = document.querySelector(${JSON.stringify(selector)}); if (!node || node.disabled || node.hidden) return false; node.click(); return true; })()`), true, `${selector} can be pressed`);
+    const pressSeat = (label) => evaluate(`(() => { const node = [...document.querySelectorAll('#lab-view .lab-node .ui-segmented button')].find((one) => one.textContent === ${JSON.stringify(label)}); node?.click(); return Boolean(node); })()`);
+    await browser(['open', `http://127.0.0.1:${server.port}/lab.html?game=${gameId}&hand=1#token=${token}`]);
+    await three((value) => value.hand > 0, 'a decision of the played hand to pick');
+    await press('#tab-spot');
+    const intro = await three((value) => value.offered, 'the choice of three players');
+    assert.match(intro.intro, /^두 사람이나 세 사람이 남은 플랍 이후의 상황을 풀어/);
+    check('three-players-introduced', { intro: intro.intro });
+    await evaluate(`(() => { const set = (id, value) => { const node = document.querySelector(id); node.value = value; node.dispatchEvent(new Event('change')); };
+      set('#f-players', '3'); set('#f-street', 'river'); set('#f-three-tree', 'small'); set('#f-three-depth', '5'); const random = document.querySelector('#f-random'); random.checked = false; random.dispatchEvent(new Event('change'));
+      document.querySelector('#f-board').value = 'Ks 9d 4c 7h 2s'; return true; })()`);
+    await press('#spot-submit');
+    const asked = await waitUi((value) => value.mayStart && /메모리/.test(value.estimate), 'the spot of three and what it takes');
+    const before = await three((value) => value.panel === '3인 풀이 시작', 'the panel by its name');
+    assert.deepEqual([before.drawnGains, HEADS_UP.exec(before.said)?.[0] ?? null], [false, null]);
+    check('three-estimate-shown', { estimate: asked.estimate });
+    await press('#flop-solve');
+    const solvedThree = await waitUi((value) => value.more && value.iteration > 0 && isStrategy(value), 'the solve of three and its first node', SOLVE_MS);
+    check('three-solve-finishes', { line: solvedThree.line, head: solvedThree.head, actions: solvedThree.actions });
+    const root = await three((value) => value.gains.length === 4 && value.seats.length === 4, 'the gains and the ranges');
+    assert.match(root.line, /플레이어별 최적 대응 이득 최대 팟의 \d+\.\d\d%/);
+    assert.deepEqual([root.gains[0], root.gains.slice(1).map(([seat]) => seat)], [['자리', '이득', '팟 대비'], ['BB', 'CO', 'BTN']]);
+    assert.equal(HEADS_UP.exec(root.said)?.[0] ?? null, null);
+    check('three-gains-of-each', { gains: root.gains });
+    await browser(['screenshot', path.join(outDir, 'three-gains.png')]);
+    assert.deepEqual(root.seats, [['전략', true], ['BB 레인지', false], ['CO 레인지', false], ['BTN 레인지', false]]);
+    const held = {};
+    for (const seat of ['BB', 'CO', 'BTN']) {
+      assert.equal(await pressSeat(`${seat} 레인지`), true);
+      const range = await three((value) => value.seats.some(([label, on]) => on && label === `${seat} 레인지`) && value.cells.some((label) => label?.includes(`: ${seat} 레인지의 `)), `the range of ${seat}`);
+      assert.equal(HEADS_UP.exec(range.said)?.[0] ?? null, null);
+      held[seat] = range.cells.filter((label) => label.includes(' 레인지의 ')).length;
+    }
+    check('three-ranges-of-each', held);
+    assert.equal(await pressSeat('전략'), true);
+    await waitUi(isStrategy, 'the strategy again');
+    assert.equal(await descend('/체크/'), true, 'a check of the big blind');
+    const below = await waitUi((value) => value.crumbs.length === 2 && isStrategy(value), 'the node after a check');
+    // (The head begins with the board.)
+    assert.match(below.head, / CO 차례 · 팟 8BB$/);
+    assert.deepEqual(below.crumbs, ['처음', 'BB 체크']);
+    check('three-node-after-an-action', { head: below.head, crumbs: below.crumbs });
+
+    await evaluate("document.querySelector('.lab-foot details').open = true");
+    const help = await three((value) => value.shown.length > 0, 'the help');
+    assert.deepEqual(help.shown, ['help-three-solve', 'help-three-gain', 'help-three-value', 'help-three-use', '기록']);
+    assert.equal(HEADS_UP.exec(help.said)?.[0] ?? null, null);
+    assert.match(help.said, /칩 스팟의 폴드는 드물게 쓰여도 0이고, 그 뒤에 다른 사람의 결정이 없는 행동은 드물게 쓰여도 값을 냅니다/);
+    check('three-help-is-its-own', { shown: help.shown });
+
+    await browser(['set', 'viewport', '360', '800']);
+    const narrow = await three((value) => value.width === 360 && value.gains.length === 4 && value.seats.length === 4, 'the narrow page');
+    assert.deepEqual([narrow.over, narrow.page <= 360], [[], true], JSON.stringify([narrow.over, narrow.page]));
+    check('three-nothing-reaches-over', { page: narrow.page });
+    await browser(['screenshot', path.join(outDir, 'three-narrow.png')]);
+    await browser(['set', 'viewport', '1280', '900']);
+
+    await press('#tab-mine');
+    const mine = await three((value) => /지금 풀어 둔 프리셋 스팟은/.test(value.view), 'the played hand\'s tab');
+    assert.match(mine.view, /지금 풀어 둔 프리셋 스팟은 "스팟 풀이" 탭에 있습니다\./);
+    assert.equal(mine.drawnGains, false);
+    check('three-said-from-a-played-hand', { view: mine.view.slice(0, 300) });
+
+    await press('#tab-spot');
+    await evaluate("(() => { const node = document.querySelector('#f-street'); node.value = 'flop'; node.dispatchEvent(new Event('change')); return true; })()");
+    const flopDepths = await three((value) => value.depths.length === 6, 'the depths of a flop');
+    assert.deepEqual(flopDepths.depths.slice(0, 3), [['5', '5BB', false], ['10', '10BB (일부만 받음)', false], ['20', '20BB (받지 않음)', true]]);
+    assert.equal(flopDepths.depth, '5');
+    assert.match(flopDepths.why, /작은 트리는 시작 스택 5BB와, 10BB 가운데 팟이 큰 일부를 받습니다\./);
+    check('three-depths-not-taken', { depths: flopDepths.depths, why: flopDepths.why });
+
     const errors = await browser(['errors']);
     assert.deepEqual(errors?.errors, []);
     check('no-uncaught-errors', {});
@@ -266,6 +380,7 @@ export async function runLabJourney(outDir) {
       async () => { if (server) await server.close(); },
       () => { workspace?.close(); },
       () => { cacheSpace?.close(); },
+      () => { handSpace?.close(); },
     ] });
     failure = cleanup.failure;
     if (!cleanup.errors.length) checks.push('owned-cleanup');
