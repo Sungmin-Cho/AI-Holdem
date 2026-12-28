@@ -70,6 +70,9 @@ const CLIENT_ERRORS = new Map([
   ['NO_SESSION', 409], ['STALE_QUESTION', 409], ['PENDING_UNRESOLVED', 409],
   ['RETEST_NOT_DUE', 409], ['UNFINISHED_RUN', 409], ['GRID_LOCKED', 409], ['INCOMPLETE_ASSESSMENT', 409], ['SOURCE_UNAVAILABLE', 409], ['SOURCE_CHANGED', 409], ['SOURCE_UNVERIFIED', 409],
   ['PARENT_IDENTITY_MISMATCH', 409], ['STUDY_IDENTITY_MISMATCH', 409], ['LOCKED', 409],
+  // #446: a guarded restart that found (or could not rule out) an open measured run, a start refused because the service is
+  // committed to restarting, and a refusal whose drill lock could not be released.
+  ['OPEN_RUN', 409], ['STUDY_RESTARTING', 409], ['STUDY_RESTART_RELEASE_FAILED', 500],
   ['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['NOT_FOUND', 404],
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
   ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503],
@@ -158,6 +161,8 @@ function sendError(res, error) {
     && Number.isFinite(Date.parse(error.nextAvailableAt)) ? error.nextAvailableAt : null;
   sendJson(res, CLIENT_ERRORS.get(code) ?? 500, { ok: false, code,
     ...(nextAvailableAt ? { nextAvailableAt } : {}),
+    // Whether the open run is known (true) or only not ruled out (null).
+    ...(code === 'OPEN_RUN' ? { measuredRunOpen: error.measuredRunOpen === true ? true : null } : {}),
     // Another tab's solve is open: say which, so the page can offer to take its place.
     ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}),
     ...labReason(code, error),
@@ -345,7 +350,11 @@ const ANSWER_FIELDS = {
 
 /** Shared HTTP adapter. Store and hooks are trusted startup configuration only. */
 export function createDrillHandler({ storeDir, token, onActivity = () => {}, beforeRequest = () => {},
-  health = {}, parentRegistry, replayLibrary, replayEnabled = true, staticAssets, playReport, labService, labEnabled = true } = {}) {
+  health = {}, parentRegistry, replayLibrary, replayEnabled = true, staticAssets, playReport, labService, labEnabled = true,
+  // #446: the version of the code this process loaded (tools/study-code-version.js), said in the health answer only - never in
+  // `health`, which the study service also writes into its descriptor. `startGuard` is called (synchronously) right before a start
+  // takes the drill lock, and may throw to refuse it.
+  codeVersion, startGuard } = {}) {
   if (typeof storeDir !== 'string' || !storeDir || typeof token !== 'string' || !token) {
     throw new TypeError('storeDir and token required');
   }
@@ -398,9 +407,22 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           await parentRegistry.attach(body);
           sendJson(res, 200, { ok: true });
         } else {
-          typedBody(body, { expectedInstanceId: string(128) }, ['expectedInstanceId']);
+          // `guard` (#446): absent is the stop it always was; `unless-open-run` refuses while a measured run is open;
+          // `confirmed` is the user's explicit go-ahead with one open.
+          typedBody(body, { expectedInstanceId: string(128), guard: (value) => value === 'unless-open-run' || value === 'confirmed' }, ['expectedInstanceId']);
           const shutdown = await parentRegistry.shutdown(body);
-          sendJson(res, 200, { ok: true }, shutdown);
+          if (body.guard === undefined) sendJson(res, 200, { ok: true }, shutdown);
+          else {
+            // A restart the user asked for is committed (the service refuses what it is asked from now on): the stop is
+            // scheduled once the answer is out, or at once when its socket is already gone, and never waits on a response
+            // nobody can read (a callback of `res.end` is skipped when the response is destroyed). The unguarded stop above
+            // is what it always was: its callback.
+            let scheduled = false;
+            const schedule = () => { if (!scheduled) { scheduled = true; shutdown(); } };
+            res.once('finish', schedule); res.once('close', schedule);
+            sendJson(res, 200, { ok: true });
+            if (res.destroyed) schedule();
+          }
         }
         return;
       }
@@ -411,7 +433,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // `labAnalysis`: the analysis of a finished tournament, #545, whose hands the replay library reads. 2: its losses of prize
         // money are not always those of chips, which the pages of 1 say they are.)
         const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, ...inherited } = health.capabilities ?? {};
-        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}),
+        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, ...(typeof codeVersion === 'string' && /^[0-9a-f]{16}$/.test(codeVersion) ? { studyCodeVersion: codeVersion } : {}), capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}),
           ...(labOffered && replayEnabled ? { labAnalysis: 2 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
@@ -596,7 +618,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         await beforeRequest();
         if (url.pathname === '/api/start') {
           typedBody(body, START_FIELDS, ['idempotencyKey']);
-          const session = await startDrill(storeDir, body);
+          const session = await startDrill(storeDir, body, { beforeLock: startGuard });
           sendJson(res, 200, { ok: true, count: session.queue.length, sessionId: session.sessionId });
         } else if (url.pathname === '/api/answer') {
           typedBody(body, ANSWER_FIELDS);
@@ -626,21 +648,23 @@ export async function startDrillServer({ port = 0, ...options } = {}) {
   const server = http.createServer(handler);
   server.requestTimeout = 10_000;
   server.headersTimeout = 10_000;
+  // The listener closed, answered by the close callback itself: no new connection, every open one ended.
+  const closeListener = () => new Promise((resolve, reject) => {
+    if (!server.listening) { resolve(); return; }
+    server.close((error) => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  });
   const close = async () => {
     // The lab first: it refuses new work and ends its worker, so nothing answers after the listener is gone. A
     // worker that could not be confirmed gone is reported once the listener is closed all the same.
     let unconfirmed = null;
     try { await handler.dispose(); } catch (error) { unconfirmed = error; }
-    await new Promise((resolve, reject) => {
-      if (!server.listening) { resolve(); return; }
-      server.close((error) => error ? reject(error) : resolve());
-      server.closeAllConnections();
-    });
+    await closeListener();
     if (unconfirmed) throw unconfirmed;
   };
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve({ server, port: server.address().port, token: options.token, close }));
+    server.listen(port, '127.0.0.1', () => resolve({ server, port: server.address().port, token: options.token, close, closeListener }));
   });
 }
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

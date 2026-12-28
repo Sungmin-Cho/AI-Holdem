@@ -36,6 +36,10 @@
 
 /* ---- Notices (header chip + dropdown) ---------------------------------- */
 .notices { position: relative; flex: none; }
+/* #446: the study service's version notice, a place of its own beside the study button (the notice list above is repainted whole). */
+.study-version { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2) var(--sp-3); margin: var(--sp-2) var(--sp-4) 0; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--c-control-border); border-radius: var(--r-md, 8px); background: var(--c-surface-1); color: var(--c-text); }
+.study-version[hidden] { display: none; }
+.study-version__text { margin: 0; flex: 1 1 24rem; }
 .notices__toggle {
   display: inline-flex; align-items: center; gap: var(--sp-2);
   min-height: 36px; padding: 0 var(--sp-3);

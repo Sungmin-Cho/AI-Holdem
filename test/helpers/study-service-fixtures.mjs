@@ -56,7 +56,7 @@ export async function launch(t, options = {}, storeDir = createOwnedTempDir('hol
   for (;;) {
     try {
       handle = await api.ensureStudyService(storeDir, {
-        ...options, onChild(child) { child.ref(); children.push(registerOwnedProcess(child, 'study service')); },
+        ...options, onChild(child) { child.ref(); children.push(registerOwnedProcess(child, 'study service')); options.onChild?.(child); },
       });
       break;
     } catch (error) {
