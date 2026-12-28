@@ -481,8 +481,9 @@ export async function runLobbyJourney(outDir) {
     // that does not add up is refused at its field, and nothing starts.
     const detailsOpen = await evaluate("document.querySelector('.lobby-details').open");
     await evaluate("document.querySelector('.lobby-details').open = true");
-    assert.deepEqual(JSON.parse(await evaluate("JSON.stringify(['ante','payouts'].map((name)=>document.querySelector('[name='+name+']').value))")), ["off", "winner-take-all"]);
-    await browser(["select", "[name=ante]", "bb"]);
+    assert.deepEqual(JSON.parse(await evaluate("JSON.stringify(['ante','payouts'].map((name)=>document.querySelector('[name='+name+']').value))")), ["bb", "winner-take-all"]);
+    // (#498: a new tournament starts with the big-blind ante of the whole blind; another size is chosen here.)
+    assert.equal(await evaluate("document.querySelector('[name=anteBbPercent]').value"), "100");
     await browser(["fill", "[name=anteBbPercent]", "50"]);
     await browser(["select", "[name=payouts]", "custom"]);
     await browser(["fill", "[name=payoutShares]", "50, 30"]);
