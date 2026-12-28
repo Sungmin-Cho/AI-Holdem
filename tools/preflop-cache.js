@@ -11,7 +11,8 @@
 // A read is a hit only when every check holds: a regular file of at most the largest size a result can have, this
 // magic and version, the hash of its address, the content's length and SHA-256, a result that decodes, and that passes
 // the check a solve's result passes before it is kept (checkResult: that spec hash, the expected model identity — of the
-// committed tables — and seats, blocks as long as its nodes and actions say, every number finite).
+// committed tables — and seats, the expected utility: an ICM result's prizes and clipping figures, none on a chip result's;
+// blocks as long as its nodes and actions say, every number finite).
 // A file of this format and version that fails one is removed (a failed removal is ignored) and is a miss. A file of
 // another magic or version, one too large, one that changed while it was read (the read goes by the size its open
 // descriptor gives, and one byte past it, never further), and a read that fails are misses that remove nothing. A write
@@ -98,9 +99,9 @@ function removeIfSame(file, seen, fsApi) {
 }
 
 /**
- * The decoded result of that spec hash, or null (a miss). Never throws. `expect`: { identity, seats }, the model and the
- * table the hash was made for: the result must be that one (training/preflop-solver/lab-view.js checkResult), as a solve's
- * result must be before it is kept.
+ * The decoded result of that spec hash, or null (a miss). Never throws. `expect`: { identity, seats, utility }, the model,
+ * the table and the utility (undefined: chip EV) the hash was made for: the result must be that one
+ * (training/preflop-solver/lab-view.js checkResult), as a solve's result must be before it is kept.
  */
 export function readCachedResult(hash, { expect, dir = solverCacheDir(), fsApi = fs } = {}) {
   let file;

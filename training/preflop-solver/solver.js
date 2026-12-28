@@ -6,6 +6,8 @@ import { buildTree } from './tree.js';
 import { endState } from './endstate.js';
 import { prepareShared, symmetrizeS } from './kernel.js';
 import { decompose } from './lowrank.js';
+import { CLIP_WIDTH, clipLists, decomposeIcm, icmEndsOf } from './icm-prep.js';
+import { orderRowsOf } from './model.js';
 import { PreflopError, internal, invalid } from './errors.js';
 import { specHash } from './identity.js';
 import {
@@ -13,7 +15,9 @@ import {
 } from './split.js';
 import { abstractionOf, joinUsage, usageOfEnds } from './labels.js';
 import { gatherArrays } from './result.js';
-import { KERNEL_VERSION, LOWRANK_TERMS, LOWRANK_VERSION, RESULT_SCHEMA } from './versions.js';
+import {
+  KERNEL_VERSION, LOWRANK_ICM_VERSION, LOWRANK_TERMS, LOWRANK_VERSION, RESULT_SCHEMA,
+} from './versions.js';
 
 const modelFor = (seats) => (seats === 2 ? 'joint2' : seats === 3 ? 'joint3' : 'independent');
 
@@ -33,6 +37,17 @@ export function familiesOf(tree) {
 }
 
 /**
+ * What the three-seat end states of a tree read under ICM (#498 PR-B2b, DESIGN §13.5): the S family for the flop ends
+ * (the additive realized share), the ordering families for the all-in ends; never Q.
+ */
+export function icmFamiliesOf(tree) {
+  const { flop3, allin3 } = icmEndsOf(tree);
+  return { S: flop3, Q: false, orders: allin3 };
+}
+
+const isIcm = (spec) => spec.utility?.kind === 'icm';
+
+/**
  * What a solve of `spec` with `model` decomposes, after the checks of its inputs: { tree, families, rank, lowrank }
  * (`lowrank`: the independent model, not exact, with three-seat ends — the factors of `families` at `rank` are read).
  * The thread runner asks it to check the inputs before it admits the memory; prepareSolve decomposes.
@@ -44,16 +59,28 @@ export function decompositionOf(spec, tables, model, { exact = false, rank: rank
   }
   if (model.kind !== 'independent' && model.seats !== spec.seats) throw invalid('the model has another number of seats');
   if (tables.eqr !== null && tables.eqr.classes !== model.classes) throw invalid('the EQR table has another number of classes than the model');
+  const icm = isIcm(spec);
+  if (icm !== (model.pairWin !== undefined)) throw invalid(icm ? 'an ICM spec is solved with a model made for ICM' : 'a chip spec is solved with a model made for chip EV');
   // the product's 16 terms, or every class when there are fewer (small synthetic models); tests may set another
   const rank = rankInput === null ? Math.min(LOWRANK_TERMS, model.classes) : rankInput;
   if (!Number.isInteger(rank) || rank < 1 || rank > model.classes) throw invalid(`the decomposition rank is 1 to ${model.classes}`);
   const tree = buildTree(spec, tables);
-  const families = familiesOf(tree);
-  const three = families.S || families.Q;
+  const families = icm ? icmFamiliesOf(tree) : familiesOf(tree);
+  const three = families.S || families.Q || families.orders === true;
   if (three && model.kind === 'independent' && model.S === null) throw invalid('three seats can reach a showdown, and the model has no three-seat table');
+  if (icm && families.orders && model.kind === 'independent' && orderRowsOf(model) === null) {
+    throw invalid('three seats can go all-in, and the model has no ordering rows (they are let go once a solve is prepared)');
+  }
   return {
     tree, families, rank, lowrank: model.kind === 'independent' && !exact && three,
   };
+}
+
+/** A copy of `array` on shared memory. */
+function sharedCopy(array, Type) {
+  const out = new Type(new SharedArrayBuffer(array.byteLength));
+  out.set(array);
+  return out;
 }
 
 /**
@@ -67,17 +94,27 @@ export function prepareSolve(spec, tables, model, {
   const {
     tree, families, rank, lowrank,
   } = decompositionOf(spec, tables, model, { exact, rank: rankInput });
+  const icm = isIcm(spec);
   let F = null;
   if (lowrank) {
-    F = decompose(model, { rank, families, shared });
+    F = icm
+      ? decomposeIcm(model, orderRowsOf(model), {
+        rank, S: families.S, orders: families.orders, shared,
+      })
+      : decompose(model, { rank, families, shared });
   }
   // the symmetrized S of the exact mode, once, here (on shared memory for every worker of a threaded solve), so that
   // no holder allocates its own (none when no end has three seats: nothing would read it)
   const C = model.classes;
   const Ssym = model.kind === 'independent' && model.S !== null && families.S && (exact === true || F === null)
     ? symmetrizeS(model, shared ? new Float64Array(new SharedArrayBuffer(C * C * C * 8)) : new Float64Array(C * C * C)) : null;
+  // ICM: the clipping lists of the three-seat flop ends, and the ordering rows of the exact mode (DESIGN §13.4.0, §13.4.6)
+  const clip = icm && families.S ? clipLists(tree, tables, model, { shared }) : null;
+  // (a threaded exact solve copies the rows onto shared memory once, for every worker to read in place)
+  const rows = icm && families.orders && model.kind === 'independent' && (exact === true || F === null) ? orderRowsOf(model) : null;
+  const orderRows = rows !== null && shared ? Object.freeze({ probs: sharedCopy(rows.probs, Float32Array), scale: sharedCopy(rows.scale, Float64Array) }) : rows;
   const sharedArrays = prepareShared({
-    tree, tables, model, exact: exact === true, factors: F, Ssym,
+    tree, tables, model, exact: exact === true, factors: F, Ssym, ...(icm ? { clip, orderRows } : {}),
   });
   const hash = specHash(spec, tables, model.identity, { exact: exact === true, rank });
   const descriptor = {
@@ -89,10 +126,30 @@ export function prepareSolve(spec, tables, model, {
     exact: exact === true,
     rank,
     eqr: tables.eqr === null ? null : { id: tables.eqr.id, status: tables.eqr.status },
+    ...(icm ? { utility: 'icm' } : {}),
   };
   const usage = usageOfEnds(tree.terminals.map((t) => ({ kind: t.kind, k: t.inSeats.length })), model.kind);
   return {
     spec, tables, model, tree, shared: sharedArrays, families, lowrank, hash, descriptor, usage, exact: exact === true, rank, factors: F, Ssym,
+    clip, orderRows,
+  };
+}
+
+/**
+ * The clipping figures of an ICM result (DESIGN §13.4.6, §13.8): per clipping list (in the order the tree reaches its
+ * keys) its cell count and their weight; from the last best-response pass the reach mass of the three-seat flop ends,
+ * the part of it on clipped cells and the correction; clippedShare is null when no flop end of three seats is reached.
+ */
+export function icmClipOf(prep, stats) {
+  const keys = prep.clip === null ? [] : prep.clip.keys.map((list) => ({ key: list.key, cells: list.count, weight: list.weight }));
+  const [flopMass, clippedMass, correction] = stats === null ? [0, 0, 0] : stats;
+  return {
+    cells: prep.clip === null ? 0 : prep.clip.cells.length / CLIP_WIDTH,
+    keys,
+    flopMass,
+    clippedMass,
+    clippedShare: flopMass > 0 ? clippedMass / flopMass : null,
+    correction,
   };
 }
 
@@ -117,6 +174,7 @@ export function buildResult(prep, core, partUsages) {
       model: { ...model.identity },
       kernel: KERNEL_VERSION,
       lowrank: prep.lowrank ? LOWRANK_VERSION : null,
+      ...(isIcm(spec) ? { lowrankIcm: prep.lowrank ? LOWRANK_ICM_VERSION : null } : {}),
     },
     iterations: state.t,
     converged: state.converged,
@@ -126,6 +184,8 @@ export function buildResult(prep, core, partUsages) {
     ev: [...state.ev],
     abstraction: abstractionOf(prep.descriptor, usage),
     nodes: tree.nodes.map((node) => ({ seat: node.seat, history: node.history, actions: [...node.actions] })),
+    // ICM only (a chip result has neither key): the utility and the clipping figures
+    ...(isIcm(spec) ? { utility: { kind: 'icm', prizes: [...spec.utility.prizes], outcome: spec.utility.outcome }, icmClip: icmClipOf(prep, state.clip) } : {}),
     ...arrays,
   };
 }
@@ -198,6 +258,8 @@ export function copyResult(result) {
     ownReach: Float64Array.from(result.ownReach),
     cfMass: Float64Array.from(result.cfMass),
     classValue: Float64Array.from(result.classValue),
+    ...(result.utility === undefined ? {} : { utility: { ...result.utility, prizes: [...result.utility.prizes] } }),
+    ...(result.icmClip === undefined ? {} : { icmClip: { ...result.icmClip, keys: result.icmClip.keys.map((k) => ({ ...k })) } }),
   };
 }
 

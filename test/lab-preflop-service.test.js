@@ -7,13 +7,13 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
+import { createLabService, LAB_LIMITS, PREFLOP_ICM_DEADLINE_FACTOR, preflopDeadlineMs } from '../tools/lab-service.js';
 import { createPushFoldLab, PUSHFOLD_LIMITS } from '../tools/pushfold-lab-service.js';
 import { createLabJob, createLabSolve } from '../tools/lab-solver-job.js';
 import { createPreflopJob } from '../tools/lab-solver-preflop-job.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { labGate } from '../tools/drill-cli.js';
-import { labDescriptor, labSpecOf, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { labDescriptor, labSpecOf, labUtilityOf, preflopLabRequest } from '../training/preflop-solver/request.js';
 import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
 import { createPreflopSolver } from '../training/preflop-solver/solver.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
@@ -22,6 +22,9 @@ import { pairSource } from '../training/pushfold/pf-source.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 import { pushFoldTablesStatus } from '../tools/pushfold-tables.js';
+import { writeCachedResult } from '../tools/preflop-cache.js';
+import { solverThreads } from '../tools/solver-resources.js';
+import { icmResults } from './helpers/preflop-icm-results.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { fakeWorkerFactory } from './helpers/preflop-workers.mjs';
@@ -35,23 +38,31 @@ const FLOP = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street:
 const PUSH_FOLD = { seats: 2, stacksBb: [10, 10], ante: false, payouts: null };
 const HU = { seats: 2, stacksBb: [15, 15], anteBbPercent: 0, payouts: null };
 const META = ['code', 'elapsedMs', 'iteration', 'limitMs', 'maxIterations', 'phase', 'solveId', 'specHash', 'state'];
-const SUMMARY = ['abstraction', 'anteBbPercent', 'claim', 'converged', 'ev', 'exploitability', 'gainTarget', 'gains', 'iterations', 'positions', 'root', 'seats', 'specHash', 'stacksBb', 'stopReason'];
+const SUMMARY = ['abstraction', 'anteBbPercent', 'claim', 'converged', 'ev', 'exploitability', 'gainTarget', 'gains', 'iterations', 'positions', 'root', 'seats', 'specHash', 'stacksBb', 'stopReason', 'utility'];
+// (#498 PR-B2b) a heads-up request in prize money: ICM, its values in prize-equivalent big blinds
+const HU_ICM = { ...HU, payouts: [6000, 4000] };
+const ICM_UTILITY = { kind: 'icm', prizes: [6000, 4000], outcome: 'icm-outcome-v1' };
 const pin = (name) => fs.readFileSync(new URL(`../training/data/${name}`, import.meta.url), 'utf8').split(/\s+/)[0];
 const PINS = { pair: pin('allin2-v1.sha256'), triple: pin('allin3-v1.sha256') };
 const hashOf = (body, gainTarget = 0.009) => labSpecOf(preflopLabRequest(body), { pins: PINS, gainTarget }).hash;
 const tableBytes = (table) => HEADER_BYTES + tableSpec(table).cells * tableSpec(table).recordBytes;
 /** What a solve of `body` on `threads` threads is let have: 1.7 times its estimate (#498 PR-B2a, DESIGN §12.5). */
 function allowanceOf(body, threads) {
-  const { spec, tables } = labSpecOf(preflopLabRequest(body), { pins: PINS });
-  return Math.ceil(1.7 * estimatePreflopBytes(spec, tables, labDescriptor(body.seats, { pair: tableBytes(2), triple: tableBytes(3) }), { threads }).total);
+  const request = preflopLabRequest(body);
+  const { spec, tables } = labSpecOf(request, { pins: PINS });
+  // (a request in prize money: its model holds the ICM arrays too — #498 PR-B2b)
+  return Math.ceil(1.7 * estimatePreflopBytes(spec, tables, labDescriptor(body.seats, { pair: tableBytes(2), triple: tableBytes(3) }, { icm: request.prizes !== undefined }), { threads }).total);
 }
-/** The bytes of a finished heads-up result of `body` (solved here, in this thread). */
-function resultBytes(body) {
-  const { spec, tables } = labSpecOf(preflopLabRequest(body), { pins: PINS });
-  const model = jointModel(2, { pair: pairSource(openAllin2(fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url)), PINS.pair)) }, { pair: PINS.pair });
+/** The bytes of a finished heads-up result of `body` (solved here, in this thread; in prize money for a body with prizes). */
+function resultBytes(body, change = null) {
+  const request = preflopLabRequest(body);
+  const { spec, tables } = labSpecOf(request, { pins: PINS });
+  const model = jointModel(2, { pair: pairSource(openAllin2(fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url)), PINS.pair)) }, { pair: PINS.pair }, { icm: request.prizes !== undefined });
   const solver = createPreflopSolver(spec, tables, model);
   while (!solver.step(25).done);
-  return encodeResult(solver.result());
+  const result = solver.result();
+  if (change !== null) change(result);
+  return encodeResult(result);
 }
 
 const stores = createOwnedTempDir('lab-preflop');
@@ -199,6 +210,9 @@ test('a heads-up solve: started with metadata, over with a summary and nodes thr
   const [start] = it.made[0].posted;
   assert.equal(start.type, 'preflopStart');
   assert.deepEqual(start.request, { seats: 2, stacks: [1500, 1500], ante: 0, gainTarget: 0.009 });
+  // (#498 PR-B2b implementation review r4) B2a's message key for key, in its order: a chip start carries nothing more
+  assert.deepEqual(Object.keys(start), ['id', 'type', 'request', 'specHash', 'tables', 'deadlineMs', 'workers', 'active', 'maxBytes']);
+  assert.deepEqual(Object.keys(start.request), ['seats', 'stacks', 'ante', 'gainTarget']);
   assert.equal(start.specHash, hashOf(HU));
   assert.deepEqual(Object.keys(start.tables), ['pair']);
   assert.equal(start.tables.pair.sha256, PINS.pair);
@@ -215,6 +229,8 @@ test('a heads-up solve: started with metadata, over with a summary and nodes thr
   assert.deepEqual([done.summary.seats, done.summary.stacksBb, done.summary.anteBbPercent, done.summary.positions], [2, [15, 15], 0, ['SB', 'BB']]);
   assert.equal(done.summary.specHash, hashOf(HU));
   assert.equal(done.summary.converged, true);
+  // (#498 PR-B2b) chip EV says so, and has no clipping figures
+  assert.deepEqual(done.summary.utility, { kind: 'chip' });
   assert.equal(done.preflop.iteration, done.summary.iterations);
   // its child is ended once it is committed; the result is in the cache
   await until(() => it.made[0].terminated, 'the child is ended');
@@ -245,11 +261,15 @@ test('a heads-up solve: started with metadata, over with a summary and nodes thr
   assert.deepEqual(summary.summary, done.summary);
 });
 
-test('what is not taken yet is refused before anything else, with its reason; an invalid request as such; nothing is made', async (t) => {
+test('what is not taken is refused before anything else, with its reason; an invalid request as such; nothing is made', async (t) => {
   const it = await served(t);
   const cases = [
-    [{ ...HU, payouts: 'sng-50-30-20', seats: 3, stacksBb: [15, 15, 15] }, 422, { code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' }],
-    [{ ...HU, payouts: [6000, 4000] }, 422, { code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' }],
+    // (#498 PR-B2b) prizes that pay every seat the same: nothing to solve (ICM values every seat at 0), however they are named
+    [{ ...HU, payouts: [5000, 5000] }, 422, { code: 'PREFLOP_UNSUPPORTED', reason: 'icm-flat' }],
+    [{ seats: 4, stacksBb: [15, 15, 15, 15], anteBbPercent: 0, payouts: [2500, 2500, 2500, 2500] }, 422, { code: 'PREFLOP_UNSUPPORTED', reason: 'icm-flat' }],
+    // a preset the seats do not fit, and a structure that is not one
+    [{ ...HU, payouts: 'sng-50-30-20' }, 400, { code: 'PAYOUTS_INVALID' }],
+    [{ seats: 8, stacksBb: Array(8).fill(15), anteBbPercent: 0, payouts: 'mtt-ft-9' }, 400, { code: 'PAYOUTS_INVALID' }],
     [{ ...HU, stacksBb: [15.001, 15.001] }, 400, { code: 'LAB_SPEC_INVALID' }],
     [{ ...HU, stacksBb: [14.99, 14.99] }, 400, { code: 'LAB_SPEC_INVALID' }],
     [{ ...HU, anteBbPercent: 9 }, 400, { code: 'LAB_SPEC_INVALID' }],
@@ -257,13 +277,15 @@ test('what is not taken yet is refused before anything else, with its reason; an
     [{ ...HU, payouts: [4000, 6000] }, 400, { code: 'PAYOUTS_INVALID' }],
   ];
   for (const [body, status, answer] of cases) assert.deepEqual(await it.json('POST', 'preflop-solve', body), { status, ok: false, ...answer }, JSON.stringify(body));
-  // winner-take-all is chip EV: the same spec
+  // the stored record of a structure is not a request's payouts: a shape the route refuses
+  assert.deepEqual(await it.json('POST', 'preflop-solve', { ...HU, payouts: { presetId: 'custom', shares: [6000, 4000] } }), { status: 400, ok: false, code: 'USAGE' });
+  assert.equal(it.made.length, 0);
+  // winner-take-all is chip EV, however it is named: the same spec, and nothing of ICM in the start
+  for (const payouts of ['winner-take-all', [10000]]) assert.equal(hashOf({ ...HU, payouts }), hashOf(HU), JSON.stringify(payouts));
   const wta = await it.json('POST', 'preflop-solve', { ...HU, payouts: 'winner-take-all' });
   assert.equal(wta.preflop.specHash, hashOf(HU));
   assert.equal(it.made.length, 1);
-  // (#498 PR-B2a) stacks that differ are taken: prizes are refused for the prizes, before a table is looked for
-  assert.deepEqual(await it.json('POST', 'preflop-solve', { seats: 3, stacksBb: [15, 20, 20], anteBbPercent: 0, payouts: 'sng-50-30-20' }), { status: 422, ok: false, code: 'PREFLOP_UNSUPPORTED', reason: 'payouts' });
-  assert.equal(it.made.length, 1);
+  assert.deepEqual(it.made[0].posted[0].request, { seats: 2, stacks: [1500, 1500], ante: 0, gainTarget: 0.009 });
 });
 
 test('B2a: a heads-up solve of two stacks: told to the child seat by seat, over with the summary of its stacks, cached under its own spec', async (t) => {
@@ -296,6 +318,222 @@ test('B2a: a heads-up solve of two stacks: told to the child seat by seat, over 
   assert.equal(it.made.length, 2);
 });
 
+test('B2b: a heads-up solve in prize money: told to the child with its utility and a deadline twice a chip solve\'s, over with a summary of its utility and clipping figures, held, cached and read back for its utility alone', async (t) => {
+  // #498 PR-B2b (DESIGN §13.2, §13.7, §13.8; §13.10 O12, O19): the real job, the real worker handler.
+  const it = await served(t);
+  const hash = hashOf(HU_ICM);
+  assert.notEqual(hash, hashOf(HU), 'chip EV and ICM of the same stacks are two specs');
+  const started = await it.json('POST', 'preflop-solve', HU_ICM);
+  assert.equal(started.status, 200);
+  assert.equal(started.preflop.specHash, hash);
+  assert.equal(PREFLOP_ICM_DEADLINE_FACTOR, 2);
+  assert.equal(started.preflop.limitMs, 2 * LAB_LIMITS.preflop.deadlineMs.headsUp);
+  // what the child was told: the utility of the request (and a chip start, B2a's message, has none: the first test)
+  const [start] = it.made[0].posted;
+  assert.deepEqual(start.request, { seats: 2, stacks: [1500, 1500], ante: 0, gainTarget: 0.009, utility: ICM_UTILITY });
+  assert.deepEqual(start.request.utility, labUtilityOf([6000, 4000]));
+  assert.equal(start.deadlineMs, 2 * LAB_LIMITS.preflop.deadlineMs.headsUp);
+  // what it is let have counts the model's ICM arrays
+  assert.equal(start.maxBytes, allowanceOf(HU_ICM, 2));
+  assert.ok(allowanceOf(HU_ICM, 2) > allowanceOf(HU, 2));
+  await it.over(started.preflop.solveId);
+  const done = await it.json('GET', `preflop-solve?id=${started.preflop.solveId}`);
+  assert.equal(done.preflop.state, 'done', JSON.stringify(done.preflop));
+  assert.equal(done.summary.specHash, hash);
+  assert.deepEqual(Object.keys(done.summary).sort(), [...SUMMARY, 'icmClip'].sort());
+  assert.deepEqual(done.summary.utility, ICM_UTILITY);
+  // heads-up: no flop end of three seats, nothing to clip
+  assert.deepEqual([done.summary.icmClip.flopMass, done.summary.icmClip.clippedShare, done.summary.icmClip.cells], [0, null, 0]);
+  assert.equal(done.summary.abstraction[0], 'icm-outcome-v1');
+  assert.ok(Math.abs(done.summary.ev[0] + done.summary.ev[1]) <= 1e-9, 'the change of prize value adds up to zero');
+  await until(() => it.made[0].terminated, 'the child is ended');
+  assert.equal(cacheFiles(it.cache).length, 1);
+  assert.equal((await it.json('POST', 'preflop-node', { id: started.preflop.solveId, node: 0 })).status, 200);
+  // its content is locked by a measurement run, as a chip result's is
+  it.gate.closed = true;
+  for (const [method, route, body] of [['GET', `preflop-solve?id=${started.preflop.solveId}`], ['POST', 'preflop-node', { id: started.preflop.solveId, node: 0 }]]) {
+    assert.deepEqual(await it.json(method, route, body), { status: 409, ok: false, code: 'GRID_LOCKED' }, route);
+  }
+  it.gate.closed = false;
+  // the same request: a hit of the same summary, nothing made
+  const again = await it.json('POST', 'preflop-solve', HU_ICM);
+  assert.deepEqual([again.preflop.state, again.preflop.specHash, it.made.length], ['done', hash, 1]);
+  assert.deepEqual((await it.json('GET', `preflop-solve?id=${again.preflop.solveId}`)).summary, done.summary);
+  // another service on the same cache folder, holding nothing (every read of a summary or a node goes to the disk): a hit for the
+  // same request, its summary, utility and clipping figures with it, and its nodes
+  const other = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
+  const hit = await other.service.preflopSolve(HU_ICM, () => {});
+  assert.deepEqual([hit.preflop.state, other.made.length], ['done', 0]);
+  assert.deepEqual((await other.service.preflopStatus(hit.preflop.solveId, () => {})).summary, done.summary);
+  assert.equal((await other.service.preflopNode({ id: hit.preflop.solveId, node: 0 }, () => {})).node.index, 0);
+  // chip EV of the same stacks, and other prizes, are not it: each is a solve of its own, (implementation review r1) solved to its
+  // end and committed beside it in the same cache folder
+  const summaries = new Map([[hash, done.summary]]);
+  const OTHER = { ...HU, payouts: [7000, 3000] };
+  for (const body of [HU, OTHER]) {
+    const third = lab(t, { preflopCacheDir: it.cache });
+    const answer = await third.service.preflopSolve(body, () => {});
+    assert.deepEqual([answer.preflop.specHash, third.made.length], [hashOf(body), 1], JSON.stringify(body.payouts));
+    assert.notEqual(answer.preflop.specHash, hash);
+    await third.over(answer.preflop.solveId);
+    const finished = await third.service.preflopStatus(answer.preflop.solveId, () => {});
+    assert.equal(finished.preflop.state, 'done', JSON.stringify(body.payouts));
+    assert.deepEqual(finished.summary.utility, body.payouts === null ? { kind: 'chip' } : labUtilityOf(body.payouts), JSON.stringify(body.payouts));
+    assert.equal(Object.hasOwn(finished.summary, 'icmClip'), body.payouts !== null, JSON.stringify(body.payouts));
+    summaries.set(hashOf(body), finished.summary);
+  }
+  assert.equal(cacheFiles(it.cache).length, 3);
+  // read back from the disk alone, each request has its own result: its summary, its utility, its nodes
+  const reader = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
+  for (const body of [HU_ICM, HU, OTHER]) {
+    const back = await reader.service.preflopSolve(body, () => {});
+    assert.deepEqual([back.preflop.state, back.preflop.specHash, reader.made.length], ['done', hashOf(body), 0], JSON.stringify(body.payouts));
+    assert.deepEqual((await reader.service.preflopStatus(back.preflop.solveId, () => {})).summary, summaries.get(hashOf(body)), JSON.stringify(body.payouts));
+    assert.equal((await reader.service.preflopNode({ id: back.preflop.solveId, node: 0 }, () => {})).node.index, 0, JSON.stringify(body.payouts));
+  }
+});
+
+test('B2b: the deadline of a solve, by its seats and its utility: two seats\' or more seats\', and twice that in prize money', () => {
+  // (a three-seat start needs the user's built table, which the suite does not have: the deadline is checked here, and its use by a
+  // start in the heads-up tests that follow and, for three seats in chips and in prize money, in the test run with PF_ALLIN3_FILE set —
+  // "the committed three-seat table with a byte more or a byte less …")
+  const icm = labUtilityOf([5000, 3000, 2000]);
+  const limits = LAB_LIMITS.preflop;
+  assert.deepEqual([2, 3, 6, 9].map((seats) => preflopDeadlineMs(limits, seats, undefined)), [60_000, 480_000, 480_000, 480_000]);
+  assert.deepEqual([2, 3, 6, 9].map((seats) => preflopDeadlineMs(limits, seats, icm)), [120_000, 960_000, 960_000, 960_000]);
+  // the limits given, not the defaults
+  const quickLimits = { ...limits, deadlineMs: { headsUp: 60, more: 90 } };
+  assert.deepEqual([preflopDeadlineMs(quickLimits, 2, icm), preflopDeadlineMs(quickLimits, 4, icm), preflopDeadlineMs(quickLimits, 4, undefined)], [120, 180, 90]);
+});
+
+test('B2b: a solve in prize money has twice a chip solve\'s deadline: the watchdog, the replies, and the absolute deadline a result is committed by', async (t) => {
+  // the watchdog: a child that never answers is ended at twice the deadline and its grace (a chip solve's would be at 90 ms)
+  const silent = lab(t, { solver: { preflopJob: () => ({ handle() {} }) }, limits: quick(60, 30) });
+  const at = performance.now();
+  const { solveId, limitMs } = (await silent.service.preflopSolve(HU_ICM, () => {})).preflop;
+  assert.equal(limitMs, 120);
+  await silent.over(solveId);
+  assert.ok(performance.now() - at >= 145, 'not before twice the deadline and its grace');
+  const meta = (await silent.service.preflopStatus(solveId, () => {})).preflop;
+  assert.deepEqual([meta.state, meta.code], ['failed', 'LAB_TIMEOUT']);
+  // the replies: a start answered after a chip solve's deadline and grace, within its own, stands
+  const slow = lab(t, { solver: { preflopJob: (post) => ({ handle(message) { if (message.type === 'preflopStart') setTimeout(() => stalled(post).handle(message), 110); } }) },
+    limits: quick(60, 30) });
+  const late = (await slow.service.preflopSolve(HU_ICM, () => {})).preflop.solveId;
+  await until(async () => (await slow.state(late)) === 'running');
+  assert.equal(slow.made[0].posted[0].deadlineMs, 120);
+  // the absolute deadline, on the service's clock from the start: a result let out at the end of twice the deadline and its grace is
+  // committed, one a millisecond past it is not
+  const { deadlineMs: { headsUp }, graceMs } = LAB_LIMITS.preflop;
+  for (const [when, committed] of [[2 * headsUp + graceMs, true], [2 * headsUp + graceMs + 1, false]]) {
+    let clock = 0;
+    const it = lab(t, { monotonic: () => clock });
+    const id = (await it.service.preflopSolve(HU_ICM, () => {})).preflop.solveId;
+    const release = it.made[0].hold((message) => message.result?.bytes !== undefined);
+    await until(async () => (await it.state(id)) === 'finishing');
+    await until(() => it.made[0].holding() === 1, 'the result is held');
+    clock = when;
+    release();
+    await it.over(id);
+    const over = (await it.service.preflopStatus(id, () => {})).preflop;
+    assert.deepEqual([over.state, over.code], committed ? ['done', null] : ['failed', 'LAB_TIMEOUT'], String(when));
+    assert.equal(cacheFiles(it.cache).length, committed ? 1 : 0, String(when));
+  }
+});
+
+test('B2b: a result in prize money is committed only for the request it answers: a chip result for an ICM request, an ICM result for a chip request and one whose clipping figures do not hold together are not', async (t) => {
+  // (the spec hash covers the utility; checkResult's own refusals of a utility or clipping figures that are not the spec's are the
+  // pure layer's tests, test/preflop-solver-icm-view.test.js)
+  const chipBytes = resultBytes(HU);
+  const icmBytes = resultBytes(HU_ICM);
+  // (implementation review r1) the right spec hash, model and utility, clipping figures that do not hold together: the commit's
+  // own check of the figures, not the hash, refuses it
+  const oddBytes = resultBytes(HU_ICM, (result) => { Object.assign(result.icmClip, { flopMass: 0, clippedMass: 0.125, clippedShare: null, correction: 0.05 }); });
+  for (const [label, body, bytes, state] of [['a chip result asked in prize money', HU_ICM, chipBytes, 'failed'], ['an ICM result asked as chip EV', HU, icmBytes, 'failed'],
+    ['an ICM result of the right hash whose clipping figures do not hold together', HU_ICM, oddBytes, 'failed'], ['the right one', HU_ICM, icmBytes, 'done']]) {
+    const answering = (post) => ({ handle(message) {
+      if (message.type === 'preflopStart') { post({ id: message.id, ok: true, result: { status: { phase: 'preparing', iteration: 0, maxIterations: 3000, elapsedMs: 0 } }, notices: 0 }); post({ event: 'done', status: { phase: 'encoding', iteration: 150, maxIterations: 3000, elapsedMs: 5 }, notices: 0 }); }
+      if (message.type === 'result') post({ id: message.id, ok: true, result: { bytes }, notices: 0 });
+    } });
+    const it = lab(t, { solver: { preflopJob: answering } });
+    const { solveId } = (await it.service.preflopSolve(body, () => {})).preflop;
+    await it.over(solveId);
+    const meta = (await it.service.preflopStatus(solveId, () => {})).preflop;
+    assert.deepEqual([meta.state, meta.code], state === 'done' ? ['done', null] : ['failed', 'LAB_FAILED'], label);
+    assert.equal(cacheFiles(it.cache).length, state === 'done' ? 1 : 0, label);
+  }
+});
+
+// (implementation review r2) the round-trip tests above solve heads-up, whose clipping figures are all 0; figures that are not 0
+// (a three-seat start needs the user's built table, so a committed result is stood in for, its figures whole) reach the summary as
+// they are: over HTTP, from the disk alone, and not past a measurement run
+test('B2b: clipping figures that are not 0 reach the summary as they are: over HTTP, read back from the disk alone, and locked by a measurement run', async (t) => {
+  const clip = {
+    cells: 4, keys: [{ key: 'k1', cells: 3, weight: 0.25 }, { key: 'k2', cells: 1, weight: 0.125 }], flopMass: 0.25, clippedMass: 0.0005, clippedShare: 0.0005 / 0.25, correction: 0.0015,
+  };
+  const figures = { cells: 4, flopMass: 0.25, clippedMass: 0.0005, clippedShare: 0.0005 / 0.25, correction: 0.0015 };
+  const bytes = resultBytes(HU_ICM, (result) => { result.icmClip = structuredClone(clip); });
+  const answering = (post) => ({ handle(message) {
+    if (message.type === 'preflopStart') { post({ id: message.id, ok: true, result: { status: { phase: 'preparing', iteration: 0, maxIterations: 3000, elapsedMs: 0 } }, notices: 0 }); post({ event: 'done', status: { phase: 'encoding', iteration: 150, maxIterations: 3000, elapsedMs: 5 }, notices: 0 }); }
+    if (message.type === 'result') post({ id: message.id, ok: true, result: { bytes }, notices: 0 });
+  } });
+  const it = await served(t, { solver: { preflopJob: answering } });
+  const { solveId } = (await it.json('POST', 'preflop-solve', HU_ICM)).preflop;
+  await it.over(solveId);
+  const done = await it.json('GET', `preflop-solve?id=${solveId}`);
+  assert.equal(done.preflop.state, 'done');
+  assert.deepEqual(done.summary.icmClip, figures, 'over HTTP');
+  assert.equal(cacheFiles(it.cache).length, 1);
+  it.gate.closed = true;
+  assert.deepEqual(await it.json('GET', `preflop-solve?id=${solveId}`), { status: 409, ok: false, code: 'GRID_LOCKED' }, 'locked');
+  it.gate.closed = false;
+  // another service holding nothing: the same figures from the disk
+  const reader = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
+  const hit = await reader.service.preflopSolve(HU_ICM, () => {});
+  assert.deepEqual([hit.preflop.state, reader.made.length], ['done', 0]);
+  assert.deepEqual((await reader.service.preflopStatus(hit.preflop.solveId, () => {})).summary.icmClip, figures, 'from the disk');
+  reader.gate.closed = true;
+  assert.equal(await codeOf(reader.service.preflopStatus(hit.preflop.solveId, () => {})), 'GRID_LOCKED', 'locked on the disk reader');
+});
+
+// (implementation review r3) Clipping happens at three-seat flop ends only: a three-seat result in prize money that clipped (solved here
+// on a synthetic source of three classes, its blocks widened to the lab's classes and its hashes the lab request's — all the cache
+// checks of a result — since a three-seat solve needs the user's built table) reaches the summary with its figures, read from the
+// disk by a service on the HTTP route and by another holding nothing, and not past a measurement run.
+test('B2b: a three-seat result in prize money that clipped reaches the summary with its figures, from the disk over HTTP and alone, locked by a measurement run', async (t) => {
+  const THREE_ICM = { seats: 3, stacksBb: [15, 22, 18], anteBbPercent: 0, payouts: 'sng-50-30-20' };
+  const request = preflopLabRequest(THREE_ICM);
+  const { hash, identity } = labSpecOf(request, { pins: PINS });
+  const { result: solvedHere } = icmResults().three;
+  const C = identity.classes;
+  const nodes = solvedHere.nodes;
+  const edges = nodes.reduce((sum, node) => sum + node.actions.length, 0);
+  const strategy = new Float64Array(edges * C);
+  let start = 0;
+  for (const node of nodes) { strategy.fill(1 / node.actions.length, start * C, (start + node.actions.length) * C); start += node.actions.length; }
+  const result = { ...solvedHere, hashes: { ...solvedHere.hashes, spec: hash, model: identity }, strategy,
+    ownReach: new Float64Array(nodes.length * C).fill(1), cfMass: new Float64Array(nodes.length * C), classValue: new Float64Array(nodes.length * C) };
+  assert.deepEqual(result.utility, labUtilityOf(request.prizes));
+  const { keys, ...figures } = result.icmClip;
+  // (not vacuous: it clipped)
+  assert.ok(figures.cells > 0 && figures.clippedMass > 0 && figures.correction > 0 && figures.clippedShare > 0, JSON.stringify(figures));
+  const it = await served(t);
+  assert.equal(writeCachedResult(hash, encodeResult(result), { dir: it.cache }), true);
+  const { solveId } = (await it.json('POST', 'preflop-solve', THREE_ICM)).preflop;
+  const done = await it.json('GET', `preflop-solve?id=${solveId}`);
+  assert.deepEqual([done.preflop.state, done.summary.seats, done.summary.utility.kind, it.made.length], ['done', 3, 'icm', 0]);
+  assert.deepEqual(done.summary.icmClip, figures, 'over HTTP');
+  it.gate.closed = true;
+  assert.deepEqual(await it.json('GET', `preflop-solve?id=${solveId}`), { status: 409, ok: false, code: 'GRID_LOCKED' }, 'locked');
+  it.gate.closed = false;
+  const reader = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
+  const hit = await reader.service.preflopSolve(THREE_ICM, () => {});
+  assert.deepEqual([hit.preflop.state, reader.made.length], ['done', 0]);
+  assert.deepEqual((await reader.service.preflopStatus(hit.preflop.solveId, () => {})).summary.icmClip, figures, 'from the disk');
+  reader.gate.closed = true;
+  assert.equal(await codeOf(reader.service.preflopStatus(hit.preflop.solveId, () => {})), 'GRID_LOCKED', 'locked on the disk reader');
+});
+
 test('the routes: shapes, ids of one kind on the routes of another, the place a start asks for', async (t) => {
   const it = await served(t);
   const id = `preflop-${'a'.repeat(24)}`;
@@ -309,6 +547,9 @@ test('the routes: shapes, ids of one kind on the routes of another, the place a 
     ['GET', `solve?id=${id}`], ['GET', `pushfold-solve?id=${id}`], ['POST', 'stop', { solveId: id }], ['POST', 'node', { solveId: id, path: [] }],
     ['POST', 'deal', { solveId: id }], ['POST', 'grade', { solveId: id, path: [], side: 0, hand: ['As', 'Ad'], action: 0, revision: 1 }], ['POST', 'pushfold-stop', { id }],
     ['POST', 'pushfold-node', { id, key: 'x' }], ['POST', 'solve', { spotId: id }],
+    // locks set by hand and their basis (#487 PR-C) are a turn or river spot's: no field of a preflop start, and a preflop id is no spot
+    ['POST', 'preflop-solve', { ...HU, locks: [{ path: [], frequencies: null }] }], ['POST', 'preflop-solve', { ...HU_ICM, basis: { revision: 1 } }],
+    ['POST', 'solve', { spotId: id, locks: [{ path: [], frequencies: null }] }],
   ]) assert.deepEqual(await it.json(method, route, body), usage, `${method} ${route} ${JSON.stringify(body)}`);
   assert.deepEqual(await it.json('GET', `preflop-solve?id=${id}`), { status: 404, ok: false, code: 'LAB_NOT_FOUND' });
   assert.deepEqual(await it.json('POST', 'preflop-stop', { id }), { status: 404, ok: false, code: 'LAB_NOT_FOUND' });
@@ -412,6 +653,48 @@ test('a preflop start replaces a river or a push/fold solve only when it names i
   const preAgain = await it.json('POST', 'preflop-solve', { ...HU, replace: pf.pushfold.id });
   assert.equal(preAgain.preflop.state, 'starting');
   assert.equal(it.pfThreads[0].ended, 1);
+});
+
+test('a river solve with locks set by hand and a preflop solve in prize money share the place: a hit leaves the locks as they are, a start replaces them only by name, and no lock is made of a preflop solve', async (t) => {
+  const it = await served(t, { solver: { preflopJob: stalled } });
+  const settled = (solveId) => until(async () => { const { solve } = await it.json('GET', `solve?id=${solveId}`); return solve.state === 'done' ? solve : null; }, 'the river solve stands');
+  const river = (await it.service.spot(RIVER, () => {})).spotId;
+  const basis = await settled((await it.json('POST', 'solve', { spotId: river, iterations: 5 })).solve.solveId);
+  const root = (await it.json('POST', 'node', { solveId: basis.solveId, path: [], revision: basis.revision })).node;
+  const frequencies = root.actions.map((_, a) => (a === 0 ? 1 : 0));
+  const locks = [{ path: [], frequencies }];
+  const made = await it.json('POST', 'solve', { spotId: river, iterations: 5, replace: basis.solveId, locks, basis: { revision: basis.revision } });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  const locked = await settled(made.solve.solveId);
+  const facts = async () => { const { node, locked: told } = await it.json('POST', 'node', { solveId: locked.solveId, path: [], revision: locked.revision }); return [node.locked, told.nodes]; };
+  const [, child] = it.made;
+  const heard = child.types();
+  // a preflop start that does not name it: told which decisions are locked, not at what frequencies
+  const occupied = await it.json('POST', 'preflop-solve', HU_ICM);
+  assert.deepEqual([occupied.status, occupied.code, occupied.solve.solveId, occupied.solve.locks], [409, 'LAB_OCCUPIED', locked.solveId, { paths: [[]], nodes: 1 }]);
+  assert.doesNotMatch(JSON.stringify(occupied), /frequencies|strategy|lockBases|hash/);
+  // a result in prize money that is there already takes nothing, though the start names the locked solve
+  const cached = { ...HU_ICM, stacksBb: [16, 15] };
+  writeCachedResult(hashOf(cached), resultBytes(cached), { dir: it.cache });
+  const hit = await it.json('POST', 'preflop-solve', { ...cached, replace: locked.solveId });
+  assert.deepEqual([hit.preflop.state, hit.preflop.limitMs], ['done', null]);
+  assert.deepEqual([child.terminateCalls, child.types(), it.made.length], [0, heard, 2]);
+  assert.deepEqual(await facts(), [true, 1]);
+  // named by a start that is to be solved: the locked solve is over, and the preflop child is told nothing of the locks
+  const started = await it.json('POST', 'preflop-solve', { ...HU_ICM, replace: locked.solveId });
+  assert.equal(started.preflop.state, 'starting');
+  assert.equal(child.terminated, true);
+  assert.deepEqual(await it.json('GET', `solve?id=${locked.solveId}`), { status: 404, ok: false, code: 'LAB_NOT_FOUND' });
+  const preflop = started.preflop.solveId;
+  await until(async () => (await it.state(preflop)) === 'running');
+  const [start] = it.made[2].posted;
+  assert.deepEqual([start.type, start.request.utility, Object.hasOwn(start, 'locks')], ['preflopStart', ICM_UTILITY, false]);
+  // no lock is made of a preflop solve, new or kept, and it is not let go of for one
+  const stale = { status: 409, ok: false, code: 'LAB_STALE', reason: 'lock-basis' };
+  for (const [replace, asked] of [[preflop, { locks, basis: { revision: 1 } }], [preflop, { locks: [{ path: [], frequencies: null }] }], [locked.solveId, { locks, basis: { revision: locked.revision } }]]) {
+    assert.deepEqual(await it.json('POST', 'solve', { spotId: river, replace, ...asked }), stale);
+  }
+  assert.deepEqual([await it.state(preflop), it.made[2].terminateCalls, it.made[2].types(), it.made.length], ['running', 0, ['preflopStart'], 3]);
 });
 
 test('with a preflop solve in the place: a push/fold start without its table and a flop start too large leave it; a river start refused for its size has ended it first (main\'s orders)', async (t) => {
@@ -600,10 +883,11 @@ test('a game of this store: one thread from the start when it is there; noticed 
 });
 
 // ---------------------------------------------------------------- commit, stop, and what is shown
-test('a result held while the solve is stopped, replaced, ended or lost goes nowhere; a stop is answered as the solve is', async (t) => {
-  for (const how of ['stop', 'replace', 'dispose', 'lose', 'error']) {
+test('a result held while the solve is stopped, replaced, ended or lost goes nowhere, chip or in prize money; a stop is answered as the solve is', async (t) => {
+  // (implementation review r1: a result in prize money too)
+  for (const [how, body] of ['stop', 'replace', 'dispose', 'lose', 'error'].flatMap((x) => [[x, HU], [x, HU_ICM]])) {
     const it = lab(t);
-    const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+    const { solveId } = (await it.service.preflopSolve(body, () => {})).preflop;
     const release = it.made[0].hold((message) => message.result?.bytes !== undefined);
     await until(async () => (await it.state(solveId)) === 'finishing');
     // (the result's bytes are made and held, on their way)
@@ -628,7 +912,7 @@ test('a result held while the solve is stopped, replaced, ended or lost goes now
     if (how === 'dispose') continue;
     // nothing of it was kept anywhere: the same request is solved again, by a child of its own
     const made = it.made.length;
-    const again = (await it.service.preflopSolve({ ...HU, ...(place ? { replace: place } : {}) }, () => {})).preflop;
+    const again = (await it.service.preflopSolve({ ...body, ...(place ? { replace: place } : {}) }, () => {})).preflop;
     assert.notEqual(again.solveId, solveId, how);
     assert.equal(again.state, 'starting', `${how}: not a hit`);
     assert.equal(it.made.length, made + 1, how);
@@ -1007,6 +1291,314 @@ test('the checks of a start come in their order: the tables there, then the memo
   assert.deepEqual([none.code, none.needed, none.limit], ['LAB_TOO_LARGE', one, one - 1]);
 });
 
+// (implementation review r2) The admission runs on the service's own thread, which also looks for a game on its timer. A
+// nine-seat solve in prize money made its end-state values (the ICM of every outcome of every end) anew for every holder of
+// every thread count it tried: seconds where a chip admission takes a fraction of one. It makes them once.
+test('B2b: a nine-seat admission in prize money tries its thread counts on end-state values made once, near what a chip one takes', async (t) => {
+  const tables = fresh('tables');
+  const file = path.join(tables, 'allin3-v1.bin');
+  fs.writeFileSync(file, '');
+  fs.truncateSync(file, tableBytes(3));
+  const NINE = { seats: 9, stacksBb: Array(9).fill(100), anteBbPercent: 100, payouts: null };
+  const NINE_ICM = { ...NINE, payouts: 'mtt-ft-9' };
+  const needed = new Map([[NINE, allowanceOf(NINE, 1)], [NINE_ICM, allowanceOf(NINE_ICM, 1)]]);
+  // five counts tried, none fits: refused with what one thread needs
+  const refusal = async (body) => {
+    const it = lab(t, { pushFoldTablesDir: tables, memory: () => 1000, threads: () => 5 });
+    const started = performance.now();
+    const refused = await errorOf(it.service.preflopSolve(body, () => {}));
+    const ms = performance.now() - started;
+    assert.deepEqual([refused.code, refused.needed, it.made.length], ['LAB_TOO_LARGE', needed.get(body), 0]);
+    return ms;
+  };
+  // the least of two each, in turn (a busy machine slows both)
+  const chip = [];
+  const icm = [];
+  for (let k = 0; k < 2; k += 1) { chip.push(await refusal(NINE)); icm.push(await refusal(NINE_ICM)); }
+  const [c, i] = [Math.min(...chip), Math.min(...icm)];
+  t.diagnostic(`admission of nine seats on five counts: chip ${chip.map(Math.round)} ms, prize money ${icm.map(Math.round)} ms`);
+  assert.ok(i < 2.5 * c, `the admission in prize money took ${Math.round(i)} ms, in chips ${Math.round(c)} ms`);
+});
+
+// (#498 PR-B2b, the coordinator's ruling on B10, DESIGN §13.6) A seven- to nine-seat ICM estimate counts its workers' native bytes:
+// a nine-seat solve in prize money that one thread fitted on before (1.7 x the estimate of 189b77e1) is refused now, with what one
+// thread needs by the new estimate and the limit it was held to.
+test('B2b: a nine-seat solve in prize money that one thread fitted before is refused with what one thread needs now and the limit', async (t) => {
+  const tables = fresh('tables');
+  const file = path.join(tables, 'allin3-v1.bin');
+  fs.writeFileSync(file, '');
+  fs.truncateSync(file, tableBytes(3));
+  const NINE_ICM = { seats: 9, stacksBb: Array(9).fill(100), anteBbPercent: 100, payouts: 'mtt-ft-9' };
+  const before = Math.ceil(1.7 * 1724105424); // one thread, 189b77e1's estimate
+  const needed = allowanceOf(NINE_ICM, 1);
+  assert.ok(needed > before, `${needed} bytes now against ${before} before`);
+  const it = lab(t, { pushFoldTablesDir: tables, memory: () => before, threads: () => 5 });
+  const refused = await errorOf(it.service.preflopSolve(NINE_ICM, () => {}));
+  assert.deepEqual([refused.code, refused.reason, refused.needed, refused.limit, it.made.length], ['LAB_TOO_LARGE', 'memory', needed, before, 0]);
+  // a chip solve of the same table is admitted on one thread's allowance of before (its estimate has no native bytes): it passes the
+  // memory and is refused only when the table, a sparse file of the right size, is read (the closed check of PR-B2b: the control
+  // names the step it reaches, and the allowance is pinned to its bytes of 189b77e1)
+  const CHIP_ONE_THREAD = 2812776178;
+  assert.equal(allowanceOf({ ...NINE_ICM, payouts: null }, 1), CHIP_ONE_THREAD);
+  const chip = lab(t, { pushFoldTablesDir: tables, memory: () => CHIP_ONE_THREAD, threads: () => 5 });
+  const read = await errorOf(chip.service.preflopSolve({ ...NINE_ICM, payouts: null }, () => {}));
+  assert.deepEqual([read.code, read.table, chip.made.length], ['PFLAB_TABLE_MISMATCH', 'triple', 0]);
+});
+
+// (implementation review r3–r4) The admission runs on the service's thread, which looks for a game on a timer while a solve lives
+// (DESIGN §11.5 ①). It stays synchronous, as B2a's (nothing else comes in between its steps), and looks for a game itself before each
+// step: the estimator, each count it tries, and the reading of the tables. A live solve on five threads, the watch always due
+// (gameEveryMs 0) and no game: every look asks whether a game is under way, and nothing else of this start does.
+const sparseTriple = () => {
+  const tables = fresh('tables');
+  const file = path.join(tables, 'allin3-v1.bin');
+  fs.writeFileSync(file, '');
+  fs.truncateSync(file, tableBytes(3));
+  return tables;
+};
+async function lookingLab(t, memory, extra = {}) {
+  const counts = { looks: 0, memory: 0, counting: false };
+  const it = lab(t, { pushFoldTablesDir: sparseTriple(), solver: { preflopJob: stalled }, threads: () => 5, limits: { ...LAB_LIMITS, gameEveryMs: 0 },
+    // (the start's first read is the memory: from then on, until its answer, the asks are its looks — its admission is synchronous, so
+    // no timer runs before the answer is had)
+    memory: () => { counts.memory += 1; counts.counting = true; counts.looks = 0; return memory(); },
+    playing: () => { if (counts.counting) counts.looks += 1; return false; }, ...extra });
+  // the live solve, heads-up on five threads (all of them fit)
+  const big = () => 2 ** 50;
+  const live = memory;
+  memory = big;
+  const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+  await until(async () => (await it.service.preflopStatus(solveId, () => {})).preflop.state === 'running', 'the live solve runs');
+  memory = live;
+  const ask = async (body) => {
+    counts.memory = 0;
+    counts.looks = 0;
+    const error = await errorOf(it.service.preflopSolve(body, () => {}));
+    counts.counting = false;
+    return { code: error.code, looks: counts.looks, memory: counts.memory };
+  };
+  return { it, ask, solveId };
+}
+test('B2b: an admission looks for a game before each of its steps (the estimator, each count it tries, the tables), and reads the memory once', async (t) => {
+  const SIX_ICM = { seats: 6, stacksBb: Array(6).fill(40), anteBbPercent: 100, payouts: 'sng-50-30-20' };
+  assert.ok(allowanceOf(SIX_ICM, 2) > allowanceOf(SIX_ICM, 1));
+  // none of five counts fits: the estimator, then five counts; one thread fits, not two: the estimator, five counts and the tables
+  // (this one is not the committed table: nothing starts); all five fit: the estimator, the first count and the tables
+  for (const [memory, code, looks] of [[1000, 'LAB_TOO_LARGE', 1 + 5], [allowanceOf(SIX_ICM, 1), 'PFLAB_TABLE_MISMATCH', 1 + 5 + 1], [2 ** 50, 'PFLAB_TABLE_MISMATCH', 1 + 1 + 1]]) {
+    const { it, ask, solveId } = await lookingLab(t, () => memory);
+    assert.deepEqual(await ask(SIX_ICM), { code, looks, memory: 1 }, `memory ${memory}`);
+    // (the live solve is not touched: the start was refused before the place was looked at)
+    assert.equal(it.made.length, 1);
+    assert.equal((await it.service.preflopStatus(solveId, () => {})).preflop.state, 'running');
+  }
+});
+
+test('B2b: an admission\'s looks leave alone a live solve with no game watch (a turn or river solve): its child is told nothing', async (t) => {
+  // a game under way, the watch always due: a look that took a river solve for a watched one would tell its child to go on one thread
+  const it = lab(t, { playing: () => true, limits: { ...LAB_LIMITS, gameEveryMs: 0 }, memory: () => 2 ** 50 });
+  const river = (await it.service.spot(RIVER, () => {})).spotId;
+  await it.service.solve({ spotId: river, iterations: 1000 });
+  await until(() => it.made[0]?.posted.length > 0, 'the river solve is started');
+  // admitted, its tables read; the place is the river solve's, not named: refused
+  assert.equal(await codeOf(it.service.preflopSolve(HU, () => {})), 'LAB_OCCUPIED');
+  await ticks();
+  assert.equal(it.made.length, 1);
+  assert.deepEqual(it.made[0].types().filter((type) => type === 'threads'), []);
+});
+
+test('B2b: the threads there are are read once by an admission: a lookup that answers while it runs does not change the start it makes', async (t) => {
+  // A cold service: the threads there are are the formula's until the lookup answers. It answers as the admission begins (when the
+  // memory is read): the start carries the formula's count all the same, and its allowance is that count's.
+  let answer = null;
+  const counted = new Promise((resolve) => { answer = resolve; });
+  const it = lab(t, { threads: () => counted, memory: () => { answer(solverThreads() + 1); return 2 ** 50; } });
+  const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+  await until(() => it.made[0]?.posted.length > 0, 'the start is posted');
+  const start = it.made[0].posted[0];
+  assert.deepEqual([start.type, start.workers, start.maxBytes], ['preflopStart', solverThreads(), allowanceOf(HU, solverThreads())]);
+  await it.service.preflopStop(solveId);
+  // (the lookup answered: the next start takes its count)
+  await it.over(solveId);
+  await counted;
+  const again = (await it.service.preflopSolve({ ...HU, stacksBb: [20, 20] }, () => {})).preflop;
+  await until(() => it.made[1]?.posted.length > 0, 'the second start is posted');
+  assert.equal(it.made[1].posted[0].workers, solverThreads() + 1);
+  await it.service.preflopStop(again.solveId);
+});
+
+test('B2b: while a nine-seat admission in prize money runs, a live solve\'s game watch is looked at between its steps, not only after it', async (t) => {
+  const NINE_ICM = { seats: 9, stacksBb: Array(9).fill(100), anteBbPercent: 100, payouts: 'mtt-ft-9' };
+  const times = [];
+  const { ask } = await lookingLab(t, () => 1000, { playing: () => { times.push(performance.now()); return false; } });
+  times.length = 0;
+  const startedAt = performance.now();
+  assert.equal((await ask(NINE_ICM)).code, 'LAB_TOO_LARGE');
+  const endedAt = performance.now();
+  const during = times.filter((at) => at >= startedAt && at <= endedAt);
+  const marks = [startedAt, ...during, endedAt];
+  const longest = Math.max(...marks.slice(1).map((at, k) => at - marks[k]));
+  t.diagnostic(`nine-seat admission in prize money: ${Math.round(endedAt - startedAt)} ms, ${during.length} looks, the longest without one ${Math.round(longest)} ms`);
+  // one step at a time: the estimator (the tree, its end-state values) or one count, not the whole of them (six steps)
+  assert.ok(during.length >= 6 && longest < 0.75 * (endedAt - startedAt), `${during.length} looks, the longest gap ${Math.round(longest)} ms of ${Math.round(endedAt - startedAt)} ms`);
+});
+
+// (implementation review r5) Which live solve an admission looks at, and when: a flop's or a preflop's with a game watch, when its watch
+// is due as the timer has it (the child heard the last notice; the watch not looked at for `gameEveryMs`); not a turn or river solve's,
+// not one let go of.
+const threadsTold = (child) => child.types().filter((type) => type === 'threads').length;
+test('B2b: an admission\'s looks leave alone a river solve that started before the game: its child is told nothing', async (t) => {
+  let game = false;
+  const it = lab(t, { playing: () => game, limits: { ...LAB_LIMITS, gameEveryMs: 0 }, memory: () => 2 ** 50 });
+  const river = (await it.service.spot(RIVER, () => {})).spotId;
+  await it.service.solve({ spotId: river, iterations: 1000 });
+  await until(() => it.made[0]?.posted.length > 0, 'the river solve is started');
+  const [child] = it.made;
+  // (on more than one thread: told of a game, it would be told to go on one)
+  assert.ok(child.posted[0].workers > 1);
+  // (its progress is held: that is the river solve's own way to hear of a game; this is the admission's)
+  child.hold((message) => message.event === 'progress');
+  await ticks();
+  const before = threadsTold(child);
+  game = true;
+  assert.equal(await codeOf(it.service.preflopSolve(HU, () => {})), 'LAB_OCCUPIED');
+  await ticks();
+  assert.deepEqual([it.made.length, threadsTold(child)], [1, before]);
+});
+
+async function runningFlop(t, options) {
+  const it = lab(t, { limits: { ...LAB_LIMITS, gameEveryMs: 0 }, ...options });
+  const spot = (await it.service.spot(FLOP, () => {})).spotId;
+  const flop = (await it.service.editSpot({ spotId: spot, ranges: QUICK }, () => {})).spotId;
+  const flopId = (await it.service.solve({ spotId: flop, iterations: 1000 })).solveId;
+  await until(async () => (await it.service.status(flopId)).state === 'running', 'the flop runs');
+  return { it, flopId, child: it.made[0] };
+}
+test('B2b: an admission\'s looks leave alone a flop solve that failed and was let go of, still the one in the place', async (t) => {
+  let game = false;
+  const { it, flopId, child } = await runningFlop(t, { playing: () => game, memory: () => 2 ** 50 });
+  assert.ok(child.posted[0].workers > 1);
+  child.hold((message) => message.event === 'progress');
+  // it fails: asked nothing, it is let go of at once (its child ended, its game timer cleared), and stays the one in the place
+  child.emit('message', { event: 'failed', code: 'LAB_FAILED', status: { phase: 'iterating', iteration: 1, maxIterations: 1000, elapsedMs: 1 } });
+  await until(() => child.terminated, 'the failed flop\'s child is ended');
+  assert.equal((await it.service.status(flopId)).state, 'failed');
+  const before = threadsTold(child);
+  game = true;
+  await codeOf(it.service.preflopSolve(HU, () => {}));
+  await ticks();
+  assert.equal(threadsTold(child), before);
+});
+
+test('B2b: an admission looks at a live flop solve\'s game watch as at a preflop one\'s, step by step', async (t) => {
+  const counts = { looks: 0, counting: false };
+  let memory = 2 ** 50;
+  const { it, flopId } = await runningFlop(t, { threads: () => 5, memory: () => { counts.counting = true; counts.looks = 0; return memory; },
+    playing: () => { if (counts.counting) counts.looks += 1; return false; } });
+  memory = 1000;
+  // (a preflop start that does not name the flop is refused as it comes: the place is the flop's) none of five counts fits: the
+  // estimator and five counts, each looked before
+  assert.equal(await codeOf(it.service.preflopSolve({ ...HU, replace: flopId }, () => {})), 'LAB_TOO_LARGE');
+  counts.counting = false;
+  assert.equal(counts.looks, 1 + 5);
+});
+
+test('B2b: an admission looks at a game watch only when it is due: not before `gameEveryMs`, not while the child has not heard the last notice', async (t) => {
+  // not due yet: looked at as the solve started, a minute is not over
+  {
+    const { ask } = await lookingLab(t, () => 1000, { limits: { ...LAB_LIMITS, gameEveryMs: 60_000 } });
+    assert.deepEqual(await ask({ ...HU, stacksBb: [20, 20] }), { code: 'LAB_TOO_LARGE', looks: 0, memory: 1 });
+  }
+  // a notice its child has not heard (a child that never says it heard one): the watch waits for it
+  {
+    let game = false;
+    let counting = false;
+    let looks = 0;
+    let memory = 2 ** 50;
+    const deaf = (post) => ({ handle(message) {
+      if (message.type === 'preflopStart') post({ id: message.id, ok: true, result: { status: { phase: 'iterating', iteration: 0, maxIterations: 3000, elapsedMs: 1 } }, notices: 0 });
+    } });
+    const it = lab(t, { solver: { preflopJob: deaf }, threads: () => 5, limits: { ...LAB_LIMITS, gameEveryMs: 0 },
+      memory: () => { counting = true; looks = 0; return memory; }, playing: () => { if (counting) looks += 1; return game; } });
+    const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+    await until(async () => (await it.state(solveId)) === 'running', 'the live solve runs');
+    // a game: its watch tells the child once, and the child does not say it heard
+    game = true;
+    await until(() => threadsTold(it.made[0]) === 1, 'the child is told of the game');
+    game = false;
+    memory = 1000;
+    assert.equal(await codeOf(it.service.preflopSolve({ ...HU, stacksBb: [20, 20] }, () => {})), 'LAB_TOO_LARGE');
+    counting = false;
+    assert.deepEqual([looks, threadsTold(it.made[0])], [0, 1]);
+  }
+});
+
+// (implementation review r4) A start that waited for its turn while a result of its spec was committed (by this service's solve, or,
+// as here, by another store's service: the cache is the user's, store or not) is answered with that result: the same as it would have
+// been had it come a moment later, and nothing is solved again.
+test('B2b: a start that waited for its turn while a result of its spec was committed is answered with it, not solved again', async (t) => {
+  const it = lab(t, { pushFoldTablesDir: fresh('none') });
+  let open = null;
+  const held = new Promise((resolve) => { open = resolve; });
+  it.gate.before = () => held;
+  // first in line: a start that names a flop, held at the gate as its turn comes (it is refused then: no three-seat table here)
+  const first = codeOf(it.service.preflopSolve({ seats: 3, stacksBb: [15, 15, 15], anteBbPercent: 0, payouts: null, replace: 'flop-x' }, it.send));
+  await ticks();
+  // then the heads-up start: no result yet as it comes, so it waits in line
+  const second = it.service.preflopSolve(HU, () => {});
+  await ticks();
+  // meanwhile, the result is committed (as another service would)
+  assert.equal(writeCachedResult(hashOf(HU), resultBytes(HU), { dir: it.cache }), true);
+  open();
+  assert.notEqual(await first, null);
+  const { preflop } = await second;
+  assert.deepEqual([preflop.state, preflop.limitMs, it.made.length], ['done', null, 0]);
+  // (the same as a start that comes now)
+  assert.equal((await it.service.preflopSolve(HU, () => {})).preflop.state, 'done');
+});
+
+test('B2b: a start that cleared the place while a result of its spec was committed is answered with it as a start that took the place, not solved again', async (t) => {
+  const it = lab(t, { solver: { preflopJob: stalled }, limits: { ...LAB_LIMITS, terminateMs: 60_000 } });
+  const old = (await it.service.preflopSolve({ ...HU, stacksBb: [20, 20] }, () => {})).preflop.solveId;
+  await until(async () => (await it.state(old)) === 'running', 'the solve in the place runs');
+  // its child takes its time to be gone once it is asked to
+  const [child] = it.made;
+  let gone = null;
+  const going = new Promise((resolve) => { gone = resolve; });
+  child.terminate = async () => { child.terminateCalls += 1; await going; child.terminated = true; return 1; };
+  const start = it.service.preflopSolve({ ...HU, replace: old }, () => {});
+  await until(() => child.terminateCalls === 1, 'the child in the place is asked to end');
+  // meanwhile, the result of the start's spec is committed (as the service of another store, on the same cache, would)
+  assert.equal(writeCachedResult(hashOf(HU), resultBytes(HU), { dir: it.cache }), true);
+  gone();
+  const { preflop } = await start;
+  // No child for it: its answer is the result, as a start that took the place and was over at once (its deadline said, as any start
+  // that took the place says it), so that the page lets go of what the place held, as for a start.
+  assert.deepEqual([preflop.state, preflop.limitMs, it.made.length], ['done', LAB_LIMITS.preflop.deadlineMs.headsUp, 1]);
+  assert.equal(await codeOf(it.service.preflopStatus(old, () => {})), 'LAB_NOT_FOUND');
+  assert.equal((await it.service.preflopStatus(preflop.solveId, () => {})).summary.seats, 2);
+});
+
+// (the closed check of PR-B2b) The same for a start that names a flop solve: its turn asks the gate again once the flop's child is
+// gone (the fourth pass), and looks for a committed result after that pass. A result committed while that pass is held is found: the
+// answer is it, as a start that took the place, and no preflop child is made. If the run opens at that pass, nothing is made either.
+test('B2b: a start that names a flop finds a result committed while the gate after the flop is gone is held, and makes no child; a run open there, nothing', async (t) => {
+  for (const open of [false, true]) {
+    const it = await withFlop(t);
+    it.gate.passed = 0;
+    if (open) it.gate.closeAfter = 4;
+    it.gate.before = async (pass) => { if (pass === 4) assert.equal(writeCachedResult(hashOf(HU), resultBytes(HU), { dir: it.cache }), true); };
+    const answer = await it.json('POST', 'preflop-solve', { ...HU, replace: it.flopId });
+    it.gate.before = null;
+    assert.deepEqual([it.made.length, it.made[0].terminateCalls > 0], [1, true], `the flop's child alone, ended (run open: ${open})`);
+    if (open) {
+      assert.deepEqual(answer, LOCKED_ANSWER);
+      continue;
+    }
+    assert.deepEqual([answer.status, answer.preflop.state, answer.preflop.limitMs, it.gate.passed], [200, 'done', LAB_LIMITS.preflop.deadlineMs.headsUp, 5]);
+    assert.equal((await it.service.preflopStatus(answer.preflop.solveId, () => {})).summary.seats, 2);
+  }
+});
+
 // ---------------------------------------------------------------- what is told of a solve, and what is held (mutations that lived)
 test('a table that is not of its size by the time it is read is read no further than its size, and refused as not the committed one', async (t) => {
   const THREE = { seats: 3, stacksBb: [15, 15, 15], anteBbPercent: 0, payouts: null };
@@ -1029,7 +1621,7 @@ test('a table that is not of its size by the time it is read is read no further 
   assert.equal(it.made.length, 0);
 });
 
-test('the committed three-seat table with a byte more or a byte less is not it: the read looks one byte past the table, and wants all of it', { skip: process.env.PF_ALLIN3_FILE ? false : 'set PF_ALLIN3_FILE to the built three-way table to run this check' }, async (t) => {
+test('the committed three-seat table with a byte more or a byte less is not it: the read looks one byte past the table, and wants all of it; a start on the table itself carries the deadline of three seats or more, twice that in prize money', { skip: process.env.PF_ALLIN3_FILE ? false : 'set PF_ALLIN3_FILE to the built three-way table to run this check' }, async (t) => {
   const THREE = { seats: 3, stacksBb: [15, 15, 15], anteBbPercent: 0, payouts: null };
   const tables = fresh('tables');
   const file = path.join(tables, 'allin3-v1.bin');
@@ -1052,6 +1644,11 @@ test('the committed three-seat table with a byte more or a byte less is not it: 
   assert.equal(it.made.length, 1);
   assert.deepEqual([started.preflop.limitMs, it.made[0].posted[0].deadlineMs], [LAB_LIMITS.preflop.deadlineMs.more, LAB_LIMITS.preflop.deadlineMs.more]);
   assert.notEqual(LAB_LIMITS.preflop.deadlineMs.more, LAB_LIMITS.preflop.deadlineMs.headsUp);
+  // (#498 PR-B2b) in prize money, twice that, in its place
+  const icm = await it.service.preflopSolve({ ...THREE, payouts: 'sng-50-30-20', replace: started.preflop.solveId }, () => {});
+  assert.equal(icm.preflop.state, 'starting');
+  assert.deepEqual([icm.preflop.limitMs, it.made[1].posted[0].deadlineMs], [2 * LAB_LIMITS.preflop.deadlineMs.more, 2 * LAB_LIMITS.preflop.deadlineMs.more]);
+  assert.deepEqual(it.made[1].posted[0].request.utility, labUtilityOf([5000, 3000, 2000]));
 });
 
 test('what a child says of its solve is told field by field: a phase it does not know, or a count that is not a whole number, is not', async (t) => {

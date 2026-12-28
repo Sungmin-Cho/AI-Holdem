@@ -189,7 +189,8 @@ test('a mass is right to what its additions are counted to allow, wherever it st
       const difference = new Float64Array(1);
       terminals.pairMass(0, rq, rr, difference);
       assert.equal(mass[0], difference[0], `${who}, ${weight}`);
-      if (difference[0] !== sum(new Array(720).fill(weight))) otherwise += 1;
+      // Counted where a threshold a hundred times as high would sum again: elsewhere the two numbers tell nothing apart.
+      if (720 * weight < 0.1 * (72 + 720 * weight) && difference[0] !== sum(new Array(720).fill(weight))) otherwise += 1;
     }
     assert.ok(small > 100 && small < 190, `${small}`);
     assert.ok(otherwise > 10, `${otherwise}: summed again it would be another number`);
@@ -311,6 +312,35 @@ test('prizes: a table of three splits the same money whatever happens; the pot i
     }
     for (const p of [0, 1, 2]) assert.ok(model.potValue(p) > 0);
   }
+});
+
+test('prizes: two ends are no further apart than the largest stack there can be after the hand, a seat out of it counted', () => {
+  // What the least share of a mass is chosen by (threeway-solution.js facingShare). In chips it is the pot and the three stacks;
+  // with a large stack out of the hand prize money can be further apart than that.
+  const spots = [
+    { pot: 3, stack: 1, starts: [2, 2, 2, 2000], behind: [1, 1, 1, 2000], payouts: [5000, 5000] },
+    { pot: 6, stack: 2, starts: [4, 4, 4, 100], behind: [2, 2, 2, 100], payouts: [6000, 4000] },
+    { pot: 9, stack: 17.5, starts: [20, 20, 21, 30, 25, 15], behind: [17.5, 17.5, 17.5, 30, 25, 14.5], payouts: [5000, 3000, 2000] },
+    { pot: 8, stack: 5, starts: [7.5, 7.5, 7.5, 0.7], behind: [5, 5, 5, 0.2], payouts: [6500, 3500] },
+  ];
+  const spread = spots.map(({ pot, stack, starts, behind, payouts }) => {
+    assert.ok(Math.abs(sum(starts) - sum(behind) - pot) <= 1e-9, 'every chip of the pot came from a seat');
+    const model = threewayModel({ pot, stack, utility: { kind: 'icm', stacks: behind, starts, payouts, seats: [0, 1, 2] } });
+    const values = [[], [], []];
+    let largest = 0;
+    const amounts = [0, stack / 2, stack];
+    for (const a of amounts) for (const b of amounts) for (const c of amounts) for (let W = 1; W < 8; W += 1) {
+      const commit = [a, b, c];
+      const winners = [0, 1, 2].filter((p) => (W >> p) & 1);
+      const share = (pot + a + b + c) / winners.length;
+      largest = Math.max(largest, ...behind.map((chips, seat) => (seat > 2 ? chips : chips - commit[seat] + (winners.includes(seat) ? share : 0))));
+      for (const p of [0, 1, 2]) values[p].push(model.value(p, commit, W));
+    }
+    const apart = Math.max(...values.map((list) => Math.max(...list) - Math.min(...list)));
+    assert.ok(apart <= largest * (1 + 1e-9), `${apart} apart, ${largest} at the most`);
+    return apart / (pot + 3 * stack);
+  });
+  assert.ok(spread[0] > 100 && spread[1] > 3, `${spread}: times the pot and the three stacks`);
 });
 
 test('prizes: an amount that is no whole unit is not rounded to one', () => {

@@ -24,6 +24,10 @@ import { CONVERGED_SHARE, DISPLAY_BANDS, nodeAt, SOLUTION_LIMITS } from '../trai
 import { pairMass } from '../training/solver/cfr.js';
 import { checkBlocking, FILL_SUM, LOCK_LIMITS, lockDigest } from '../training/solver/locks.js';
 import { checkPolicyCalls, EXPLOIT_POLICY_IDS, exploitRequestHash, policyCalls, replayOf, seedPlan } from '../training/solver/exploit.js';
+import { admitThreeway, THREEWAY_DEADLINES, threewayMostEnds } from '../training/solver/threeway-limits.js';
+import { editedThreewayContext, threewayPresetOptions, threewayPresetSpot } from '../training/solver/threeway-presets.js';
+import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
+import { threewayModel } from '../training/solver/threeway-utility.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { resolveCurrentSession } from '../engine/session-catalog.js';
 import { emptyTendency, observeTendency, tendencyView } from '../training/exploit/observed.js';
@@ -34,6 +38,7 @@ import { createPushFoldLab } from './pushfold-lab-service.js';
 import { loadVerifiedPushFoldTables, pushFoldTablesStatus, TRIPLE_FILE } from './pushfold-tables.js';
 import { icmCalculator } from '../training/pushfold/pf-lab-icm.js';
 import { admitExploit, admitLab, admitLocks } from './lab-solver-job.js';
+import { threewayRoundTripMs } from './lab-solver-threeway.js';
 import { LAB_MEMORY_BOUNDS_MB } from '../training/pushfold/pf-lab-job.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 import { PUSHFOLD_LIMITS } from './pushfold-lab-service.js';
@@ -41,8 +46,8 @@ import { createIcmSlot, ICM_LIMITS } from './lab-icm-slot.js';
 import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
 import { APART_KIND, apartRow, appendTrainerRow, countApart, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
-import { labDescriptor, labSpecOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
-import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
+import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { preflopEstimator } from '../training/preflop-solver/footprint.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
 import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
@@ -55,8 +60,15 @@ import { analysisHands, planRows, runAnalysis, startAnalysisWorker, toSolve } fr
 // The id of a flop spot, and of its solve, says that it is one: which way a request about it goes is known from the request
 // alone, however long ago the spot was made. (A turn or river's id is what it always was.)
 const FLOP_MARK = 'flop-';
-/** Whether an id given in a request (whatever it is) is a flop spot's or a flop solve's. */
-export const namesFlop = (value) => typeof value === 'string' && value.startsWith(FLOP_MARK);
+// So does the id of a spot of three players (#521), whatever its street. Its solve is read from the solver's workers and says what
+// each player could still gain, on the turn and the river too, so everything about it goes the way of a flop's: what is said below
+// of a flop (its gate, its queue, its failures) is said of three players as well, unless it says otherwise.
+const THREEWAY_MARK = 'threeway-';
+/** Whether an id given in a request (whatever it is) is of a spot or a solve of three players. */
+export const namesThreeway = (value) => typeof value === 'string' && value.startsWith(THREEWAY_MARK);
+/** Whether an id given in a request (whatever it is) is a flop spot's or a flop solve's, or one of three players. */
+export const namesFlop = (value) => namesThreeway(value) || (typeof value === 'string' && value.startsWith(FLOP_MARK));
+const ofThree = (spec) => spec.kind === 'threeway';
 // A preflop solve's id says so too (#498 PR-B1). It is not a flop's: the gate of a request about a flop does not see it.
 const PREFLOP_MARK = 'preflop-';
 /** Whether a value is a preflop solve's id. */
@@ -147,6 +159,9 @@ export const LAB_LIMITS = Object.freeze({
   // spot there can be (flop-limits.js FLOP_MAX_ACTIONS, every hand in both ranges: 4.2e9 cells) 60 s, 55 s and 50 s. So eight
   // questions, all there may be, are answered within 600 s, and one that goes quiet for 300 s is not at work.
   flop: Object.freeze({ deadlineMs: 30 * 60_000, defaultIterations: 300, maxIterations: 1000, replyMs: 600_000, runGraceMs: 300_000 }),
+  // Three players, on every street: a solve ends at its goal, which the slowest of the spots that are taken came to in 160
+  // iterations. (How long it may last and how long an answer may take: `threewayBounds`.)
+  threeway: Object.freeze({ defaultIterations: 300, maxIterations: 1000 }),
   // How long a request to solve waits for the ones before it: as long as one of those may take to be answered.
   queueMs: 600_000,
   // A preflop solve (#498 PR-B1, DESIGN §11.5): its deadline (twice what one thread is to take, §8: a game makes it one thread at
@@ -158,6 +173,15 @@ export const LAB_LIMITS = Object.freeze({
   // How much of the analyses on record is read to add them up.
   analyses: ANALYSES_LIMITS,
 });
+/** A preflop solve in prize money (#498 PR-B2b, DESIGN §13.7) may take this many times a chip solve's deadline: its §8 target is
+ * twice the chip one's, so this deadline is not shorter than that target. */
+export const PREFLOP_ICM_DEADLINE_FACTOR = 2;
+/** A preflop solve's deadline (ms) under the preflop limits given: two seats' or more seats', PREFLOP_ICM_DEADLINE_FACTOR times that in
+ * prize money (`utility` given). The watchdog, the replies' limit and the child's deadline all come from this one value. */
+export function preflopDeadlineMs(preflopLimits, seats, utility) {
+  const chip = seats === 2 ? preflopLimits.deadlineMs.headsUp : preflopLimits.deadlineMs.more;
+  return utility === undefined ? chip : PREFLOP_ICM_DEADLINE_FACTOR * chip;
+}
 /** The memory a preflop solve is let have: 1.7 times what is estimated (DESIGN §11.9, §12.5). It is checked against the limit before
  * the start, and it is an estimate, not a bound on the child's RSS. The estimate counts what building the model let go of as still
  * held after the build (#498 PR-B2a: measured on macOS); with it B1's 57 runs through the service and the child and 20 more measured
@@ -248,6 +272,67 @@ function lockStatus(status, locks, failed) {
   return { ...told, locks: { paths: structuredClone(locks.paths), nodes: locks.nodes } };
 }
 
+// Why a solve is not started, with the numbers that rests on (three players: training/solver/threeway-limits.js admitThreeway).
+function unfit({ reason = 'memory', bytes, limit, hands, mostHands, solveMs, limitMs, solveBound }) {
+  const more = { memory: { needed: bytes, limit }, 'threeway-time': { hands, mostHands, solveMs, limitMs, solveBound } };
+  return reasoned('LAB_TOO_LARGE', reason, more[reason]);
+}
+// What the progress of a solve of three players says: what its solver said last, and once it failed nothing of what it found.
+const THREEWAY_FOUND = ['gains', 'gainShares', 'maxGainShare', 'measuredAt', 'converged'];
+const THREEWAY_STOPS = [null, 'goal', 'target', 'stopped', 'deadline', 'failed'];
+// What a refusal of its solver that says nothing of the solve gives as its code: there is no such thing to be had of it, or not now.
+const THREEWAY_REFUSALS = new Set([...Object.keys(SOLVER_CODES), 'LAB_SPEC_INVALID', 'LAB_NOT_FOUND', 'LAB_NOT_READY', 'LAB_STALE', 'LAB_BUSY']);
+const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+const isRecord = (value) => value !== null && typeof value === 'object';
+// (Each by its place: a place left empty is passed over by `every`.)
+const threeNumbers = (list) => Array.isArray(list) && list.length === 3 && [0, 1, 2].every((p) => Number.isFinite(list[p]));
+/**
+ * What the service knows of a solve of three players without its solver, from the spot (threeway-spot.js): what the starting pot
+ * is worth to each player (`worth`: what a gain is a share of), and what every status of the solve says besides.
+ */
+function threewayFacts(spot) {
+  const model = threewayModel(spot);
+  const worth = [0, 1, 2].map((p) => model.potValue(p));
+  return { worth, approximate: spot.approximate, icm: spot.utility === null ? {} : { icm: { potValues: worth } },
+    size: { decisions: spot.layout.decisionInstances, hands: spot.hands.map((h) => h.c1.length) } };
+}
+/**
+ * What a solver of three players says of its solve (tools/lab-solver-job.js threewayStatus): one with the fields such a
+ * status has and no other, or null when no solver of this spot could say it. `last`: what it said before (null: its first word).
+ * Its own words are how far it is, why it stopped and what each player could gain; everything else follows from these and from
+ * the spot (threewayFacts), is worked out here, and has to be what it said.
+ * It runs until something stopped it, and an iteration only grows, and only while it runs. What was found is there until the
+ * solve is lost, and one that stands was measured as it came to stand, unless it has yet to iterate.
+ */
+function threewayStatus(status, last, { worth, approximate, icm, size }) {
+  if (!isRecord(status)) return null;
+  const { iteration, target, running, stopped, gains, measuredAt, elapsedMs } = status;
+  if (![iteration, target].every(isCount) || running !== (stopped === null) || !THREEWAY_STOPS.includes(stopped) || !Number.isFinite(elapsedMs)) return null;
+  const stood = last?.iteration ?? 0;
+  if (last?.running ? iteration < stood : iteration !== stood) return null;
+  let found = {};
+  if (THREEWAY_FOUND.some((key) => Object.hasOwn(status, key))) {
+    if (stopped === 'failed') return null;
+    if (running ? measuredAt !== null && !(Number.isSafeInteger(measuredAt) && measuredAt >= 1 && measuredAt <= iteration) : measuredAt !== (iteration || null)) return null;
+    if (measuredAt !== null && !threeNumbers(gains)) return null;
+    const gainShares = measuredAt === null ? null : gains.map((gain, p) => gain / worth[p]);
+    // (The pot may be worth next to nothing to a player: a gain that is a number may have a share that is none.)
+    if (gainShares !== null && !threeNumbers(gainShares)) return null;
+    const maxGainShare = gainShares === null ? null : Math.max(...gainShares);
+    // (Whether that is little enough is said of the strategies it has now, not of earlier ones.)
+    found = { gains: gainShares === null ? null : gains, gainShares, maxGainShare, measuredAt, converged: measuredAt === iteration ? maxGainShare <= CONVERGED_SHARE : null };
+  } else if (!running && stopped !== 'failed') return null;
+  const told = { players: 3, iteration, revision: iteration, target, running, stopped, ...found, approximate, ...icm, elapsedMs, ...size };
+  return Object.keys(told).every((key) => isDeepStrictEqual(status[key], told[key])) ? told : null;
+}
+// The one event such a status is told with.
+const threewayEvent = ({ running, stopped }) => (running ? 'progress' : stopped === 'failed' ? 'failed' : 'done');
+function threewayProgress(status, failed) {
+  const told = { players: 3, ...structuredClone(status) };
+  if (failed) for (const key of THREEWAY_FOUND) delete told[key];
+  return told;
+}
+
 // What the service keeps of a spot is its own: a caller of these methods in the same process (a test, a host) that
 // changes what it was handed changes nothing kept here, and what is kept is never what is handed out.
 function frozenCopy(value) {
@@ -259,13 +344,13 @@ function frozenCopy(value) {
 }
 const handed = (value) => structuredClone(value);
 
-// The two ranges of an edit as plain objects of their own, read without running anything the caller put in them:
+// The ranges of an edit (`count`: one of each player) as plain objects of their own, read without running anything the caller put in them:
 // an index or a weight that is an accessor is refused, not called (what was checked is then what is used). Over
 // HTTP the body is parsed JSON and this changes nothing.
-function editedRanges(ranges) {
+function editedRanges(ranges, count) {
   // (Reading a same-process object can itself throw — a revoked proxy, a proxy that lists a key twice, a trap that
   // throws anything at all: refused too. What was thrown is not looked at; every refusal of `readRanges` is this one.)
-  try { return readRanges(ranges); } catch { throw coded('LAB_SPEC_INVALID', 'ranges'); }
+  try { return readRanges(ranges, count); } catch { throw coded('LAB_SPEC_INVALID', 'ranges'); }
 }
 // The fields of an editor request, read the same way: as data, without running anything the caller put in it.
 function requestFields(input, names) {
@@ -281,15 +366,15 @@ function requestFields(input, names) {
     }));
   } catch { throw coded('LAB_SPEC_INVALID', 'request'); }
 }
-function readRanges(ranges) {
+function readRanges(ranges, count) {
   const refused = () => coded('LAB_SPEC_INVALID', 'ranges');
   // A proxy is refused outright (it can report any shape it likes; the HTTP route never makes one), the pair and each
   // range alike. (types.isProxy runs no trap.)
   if (types.isProxy(ranges) || !Array.isArray(ranges)) throw refused();
-  // Its length read as data too, and nothing past the second slot.
+  // Its length read as data too, and nothing past the last slot.
   const length = Object.getOwnPropertyDescriptor(ranges, 'length');
-  if (!length || !Object.hasOwn(length, 'value') || length.value !== 2 || Object.getOwnPropertyDescriptor(ranges, 2) !== undefined) throw refused();
-  return [0, 1].map((index) => {
+  if (!length || !Object.hasOwn(length, 'value') || length.value !== count || Object.getOwnPropertyDescriptor(ranges, count) !== undefined) throw refused();
+  return Array.from({ length: count }, (_, index) => {
     const slot = Object.getOwnPropertyDescriptor(ranges, index);
     if (!slot || !Object.hasOwn(slot, 'value')) throw refused();
     const map = slot.value;
@@ -366,6 +451,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   const preRecords = new Map();
   const preKept = new Map();
   const preLimits = limits.preflop ?? LAB_LIMITS.preflop;
+  const threeLimits = limits.threeway ?? LAB_LIMITS.threeway;
   // The analysis of a finished tournament (#545): the live run, which holds the place from its first decision to its last, and
   // a record of the last one that is over. Its push/fold solves have a slot of their own, made when the first one comes.
   let run = null;
@@ -378,7 +464,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   const chartOf = (spotKey) => chart(spotKey);
   const trainerRoot = path.join(storeDir, '.training');
   const id = () => randomBytes(12).toString('hex');
-  const idOn = (street) => (street === 'flop' ? `${FLOP_MARK}${id()}` : id());
+  const idOf = (spec) => (ofThree(spec) ? `${THREEWAY_MARK}${id()}` : spec.street === 'flop' ? `${FLOP_MARK}${id()}` : id());
   const open = () => { if (closed) throw coded('LAB_NOT_FOUND', 'the lab is closed'); };
 
   // Failures of the store on the way out (a write that did not happen) under one name the page can word.
@@ -549,7 +635,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // `defaults` are the ranges a preset spot was made with: what the range editor starts from and goes back to, kept
   // through every edit of it. A spot of a played hand has none (it is not edited).
   function keep(entry) {
-    const spotId = idOn(entry.spec.street);
+    const spotId = idOf(entry.spec);
     spots.set(spotId, Object.freeze({ spec: frozenCopy(entry.spec), digest: entry.digest, context: frozenCopy(entry.context), hero: frozenCopy(entry.hero),
       spotKeys: Object.freeze([...entry.spotKeys]), defaults: entry.defaults ? frozenCopy(entry.defaults) : null }));
     while (spots.size > limits.spots) spots.delete(spots.keys().next().value);
@@ -565,27 +651,39 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // What a solve of a street may take: the flop has limits of its own.
   const boundsOf = (street) => (street === 'flop' ? limits.flop
     : { deadlineMs: limits.deadlineMs, defaultIterations: limits.defaultIterations[street], maxIterations: limits.maxIterations, replyMs: limits.replyMs, runGraceMs: limits.runGraceMs });
+  // What a solve of three players may take. Its reads are the longest where a game leaves it one thread: the iteration under way,
+  // the measurement after it (2.81 iterations) and one read, which takes less than an iteration, are under 5 iterations. A
+  // question's time runs from when it is sent, and one is sent at a time (`longRead`).
+  function threewayBounds(spot) {
+    const roundTripMs = threewayRoundTripMs(spot);
+    return { deadlineMs: THREEWAY_DEADLINES[spot.street], ...threeLimits, replyMs: roundTripMs, runGraceMs: roundTripMs };
+  }
   const threadsNow = () => workers ?? solverThreads();
   // What a request asks of the machine for a flop solve (null: what the lab takes by itself). Another street is asked nothing.
-  function settingsOf(street, { threads: count = null, memoryShare = null }) {
-    if (street !== 'flop' && (count !== null || memoryShare !== null)) throw reasoned('LAB_SPEC_INVALID', 'flop-option');
+  function settingsOf(flop, { threads: count = null, memoryShare = null }) {
+    if (!flop && (count !== null || memoryShare !== null)) throw reasoned('LAB_SPEC_INVALID', 'flop-option');
     if (count !== null && !(Number.isInteger(count) && count >= 1 && count <= maxThreads)) throw coded('LAB_SPEC_INVALID', 'threads');
     if (memoryShare !== null && !isMemoryShare(memoryShare)) throw coded('LAB_SPEC_INVALID', 'memory share');
     return { threads: count, memoryShare };
   }
   // What a flop solve gets of what was asked: the threads are at most those asked for (none named: the most that may be),
-  // those there are, and those that fit.
-  const admit = (kernelSpot, settings) => admitFlop(kernelSpot, { threads: Math.min(settings.threads ?? maxThreads, threadsNow()), limit: memory(totalMemory(), settings.memoryShare) });
-  const kernelSpotOf = (spec) => prepareKernelSpot(spec, { maxBytes: Infinity });
+  // those there are, and those that fit. (Three players: `reason` is why it does not start. A flop of three waits for a game to
+  // end, and one that died and left its lock behind is a game here too: `gameRunning`.)
+  function admit(spec, kernelSpot, settings) {
+    const given = { threads: Math.min(settings.threads ?? maxThreads, threadsNow()), limit: memory(totalMemory(), settings.memoryShare) };
+    return ofThree(spec) ? admitThreeway(kernelSpot, { ...given, playing: playing() }) : admitFlop(kernelSpot, given);
+  }
+  const kernelSpotOf = (spec) => (ofThree(spec) ? prepareThreewaySpot(spec) : prepareKernelSpot(spec, { maxBytes: Infinity }));
   /** What a solve of a spot takes and may take, and about how long one iteration of a flop's lasts. */
   function estimateOf({ spec, context }, kernelSpot, settings) {
+    if (ofThree(spec)) return { players: 3, street: spec.street, ...admit(spec, kernelSpot, settings) };
     const flop = spec.street === 'flop';
     // (A played flop decision's spot has its line: what it is, its own templates say, by the depth the hand started with.)
     const { actions, maxActions } = !flop ? { actions: null, maxActions: null }
       : context.origin === 'replay' ? kernelShape(kernelSpot, context.ranges.depthBb)
         : flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth: context.depth });
     const { cells } = kernelSpot.layout;
-    const { fits, threads: count, bytes, limit } = flop ? admit(kernelSpot, settings) : admitLab(kernelSpot, { threads: threadsNow(), limit: memory() });
+    const { fits, threads: count, bytes, limit } = flop ? admit(spec, kernelSpot, settings) : admitLab(kernelSpot, { threads: threadsNow(), limit: memory() });
     // (How long an iteration lasts was measured in chips: a tournament spot's has its own terminals and no lanes, and is
     // said as a multiple of it, a rougher number: perIterationMs.)
     return { street: spec.street, actions, maxActions, cells, bytes, limit, threads: count, fits,
@@ -696,7 +794,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         void retire(entry, 'the solver stopped answering');
       }, entry.bounds.replyMs);
       timer.unref?.();
-      entry.pending.set(requestId, { resolve, reject, timer });
+      entry.pending.set(requestId, { type, resolve, reject, timer });
       try { entry.worker.postMessage({ id: requestId, type, ...body }); } catch {
         clearTimeout(timer);
         entry.pending.delete(requestId);
@@ -767,9 +865,34 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // A flop solve that failed holds what it held at its largest (gigabytes) until its process ends, so that is ended as
   // soon as what was asked of it is answered. What is said of the solve stays: it failed.
   const dismiss = (entry) => { if (entry.flop && entry.failed && entry.pending.size === 0) void retire(entry, 'failed'); };
+  // What a solver of three players says, with what it says of its solve looked at (threewayStatus), or null when that, or its
+  // place, is none it could have. Its start is answered before anything else is told, and an event is the one its status is told with;
+  // that it has heard of a game is the one word that says nothing of its solve. A solve comes to stand, and fails, by an event;
+  // one that stands sets out when it is told to go on, and no event is told of it but that it failed; of one that runs an answer may
+  // say how far it is and that it has a new target. Any other answer says what was said last. A node is of one that stands.
+  // A refusal is one that says nothing of the solve (THREEWAY_REFUSALS), or it is that the solve failed, which may come before the event of it.
+  function heardOfThree(entry, message) {
+    if (message.event === 'heard') return { event: 'heard', notices: message.notices };
+    if (message.event) {
+      const last = entry.status;
+      const status = last !== null && (last.running || message.event === 'failed') ? threewayStatus(message.status, last, entry.facts) : null;
+      return status !== null && message.event === threewayEvent(status) ? { ...message, status } : null;
+    }
+    const waiter = entry.pending.get(message.id);
+    if (!waiter) return message;
+    if (!message.ok) return THREEWAY_REFUSALS.has(message.code) ? message : null;
+    const { type } = waiter;
+    const status = threewayStatus(message.result?.status, entry.status, entry.facts);
+    if (status === null || (type === 'node' && (status.running || !isRecord(message.result.node)))) return null;
+    const runs = status.running && (type === 'more' || entry.status?.running !== false);
+    if (!runs && !isDeepStrictEqual(status, entry.status)) return null;
+    return { ...message, result: { ...message.result, status } };
+  }
   function attach(entry) {
-    entry.worker.on('message', (message) => {
-      if (entry.retired || !message || typeof message !== 'object') return;
+    entry.worker.on('message', (told) => {
+      if (entry.retired || !told || typeof told !== 'object') return;
+      const message = entry.three ? heardOfThree(entry, told) : told;
+      if (message === null) { entry.failed = 'LAB_FAILED'; void retire(entry, 'its solve failed, or the solver said what none of three players says'); return; }
       // How many notices it has heard: never more than were sent.
       if (Number.isSafeInteger(message.notices) && message.notices > entry.heard && message.notices <= entry.notices) entry.heard = message.notices;
       if (message.event) {
@@ -858,15 +981,16 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     const { solveId, spotId } = entry;
     // A flop solve that stood and was told to go on is, until its solver has answered, one that is starting: how it stood is
     // over, and may be so for as long as an iteration takes. (A turn's or river's is said as it always was.)
-    if (entry.flop && entry.moving && entry.state === 'done' && !entry.failed) return { solveId, spotId, state: 'starting' };
-    // (What the time of one that runs may come to: each time it is told to go on it is given the whole of it again.)
+    if (entry.flop && entry.moving && entry.state === 'done' && !entry.failed) return { solveId, spotId, ...(entry.three ? { players: 3 } : {}), state: 'starting' };
+    // (What the time of one that runs may come to: each time one that stood is told to go on it is given the whole of it again.)
     const limited = entry.flop && !entry.failed && entry.state === 'running' && entry.status ? { limitMs: entry.stoodMs + entry.bounds.deadlineMs } : {};
     if (entry.bot) return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...botStatus(entry.status, entry.bot) };
+    if (entry.three) return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...threewayProgress(entry.status, entry.failed), ...limited };
     if (entry.locks) return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...lockStatus(entry.status, entry.locks, Boolean(entry.failed)) };
     return { solveId, spotId, state: entry.failed ? 'failed' : entry.state, ...(solvedForPrizes(entry.entry) ? prizeStatus(entry.status, told) : entry.status), ...limited };
   };
   // The solve that keeps another from starting, as anyone may be told of it: of a flop solve, only which it is.
-  const occupantOf = (entry) => (entry.flop ? { solveId: entry.solveId, spotId: entry.spotId, street: 'flop' } : progress(entry));
+  const occupantOf = (entry) => (entry.flop ? { solveId: entry.solveId, spotId: entry.spotId, street: entry.entry.spec.street } : progress(entry));
   /**
    * LAB_OCCUPIED when a solve of either kind is live and `replace` does not name it, or null. A push/fold solve is
    * another tab's solve too: it is not evicted behind its back. (It is named, so that the page can offer to replace it: a
@@ -937,12 +1061,13 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   const turnOf = (flop, send, run, judge = () => {}) => inTurn(flop ? async () => { await passes(send, judge); return run(); } : run);
   // Makes a solver for a spot and owns it: nothing that can still fail comes between the two. (The id first, as in main.) A
   // solver that cannot be made throws as main's did (the HTTP route answers it as an internal error).
-  function own(spotId, entry, state, bot = null) {
-    const flop = entry.spec.street === 'flop';
-    const solveId = idOn(entry.spec.street);
+  function own(spotId, entry, state, bot = null, bounds = boundsOf(entry.spec.street)) {
+    const three = ofThree(entry.spec);
+    const flop = three || entry.spec.street === 'flop';
+    const solveId = idOf(entry.spec);
     const worker = createWorker();
     const fresh = { solveId, spotId, worker, pending: new Map(), next: 0, state, status: null, failed: null, retired: false, gone: null,
-      exited: false, moving: false, entry, flop, bounds: boundsOf(entry.spec.street), questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0, stoodMs: 0, bot, locked: null, locks: null,
+      exited: false, moving: false, entry, flop, three, bounds, questions: new Map(), workers: null, active: null, notices: 0, heard: 0, lookedAt: performance.now(), stopping: null, stopTurn: 0, stoodMs: 0, bot, locked: null, locks: null,
       long: Promise.resolve(), longWaiting: 0 };
     owned.add(fresh);
     attach(fresh);
@@ -967,6 +1092,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     // A bot's solve with nothing left to go on with (one that has ended) says so, and so does an exact best response to locks
     // set by hand: it stays done, and nothing waits for a done. (A solve without either is told to run as in main.)
     if ((live.bot || live.locks) && answered?.status?.running === false) return;
+    // A solve of three that was running goes on in the time it was given as it set out (tools/lab-solver-job.js more): it is
+    // waited for no longer than before. (One of two players is watched for anew, as in main.)
+    if (live.three && live.state === 'running') return;
     live.state = 'running';
     watch(live);
   }
@@ -980,7 +1108,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // A question this lab takes an answer to: what it was (its own copies), kept on the solve it came from.
   // (A flop solve's question has a flop's id, whatever street it is on: an answer to it is told apart by its id alone.)
   function issue(entry, question, revision) {
-    const questionId = idOn(entry.entry.spec.street);
+    const questionId = idOf(entry.entry.spec);
     entry.questions.set(questionId, { revision, path: structuredClone(question.path), side: question.side, hand: [...question.hand],
       street: question.node.street, depth: depthOf(question.history), outcome: null });
     while (entry.questions.size > QUESTIONS_PER_SOLVE) entry.questions.delete(entry.questions.keys().next().value);
@@ -1167,7 +1295,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     // Why a decision cannot be solved says nothing a chart holds.
     if (!made.eligible) return say([], send, () => ({ eligible: false, reason: made.reason }));
     return say(made.spotKeys, send, () => {
-      const estimate = estimateOf({ spec, context }, kernelSpot, settingsOf('flop', {}));
+      const estimate = estimateOf({ spec, context }, kernelSpot, settingsOf(true, {}));
       return { eligible: true, spotId: keep({ spec, digest, context, hero: made.hero, spotKeys: made.spotKeys }),
         spec: handed(spec), context: handed(context), hero: handed(made.hero), estimate };
     });
@@ -1189,6 +1317,29 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     return { spec, context: said ? { ...context, prizes: said } : context };
   }
 
+  // A preset spot of three players. It is made only when its tree is one the lab solves, and comes with what a solve of it takes.
+  async function threewaySpot(input, send) {
+    let made;
+    let spec;
+    let kernelSpot;
+    try {
+      made = threewayPresetSpot({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf);
+      spec = normalizeThreewaySpot(made.spec);
+      kernelSpot = kernelSpotOf(spec);
+      const { reason, ends } = admit(spec, kernelSpot, settingsOf(true, {}));
+      // As with a flop's shape, what is said is of the tree alone: how long a solve would take comes from the ranges, and no view
+      // of those goes on record here.
+      if (reason === 'threeway-tree') throw reasoned('LAB_TOO_LARGE', reason, { ends, mostEnds: threewayMostEnds(spec) });
+    } catch (error) { return refuse(send, error); }
+    return say(made.spotKeys, send, () => {
+      const estimate = estimateOf({ spec, context: made.context }, kernelSpot, settingsOf(true, {}));
+      // (A digest is the trainer record's, and that has no row of three players.)
+      return { spotId: keep({ spec, digest: null, context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
+        spec: handed(spec), context: handed(made.context), estimate };
+    });
+  }
+  // What is not made of a solve of three players: the solver is not asked.
+  const refuseThree = (solveId, reason, send) => refuse(send, reasoned('LAB_SPEC_INVALID', reason), () => { standing(solveId); });
   // ---- an opponent seat's observed tendencies (#487 PR-C, design §4.7) -----------------------------------------
   // Whether a game's loop may be running: the store's loop lock is there and the current game is that one, or cannot be
   // told (no selector, or one that cannot be read).
@@ -1347,8 +1498,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       // A flop solve goes on by its id and its new target alone: the threads and the memory are those it was started with.
       if (solveId !== null && (!namesFlop(solveId) || replace !== null || asked.threads != null || asked.memoryShare != null)) throw coded('USAGE', 'a flop solve goes on by its id and its target alone');
       const entry = spotFor(spotId);
-      const settings = settingsOf('flop', asked);
-      const bounds = boundsOf('flop');
+      const settings = settingsOf(true, asked);
+      const bounds = ofThree(entry.spec) ? threeLimits : boundsOf('flop');
       const target = Math.min(bounds.maxIterations, iterations ?? bounds.defaultIterations);
       return await turnOf(true, send, async () => {
         open();
@@ -1365,6 +1516,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
             // A solve goes on only from an open gate. (One that closes meanwhile stops what is said, not the solve.)
             await passes(send, judge);
             judge();
+            if (live.three && live.entry.spec.street === 'flop' && playing()) throw unfit({ reason: 'threeway-game' });
             if (live.stopTurn < mine) await goOn(live, target);
           }
           return (await say([], send, () => ({ solve: progress(standing(live.solveId), true) }))).solve;
@@ -1373,8 +1525,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         // turn's gate, before what is in its place goes. (It is asked again as it is admitted, the lock held: by then a game
         // may have taken the threads, and with them what it needs.)
         const kernelSpot = kernelSpotOf(entry.spec);
-        const { fits, bytes, limit } = admit(kernelSpot, settings);
-        if (!fits) throw reasoned('LAB_TOO_LARGE', 'memory', { needed: bytes, limit });
+        const admitted = admit(entry.spec, kernelSpot, settings);
+        if (!admitted.fits) throw unfit(admitted);
         // (Whether it may start at all is asked again as it is admitted. Nothing in its place, not even one that failed and
         // is still told of: nothing to ask now.)
         await clearPlace(replace, send, solve !== null || pf.live() !== null || pre !== null || run !== null);
@@ -1400,9 +1552,12 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     let payload = null;
     try {
       payload = await say([], send, () => {
-        const { fits, threads: count, bytes, limit } = admit(kernelSpot, settings);
-        if (!fits) throw reasoned('LAB_TOO_LARGE', 'memory', { needed: bytes, limit });
-        fresh = own(spotId, entry, 'starting');
+        const admitted = admit(entry.spec, kernelSpot, settings);
+        if (!admitted.fits) throw unfit(admitted);
+        const { threads: count, limit } = admitted;
+        const three = ofThree(entry.spec);
+        fresh = own(spotId, entry, 'starting', null, three ? threewayBounds(kernelSpot) : undefined);
+        if (three) fresh.facts = threewayFacts(kernelSpot);
         fresh.settings = settings;
         fresh.workers = count;
         fresh.active = playing() ? 1 : count;
@@ -1417,7 +1572,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         solve = fresh;
         lastWasFlop = true;
         touch();
-        return { solve: { solveId: fresh.solveId, spotId, street: 'flop', state: 'starting', target } };
+        return { solve: { solveId: fresh.solveId, spotId, ...(three ? { players: 3 } : {}), street: entry.spec.street, state: 'starting', target } };
       });
     } catch (error) { failure = error; }
     if (fresh) {
@@ -1471,7 +1626,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     let count = threadsNow();
     let maxBytes = memory();
     if (flop) {
-      const admitted = admit(kernelSpotOf(plan.spec), settingsOf('flop', {}));
+      const admitted = admit(plan.spec, kernelSpotOf(plan.spec), settingsOf(true, {}));
       if (!admitted.fits) return unanswered('memory');
       count = admitted.threads;
       maxBytes = admitted.limit;
@@ -1625,7 +1780,6 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   }
   // The failures of a child that keep their code (DESIGN §11.5); any other is LAB_FAILED.
   const PREFLOP_FAILURES = new Set(['LAB_TIMEOUT', 'LAB_TOO_LARGE', 'PFLAB_TABLE_MISMATCH']);
-  const deadlineOf = (seats) => (seats === 2 ? preLimits.deadlineMs.headsUp : preLimits.deadlineMs.more);
   const cacheOptions = () => (preflopCacheDir === undefined ? {} : { dir: preflopCacheDir });
   const tablesOptions = () => (pushFoldTablesDir === undefined ? {} : { dir: pushFoldTablesDir });
   /** What anyone may be told of a preflop solve, live or over (a record): no gain, no value, no strategy. */
@@ -1668,32 +1822,38 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       preKept.delete(oldest);
     }
   }
-  /** The finished result of a spec hash: one held, or one of the cache (then held), or null. It is the one asked for (checkResult). */
-  function finishedResult(hash, identity, seats) {
+  /**
+   * The finished result of a spec hash: one held, or one of the cache (then held), or null. It is the one asked for (checkResult),
+   * in the utility it was asked in (`utility`: the request's, undefined for chip EV; #498 PR-B2b).
+   */
+  function finishedResult(hash, identity, seats, utility) {
     const held = preKept.get(hash);
     if (held) { keepResult(hash, held.result); return held.result; }
-    const read = readCachedResult(hash, { expect: { identity, seats }, ...cacheOptions() });
+    const read = readCachedResult(hash, { expect: { identity, seats, utility }, ...cacheOptions() });
     if (read !== null) keepResult(hash, read);
     return read;
   }
   // A request read (DESIGN §11.1): its refusals are the lab's (an invalid one LAB_SPEC_INVALID; one not taken yet keeps its reason).
+  // `utility`: the ICM utility of a request with prizes (#498 PR-B2b, DESIGN §13.2), undefined for chip EV.
   function preflopParsed(body) {
     try {
       const request = preflopLabRequest(body);
       const { spec, tables, hash, identity } = labSpecOf(request, { pins: committedPins(), gainTarget });
-      return { request: Object.freeze({ ...request, stacks: Object.freeze([...request.stacks]), stacksBb: Object.freeze([...request.stacksBb]) }), spec, tables, hash, identity };
+      return { request: Object.freeze({ ...request, stacks: Object.freeze([...request.stacks]), stacksBb: Object.freeze([...request.stacksBb]),
+        ...(request.prizes === undefined ? {} : { prizes: Object.freeze([...request.prizes]) }) }), spec, tables, hash, identity, utility: labUtilityOf(request.prizes) };
     } catch (error) {
       if (error?.code === 'PREFLOP_SPEC_INVALID') throw coded('LAB_SPEC_INVALID', error.message);
       if (error?.code === 'PREFLOP_UNSUPPORTED') throw reasoned('PREFLOP_UNSUPPORTED', error.reason);
       throw error;
     }
   }
-  // A finished result of the request, as a record of a new id (nothing is solved, nothing live is looked at), or null.
-  function finishedRecord(parsed) {
-    const result = finishedResult(parsed.hash, parsed.identity, parsed.request.seats);
+  // A finished result of the request, as a record of a new id (nothing is solved, nothing live is looked at), or null. `limitMs`: null
+  // for a hit that took nothing; a start that took the place says the deadline it had (#498 PR-B2b review r5).
+  function finishedRecord(parsed, limitMs = null) {
+    const result = finishedResult(parsed.hash, parsed.identity, parsed.request.seats, parsed.utility);
     if (result === null) return null;
     const solveId = `${PREFLOP_MARK}${id()}`;
-    keepRecord({ solveId, specHash: parsed.hash, request: parsed.request, identity: parsed.identity, limitMs: null,
+    keepRecord({ solveId, specHash: parsed.hash, request: parsed.request, identity: parsed.identity, limitMs,
       status: { iteration: result.iterations, maxIterations: parsed.spec.maxIterations, elapsedMs: null } }, 'done', null);
     return solveId;
   }
@@ -1734,14 +1894,31 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       } finally { fs.closeSync(fd); }
     },
   };
+  // The game watch of a live solve, run as its timer would be were it let (DESIGN §11.5 ①): between two synchronous steps of a preflop
+  // start, which holds the service's thread (and with it the timers) for longer than one step. The timer's own condition (`follow`):
+  // the last notice heard; and, as from progress, no sooner than gameEveryMs after the last look. (#498 PR-B2b implementation review
+  // r4: the admission stays synchronous, as B2a's, so nothing else comes in between its steps.)
+  function lookForGame() {
+    for (const entry of [solve, pre]) {
+      if (entry && entry.game && !entry.retired && entry.heard === entry.notices && performance.now() - entry.lookedAt >= limits.gameEveryMs) share(entry);
+    }
+  }
   // What the solve is let have (PREFLOP_ALLOWANCE times its estimate), on the most threads it fits on: from those there are, one at a
-  // time down to one.
+  // time down to one; the memory and the threads there are, each read once. It runs on the service's own thread, synchronously, and
+  // looks for a game before each of its steps — the estimator, made once, then each count (DESIGN §11.5 ①; #498 PR-B2b
+  // implementation review r3–r4).
   function preflopAdmit(parsed) {
-    const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) });
+    // (the model of an ICM solve holds more: the estimate counts it, as the child's does — #498 PR-B2b)
+    const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) }, { icm: parsed.utility !== undefined });
     const limit = memory();
+    const most = Math.max(1, threadsNow());
     let needed = null;
-    for (let count = Math.max(1, threadsNow()); count >= 1; count -= 1) {
-      const allowance = Math.ceil(PREFLOP_ALLOWANCE * estimatePreflopBytes(parsed.spec, parsed.tables, descriptor, { threads: count }).total);
+    lookForGame();
+    // (one estimator for every count: an ICM solve's end-state values are made once — #498 PR-B2b implementation review r2)
+    const estimate = preflopEstimator(parsed.spec, parsed.tables, descriptor);
+    for (let count = most; count >= 1; count -= 1) {
+      lookForGame();
+      const allowance = Math.ceil(PREFLOP_ALLOWANCE * estimate({ threads: count }).total);
       if (allowance <= limit) return { threads: count, allowance };
       needed = allowance;
     }
@@ -1778,8 +1955,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   }
   // Owns a solver child for the solve and starts it. Nothing waits for the child: what becomes of the solve is told by its state.
   function startPreflop(parsed, admitted, tables) {
-    const deadlineMs = deadlineOf(parsed.request.seats);
-    const entry = { solveId: `${PREFLOP_MARK}${id()}`, specHash: parsed.hash, request: parsed.request, identity: parsed.identity, worker: createWorker(),
+    const deadlineMs = preflopDeadlineMs(preLimits, parsed.request.seats, parsed.utility);
+    const entry = { solveId: `${PREFLOP_MARK}${id()}`, specHash: parsed.hash, request: parsed.request, identity: parsed.identity, utility: parsed.utility, worker: createWorker(),
       pending: new Map(), next: 0, state: 'starting', status: null, failed: null, retired: false, gone: null, exited: false, flop: false,
       // (No question to it waits longer than the solve may take: its own deadline comes first.)
       bounds: { replyMs: deadlineMs + preLimits.graceMs }, limitMs: deadlineMs, graceMs: preLimits.graceMs, startedAt: monotonic(),
@@ -1790,9 +1967,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     // One deadline for the whole solve, from now, whatever it says meanwhile.
     entry.watchdog = setTimeout(() => { void endPreflop(entry, 'failed', 'LAB_TIMEOUT'); }, deadlineMs + preLimits.graceMs);
     entry.watchdog.unref?.();
-    // The start goes first: the child picks its job by its first message (tools/lab-solver-child.js).
+    // The start goes first: the child picks its job by its first message (tools/lab-solver-child.js). The utility only for a solve in
+    // prize money (#498 PR-B2b, DESIGN §13.2): a chip start is B2a's message, the same bytes.
     const { seats, stacks, ante } = parsed.request;
-    ask(entry, 'preflopStart', { request: { seats, stacks: [...stacks], ante, gainTarget }, specHash: parsed.hash, tables, deadlineMs,
+    const request = { seats, stacks: [...stacks], ante, gainTarget, ...(parsed.utility === undefined ? {} : { utility: parsed.utility }) };
+    ask(entry, 'preflopStart', { request, specHash: parsed.hash, tables, deadlineMs,
       workers: admitted.threads, active: entry.active, maxBytes: admitted.allowance })
       .then(() => { if (pre === entry && entry.state === 'starting') entry.state = 'running'; }, () => { void endPreflop(entry, 'failed', failedAs(entry, 'LAB_FAILED')); });
     // A game of this store is looked for from now on, as for a flop solve: from the request after it is noticed, one thread.
@@ -1820,7 +1999,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     if (pastDeadline(entry)) { void endPreflop(entry, 'failed', 'LAB_TIMEOUT'); return; }
     let result = null;
     try { result = decodeResult(bytes); } catch { result = null; }
-    if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, seats: entry.request.seats })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }
+    if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, seats: entry.request.seats, utility: entry.utility })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }
     writeCachedResult(entry.specHash, bytes, cacheOptions());
     keepResult(entry.specHash, result);
     void endPreflop(entry, 'done');
@@ -1858,6 +2037,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         fieldIcm: { fieldMs: ICM_LIMITS.fieldMs, fgsMs: ICM_LIMITS.fgsMs },
         // The bots a turn or river solve may be asked against (#487): personas of the catalog, by name.
         exploit: { policies: [...EXPLOIT_POLICY_IDS] },
+        // Spots of three players (#521): what one may be made of, and how long its solve may last. A service without it makes none.
+        threeway: { ...threewayPresetOptions(), deadlineMs: { ...THREEWAY_DEADLINES } },
         // The preflop tab (#498 PR-B1): what a request may name and how long a solve may take. A service without it has no tab.
         preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: LAB_STACK_BB.min, max: LAB_STACK_BB.max }, ante: { min: LAB_ANTE_PERCENT.min, max: LAB_ANTE_PERCENT.max },
           deadlines: { headsUp: preLimits.deadlineMs.headsUp, more: preLimits.deadlineMs.more, graceMs: preLimits.graceMs } } };
@@ -1881,6 +2062,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
      */
     async spot(input, send) {
       open();
+      if (input.players !== undefined) return threewaySpot(input, send);
       const flop = input.street === 'flop';
       let made;
       let spec;
@@ -1900,7 +2082,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       } catch (error) { if (flop) return refuse(send, error); throw translate(error); }
       if (flop) {
         return say(made.spotKeys, send, () => {
-          const estimate = estimateOf({ spec, context: made.context }, kernelSpot, settingsOf('flop', {}));
+          const estimate = estimateOf({ spec, context: made.context }, kernelSpot, settingsOf(true, {}));
           return { spotId: keep({ spec, digest, context: made.context, hero: null, spotKeys: made.spotKeys, defaults: spec.ranges }),
             spec: handed(spec), context: handed(made.context), estimate };
         });
@@ -1928,20 +2110,22 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       let digest;
       let kernelSpot;
       try {
-        const copies = editedRanges(ranges);
+        const copies = editedRanges(ranges, namesThreeway(spotId) ? 3 : 2);
         base = spotFor(spotId);
         if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
-        spec = normalizeSpec({ ...base.spec, ranges: copies });
-        digest = digestOf(spec);
+        const three = ofThree(base.spec);
+        spec = (three ? normalizeThreewaySpot : normalizeSpec)({ ...base.spec, ranges: copies });
+        digest = three ? null : digestOf(spec);
         // Refused here, before anything is kept or written: ranges that cannot be dealt together on the board, or a
         // spot past the memory limit. The tree is built again when the solve starts. (A flop's tree is the one its spot
         // was made with, so its shape is taken already; whether its solve fits in memory, the solve says.)
         if (flop) kernelSpot = kernelSpotOf(spec); else prepareSpot(spec);
       } catch (error) { if (flop) return refuse(send, error); throw translate(error); }
-      const context = { ...base.context, edited: spec.ranges.map((range, side) => !sameRange(range, base.defaults[side])) };
+      const edited = spec.ranges.map((range, side) => !sameRange(range, base.defaults[side]));
+      const context = ofThree(spec) ? editedThreewayContext(base.context, edited) : { ...base.context, edited };
       if (flop) {
         return say(base.spotKeys, send, () => {
-          const estimate = estimateOf({ spec, context }, kernelSpot, settingsOf('flop', {}));
+          const estimate = estimateOf({ spec, context }, kernelSpot, settingsOf(true, {}));
           return { spotId: keep({ spec, digest, context, hero: null, spotKeys: base.spotKeys, defaults: base.defaults }),
             spec: handed(spec), context: handed(context), defaults: handed(base.defaults), estimate };
         });
@@ -1955,7 +2139,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       return payload;
     },
 
-    /** The two starting ranges of a preset spot and the ones it was made with, for the range editor. */
+    /** The starting ranges of a preset spot and the ones it was made with, for the range editor. */
     async spotRanges(input, send) {
       open();
       const { spotId } = requestFields(input, ['spotId']);
@@ -2002,8 +2186,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       let settings;
       try {
         entry = spotFor(spotId);
-        settings = settingsOf(entry.spec.street, { threads: count, memoryShare });
-        if (entry.spec.street !== 'flop') prepareSpot(entry.spec);
+        const flop = namesFlop(spotId);
+        settings = settingsOf(flop, { threads: count, memoryShare });
+        if (!flop) prepareSpot(entry.spec);
         kernelSpot = kernelSpotOf(entry.spec);
       } catch (error) { return refuse(send, error); }
       // (Of a spot that is still there as it is said: one let go of while the gate was asked is not found any more.)
@@ -2103,7 +2288,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       // (Only a flop solve goes on by its id.)
       if (solveId !== null) throw coded('USAGE', 'a flop solve goes on by its id and its target alone');
       const entry = spotFor(spotId);
-      settingsOf(entry.spec.street, { threads: count, memoryShare });
+      settingsOf(false, { threads: count, memoryShare });
       const exploit = readExploit(given);
       // Counted before the live solve is touched: a request refused here changes nothing.
       if (lockGiven === null && basis !== null) throw reasoned('LAB_SPEC_INVALID', 'locks');
@@ -2206,6 +2391,12 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
      */
     node({ solveId, path, side = null, hand = null, detail = null, revision = null, extra = false, equity = false }, send) {
       const more = extra === true || equity === true;
+      if (namesThreeway(solveId)) {
+        open();
+        if (more) return refuseThree(solveId, 'threeway-views', send);
+        // (A read of three waits for the one before it: its time is counted from when it is sent.)
+        return flopContent(solveId, 'node', { path, side, hand, detail, revision }, send, (result) => ({ node: result.node }), { long: true, revision });
+      }
       const body = { path, side, hand, detail, revision, ...(more ? { extra: extra === true, equity: equity === true } : {}) };
       return content(solveId, 'node', body, (result) => ({ node: result.node, ...(extra === true ? { extra: result.extra } : {}),
         ...(equity === true ? { equity: result.equity } : {}) }), send, { long: equity === true, revision: more ? revision : null, views: more });
@@ -2213,6 +2404,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
 
     /** One action of one hand against the solution, with the node it was taken at. Nothing is recorded. */
     grade({ solveId, path, side, hand, action, revision = null }, send) {
+      if (namesThreeway(solveId)) { open(); return refuseThree(solveId, 'threeway-trainer', send); }
       // (A loss of the whole pool is worked out of the solver's unrounded one: an answer without that is none.)
       const said = (result, entry) => ({ grade: publicGrade(result.grade, entry.entry) });
       return content(solveId, 'grade', { path, side, hand, action, revision }, said, send, { revision: namesFlop(solveId) ? revision : null, sound: said });
@@ -2227,6 +2419,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
      */
     async deal({ solveId, side = null, revision = null, apart = false }, send) {
       open();
+      if (namesThreeway(solveId)) return refuseThree(solveId, 'threeway-trainer', send);
       // A flop solve's question is drawn one strategy at a time (a long read), at the revision asked for.
       if (namesFlop(solveId)) {
         return flopContent(solveId, 'deal', { side, seed: dealSeed(), revision }, send, (result, entry) => {
@@ -2488,7 +2681,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     /**
      * Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts, replace }` (DESIGN §11.4). A request whose result is held
      * or in the cache is answered with a record of it, done, and nothing live is looked at; a live solve of the same spec is that
-     * solve. Otherwise its tables are checked, then what it is let have, then the tables are read, and only then is the place cleared
+     * solve. (The result is looked for again once the start has its turn, and once the place is cleared: #498 PR-B2b reviews r4, r5.) Otherwise its tables are checked, then what it is let have, then the tables are read, and only then is the place cleared
      * (when `replace` names what holds it). Nothing waits for the child.
      */
     async preflopSolve({ replace = null, ...body }, send) {
@@ -2502,18 +2695,24 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       }
       const turn = () => turnOf(forFlop, send, async () => {
         open();
-        if (forFlop) {
-          const done = finishedRecord(parsed);
-          if (done !== null) return done;
-        }
+        // (a result of the same spec committed while this start waited for its turn: a flop's or not — #498 PR-B2b review r4)
+        const done = finishedRecord(parsed);
+        if (done !== null) return done;
         if (pre && pre.specHash === parsed.hash) return pre.solveId;
         preflopTablesThere(parsed.request.seats);
         const admitted = preflopAdmit(parsed);
+        // (the tables are read and checked in a step of their own)
+        lookForGame();
         const tables = loadVerifiedPushFoldTables({ seats: parsed.request.seats, ...tablesOptions(), fsApi: tablesRead });
         await clearPlace(replace, send);
         // (The flop's solver took its time to be gone.)
         if (forFlop) await passes(send, () => {});
         open();
+        // A result of the same spec committed while the place was cleared (by the service of another store, on the same cache) is
+        // that result: no child is made for it. It is told as a start that took the place and was over at once, its deadline said,
+        // so that what the place held is let go of on the page as for any start (#498 PR-B2b review r5).
+        const late = finishedRecord(parsed, preflopDeadlineMs(preLimits, parsed.request.seats, parsed.utility));
+        if (late !== null) return late;
         return startPreflop(parsed, admitted, tables).solveId;
       });
       if (!forFlop) return { preflop: preflopMetaOf(await turn()) };
@@ -2528,7 +2727,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       const record = pre?.solveId === solveId ? null : preRecords.get(solveId);
       if (record === undefined) throw coded('LAB_NOT_FOUND', 'unknown solve');
       if (record === null || record.state !== 'done') { const payload = { preflop: preflopMetaOf(solveId) }; send(payload); return payload; }
-      const result = finishedResult(record.specHash, record.identity, record.request.seats);
+      const result = finishedResult(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
       if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
       const payload = { preflop: preflopMeta(record), summary: summaryOf(result, record.request) };
       await release([], handing(send, () => send(payload)));
@@ -2542,7 +2741,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       if (!record) throw coded(pre?.solveId === solveId ? 'LAB_NOT_READY' : 'LAB_NOT_FOUND', 'no finished solve of that id');
       // (A stopped solve has no result; a failed one is told as it failed.)
       if (record.state !== 'done') throw coded(record.state === 'failed' ? record.code ?? 'LAB_FAILED' : 'LAB_NOT_FOUND', 'the solve has no result');
-      const result = finishedResult(record.specHash, record.identity, record.request.seats);
+      const result = finishedResult(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
       if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
       let view;
       try { view = nodeOf(result, node, record.request.seats); } catch (error) {
@@ -2591,7 +2790,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
             // Done is what is on record and stays as it is: what only the new plan has settled is not, before the first writing.
             const kept = new Map((doc?.decisions ?? []).map((row) => [row.id, row]));
             // (`counted`: how much of the time its solves took is in the file.)
-            mine = { id: idOn('flop'), gameId, state: 'running', code: null, done: rows.filter((row) => !toSolve(row) && isDeepStrictEqual(row, kept.get(row.id))).length, total: rows.length, current: null,
+            mine = { id: `${FLOP_MARK}${id()}`, gameId, state: 'running', code: null, done: rows.filter((row) => !toSolve(row) && isDeepStrictEqual(row, kept.get(row.id))).length, total: rows.length, current: null,
               rows, plans, game, savedAt, counted: 0 };
             run = mine;
             return { run: runRecord(mine) };

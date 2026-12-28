@@ -15,7 +15,7 @@ import {
 import { decodeResult, encodeResult } from '../training/preflop-solver/result.js';
 import { createPreflopSolver } from '../training/preflop-solver/solver.js';
 import { jointModel, tableModelIdentity } from '../training/preflop-solver/model.js';
-import { labSpecOf, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { labSpecOf, labUtilityOf, preflopLabRequest } from '../training/preflop-solver/request.js';
 import { pairSource } from '../training/pushfold/pf-source.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -105,6 +105,47 @@ test('a result written is read back whole; another hash is a miss', () => {
   assert.equal(readCachedResult(B.hash, { dir, expect: EXPECT }), null);
   // nothing else is left in its folder (the temporary file was renamed)
   assert.deepEqual(fs.readdirSync(path.dirname(file)), [`${A.hash}.bin`]);
+});
+
+// (#498 PR-B2b) A heads-up result in prize money: the cache keeps its utility and clipping figures, and only a reader that
+// expects that utility has it.
+test('an ICM result is read back whole, its utility and clipping figures with it, by a reader that expects its utility; a reader that expects chip EV or other prizes has a miss that removes it, and a chip result is a miss for an ICM reader', () => {
+  const request = preflopLabRequest({ seats: 2, stacksBb: [15, 25], anteBbPercent: 0, payouts: [6000, 4000] });
+  const utility = labUtilityOf(request.prizes);
+  const { spec, tables } = labSpecOf(request, { pins: PINS });
+  const icmModel = jointModel(2, { pair: pairSource(openAllin2(pairBytes, PINS.pair)) }, { pair: PINS.pair }, { icm: true });
+  const solver = createPreflopSolver({ ...spec, maxIterations: 25 }, tables, icmModel);
+  solver.step(25);
+  const result = solver.result();
+  const hash = result.hashes.spec;
+  const bytes = encodeResult(result);
+  assert.deepEqual(result.utility, utility);
+  const expect = { ...EXPECT, utility };
+  const dir = freshDir();
+  assert.equal(writeCachedResult(hash, bytes, { dir }), true);
+  const hit = readCachedResult(hash, { dir, expect });
+  assert.deepEqual(hit, decodeResult(bytes));
+  assert.deepEqual(hit.utility, utility);
+  assert.deepEqual(hit.icmClip, result.icmClip);
+  assert.deepEqual(hit.ev, result.ev);
+  for (const [name, other] of [['chip EV', EXPECT], ['other prizes', { ...EXPECT, utility: labUtilityOf([7000, 3000]) }]]) {
+    const mine = freshDir();
+    assert.equal(writeCachedResult(hash, bytes, { dir: mine }), true, name);
+    assert.equal(readCachedResult(hash, { dir: mine, expect: other }), null, name);
+    assert.equal(fs.existsSync(cacheFileOf(hash, { dir: mine })), false, `${name}: the file that failed its check goes`);
+  }
+  const chip = freshDir();
+  assert.equal(writeCachedResult(A.hash, A.bytes, { dir: chip }), true);
+  assert.equal(readCachedResult(A.hash, { dir: chip, expect: { ...EXPECT, utility } }), null, 'a chip result for an ICM reader');
+  // (implementation review r1) the right hash, model and utility, clipping figures that do not hold together (a clipped mass and a
+  // correction with no flop mass): a miss that removes the file
+  const odd = decodeResult(bytes);
+  Object.assign(odd.icmClip, { flopMass: 0, clippedMass: 0.125, clippedShare: null, correction: 0.05 });
+  const oddDir = freshDir();
+  assert.equal(writeCachedResult(hash, encodeResult(odd), { dir: oddDir }), true);
+  assert.equal(readCachedResult(hash, { dir: oddDir, expect }), null, 'clipping figures that do not hold together');
+  assert.equal(fs.existsSync(cacheFileOf(hash, { dir: oddDir })), false, 'clipping figures that do not hold together: the file goes');
+  assert.notEqual(readCachedResult(hash, { dir, expect }), null, 'the control: still a hit');
 });
 
 test('a file of this format that fails a check is removed and is a miss: each check on its own', () => {

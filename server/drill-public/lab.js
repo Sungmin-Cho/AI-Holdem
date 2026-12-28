@@ -3472,8 +3472,12 @@ export function mountLab({ doc = document, location = window.location, history =
     $('pf-error').textContent = '';
     return { seats: stacksBb.length, stacksBb, ante: pfForm.ante.checked, payouts };
   }
-  // The preflop tab's form: seats, a stack per seat, the ante, and the value basis (chip EV; the rest is refused for now, in words).
+  // The preflop tab's form: seats, a stack per seat, the ante, and the value basis (chip EV, or prizes solved with ICM since #498
+  // PR-B2b; winner-take-all is chip EV).
   const preForm = { seats: $('pre-seats'), stacks: $('pre-stacks'), ante: $('pre-ante'), antePct: $('pre-ante-pct'), payouts: $('pre-payouts'), custom: $('pre-custom') };
+  // The fewest seats a preset structure fits (shared/payouts.js PRESET_MIN_SEATS, which is not served to the page): one that does not
+  // fit the seats cannot be chosen on the preflop form (the other tabs keep their choices as they were).
+  const PRE_PRESET_SEATS = { 'sng-50-30-20': 3, 'mtt-ft-9': 9 };
   function fillPre() {
     preForm.seats.replaceChildren(...Array.from({ length: 8 }, (_, k) => option(String(k + 2), `${k + 2}인`)));
     preForm.seats.value = '2';
@@ -3483,14 +3487,21 @@ export function mountLab({ doc = document, location = window.location, history =
     syncPre();
   }
   function syncPre() {
+    const seats = Number(preForm.seats.value);
+    // (a structure the seats no longer fit is not kept chosen: the value basis goes back to chip EV, which the form then shows)
+    for (const choice of preForm.payouts.querySelectorAll('option')) {
+      choice.disabled = Object.hasOwn(PRE_PRESET_SEATS, choice.value) && seats < PRE_PRESET_SEATS[choice.value];
+      if (choice.disabled && choice.value === preForm.payouts.value) preForm.payouts.value = 'chips';
+    }
     $('pre-ante-field').hidden = !preForm.ante.checked;
     // (Disabled while hidden: a value out of its range there would stop the form's submission with nothing on screen to say why.)
     preForm.antePct.disabled = !preForm.ante.checked;
     $('pre-custom-field').hidden = preForm.payouts.value !== 'custom';
   }
   // The request as the form says it; null (and a notice) when a field is not a number of the kind asked for. A value basis other than
-  // chip EV (a prize structure) is sent as it is: the service says, in words, that it does not take it yet. (Stacks that differ seat
-  // by seat are taken since #498 PR-B2a; a service from before it refuses them, and says so.)
+  // chip EV (a prize structure) is sent as it is: the service solves it with ICM (#498 PR-B2b) or says, in words, why not (prizes
+  // that pay every seat the same; a service from before B2b refuses prizes, and says so, as one from before B2a refuses stacks that
+  // differ seat by seat).
   function readPre() {
     const stacksBb = [...preForm.stacks.querySelectorAll('input')].map((input) => Number(input.value));
     if (stacksBb.some((n) => !Number.isFinite(n) || n < 15 || n > 100)) { $('pre-error').textContent = preflopError('LAB_SPEC_INVALID'); return null; }
@@ -3501,7 +3512,7 @@ export function mountLab({ doc = document, location = window.location, history =
     $('pre-error').textContent = '';
     return { seats: stacksBb.length, stacksBb, anteBbPercent, payouts };
   }
-  preForm.seats.addEventListener('change', () => { stackRows(preForm.stacks, Number(preForm.seats.value), 'pre'); controller.repaint(); });
+  preForm.seats.addEventListener('change', () => { stackRows(preForm.stacks, Number(preForm.seats.value), 'pre'); syncPre(); controller.repaint(); });
   for (const input of [preForm.ante, preForm.payouts]) input.addEventListener('change', syncPre);
   $('pre-equal').addEventListener('click', () => { const inputs = [...preForm.stacks.querySelectorAll('input')]; for (const input of inputs) input.value = inputs[0].value; });
   $('pre-form').addEventListener('submit', (event) => { event.preventDefault(); const input = readPre(); if (input) void controller.preStart(input); });
@@ -4606,7 +4617,7 @@ export function mountLab({ doc = document, location = window.location, history =
     card.append(el('p', `푼 설정: ${view.setup}`), el('p', view.progress, 'ui-caption'));
     if (view.unsolved) card.append(el('p', view.unsolved, 'ui-caption'));
     const table = el('table', null, 'lab-detail lab-pre-seats');
-    table.append(el('caption', '좌석별 EV(시작 스택에서의 변화)와 이 모델 안 최적 대응 이득'));
+    table.append(el('caption', view.caption));
     const head = el('tr');
     head.append(el('th', '자리'), el('th', 'EV'), el('th', '이득'));
     table.append(head);
@@ -4642,7 +4653,7 @@ export function mountLab({ doc = document, location = window.location, history =
     lab.append(list);
     renderPreGrid(lab, node, pre.picked);
     lab.append(el('p', '칸을 누르면 그 패의 행동 빈도와 이 자리에 왔을 때의 EV를 봅니다. 흐린 칸은 이 자리에 오지 않거나 드물게 오는 패입니다.', 'ui-caption'));
-    const detail = pre.picked ? preflopDetail(node, pre.picked) : null;
+    const detail = pre.picked ? preflopDetail(node, pre.picked, summary) : null;
     if (detail) {
       const box = el('div', null, 'lab-pre-detail ui-card');
       box.append(el('h3', detail.cls, 'ui-h3'));

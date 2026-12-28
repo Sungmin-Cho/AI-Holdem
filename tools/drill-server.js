@@ -9,7 +9,7 @@ import { readStudySummary } from './study-summary.js';
 import { playReportReader } from './play-report-store.js';
 import { KNOWN_REFERENCE_SOURCES } from '../shared/reference.js';
 import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
-import { createLabService, isPreflopId, namesFlop } from './lab-service.js';
+import { createLabService, isPreflopId, namesFlop, namesThreeway } from './lab-service.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_BODY = 64 * 1024;
@@ -70,6 +70,9 @@ const CLIENT_ERRORS = new Map([
   ['NO_SESSION', 409], ['STALE_QUESTION', 409], ['PENDING_UNRESOLVED', 409],
   ['RETEST_NOT_DUE', 409], ['UNFINISHED_RUN', 409], ['GRID_LOCKED', 409], ['INCOMPLETE_ASSESSMENT', 409], ['SOURCE_UNAVAILABLE', 409], ['SOURCE_CHANGED', 409], ['SOURCE_UNVERIFIED', 409],
   ['PARENT_IDENTITY_MISMATCH', 409], ['STUDY_IDENTITY_MISMATCH', 409], ['LOCKED', 409],
+  // #446: a guarded restart that found (or could not rule out) an open measured run, a start refused because the service is
+  // committed to restarting, and a refusal whose drill lock could not be released.
+  ['OPEN_RUN', 409], ['STUDY_RESTARTING', 409], ['STUDY_RESTART_RELEASE_FAILED', 500],
   ['UNAUTHORIZED', 401], ['FORBIDDEN', 403], ['NOT_FOUND', 404],
   ['LAB_SPEC_INVALID', 400], ['LAB_RANGE_EMPTY', 400], ['LAB_TOO_LARGE', 413], ['LAB_BUSY', 429], ['LAB_NOT_FOUND', 404],
   ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503],
@@ -124,6 +127,9 @@ function readRawBody(req, res) {
 // What a refusal of the lab says besides its code, by what it is about: these names, and no other a thrown error carries.
 const LAB_REASONS = Object.freeze({
   LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'], 'policy-calls': [],
+    // Three players (training/solver/threeway-limits.js admitThreeway): a tree or ranges larger than are solved in time, a flop
+    // while a game is played. `solveBound` says what `solveMs` is, a time or the least one.
+    'threeway-tree': ['ends', 'mostEnds'], 'threeway-time': ['hands', 'mostHands', 'solveMs', 'limitMs', 'solveBound'], 'threeway-game': [],
     // (#487 PR-C) more locks than a solve takes, and played games past the reading budget
     locks: [], 'tendency-size': [] }),
   LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [], exploit: [], 'exploit-spot': [],
@@ -133,17 +139,21 @@ const LAB_REASONS = Object.freeze({
     // An equity that would take longer than its limit (#445 PR-D): about how long, and the limit, in ms.
     'equity-cost': ['needed', 'limit'],
     // A tournament spot's inputs (training/solver/presets.js, spot.js).
-    depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [] }),
-  // (#498 PR-B1) what a preflop solve does not take yet, and a finished result that is no longer held or cached
-  PREFLOP_UNSUPPORTED: Object.freeze({ stacks: [], payouts: [] }),
+    depth: [], 'icm-stacks': [], 'icm-payouts': [], 'icm-chip': [], 'icm-flat': [],
+    // Three players: who or which line makes no three, stacks that differ too much, and what is not made of their solve.
+    'threeway-line': [], 'side-pot': [], 'threeway-trainer': [], 'threeway-views': [] }),
+  // (#498 PR-B1) what a preflop solve does not take, and a finished result that is no longer held or cached. 'stacks' and 'payouts'
+  // are said by a service of before PR-B2a and PR-B2b only; 'icm-flat' (PR-B2b) is prizes that pay every seat the same.
+  PREFLOP_UNSUPPORTED: Object.freeze({ stacks: [], payouts: [], 'icm-flat': [] }),
   LAB_NOT_FOUND: Object.freeze({ gone: [] }),
   // (#487 PR-C) the solve locks set by hand were to be made from is no longer as the request saw it
   LAB_STALE: Object.freeze({ 'lock-basis': [] }),
 });
+const saidOf = (name, value) => value === null || Number.isFinite(value) || (name === 'solveBound' && (value === 'about' || value === 'at-least'));
 function labReason(code, error) {
   const reasons = Object.hasOwn(LAB_REASONS, code) ? LAB_REASONS[code] : {};
   if (typeof error.reason !== 'string' || !Object.hasOwn(reasons, error.reason)) return {};
-  return { reason: error.reason, ...Object.fromEntries(reasons[error.reason].filter((name) => error[name] === null || Number.isFinite(error[name])).map((name) => [name, error[name]])) };
+  return { reason: error.reason, ...Object.fromEntries(reasons[error.reason].filter((name) => saidOf(name, error[name])).map((name) => [name, error[name]])) };
 }
 function sendError(res, error) {
   const code = CLIENT_ERRORS.has(error.code) ? error.code : 'ERROR';
@@ -151,6 +161,8 @@ function sendError(res, error) {
     && Number.isFinite(Date.parse(error.nextAvailableAt)) ? error.nextAvailableAt : null;
   sendJson(res, CLIENT_ERRORS.get(code) ?? 500, { ok: false, code,
     ...(nextAvailableAt ? { nextAvailableAt } : {}),
+    // Whether the open run is known (true) or only not ruled out (null).
+    ...(code === 'OPEN_RUN' ? { measuredRunOpen: error.measuredRunOpen === true ? true : null } : {}),
     // Another tab's solve is open: say which, so the page can offer to take its place.
     ...(code === 'LAB_OCCUPIED' && error.solve ? { solve: error.solve } : {}),
     ...labReason(code, error),
@@ -219,11 +231,13 @@ const START_FIELDS = {
 const CARD = (value) => typeof value === 'string' && /^[2-9TJQKA][shdc]$/.test(value);
 const cards = (min, max) => (value) => Array.isArray(value) && value.length >= min && value.length <= max && value.every(CARD);
 const labToken = (value) => typeof value === 'string' && /^[0-9a-f]{24}$/.test(value);
-// An id of a postflop spot or solve: a turn or river's as above, or a flop's, which says so.
-const labId = (value) => labToken(value) || (typeof value === 'string' && /^flop-[0-9a-f]{24}$/.test(value));
+// An id of a postflop spot or solve: a turn or river's as above, or a flop's or one of three players', which says so.
+const labId = (value) => labToken(value) || (typeof value === 'string' && /^(?:flop|threeway)-[0-9a-f]{24}$/.test(value));
 // The solve whose place a start asks for: any solve's id, a preflop solve's (#498 PR-B1, which says so) included.
 const anySolveId = (value) => labId(value) || isPreflopId(value);
 const side = (value) => value === 0 || value === 1;
+// (The third of three players: of a node of theirs alone, below.)
+const seat = (value) => side(value) || value === 2;
 // The largest a lab request's path and revision can be. What the lab can have waiting on its solver's channel is counted
 // from these (test/lab-solver-process.test.js, the write queue's bound): changing one changes that count.
 export const LAB_REQUEST_BOUNDS = Object.freeze({ pathSteps: 24, revision: 1_000_000 });
@@ -291,7 +305,8 @@ const LAB_FIELDS = {
   // hand's is solved for what it was played for, and says so; without it, in chips.)
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16),
     street: (value) => value === 'flop', prizes: (value) => value === true }, ['gameId', 'handNo', 'decisionId']],
-  'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length === 2 && value.every(labRange) }, ['spotId', 'ranges']],
+  // (One range of each player: how many those are, the spot's id says, below.)
+  'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length <= 3 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
   // (`solveId`: a flop solve to go on, by its id and its new target alone.)
   solve: [{ spotId: labId, iterations: (value) => Number.isInteger(value) && value >= 1 && value <= 1000, replace: anySolveId, solveId: labId, exploit: labExploit,
@@ -301,7 +316,7 @@ const LAB_FIELDS = {
   estimate: [{ spotId: labId, ...LAB_SETTINGS }, ['spotId']],
   stop: [{ solveId: labId }, ['solveId']],
   // (`extra`, `equity`: what the lab's views read besides the node, asked for by name; with either, `revision` is required.)
-  node: [{ solveId: labId, path: labPath, side, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision,
+  node: [{ solveId: labId, path: labPath, side: seat, hand: cards(2, 2), detail: (value) => typeof value === 'string' && Object.hasOwn(HAND_CLASS_INDEX, value), revision,
     extra: (value) => value === true, equity: (value) => value === true }, ['solveId', 'path']],
   // (`apart`: a page of the lab's views asks for a tournament spot's question to carry an id, its answer kept apart; without it
   // such a question is graded and not recorded, as before #445 PR-D.)
@@ -318,6 +333,11 @@ const LAB_FIELDS = {
   // The periods of the trainer record's trends (tools/lab-trainer-log.js TRAINER_PERIODS; a test holds the two equal).
   'trainer-history': [{ period: (value) => ['7d', '30d', 'all'].includes(value) }, ['period']],
 };
+// A spot of three players (#521): the big blind calls besides the one who raised and the one who called, so nobody is a
+// defender. Its tree is one of the lab's, by its name; tree and depth are always said, for whether it is solved depends on them.
+const { defender: _defender, ...THREEWAY_SHARED } = LAB_FIELDS.spot[0];
+const LAB_THREEWAY_SPOT = [{ ...THREEWAY_SHARED, players: (value) => value === 3, caller: string(8), tree: string(16) },
+  ['players', 'seated', 'opener', 'caller', 'street', 'tree', 'depth']];
 // Where a request may name a flop: the spot or solve it is about, the solve whose place it asks for, the street of a spot to make
 // (or of a played decision's), the question an answer is to.
 const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street', 'questionId']);
@@ -331,7 +351,11 @@ const ANSWER_FIELDS = {
 
 /** Shared HTTP adapter. Store and hooks are trusted startup configuration only. */
 export function createDrillHandler({ storeDir, token, onActivity = () => {}, beforeRequest = () => {},
-  health = {}, parentRegistry, replayLibrary, replayEnabled = true, staticAssets, playReport, labService, labEnabled = true } = {}) {
+  health = {}, parentRegistry, replayLibrary, replayEnabled = true, staticAssets, playReport, labService, labEnabled = true,
+  // #446: the version of the code this process loaded (tools/study-code-version.js), said in the health answer only - never in
+  // `health`, which the study service also writes into its descriptor. `startGuard` is called (synchronously) right before a start
+  // takes the drill lock, and may throw to refuse it.
+  codeVersion, startGuard } = {}) {
   if (typeof storeDir !== 'string' || !storeDir || typeof token !== 'string' || !token) {
     throw new TypeError('storeDir and token required');
   }
@@ -384,9 +408,22 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           await parentRegistry.attach(body);
           sendJson(res, 200, { ok: true });
         } else {
-          typedBody(body, { expectedInstanceId: string(128) }, ['expectedInstanceId']);
+          // `guard` (#446): absent is the stop it always was; `unless-open-run` refuses while a measured run is open;
+          // `confirmed` is the user's explicit go-ahead with one open.
+          typedBody(body, { expectedInstanceId: string(128), guard: (value) => value === 'unless-open-run' || value === 'confirmed' }, ['expectedInstanceId']);
           const shutdown = await parentRegistry.shutdown(body);
-          sendJson(res, 200, { ok: true }, shutdown);
+          if (body.guard === undefined) sendJson(res, 200, { ok: true }, shutdown);
+          else {
+            // A restart the user asked for is committed (the service refuses what it is asked from now on): the stop is
+            // scheduled once the answer is out, or at once when its socket is already gone, and never waits on a response
+            // nobody can read (a callback of `res.end` is skipped when the response is destroyed). The unguarded stop above
+            // is what it always was: its callback.
+            let scheduled = false;
+            const schedule = () => { if (!scheduled) { scheduled = true; shutdown(); } };
+            res.once('finish', schedule); res.once('close', schedule);
+            sendJson(res, 200, { ok: true });
+            if (res.destroyed) schedule();
+          }
         }
         return;
       }
@@ -398,7 +435,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // money are not always those of chips, which the pages of 1 say they are. `labHandPrizes`: a played tournament hand's spot can be
         // asked for with the prizes, `prizes: true`.)
         const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, labHandPrizes: _ignoredPrizes, ...inherited } = health.capabilities ?? {};
-        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}),
+        sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, ...(typeof codeVersion === 'string' && /^[0-9a-f]{16}$/.test(codeVersion) ? { studyCodeVersion: codeVersion } : {}), capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}),
           ...(labOffered && replayEnabled ? { labAnalysis: 2, labHandPrizes: 1 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
@@ -480,18 +517,27 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           const fields = read !== null && typeof read === 'object' ? Object.entries(read) : [['', read]];
           // A trainer answer names a question only: which solve it is an answer to, the lab says (one that is closing too).
           send.flop = named || saysFlop(fields) || (route === 'answer' && lab?.answersFlop?.() === true);
+          // How many players a spot is to have is said by one of three alone, and what it is told is said as of a flop: whatever is
+          // said of it, before it is looked at. (Another route's `players` are not those of a spot.)
+          const ofPlayers = (route === 'spot' || route === 'spot-edit') && fields.some(([key]) => key === 'players');
+          if (ofPlayers) send.flop = true;
           await enter();
           const body = objectBody(read);
           nowhereElse(query);
           nowhereElse(fields.filter(([key, value]) => typeof value !== 'string' || !LAB_FLOP_FIELDS.has(key)));
           // The store's ownership was proved when the request came in and is proved again as content leaves (the lab's
           // gate); between the two only this request's own body is read.
-          typedBody(body, ...LAB_FIELDS[route]);
+          typedBody(body, ...(route === 'spot' && ofPlayers ? LAB_THREEWAY_SPOT : LAB_FIELDS[route]));
+          if (route === 'spot-edit' && body.ranges.length !== (namesThreeway(body.spotId) ? 3 : 2)) fail('USAGE');
+          if (route === 'node' && body.side === 2 && !namesThreeway(body.solveId)) fail('USAGE');
+          // Three players' values are told of the revision the caller saw, and of no other.
+          if (route === 'node' && namesThreeway(body.solveId) && body.revision === undefined) fail('USAGE');
           // A hand is always some side's hand.
           if (route === 'node' && (body.hand === undefined) !== (body.side === undefined)) fail('USAGE');
           // What the views read is of the revision the caller saw, and so is a flop solve's question (#445 PR-D design 2a).
           if (route === 'node' && (body.extra !== undefined || body.equity !== undefined) && body.revision === undefined) fail('USAGE');
-          if (route === 'deal' && namesFlop(body.solveId) && body.revision === undefined) fail('USAGE');
+          // (None is dealt of three players: that is said whatever else is missing.)
+          if (route === 'deal' && namesFlop(body.solveId) && !namesThreeway(body.solveId) && body.revision === undefined) fail('USAGE');
           // One stack for each seat.
           if (route === 'preflop-solve' && body.stacksBb.length !== body.seats) fail('USAGE');
           // Three cards are a flop's board, and a flop has no line before it.
@@ -574,7 +620,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         await beforeRequest();
         if (url.pathname === '/api/start') {
           typedBody(body, START_FIELDS, ['idempotencyKey']);
-          const session = await startDrill(storeDir, body);
+          const session = await startDrill(storeDir, body, { beforeLock: startGuard });
           sendJson(res, 200, { ok: true, count: session.queue.length, sessionId: session.sessionId });
         } else if (url.pathname === '/api/answer') {
           typedBody(body, ANSWER_FIELDS);
@@ -604,21 +650,23 @@ export async function startDrillServer({ port = 0, ...options } = {}) {
   const server = http.createServer(handler);
   server.requestTimeout = 10_000;
   server.headersTimeout = 10_000;
+  // The listener closed, answered by the close callback itself: no new connection, every open one ended.
+  const closeListener = () => new Promise((resolve, reject) => {
+    if (!server.listening) { resolve(); return; }
+    server.close((error) => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  });
   const close = async () => {
     // The lab first: it refuses new work and ends its worker, so nothing answers after the listener is gone. A
     // worker that could not be confirmed gone is reported once the listener is closed all the same.
     let unconfirmed = null;
     try { await handler.dispose(); } catch (error) { unconfirmed = error; }
-    await new Promise((resolve, reject) => {
-      if (!server.listening) { resolve(); return; }
-      server.close((error) => error ? reject(error) : resolve());
-      server.closeAllConnections();
-    });
+    await closeListener();
     if (unconfirmed) throw unconfirmed;
   };
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve({ server, port: server.address().port, token: options.token, close }));
+    server.listen(port, '127.0.0.1', () => resolve({ server, port: server.address().port, token: options.token, close, closeListener }));
   });
 }
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -283,7 +283,7 @@ test('the refusals of a start: in the tab\'s own notice with what the service sa
   const h = harness({ 'POST /api/lab/preflop-solve': () => answer, '/api/lab/gate': GATE_OPEN,
     'GET /api/lab/preflop-solve': { ok: false, code: 'LAB_NOT_FOUND', reason: 'gone' } });
   await h.controller.setMode('preflop');
-  for (const reason of ['stacks', 'payouts']) {
+  for (const reason of ['stacks', 'payouts', 'icm-flat']) {
     answer = { ok: false, code: 'PREFLOP_UNSUPPORTED', reason };
     await h.controller.preStart({ ...INPUT, stacksBb: [100, 90] });
     await h.controller.settled();
