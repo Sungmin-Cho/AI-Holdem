@@ -15,7 +15,7 @@ const over = (state, code) => Object.assign(new Error(code), { over: { state, co
  * Starts on `items` (training/solver/library/grid.js bundleItems: { hash, spec, config, work }), in their order. Of what it is given:
  *   store        tools/library-store.js
  *   place        admit(spot)    { fits, workers, maxBytes, needed, limit, decisions, hands }; throws when the spot cannot be prepared
- *                free()         whether nothing of the user's is in the place, or waits for it
+ *                free()         whether nothing of the user's is in the place, or waits for it (from the moment it is asked for)
  *                settle()       resolves with a ticket once every child that left the place is known to have ended; rejects when that cannot be told
  *                take(ticket)   { worker, release() } with a child just made, or null when the place is not free, or something was asked for since
  *                               the ticket. Throws when no child could be made. release() ends the child: resolves once it is known to
@@ -42,9 +42,8 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
   let done = 0;
   let failed = 0;
   let inRow = 0;
-  let away = false; // it waited since it last looked at the code
   let stopping = false;
-  let child = null; // what is being solved: { giveWay(why) }
+  let giveWay = null; // tells the child of the item being solved to go
   let wake = () => {}; // ends a rest
 
   const obstacle = () => (measuring() !== 'clear' ? 'locked' : playing() ? 'game' : place.free() ? null : 'place');
@@ -52,18 +51,15 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
   async function rest(why) {
     state = 'waiting';
     waiting = why;
-    away = true;
     await new Promise((resolve) => {
       const cancel = clock.after(limits.lookMs, resolve);
       wake = () => { cancel(); resolve(); };
     });
     goOn();
   }
-  /** Waits until nothing is in the way. (A child made after an update would run the new code.) */
+  /** Waits until nothing is in the way. */
   async function clear() {
     for (let why = obstacle(); why !== null; why = obstacle()) await rest(why);
-    if (away && !codeSame()) throw over('stopped', 'CODE_CHANGED');
-    away = false;
     state = 'running';
     waiting = null;
   }
@@ -74,30 +70,25 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
     if (inRow >= limits.failures) throw over('failed', 'SOLVER');
   }
 
-  /** Solves `item` with a child just made, and looks around while it does. { content }, { failed } or { ended: true, why }. */
+  /** Solves `item` with a child just made, and looks around while it does: what solveItem says, { ended: true } when it gave way. */
   async function attempt(item, admitted, worker) {
     const controller = new AbortController();
-    let why = null;
     let unknown = 0;
     let cancel = () => {};
-    const giveWay = (reason) => { cancel(); why = reason; controller.abort(); };
+    giveWay = () => controller.abort();
     const look = () => {
       const said = measuring();
       unknown = said === 'unknown' ? unknown + 1 : 0;
       // (The drill's files cannot be read for a moment now and then; twice in a row is taken for a run that is open.)
-      if (said === 'open' || unknown > 1) giveWay('locked');
-      else if (playing()) giveWay('game');
-      else cancel = clock.after(limits.lookMs, look);
+      if (said === 'open' || unknown > 1 || playing()) giveWay(); else cancel = clock.after(limits.lookMs, look);
     };
-    child = { giveWay };
     const solving = (async () => solve(worker, { spec: item.spec, admitted, signal: controller.signal, clock }))();
     // Once more after the start is sent: a run that was opened before this is seen here, and one opened later at the next look.
-    if (measuring() !== 'clear') giveWay('locked'); else cancel = clock.after(limits.lookMs, look);
-    let result;
-    try { result = await solving; } catch { result = { failed: 'LIBRARY_SOLVE_FAILED' }; }
-    cancel();
-    child = null;
-    return result.ended ? { ended: true, why } : result;
+    if (measuring() !== 'clear') giveWay(); else cancel = clock.after(limits.lookMs, look);
+    try { return await solving; } catch { return { failed: 'LIBRARY_SOLVE_FAILED' }; } finally {
+      cancel();
+      giveWay = null;
+    }
   }
 
   /** One item, until it is there, was passed over, or failed. */
@@ -117,6 +108,8 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
       // From here to the start nothing is waited for: no request, game or run can come between.
       goOn();
       if (obstacle() !== null) continue;
+      // (A child is made of the code on the disk, whatever the service runs.)
+      if (!codeSame()) throw over('stopped', 'CODE_CHANGED');
       let held;
       try { held = place.take(ticket); } catch { fail(); return; }
       if (held === null) { await rest('place'); continue; }
@@ -124,7 +117,7 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
       const result = await attempt(item, admitted, held.worker);
       try { await held.release(); } catch { throw over('failed', 'STUCK'); }
       goOn();
-      if (result.ended) { await rest(result.why); continue; }
+      if (result.ended) continue; // for what it gave way to, clear() waits
       if (result.failed) { fail(); return; }
       if (!codeSame()) throw over('stopped', 'CODE_CHANGED');
       if (!store.makeRoom({ keep, hash: item.hash, incoming: fileBytes(result.content) })) throw over('failed', 'FULL');
@@ -150,8 +143,8 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
   function status() {
     const work = items.slice(next).reduce((sum, item) => sum + item.work, 0);
     const measured = spent.items >= limits.basisAfter;
-    return { state, code, waiting, done, total: items.length, skipped: [...skipped.values()].map((one) => ({ ...one })), failed,
-      leftMs: Math.round(measured ? work * spent.ms / spent.work : work * 1000), basis: measured ? 'measured' : 'reference', solving: child !== null };
+    return { state, code, waiting, done, total: items.length, skipped: [...skipped.values()], failed,
+      leftMs: Math.round(measured ? work * spent.ms / spent.work : work * 1000), basis: measured ? 'measured' : 'reference', solving: giveWay !== null };
   }
   const ended = run().then(() => ({ state: 'done', code: null }), (error) => error.over ?? { state: 'failed', code: 'SOLVER' }).then((last) => {
     ({ state, code } = last);
@@ -160,7 +153,7 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
   });
   return {
     status, ended,
-    wanted() { child?.giveWay('place'); },
-    stop() { stopping = true; child?.giveWay(null); wake(); return ended; },
+    wanted() { giveWay?.(); },
+    stop() { stopping = true; giveWay?.(); wake(); return ended; },
   };
 }

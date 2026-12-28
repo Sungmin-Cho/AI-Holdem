@@ -109,6 +109,12 @@ test('an item that is there already is not solved; one that came meanwhile is no
   await b.batch.ended;
   assert.deepEqual(b.did('start', 'write'), ['start 1', 'write 1']);
   assert.deepEqual(told(b), { state: 'done', code: null, waiting: null, done: 4, failed: 0 });
+  // Going through those that are there, it is stopped as soon as at any other time.
+  const all = bench({ count: 50, have: Array.from({ length: 50 }, (_, k) => k) });
+  await turns(5);
+  const { state, code, done } = await all.batch.stop();
+  assert.deepEqual([state, code], ['stopped', 'USER']);
+  assert.ok(done > 0 && done < 10, String(done));
 });
 
 test('an item that does not fit this machine is passed over with what it needs, however many there are', async () => {
@@ -284,6 +290,15 @@ test('once the code on the disk was written anew nothing more is written: not a 
   await waited.batch.ended;
   assert.deepEqual(told(waited), changed);
   assert.deepEqual(waited.did('take'), []);
+  // Between two items, and as the place is made sure of: no child is made of it at all.
+  const between = bench({ on: { write: (world) => { world.code = false; } } });
+  await turns();
+  between.solving().resolve({ content: CONTENT });
+  await between.batch.ended;
+  assert.deepEqual([told(between), between.did('take')], [{ ...changed, done: 1 }, ['take']]);
+  const settling = bench({ on: { settle: (world) => { world.code = false; } } });
+  await settling.batch.ended;
+  assert.deepEqual([told(settling), settling.did('take')], [changed, []]);
 });
 
 test('stopped by the user at any moment: the child is ended and nothing is written, whatever else happened', async () => {
@@ -307,13 +322,13 @@ test('stopped by the user at any moment: the child is ended and nothing is writt
     const status = await ending;
     assert.deepEqual(told(b), stopped, name);
     assert.deepEqual(status, b.batch.status());
+    assert.equal(b.timers.size, 0, name);
     assert.deepEqual(b.did('write'), [], name);
     assert.equal(b.children(), 0, name);
     const before = b.log.length;
     b.batch.wanted();
     await b.pass(10_000);
     assert.equal(b.log.length, before, `${name}: and nothing happens any more`);
-    assert.equal(b.timers.size, 0);
   }
 });
 
