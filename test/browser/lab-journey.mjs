@@ -90,7 +90,7 @@ const PLAYED = { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['
   script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check']], BTN: [['check']] }, turn: { BB: [['check']], BTN: [['check']] }, river: { BB: [['check']], BTN: [['check']] } } }] };
 // What the page says of a spot of three, with the names a reader hears, as far as it is drawn: words that hold of two players only
 // are in none of it.
-const HEADS_UP = /균형까지|균형 근사|착취|(?<!다른 )두 사람|두 레인지|두 쪽|상대 레인지|한쪽|수렴했|균형에 도달/;
+const HEADS_UP = /균형까지|균형 근사|착취|(?<!다른 )두 사람|(?<!모)두 레인지|두 쪽|상대 레인지|한쪽|수렴했|균형에 도달/;
 const THREE_EXPRESSION = `JSON.stringify((() => {
   const q = (selector) => document.querySelector(selector);
   const drawn = (node) => node !== null && node.getClientRects().length > 0;
