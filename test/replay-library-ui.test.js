@@ -57,7 +57,7 @@ test('explicit smaller-page retry preserves its limit through list and hand navi
 const LINKED = '11111111-1111-4111-8111-111111111111';
 const LISTS = '/api/replays/games?offset=0&limit=25';
 /** The page on a small DOM; `answer` gives what the service says of a path of the play record. */
-async function replayPage(t, { search = '', capabilities = { replayLibrary: 1, solverLab: 1, labAnalysis: 1 }, answer = () => ({ ok: true, game: { mode: 'tournament', status: 'completed', seats: [] }, replay: { handNo: 1, unavailable: true, reason: 'REPLAY_UNAVAILABLE' } }), without = [] } = {}) {
+async function replayPage(t, { search = '', capabilities = { replayLibrary: 1, solverLab: 1, labAnalysis: 2 }, answer = () => ({ ok: true, game: { mode: 'tournament', status: 'completed', seats: [] }, replay: { handNo: 1, unavailable: true, reason: 'REPLAY_UNAVAILABLE' } }), without = [] } = {}) {
   const doc = createMiniDocument(), asked = [];
   const html = fs.readFileSync(new URL('../server/drill-public/replay.html', import.meta.url), 'utf8');
   for (const [, tag, attrs, id] of html.matchAll(/<([a-z][a-z0-9]*)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
@@ -100,6 +100,8 @@ test('a hand of a finished tournament links to its analysis where the service of
   }
   const old = await replayPage(t, { search, capabilities: { replayLibrary: 1, solverLab: 1 } });
   assert.deepEqual([old.link('lab-analysis-link'), old.link('lab-hand-link') !== null], [null, true]);
+  // A service of before the prizes offers it as well, one of a later answer this page cannot read does not.
+  for (const [labAnalysis, offered] of [[1, true], [3, false], [true, false]]) assert.equal((await replayPage(t, { search, capabilities: { replayLibrary: 1, solverLab: 1, labAnalysis } })).link('lab-analysis-link') !== null, offered, String(labAnalysis));
   // The markup of before it (a page kept by an old service) has no such element: nothing of the page fails for it.
   const bare = await replayPage(t, { search, without: ['lab-analysis-link', 'lab-hand-link'] });
   assert.equal(bare.page.selection.state().kind, 'ready');

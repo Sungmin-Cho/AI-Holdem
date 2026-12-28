@@ -4,7 +4,8 @@
 // The boundary has two layers. `handInput` copies from a hand's replay DTO, field by field, what was public while it was
 // played and the host's own two cards: no other seat's cards, no showdown, no pot, no result, shown or not, and of an action
 // only what was done. (A player's own words about an action, `reason` and `note`, may name the cards they hold.) `replayPrefix`
-// (from-replay.js) then cuts it at the decision: no later action or card. Everything below reads the two and nothing else.
+// (from-replay.js) then cuts it at the decision: no later action or card. Everything below reads the two and nothing else, but
+// for what the tournament was played for (#545 PR-C), which is the whole game's: its payout structure and the ante as it was set.
 import { HAND_CLASSES, cardInt, classOfCards } from '../../shared/poker-eval.js';
 import { hashCanonical } from '../../shared/decision-observation.js';
 import { buildGame, contributions } from '../pushfold/pf-game.js';
@@ -14,22 +15,23 @@ import { kernelShape } from './flop-limits.js';
 import { prepareKernelSpot } from './kernel-tree.js';
 import { SPOT_LIMITS, specDigest } from './spot.js';
 import { BOARD_CARDS } from './tree.js';
+import { preflopOrder, prizeRequest, prizeSpec, prizesOf, tableAt } from './analysis-prizes.js';
 import { ANALYSIS_RULES } from './analysis-record.js';
 
 /** The tree each street is solved with (#545, the coordinator's ruling). */
 export const ANALYSIS_TREES = Object.freeze({ flop: 'light', turn: 'standard', river: 'standard' });
 // from-replay's refusals as reasons of the analysis. (`street` cannot come back: the street asked for is the decision's. What
-// `evidence` is, soundReason tells.)
+// `evidence` is, soundReason tells. Nor can `ante`: this asks for ante hands.)
 export const REFUSALS = Object.freeze({
   forced: 'forced', multiway: 'multiway', 'all-in': 'line-not-in-tree', 'no-preflop-range': 'no-preflop-range', action: 'action-not-in-tree',
-  limit: 'line-not-in-tree', legacy: 'legacy-record', ante: 'ante',
+  limit: 'line-not-in-tree', legacy: 'legacy-record',
 });
 const HAND_FIELDS = Object.freeze(['handNo', 'rulesVersion', 'button', 'blinds', 'startStacks', 'positions', 'board']);
 const POST_FIELDS = Object.freeze(['playerId', 'amount', 'allIn']);
 const only = (fields) => (row) => Object.fromEntries(fields.filter((key) => row?.[key] !== undefined).map((key) => [key, structuredClone(row[key])]));
 
 /**
- * A hand as the analysis may know it: the named public fields (those the record has), the host's own cards, and of the
+ * A hand as the analysis may know it: the named public fields (those the record has, the ante's row among them), the host's own cards, and of the
  * host's own decision snapshots how many places the tournament pays (`paidPlaces[decisionId]`: 1 when the snapshot names
  * none; no entry when the decision has no one readable snapshot). It shares nothing with the DTO.
  */
@@ -37,6 +39,8 @@ export function handInput(replay, decisions = []) {
   const input = {};
   for (const key of HAND_FIELDS) if (Object.hasOwn(replay, key)) input[key] = structuredClone(replay[key]);
   input.posts = (replay.posts ?? []).map(only(POST_FIELDS));
+  // (A hand of rules v3 only has the key: rulesOfRecord refuses the row of an ante on any other.)
+  if (Object.hasOwn(replay, 'antes')) input.antes = Array.isArray(replay.antes) ? replay.antes.map(only(POST_FIELDS)) : null;
   input.actions = (replay.actions ?? []).map(only(ACTION_KEYS));
   // An action's board is the hand's, as far as it was dealt. One that says anything else is not copied (whose cards those are is
   // not known) and is null, which no replay of the hand agrees with.
@@ -57,7 +61,7 @@ export function handInput(replay, decisions = []) {
 
 // What a page needs to draw the row, from the hand up to the decision. A record that cannot be replayed leaves out what
 // only a replay tells (`before`: the chips in front of the decision).
-function shownOf(hand, at, before) {
+function shownOf(hand, at, before, terms) {
   const row = hand.actions[at];
   const bb = Array.isArray(hand.blinds) && hand.blinds[1] > 0 ? hand.blinds[1] : null;
   // (Not rounded: a chip to call is a price, and the sums tell depths apart at whole big blinds, where a chip over one is over it.)
@@ -71,24 +75,13 @@ function shownOf(hand, at, before) {
   const cards = { preflop: 0, flop: 3, turn: 4, river: 5 }[row.street] ?? 0;
   return { position: hand.positions?.[HOST_ID] ?? null, seats: Object.keys(hand.startStacks ?? {}).length, potBb: inBb(row.potTotal), toCallBb: inBb(row.callAmount),
     depthBb: bb !== null && Number.isInteger(depth) ? depth / bb : null, hole: hand.holes[HOST_ID] ? [...hand.holes[HOST_ID]] : null, board: Array.isArray(hand.board) ? hand.board.slice(0, cards) : [],
-    action: row.action, toBb: row.action === 'raise' ? inBb(row.amount) : null, potType: null, projected: [] };
+    action: row.action, toBb: row.action === 'raise' ? inBb(row.amount) : null, potType: null, projected: [],
+    // How many places the tournament pays, and the ante that was paid in this hand (null: none was).
+    paid: terms.shares.length, anteBb: inBb(hand.antes?.[0]?.amount) };
 }
 
 /** A stack in whole hundredths of a big blind, the nearest one; exactly between two, the larger. */
 export const stackCents = (chips, bb) => Number((200n * BigInt(chips) + BigInt(bb)) / (2n * BigInt(bb)));
-// The seats in the order they act before the flop, from the engine's labels (replayChips has checked that they are one table).
-// (Of the seats that have a stack, as it does: one that is out of the tournament may still have a label.)
-function preflopOrder({ positions, startStacks }) {
-  const pids = Object.keys(startStacks);
-  const n = pids.length;
-  const rank = (label) => {
-    if (n === 2) return label === 'BB' ? 1 : 0;
-    const last = { CO: n - 4, BTN: n - 3, SB: n - 2, BB: n - 1 }[label];
-    if (last !== undefined) return last;
-    return label === 'UTG' ? 0 : Number(label.slice('UTG+'.length));
-  };
-  return pids.sort((a, b) => rank(positions[a]) - rank(positions[b]));
-}
 
 /**
  * The push/fold solve of a preflop decision, or { reason }. In the solved game a seat folds or goes in, once: the first one in
@@ -99,19 +92,29 @@ function preflopOrder({ positions, startStacks }) {
  *     them put in;
  *   - the game has a decision there at all.
  * The stakes are compared in the chips that were played; the solve itself is of the rounded stacks.
+ *
+ * The solver's ante is one big blind or none, so an ante that was set to less is refused, whatever it came to in chips. It is
+ * dead money: what a seat can put at stake is its stack without it (`live`), and it is by those that the seats are ranked.
  */
-export function pushFoldPlan(prefix, before, { tables }) {
+export function pushFoldPlan(prefix, before, { antePercent }) {
   const [sb, bb] = prefix.blinds;
   const order = preflopOrder(prefix);
   const played = order.map((pid) => prefix.startStacks[pid]);
   if (played.some((chips) => chips < MIN_STACK_BB * bb || chips > MAX_STACK_BB * bb)) return { reason: 'stack-range' };
+  if (antePercent !== null && antePercent !== 100) return { reason: 'ante' };
+  const ante = antePercent !== null;
+  // (The big blind acts last. With five of them or more it has paid the whole ante.)
+  const without = (list, big) => list.map((chips, k) => (ante && k === list.length - 1 ? chips - big : chips));
   // The solver's small blind is half its big blind.
   if (sb * 2 !== bb) return { reason: 'line-not-in-tree' };
-  // Every stack is well over a big blind, so who has a decision and who puts in whose stack follows from the order of the stacks
-  // alone. The game is made of their ranks: how many chips there are on the table, the solver need not take.
-  const sizes = [...new Set(played)].sort((a, b) => a - b);
+  // Every stack is well over a big blind and an ante, so who has a decision and who puts in whose stack follows from the order of
+  // what they can put at stake alone. The game is made of those ranks (without an ante, which is out of them already): how many chips
+  // there are on the table, the solver need not take.
+  const live = without(played, bb);
+  const sizes = [...new Set(live)].sort((a, b) => a - b);
   const RANKED = 500;
-  const game = buildGame({ players: order.length, sb: 50, bb: 100, ante: 0, stacks: played.map((chips) => RANKED + sizes.indexOf(chips)), ...(order.length >= 4 ? { maxIn: LAB_MAX_IN } : {}) });
+  const ranks = live.map((chips) => RANKED + sizes.indexOf(chips));
+  const game = buildGame({ players: order.length, sb: 50, bb: 100, stacks: ranks, ...(order.length >= 4 ? { maxIn: LAB_MAX_IN } : {}) });
   const seatOf = (pid) => order.indexOf(pid);
   const acted = prefix.actions.map((action, k) => {
     if (action.action === 'fold') return { seat: seatOf(action.playerId), bit: 0 };
@@ -131,7 +134,7 @@ export function pushFoldPlan(prefix, before, { tables }) {
     const same = mine.every(({ seat, bit, chips }, k) => {
       if (bit === 0) return true;
       const gone = new Set(mine.slice(0, k).filter((one) => one.bit === 0).map((one) => one.seat));
-      const most = Math.max(...played.filter((_, other) => other !== seat && !gone.has(other)));
+      const most = Math.max(...live.filter((_, other) => other !== seat && !gone.has(other)));
       return Math.min(chips, most) === Math.min(sizes[stakes[seat] - RANKED], most);
     });
     return same ? bits : null;
@@ -142,9 +145,11 @@ export function pushFoldPlan(prefix, before, { tables }) {
   if (bitsOf(prefix.at + 1) === null) return { reason: 'action-not-in-tree' };
   const cents = played.map((chips) => stackCents(chips, bb));
   const rounded = played.some((chips, k) => BigInt(chips) * 100n !== BigInt(cents[k]) * BigInt(bb));
-  // Rounding keeps the order of two stacks; it can make two different ones equal.
-  const tied = played.some((a, i) => played.some((b, j) => a !== b && cents[i] === cents[j]));
-  return { reason: order.length >= 3 && !tables.built ? 'table-missing' : null, request: { seats: order.length, stacksBb: cents.map((c) => c / 100), ante: false, payouts: null }, node, action: acted[prefix.at].bit,
+  // Rounding keeps the order of two stacks; it can make two different ones equal: what two seats began with (who of them is out
+  // first when both are), or what they can put at stake (who of them has chips left).
+  const same = (chips, solved) => chips.some((a, i) => chips.some((b, j) => a !== b && solved[i] === solved[j]));
+  const tied = same(played, cents) || same(live, without(cents, 100));
+  return { reason: null, request: { seats: order.length, stacksBb: cents.map((c) => c / 100), ante, payouts: null }, chipsBb: cents.reduce((sum, c) => sum + c, 0) / 100, node, action: acted[prefix.at].bit,
     // What going in is there: an all-in, or the call of one.
     enter: acted.slice(0, prefix.at).some(({ bit }) => bit === 1) ? 'call' : 'allin', stacks: { played, bb, solved: cents, rounded, tied } };
 }
@@ -168,45 +173,53 @@ function outsideSpotLimits(prefix, before) {
 
 // (The street of an action that names none is null.)
 function plan(street, shown, fields) {
-  return { status: 'excluded', street: street ?? null, reason: null, cause: null, kind: null, input: null, shown, ...fields };
+  return { status: 'excluded', street: street ?? null, reason: null, cause: null, kind: null, input: null, prizes: null, shown, ...fields };
 }
 
 /**
- * planDecision(hand, at, { chartOf, tables })
+ * planDecision(hand, at, { chartOf, tables, terms })
  *   hand     handInput's
  *   at       which of its actions: one of the host's (a record may name a decision by no id, or by the same one twice)
  *   chartOf  a spot's v3 chart (tools/drill-cli.js labChart)
  *   tables   the digests of the all-in tables a push/fold solve reads, and whether the three-seat one was built here: { pair, triple, built }
- * Returns { status, street, reason, cause, kind, input, shown, ... }: `excluded` with a reason, `not-solved` with a cause
- * (a tree that is too large), or `pending` with what is to be solved. `input` names everything the answer depends on. Throws
- * what `chartOf` throws.
+ *   terms    what the tournament was played for: { shares, antePercent } (its payout list; the ante as it was set, or null)
+ * Returns { status, street, reason, cause, kind, input, prizes, shown, ... }: `excluded` with a reason, `not-solved` with a cause
+ * (a tree that is too large), or `pending` with what is to be solved. `input` names everything the answer depends on, and every
+ * plan that has one says what was played for (`prizes`, prizesOf's) and how many chips the solved game has (`chipsBb`).
+ * `prize` is what a second solve takes, of the very same tree or node, where prize money is no share of the chips: null
+ * elsewhere. Throws what `chartOf` throws.
  */
-export function planDecision(hand, at, { chartOf, tables }) {
+export function planDecision(hand, at, { chartOf, tables, terms }) {
   if (hand.actions[at]?.playerId !== HOST_ID) throw new TypeError('not a host decision of this hand');
   const { street, decisionId } = hand.actions[at];
-  const no = (reason, before = null) => plan(street, shownOf(hand, at, before), { reason });
-  // Before replayPrefix: a hand with an ante is proved by the whole hand's ledger, which handInput does not take.
+  const show = (before = null) => shownOf(hand, at, before, terms);
+  const no = (reason, before = null) => plan(street, show(before), { reason });
   if (hand.rulesVersion === undefined || hand.rulesVersion === null) return no('legacy-record');
-  if (hand.rulesVersion === 3) return no('ante');
-  const prefix = replayPrefix(hand, decisionId);
-  const places = hand.paidPlaces[decisionId];
-  if (!prefix || prefix.at !== at || prefix.hole === null || places === undefined) return no('unreadable');
-  const before = replayChips(prefix);
+  // (With its ante, a reduced hand is proved by its blinds: the ledger of its end is not in it. The library has seen that.)
+  const prefix = replayPrefix(hand, decisionId, { ante: true });
+  if (!prefix || prefix.at !== at || prefix.hole === null) return no('unreadable');
+  // Two records of what was played for that do not agree: the host's own snapshot and the game's, the hand's rules and the game's.
+  if (hand.paidPlaces[decisionId] !== terms.shares.length || (prefix.rulesVersion === 3) !== (terms.antePercent !== null)) return no('unreadable');
+  const before = replayChips(prefix, { ante: true });
   if (!before) return no('unreadable');
   const here = before[prefix.at];
-  if (places >= 2) return no('payouts', here);
+  const prizes = prizesOf(terms.shares, Object.keys(prefix.startStacks).length);
   if (prefix.actions.some((action) => action.forced === true)) return no('forced', here);
 
   if (street === 'preflop') {
     if (prefix.hole.length !== 2 || prefix.hole.some((card) => cardInt(card) < 0) || prefix.hole[0] === prefix.hole[1]) return no('unreadable', here);
     const cls = classOfCards(prefix.hole);
-    const { reason, ...solve } = pushFoldPlan(prefix, before, { tables });
-    if (reason !== null && reason !== 'table-missing') return no(reason, here);
+    const { reason, ...solve } = pushFoldPlan(prefix, before, terms);
+    if (reason !== null) return no(reason, here);
+    // Two seats that rounding made equal share a place, or a stack, that they did not.
+    if (prizes.basis === 'icm' && solve.stacks.tied) return no('payouts', here);
+    const prize = prizes.basis === 'icm' ? { request: prizeRequest(solve.request, prizes) } : null;
     const named = solve.request.seats === 2 ? { pair: tables.pair } : solve.request.seats === 3 ? { triple: tables.triple } : { pair: tables.pair, triple: tables.triple };
-    const input = hashCanonical({ rules: ANALYSIS_RULES, kind: 'pushfold', request: solve.request, node: solve.node, cls, action: solve.action, stacks: solve.stacks, tables: named });
+    const input = hashCanonical({ rules: ANALYSIS_RULES, kind: 'pushfold', request: solve.request, node: solve.node, cls, action: solve.action, stacks: solve.stacks, tables: named,
+      prizes, prize: prize?.request ?? null, antePercent: terms.antePercent, chipsBb: solve.chipsBb });
     // A decision that only wants its table has the input it is solved with where the table is: what was solved of it stands.
-    if (reason !== null) return plan(street, shownOf(hand, at, here), { reason, kind: 'pushfold', input });
-    return plan(street, shownOf(hand, at, here), { status: 'pending', kind: 'pushfold', input, cls: HAND_CLASSES.indexOf(cls), ...solve });
+    if (solve.request.seats >= 3 && !tables.built) return plan(street, show(here), { reason: 'table-missing', kind: 'pushfold', input, prizes });
+    return plan(street, show(here), { status: 'pending', kind: 'pushfold', input, prizes, prize, cls: HAND_CLASSES.indexOf(cls), ...solve });
   }
 
   const flop = street === 'flop';
@@ -217,9 +230,9 @@ export function planDecision(hand, at, { chartOf, tables }) {
   let unread = null;
   const charted = (key) => { try { return chartOf(key); } catch (error) { unread ??= { error }; throw error; } };
   let made;
-  try { made = replaySpot(hand, decisionId, charted, { tree, streets: flop ? FLOP_STREETS : REPLAY_STREETS }); } catch (error) {
+  try { made = replaySpot(hand, decisionId, charted, { tree, streets: flop ? FLOP_STREETS : REPLAY_STREETS, ante: true }); } catch (error) {
     if (error?.code !== 'SOLVER_TOO_LARGE') throw error;
-    return tooLarge(shownOf(hand, at, here));
+    return tooLarge(show(here));
   }
   if (unread) throw unread.error;
   if (!made.eligible) {
@@ -234,11 +247,16 @@ export function planDecision(hand, at, { chartOf, tables }) {
   if (swallowed(made.hero.chosen)) return no('action-not-in-tree', here);
   const { side, path, action, hand: hole } = made.hero;
   const outside = made.context.ranges.heroOutside;
-  const shown = { ...shownOf(hand, at, here), potType: made.context.potType, projected: [...made.context.ranges.projection] };
+  const shown = { ...show(here), potType: made.context.potType, projected: [...made.context.ranges.projection] };
   // (In this order, as the lab: it refuses the spot before anybody asks it for the hand.)
   if (flop && !kernelShape(prepareKernelSpot(made.spec, { maxBytes: Infinity }), made.depthBb).taken) return tooLarge(shown);
   // The solver has no value for a flop hand outside its range (tools/lab-solver-job.js flop-hand).
   if (flop && outside) return plan(street, shown, { reason: 'hand-outside-range' });
-  const input = hashCanonical({ rules: ANALYSIS_RULES, kind: 'postflop', spec: specDigest(made.spec), side, hole, action, tree });
-  return plan(street, shown, { status: 'pending', kind: 'postflop', input, spec: made.spec, path, side, hole, action, outside, tree, spotKeys: [...made.spotKeys] });
+  const table = tableAt(prefix, before, side);
+  const prized = prizes.basis === 'icm' ? prizeSpec(made.spec, table, prizes) : null;
+  if (prizes.basis === 'icm' && prized === null) return plan(street, shown, { reason: 'payouts' });
+  const { chipsBb } = table;
+  const input = hashCanonical({ rules: ANALYSIS_RULES, kind: 'postflop', spec: specDigest(made.spec), side, hole, action, tree,
+    prizes, prize: prized && specDigest(prized), antePercent: terms.antePercent, chipsBb });
+  return plan(street, shown, { status: 'pending', kind: 'postflop', input, prizes, prize: prized && { spec: prized }, chipsBb, spec: made.spec, path, side, hole, action, outside, tree, spotKeys: [...made.spotKeys] });
 }

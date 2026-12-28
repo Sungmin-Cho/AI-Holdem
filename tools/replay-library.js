@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { projectDealSelection } from '../shared/deal-selection.js';
-import { canonicalHandReplayJson, HAND_REPLAY_SCHEMA_VERSION, recordOfGameHolds, replayRecord } from '../shared/hand-replay.js';
+import { anteConfigured, canonicalHandReplayJson, HAND_REPLAY_SCHEMA_VERSION, recordOfGameHolds, replayRecord } from '../shared/hand-replay.js';
+import { isWinnerTakeAll, normalizePayouts, payoutsOf } from '../shared/payouts.js';
 import { openContained } from './training-store.js';
 import { lstatExact } from '../shared/exact-stat.js';
 import { toProcessReview } from '../training/process-review.js';
@@ -210,6 +211,26 @@ function parseState(raw) {
   return {
     mode, reveal, status, seats, completed, lastHand, handNo: raw.handNo, opponent, stackBb, rules,
   };
+}
+
+// What a tournament was played for (#545 PR-C), or null for a cash game: the payout structure, the ante as it was set (what a
+// hand paid does not say it: at blinds of 25/50, 99% and 100% are both 50 chips), and where the host finished. The finish is
+// null when it is not on record: the game is not over, or is from before placements were kept. Another seat's is not told.
+function termsOf(raw, { mode, status, seats }) {
+  if (mode !== 'tournament') return null;
+  const { payouts, ante } = raw.config;
+  let paid = payoutsOf({});
+  if (payouts !== undefined) {
+    try { paid = normalizePayouts(payouts, { seats: seats.length }); } catch { throw unavailable(); }
+    // (The engine stores no winner-take-all, and a structure under its own name.)
+    if (isWinnerTakeAll(paid) || paid.presetId !== payouts.presetId) throw unavailable();
+  }
+  const anted = ante !== undefined && ante !== 'off';
+  if (anted && !anteConfigured(ante)) throw unavailable();
+  const mine = status === 'completed' && Array.isArray(raw.placements) ? raw.placements.filter((row) => row?.playerId === 'user') : [];
+  const placed = ({ place, placeTo }) => Number.isInteger(place) && Number.isInteger(placeTo) && place >= 1 && place <= placeTo && placeTo <= seats.length;
+  return { payouts: { presetId: paid.presetId, shares: [...paid.shares] }, ante: anted ? { bbPercent: ante.bbPercent } : null,
+    result: mine.length === 1 && placed(mine[0]) ? { place: mine[0].place, placeTo: mine[0].placeTo } : null };
 }
 
 // The opponent identity of a policy game, proved hand by hand: every action of an
@@ -798,5 +819,22 @@ export function createReplayLibrary(storeDir, options = {}) {
     }
   }
 
-  return { listGames, listHands, readHand, listReportGames, readReportGame, reportReadBytes: tighten('reportReadBytes', REPORT_READ_BYTES) };
+  /** What a tournament was played for (termsOf), from its state file alone; null for a cash game. */
+  async function readTournamentTerms(gameId) {
+    if (typeof gameId !== 'string' || !UUID_RE.test(gameId)) throw badRequest();
+    const root = rootDir();
+    if (!root) throw notFound();
+    try {
+      if (inspectChain(root, [CATALOG, SESSIONS, gameId]).missing) throw notFound();
+      await yieldTurn();
+      const read = readLeaf(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget: { used: 0, limit: STATE_BYTES } });
+      if (!read) throw unavailable();
+      const raw = parseJson(read.bytes);
+      return termsOf(raw, parseState(raw));
+    } catch (error) {
+      throw normalizeError(error);
+    }
+  }
+
+  return { listGames, listHands, readHand, listReportGames, readReportGame, readTournamentTerms, reportReadBytes: tighten('reportReadBytes', REPORT_READ_BYTES) };
 }

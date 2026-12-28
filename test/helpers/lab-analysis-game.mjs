@@ -28,3 +28,5 @@ export function gameOf(hands, meta = {}) {
   return { meta: { gameId: GAME, mode: 'tournament', status: 'completed', savedAt: '2026-12-26T00:00:00.000Z', seats: 6, ...meta }, hands: numbered, unreadable: 0 };
 }
 export const pushed = (options) => playPreflop(options);
+/** Three-handed on whole big blinds, the host first in and all in. */
+export const ICM_PUSH = { stacks: { BTN: 1000, SB: 1500, BB: 2000 }, hero: 'BTN', script: { BTN: 1e9, SB: 'fold', BB: 'fold' }, seats: 3, blinds0: [50, 100] };

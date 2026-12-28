@@ -66,6 +66,21 @@ test('the wrapped solve is the lab\'s own: same result, same strategies, and it 
   assert.deepEqual(job.result(), lab.result(), 'and after a question');
 });
 
+test('a loss of contested money is the same whatever units the prizes are written in', () => {
+  const played = (rest) => solved(createPushFoldAnalysisJob, { ...REQUEST, payouts: rest, contested: rest[0] + rest[1] });
+  const [one, twice, thrice] = [played([1500, 500]), played([3000, 1000]), played([4500, 1500])];
+  let lost = 0;
+  for (const [node, name] of [['0:', 'AA'], ['0:', '72o'], ['0:', 'J5o'], ['1:1', 'KTo'], ['1:1', '72o'], ['1:1', 'Q8o']]) for (const action of [0, 1]) {
+    const said = [one, twice, thrice].map((job) => job.grid({ node, cls: cls(name), action }));
+    for (const other of said.slice(1)) {
+      assert.ok(Math.abs(other.lossBb - said[0].lossBb) < 1e-6, `${node} ${name} ${action}: ${other.lossBb} is not ${said[0].lossBb}`);
+      assert.deepEqual([other.best, other.compared, other.accurate, other.refused], [said[0].best, said[0].compared, said[0].accurate, said[0].refused]);
+    }
+    if (said[0].lossBb > 0.05) lost += 1;
+  }
+  assert.ok(lost >= 3, `${lost} of them lost something`);
+});
+
 test('a solve that is not over, or did not reach what the lab claims, gives no value', () => {
   const running = createPushFoldAnalysisJob(REQUEST, TABLES);
   assert.throws(() => running.grid({ node: '0:', cls: 0, action: 1 }), { code: 'PFLAB_NOT_READY' });

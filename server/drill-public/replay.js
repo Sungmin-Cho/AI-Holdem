@@ -123,7 +123,7 @@ export async function mountReplayLibrary({ doc = document, location = window.loc
       if (closed) return;
       if (!health.ok) { status.textContent=ERRORS[health.code] ?? ERRORS.CONNECTION; nav.append(button('다시 확인',start)); return; }
       labOffered = health.capabilities?.solverLab === 1;
-      analysisOffered = health.capabilities?.labAnalysis === 1;
+      analysisOffered = [1, 2].includes(health.capabilities?.labAnalysis);
       if (health.capabilities?.replayLibrary !== 1) { status.textContent='구버전 학습 서비스가 실행 중입니다. 서버에서 학습 서비스를 종료한 뒤 다시 열어 주세요.'; nav.append(button('다시 확인',start)); return; }
       stopHeartbeat(); stopHeartbeat=heartbeatFactory({api,visible:()=>authenticated && doc.visibilityState!=='hidden',onError:code=>{status.textContent=ERRORS[code] ?? ERRORS.CONNECTION;}});
       // (A link of the lab names the hand it is about. The lists are a step back from it: the page of hands it is on.)
