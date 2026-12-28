@@ -262,6 +262,8 @@ function unfit({ reason = 'memory', bytes, limit, hands, mostHands, solveMs, lim
 // What the progress of a solve of three players says: what its solver said last, and once it failed nothing of what it found.
 const THREEWAY_FOUND = ['gains', 'gainShares', 'maxGainShare', 'measuredAt', 'converged'];
 const THREEWAY_STOPS = [null, 'goal', 'target', 'stopped', 'deadline', 'failed'];
+// What a refusal of its solver that says nothing of the solve gives as its code: there is no such thing to be had of it, or not now.
+const THREEWAY_REFUSALS = new Set([...Object.keys(SOLVER_CODES), 'LAB_SPEC_INVALID', 'LAB_NOT_FOUND', 'LAB_NOT_READY', 'LAB_STALE', 'LAB_BUSY']);
 const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 const isRecord = (value) => value !== null && typeof value === 'object';
 // (Each by its place: a place left empty is passed over by `every`.)
@@ -293,7 +295,7 @@ function threewayStatus(status, last, { worth, approximate, icm, size }) {
   let found = {};
   if (THREEWAY_FOUND.some((key) => Object.hasOwn(status, key))) {
     if (stopped === 'failed') return null;
-    if (running ? measuredAt !== null && !(isCount(measuredAt) && measuredAt <= iteration) : measuredAt !== (iteration || null)) return null;
+    if (running ? measuredAt !== null && !(Number.isSafeInteger(measuredAt) && measuredAt >= 1 && measuredAt <= iteration) : measuredAt !== (iteration || null)) return null;
     if (measuredAt !== null && !threeNumbers(gains)) return null;
     const gainShares = measuredAt === null ? null : gains.map((gain, p) => gain / worth[p]);
     // (The pot may be worth next to nothing to a player: a gain that is a number may have a share that is none.)
@@ -850,7 +852,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // that it has heard of a game is the one word that says nothing of its solve. A solve comes to stand, and fails, by an event;
   // one that stands sets out when it is told to go on, and no event is told of it but that it failed; of one that runs an answer may
   // say how far it is and that it has a new target. Any other answer says what was said last. A node is of one that stands.
-  // A refusal says nothing of the solve, but for one: that it failed, which may come before the event of it.
+  // A refusal is one that says nothing of the solve (THREEWAY_REFUSALS), or it is that the solve failed, which may come before the event of it.
   function heardOfThree(entry, message) {
     if (message.event === 'heard') return { event: 'heard', notices: message.notices };
     if (message.event) {
@@ -860,7 +862,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     }
     const waiter = entry.pending.get(message.id);
     if (!waiter) return message;
-    if (!message.ok) return refusalOf(message).code === 'LAB_FAILED' ? null : message;
+    if (!message.ok) return THREEWAY_REFUSALS.has(message.code) ? message : null;
     const { type } = waiter;
     const status = threewayStatus(message.result?.status, entry.status, entry.facts);
     if (status === null || (type === 'node' && (status.running || !isRecord(message.result.node)))) return null;

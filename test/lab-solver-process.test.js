@@ -1376,9 +1376,9 @@ test('the relay\'s write queue to a child that reads nothing holds at most 5,685
   assert.deepEqual([three.utility.stacks, three.utility.starts], [behind, starts]);
   const threeStart = await frame({ id, type: 'start', spec: three, target: 1e9, goal: 0.123456789, deadlineMs: 1e12, workers: 64, active: 64, maxBytes: 2 ** 38 });
   assert.equal(threeStart, 7703, 'the largest start there is');
-  // (No lock is set by hand in a solve of three, so none is filled in from it: its largest request is a node.)
-  assert.equal(Math.max(...requests.slice(1, 6)), 391);
-  assert.equal(7703 + LAB_LIMITS.pending * (391 + 35) + 35 + 2 * 34, 11_214);
+  // (No lock is set by hand in a solve of three, so none is filled in from it: its largest request is a node, without the views.)
+  assert.equal(Math.max(...[1, 2, 5].map((k) => requests[k])), 374);
+  assert.equal(7703 + LAB_LIMITS.pending * (374 + 35) + 35 + 2 * 34, 11_078);
 });
 
 // A start with locks set by hand (#487 PR-C, design 2.7 and 4.6): the service sends at most LOCK_LIMITS of them (it refuses

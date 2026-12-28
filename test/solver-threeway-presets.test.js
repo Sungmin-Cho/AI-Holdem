@@ -145,6 +145,13 @@ test('a tournament spot has every seat\'s stack before and after, and no chip is
   refused(() => trio(9, 15, 11), 'icm-stacks');
   // A folded seat that cannot pay its blind, too few seats, no such payouts, a prize for the winner alone.
   refused({ depth: 20, icm: { ...icm, stacks: [30, 25, 20, 20, 0.5, 21] } }, 'icm-stacks');
+  // A hundredth of a big blind is left to it, and is enough; less is not. The same of the three once a bet was called: the big blind
+  // has 10.26 less the 2.5, the ante and three quarters of the 9.
+  assert.deepEqual(normalizeThreewaySpot(made({ depth: 20, icm: { ...icm, stacks: [30, 25, 20, 20, 0.51, 21] } }).spec).utility.stacks, [30, 25, 17.5, 17.5, 0.01, 18.5]);
+  refused({ depth: 20, icm: { ...icm, stacks: [30, 25, 20, 20, 0.5099, 21] } }, 'icm-stacks');
+  const called = (bb) => ({ depth: 10, ante: 'bb', flopLine: 'bet75-call', icm: { ...icm, stacks: [30, 25, 10, 10, 8, bb] } });
+  assert.deepEqual(normalizeThreewaySpot(made(called(10.26)).spec).stacks, [0.01, 0.75, 0.75]);
+  refused(called(10.2599), 'depth');
   refused({ depth: 20, icm: { ...icm, stacks: stacks.slice(1) } }, 'icm-stacks');
   refused({ depth: 20, icm: { ...icm, payouts: 'mtt-ft-9' } }, 'icm-payouts');
   refused({ depth: 20, icm: { ...icm, payouts: 'winner-take-all' } }, 'icm-chip');

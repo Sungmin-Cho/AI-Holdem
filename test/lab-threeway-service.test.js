@@ -310,6 +310,9 @@ test('a preflop solve takes the place of a solve of three only when it names it,
   assert.match(preflop.solveId, /^preflop-[0-9a-f]{24}$/);
   assert.deepEqual([made.length, made[0].terminated, made[1].types()], [2, true, ['preflopStart']]);
   assert.deepEqual(await json('GET', `solve?id=${solveId}`), { status: 404, ok: false, code: 'LAB_NOT_FOUND' });
+  // It is solved there: its child takes the start as the preflop solve it is.
+  const state = async () => (await json('GET', `preflop-solve?id=${preflop.solveId}`)).preflop.state;
+  assert.equal(await until(async () => { const now = await state(); return ['done', 'failed'].includes(now) ? now : null; }, 'the preflop solve is over'), 'done');
 });
 
 test('every word about three is written while the drill lock is held, a refusal too', async (t) => {
@@ -596,6 +599,8 @@ test('what a solver of three says of its solve is looked at as it is heard: one 
     'measured before it began': said('done', () => ({ measuredAt: -1, converged: null })),
     'as it runs, measured of later ones': said('progress', ({ iteration }) => measured(iteration + 1)),
     'as it runs, measured before it began': said('progress', () => measured(-1)),
+    'as it runs, measured before its first iteration': said('progress', () => measured(0)),
+    'as it runs, measured at what is no number': said('progress', () => measured('1')),
     'measured and not when': said('done', () => ({ measuredAt: null })),
     'two gains': said('done', ({ gains }) => ({ gains: gains.slice(1) })),
     'four gains, and their shares': said('done', ({ gains, gainShares }) => ({ gains: [...gains, 0], gainShares: [...gainShares, NaN], maxGainShare: NaN, converged: false })),
@@ -631,6 +636,7 @@ test('what a solver of three says of its solve is looked at as it is heard: one 
     'done before it began': answer((message) => ({ event: 'done', status: { ...message.result.status, running: false, stopped: 'stopped' }, notices: 0 })),
     'begun by failing': answer((message) => ({ event: 'failed', code: 'SOLVER_INTERNAL', status: { ...changed(message.result.status, () => none(undefined)), running: false, stopped: 'failed' }, notices: 0 })),
     'begun further on': answer((message) => ({ ...message, result: { ...message.result, status: { ...message.result.status, iteration: 5, revision: 5 } } })),
+    'begun, and measured': answer((message) => ({ ...message, result: { ...message.result, status: { ...message.result.status, gains: [0, 0, 0], gainShares: [0, 0, 0], maxGainShare: 0, measuredAt: 0, converged: true } } })),
     'begun as a solve of two': answer((message) => ({ ...message, result: { ...message.result, status: { ...message.result.status, players: 2, exploitabilityBb: 1.6, exploitabilityShare: 0.2 } } })),
     'begun, and not said to run': answer((message) => ({ ...message, result: { ...message.result, status: changed(message.result.status, () => ({ running: undefined })) } })),
     'begun without a word': answer((message) => ({ ...message, result: {} })),
@@ -816,6 +822,33 @@ test('a refusal that is told as a failure is heard as the failure of the solve, 
   assert.deepEqual(await told(), ['failed', 1, []]);
   open();
   await until(() => made[0].terminated);
+});
+
+test('a refusal says nothing of the solve when it is one of those that do not; whatever else it says, the solve has failed', async (t) => {
+  let refusal = null;
+  const { json, few, solved, made } = await served(t, { heard: (message) => (refusal && message.id !== undefined ? { id: message.id, ok: false, ...refusal, notices: message.notices } : message) });
+  const spotId = await few();
+  const refused = async ({ solveId, revision }, code) => {
+    refusal = code;
+    const { code: told } = await json('POST', 'node', { solveId, path: [], revision });
+    refusal = null;
+    return [told, (await json('GET', `solve?id=${solveId}`)).solve];
+  };
+  const done = await solved(spotId);
+  const nothing = { SOLVER_SPEC_INVALID: 'LAB_SPEC_INVALID', SOLVER_LINE_INVALID: 'LAB_SPEC_INVALID', SOLVER_PATH_INVALID: 'LAB_SPEC_INVALID', SOLVER_RANGE_EMPTY: 'LAB_RANGE_EMPTY', SOLVER_TOO_LARGE: 'LAB_TOO_LARGE',
+    LAB_SPEC_INVALID: 'LAB_SPEC_INVALID', LAB_NOT_FOUND: 'LAB_NOT_FOUND', LAB_NOT_READY: 'LAB_NOT_READY', LAB_STALE: 'LAB_STALE', LAB_BUSY: 'LAB_BUSY' };
+  for (const [code, told] of Object.entries(nothing)) assert.deepEqual(await refused(done, { code }), [told, done], code);
+  assert.deepEqual([made.length, made[0].terminated], [1, false]);
+  // (A code is text: a list of one that is known is none, nor is the name of something every object has.)
+  const failures = [{ code: 'LAB_FAILED' }, { code: 'SOLVER_INTERNAL' }, { code: 'SOLVER_WORKER_FAILED' }, { code: 'LAB_ELSE' }, { code: 'constructor' }, { code: ['SOLVER_PATH_INVALID'] }, { code: ['LAB_STALE'] }, { code: null }, {}];
+  const heard = [];
+  for (const code of failures) {
+    const [told, solve] = await refused(await solved(spotId), code);
+    heard.push([code, told, solve.state, FOUND.filter((key) => Object.hasOwn(solve, key))]);
+  }
+  assert.deepEqual(heard, failures.map((code) => [code, 'LAB_FAILED', 'failed', []]));
+  assert.equal(made.length, failures.length);
+  await until(() => made.every(({ terminated }) => terminated), 'each solver is let go of');
 });
 
 test('a stop that waits for the last iteration is answered once the solve has come to stand, and takes nothing from it', async (t) => {
