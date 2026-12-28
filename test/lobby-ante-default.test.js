@@ -204,15 +204,22 @@ test('L5: the ante is held until the first answer says what a tournament starts 
   for (const [name, defaults, wanted] of [['the first default', FIRST(), ['bb', 100]], ['a 40% tournament', forty, ['bb', 40]], ['a tournament without the key', tournament(), NONE]]) {
     const lobby = page().pick('tournament');
     // Nothing can be chosen, or started, and nothing is said of an ante yet: no choice is there to be lost.
-    assert.equal(lobby.fields.ante.disabled, true, name);
+    for (const held of ['ante', 'anteBbPercent']) assert.equal(lobby.fields[held].disabled, true, `${name}: ${held}`);
     assert.equal(lobby.$('ante-percent-field').hidden, true, name);
     assert.doesNotMatch(lobby.summary(), /앤티/, name);
     lobby.answer(defaults).pick('tournament');
-    assert.equal(lobby.fields.ante.disabled, false, name);
+    for (const free of ['ante', 'anteBbPercent']) assert.equal(lobby.fields[free].disabled, false, `${name}: ${free}`);
     const sent = lobby.submit();
     assert.ok(sent, name);
     assert.deepEqual(anteOf(sent), wanted, name);
   }
+  // A browser that goes back to the page may put an earlier choice into the select: the size it shows is held as well.
+  const restored = page();
+  restored.fields.ante.value = 'bb'; // (no event)
+  restored.pick('tournament');
+  assert.equal(restored.fields.anteBbPercent.disabled, true);
+  assert.doesNotMatch(restored.summary(), /앤티/);
+  assert.deepEqual(anteOf(restored.answer(forty).choose('anteBbPercent', 70).answer(FIRST()).submit()), ['bb', 70]);
   assert.match(html, /<button id="start"[^>]* disabled /, 'nothing can be started before the first answer');
   // A later answer, with another default besides, changes no choice made since.
   for (const [name, choice, wanted] of [['off', (lobby) => lobby.choose('ante', 'off'), NONE], ['70%', (lobby) => lobby.choose('anteBbPercent', 70), ['bb', 70]]]) {

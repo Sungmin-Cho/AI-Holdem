@@ -393,12 +393,13 @@ async function refresh() {
     }
     // #498: a new tournament starts with the big-blind ante. This is the only place that says so. lobby.html keeps "none" and
     // a setup without the key still means no ante, so a tournament that was handed over (a prefill) keeps the ante it had or
-    // had not. A cash setup has none to say: a tournament chosen after it is a new one. (The control was held until now, so
-    // no choice of the user's is overwritten: see where it is disabled, below.)
+    // had not. A cash setup has none to say: a tournament chosen after it is a new one. (Both controls were held until now,
+    // so no choice of the user's is overwritten: see where they are disabled, below.)
     const fresh = defaults.mode !== "tournament";
     form.elements.ante.value = fresh || defaults.ante === "bb" ? "bb" : "off";
     form.elements.anteBbPercent.value = String((fresh ? undefined : defaults.anteBbPercent) ?? 100);
     form.elements.ante.disabled = false;
+    form.elements.anteBbPercent.disabled = false;
     if (defaults.levelEvery !== undefined) form.elements.levelMode.value = "hands";
     else if (defaults.levelMinutes !== undefined) form.elements.levelMode.value = "time";
     if (defaults.mode === "cash-training" && defaults.stack !== undefined) {
@@ -1118,9 +1119,11 @@ function markFieldError(error) {
   return inputs[0];
 }
 form.addEventListener('input',updateSetupSummary);
-// The ante is held until the first answer says what a tournament starts with (nothing can be started before it either): choosing
-// again what a select already shows fires no event, so a choice made earlier could not be told from none.
+// The ante and its size are held until the first answer says what a tournament starts with (nothing can be started before it
+// either): choosing again what a select already shows fires no event, so a choice made earlier could not be told from none. (A
+// browser that goes back to this page may put an earlier choice into the select, which shows the size: it is held too.)
 form.elements.ante.disabled=true;
+form.elements.anteBbPercent.disabled=true;
 { const help=$('ante-default-help'); if(help) help.textContent='새 토너먼트의 기본은 BB 앤티(BB의 100%)입니다. '; }
 $("training-preset").onclick = applyTrainingPreset;
 form.onsubmit = (e) => {
