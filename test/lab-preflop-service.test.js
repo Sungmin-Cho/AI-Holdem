@@ -547,6 +547,9 @@ test('the routes: shapes, ids of one kind on the routes of another, the place a 
     ['GET', `solve?id=${id}`], ['GET', `pushfold-solve?id=${id}`], ['POST', 'stop', { solveId: id }], ['POST', 'node', { solveId: id, path: [] }],
     ['POST', 'deal', { solveId: id }], ['POST', 'grade', { solveId: id, path: [], side: 0, hand: ['As', 'Ad'], action: 0, revision: 1 }], ['POST', 'pushfold-stop', { id }],
     ['POST', 'pushfold-node', { id, key: 'x' }], ['POST', 'solve', { spotId: id }],
+    // locks set by hand and their basis (#487 PR-C) are a turn or river spot's: no field of a preflop start, and a preflop id is no spot
+    ['POST', 'preflop-solve', { ...HU, locks: [{ path: [], frequencies: null }] }], ['POST', 'preflop-solve', { ...HU_ICM, basis: { revision: 1 } }],
+    ['POST', 'solve', { spotId: id, locks: [{ path: [], frequencies: null }] }],
   ]) assert.deepEqual(await it.json(method, route, body), usage, `${method} ${route} ${JSON.stringify(body)}`);
   assert.deepEqual(await it.json('GET', `preflop-solve?id=${id}`), { status: 404, ok: false, code: 'LAB_NOT_FOUND' });
   assert.deepEqual(await it.json('POST', 'preflop-stop', { id }), { status: 404, ok: false, code: 'LAB_NOT_FOUND' });
@@ -650,6 +653,48 @@ test('a preflop start replaces a river or a push/fold solve only when it names i
   const preAgain = await it.json('POST', 'preflop-solve', { ...HU, replace: pf.pushfold.id });
   assert.equal(preAgain.preflop.state, 'starting');
   assert.equal(it.pfThreads[0].ended, 1);
+});
+
+test('a river solve with locks set by hand and a preflop solve in prize money share the place: a hit leaves the locks as they are, a start replaces them only by name, and no lock is made of a preflop solve', async (t) => {
+  const it = await served(t, { solver: { preflopJob: stalled } });
+  const settled = (solveId) => until(async () => { const { solve } = await it.json('GET', `solve?id=${solveId}`); return solve.state === 'done' ? solve : null; }, 'the river solve stands');
+  const river = (await it.service.spot(RIVER, () => {})).spotId;
+  const basis = await settled((await it.json('POST', 'solve', { spotId: river, iterations: 5 })).solve.solveId);
+  const root = (await it.json('POST', 'node', { solveId: basis.solveId, path: [], revision: basis.revision })).node;
+  const frequencies = root.actions.map((_, a) => (a === 0 ? 1 : 0));
+  const locks = [{ path: [], frequencies }];
+  const made = await it.json('POST', 'solve', { spotId: river, iterations: 5, replace: basis.solveId, locks, basis: { revision: basis.revision } });
+  assert.equal(made.status, 200, JSON.stringify(made));
+  const locked = await settled(made.solve.solveId);
+  const facts = async () => { const { node, locked: told } = await it.json('POST', 'node', { solveId: locked.solveId, path: [], revision: locked.revision }); return [node.locked, told.nodes]; };
+  const [, child] = it.made;
+  const heard = child.types();
+  // a preflop start that does not name it: told which decisions are locked, not at what frequencies
+  const occupied = await it.json('POST', 'preflop-solve', HU_ICM);
+  assert.deepEqual([occupied.status, occupied.code, occupied.solve.solveId, occupied.solve.locks], [409, 'LAB_OCCUPIED', locked.solveId, { paths: [[]], nodes: 1 }]);
+  assert.doesNotMatch(JSON.stringify(occupied), /frequencies|strategy|lockBases|hash/);
+  // a result in prize money that is there already takes nothing, though the start names the locked solve
+  const cached = { ...HU_ICM, stacksBb: [16, 15] };
+  writeCachedResult(hashOf(cached), resultBytes(cached), { dir: it.cache });
+  const hit = await it.json('POST', 'preflop-solve', { ...cached, replace: locked.solveId });
+  assert.deepEqual([hit.preflop.state, hit.preflop.limitMs], ['done', null]);
+  assert.deepEqual([child.terminateCalls, child.types(), it.made.length], [0, heard, 2]);
+  assert.deepEqual(await facts(), [true, 1]);
+  // named by a start that is to be solved: the locked solve is over, and the preflop child is told nothing of the locks
+  const started = await it.json('POST', 'preflop-solve', { ...HU_ICM, replace: locked.solveId });
+  assert.equal(started.preflop.state, 'starting');
+  assert.equal(child.terminated, true);
+  assert.deepEqual(await it.json('GET', `solve?id=${locked.solveId}`), { status: 404, ok: false, code: 'LAB_NOT_FOUND' });
+  const preflop = started.preflop.solveId;
+  await until(async () => (await it.state(preflop)) === 'running');
+  const [start] = it.made[2].posted;
+  assert.deepEqual([start.type, start.request.utility, Object.hasOwn(start, 'locks')], ['preflopStart', ICM_UTILITY, false]);
+  // no lock is made of a preflop solve, new or kept, and it is not let go of for one
+  const stale = { status: 409, ok: false, code: 'LAB_STALE', reason: 'lock-basis' };
+  for (const [replace, asked] of [[preflop, { locks, basis: { revision: 1 } }], [preflop, { locks: [{ path: [], frequencies: null }] }], [locked.solveId, { locks, basis: { revision: locked.revision } }]]) {
+    assert.deepEqual(await it.json('POST', 'solve', { spotId: river, replace, ...asked }), stale);
+  }
+  assert.deepEqual([await it.state(preflop), it.made[2].terminateCalls, it.made[2].types(), it.made.length], ['running', 0, ['preflopStart'], 3]);
 });
 
 test('with a preflop solve in the place: a push/fold start without its table and a flop start too large leave it; a river start refused for its size has ended it first (main\'s orders)', async (t) => {
