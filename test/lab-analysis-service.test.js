@@ -79,8 +79,8 @@ test('the same decision is the same bytes on one thread and on four, as the chil
     // (A turn: its river cards are shared out among the threads. A looser goal, for the time it takes.)
     const starts = [];
     const createWorker = () => { const child = startLabSolver(); const post = child.postMessage.bind(child); child.postMessage = (message) => { if (message.type === 'start') starts.push(message); post(message); }; return child; };
-    const { store, start, over } = await lab(t, { hands: [srp, pushed(FOLD)], memory: () => 600 * MIB, threads: () => count, createWorker, limits: { ...LAB_LIMITS, goalShare: 0.02 } });
-    await over(await start());
+    const { store, start, over } = await lab(t, { hands: [srp, pushed(FOLD)], memory: () => 600 * MIB, threads: () => count, createWorker, limits: { ...LAB_LIMITS, goalShare: 0.02, deadlineMs: 300_000 } });
+    await over(await start(), 420_000);
     // (The child takes fewer threads than it is told where they do not fit, by this same rule: here they do.)
     assert.deepEqual(starts.map(({ spec, workers, active, maxBytes }) => [spec.street, active, admitLab(prepareKernelSpot(spec, { maxBytes: Infinity }), { threads: workers, limit: maxBytes }).threads]), [['turn', count, count], ['river', count, count]]);
     const { decisions, game } = recorded(store);

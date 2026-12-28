@@ -77,6 +77,7 @@ export async function lab(t, { hands = null, meta = {}, terms = TERMS, solvers =
     createWorker: () => { const worker = stub(solvers[Math.min(workers.length, solvers.length - 1)]); workers.push(worker); return worker; }, ...options });
   t.after(() => service.dispose());
   const start = async (extra = {}) => (await service.analysisStart({ gameId: GAME, ...extra }, () => {})).run;
-  const over = async (run, within = 60_000) => { let last = run; const until = Date.now() + within; while (last.state === 'running') { assert.ok(Date.now() < until, 'the run ends'); await sleep(10); ({ run: last } = await service.analysisRun(run.id, () => {})); } return last; };
+  // (A run that is not over in time says how far it was: slow and stuck do not look alike.)
+  const over = async (run, within = 60_000) => { let last = run; const until = Date.now() + within; while (last.state === 'running') { assert.ok(Date.now() < until, `the run ends within ${within} ms: ${JSON.stringify(last)}`); await sleep(10); ({ run: last } = await service.analysisRun(run.id, () => {})); } return last; };
   return { store, service, workers, game, start, over };
 }
