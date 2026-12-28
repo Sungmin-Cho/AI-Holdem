@@ -97,7 +97,7 @@ const THREE_EXPRESSION = `JSON.stringify((() => {
   const text = (selector) => (drawn(q(selector)) ? q(selector).innerText : '');
   const named = [...document.querySelectorAll('#lab-view, #lab-view *, #flop-panel, #flop-panel *')].filter(drawn).map((node) => [node.getAttribute('aria-label'), node.getAttribute('title')]).flat().filter(Boolean);
   const box = (node) => node.getBoundingClientRect();
-  return { intro: text('.lab-setup > p.ui-muted'), offered: drawn(q('#f-players')), panel: q('#flop-panel')?.getAttribute('aria-label') ?? '', line: text('#solve-line'),
+  return { hand: [...document.querySelectorAll('#hand-panel .lab-decisions button')].filter((node) => drawn(node) && !node.disabled).length, intro: text('.lab-setup > p.ui-muted'), offered: drawn(q('#f-players')), panel: q('#flop-panel')?.getAttribute('aria-label') ?? '', line: text('#solve-line'),
     said: ['#solve-line', '#solve-note', '#flop-estimate', '#lab-view', '#lab-status', '#lab-honesty', ...[...document.querySelectorAll('[id^="help-three-"]')].map((node) => '#' + node.id), ...[...document.querySelectorAll('[id^="f-three-"][id$="-field"]')].map((node) => '#' + node.id)].map(text).concat(named).join('\\n'),
     gains: [...document.querySelectorAll('#lab-view .lab-gains tr')].map((row) => [...row.children].map((cell) => cell.textContent)),
     seats: [...document.querySelectorAll('#lab-view .lab-node .ui-segmented button')].map((node) => [node.textContent, node.getAttribute('aria-pressed') === 'true']),
@@ -302,7 +302,7 @@ export async function runLabJourney(outDir) {
     const press = async (selector) => assert.equal(await evaluate(`(() => { const node = document.querySelector(${JSON.stringify(selector)}); if (!node || node.disabled || node.hidden) return false; node.click(); return true; })()`), true, `${selector} can be pressed`);
     const pressSeat = (label) => evaluate(`(() => { const node = [...document.querySelectorAll('#lab-view .lab-node .ui-segmented button')].find((one) => one.textContent === ${JSON.stringify(label)}); node?.click(); return Boolean(node); })()`);
     await browser(['open', `http://127.0.0.1:${server.port}/lab.html?game=${gameId}&hand=1#token=${token}`]);
-    await three((value) => /위에서 결정을 고르면/.test(value.view), 'the played hand');
+    await three((value) => value.hand > 0, 'a decision of the played hand to pick');
     await press('#tab-spot');
     const intro = await three((value) => value.offered, 'the choice of three players');
     assert.match(intro.intro, /^두 사람이나 세 사람이 남은 플랍 이후의 상황을 풀어/);

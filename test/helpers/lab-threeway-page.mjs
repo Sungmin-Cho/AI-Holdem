@@ -25,6 +25,22 @@ export const FEW = [{ AA: 1, QJs: 0.3 }, { JTs: 0.2, KQs: 1 }, { 88: 1, A9s: 0.6
 /** On BOARD (Ks and 9d) the other two hold Kh9h and Kc9c between them: of the big blind's KJs only KdJd can be dealt with both. */
 export const MET = [{ AA: 1, KJs: 1 }, { K9s: 1 }, { K9s: 1 }];
 export const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+/** Waits until a request that is held (`svc.hold`) has come. One that never does is a failure, not a wait without end. */
+export async function came(held) {
+  let timer;
+  const never = new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error('the request never came')), 20_000); });
+  try { await Promise.race([held.reached, never]); } finally { clearTimeout(timer); }
+}
+// The most a test has a page ask of a service, looks at a running solve aside: one that asks without end is told no more, and fails.
+const MOST_ASKED = 1500;
+const bounded = () => {
+  let asked = 0;
+  return (pathname, init) => {
+    if (init.method === 'GET' && pathname.startsWith('/api/lab/solve?')) return;
+    asked += 1;
+    if (asked > MOST_ASKED) throw new Error('the page asks without end');
+  };
+};
 export { labChart, THREEWAY_TREES };
 
 const stores = createOwnedTempDir('lab-threeway-page');
@@ -53,7 +69,8 @@ export async function serve({ workers = {}, gains = null, ...options } = {}) {
   const close = async () => { await handle.close(); await lab.dispose().catch(() => {}); };
   const training = (name) => path.join(store, '.training', name);
   const read = (name) => (fs.existsSync(training(name)) ? JSON.parse(fs.readFileSync(training(name), 'utf8')) : null);
-  return { store, origin, lab, made: solver.made, json, over, close, read };
+  const write = (name, value) => { fs.mkdirSync(path.dirname(training(name)), { recursive: true }); fs.writeFileSync(training(name), JSON.stringify(value)); };
+  return { store, origin, lab, made: solver.made, json, over, close, read, write };
 }
 export async function served(t, options) {
   const real = await serve(options);
@@ -68,7 +85,9 @@ export async function served(t, options) {
  */
 export function proxied(real, { presets = (given) => given, iterations = null } = {}) {
   const svc = { requests: [], refusals: {}, holds: [] };
+  const count = bounded();
   svc.fetcher = async (pathname, init) => {
+    count(pathname, init);
     const mark = pathname.indexOf('?');
     const [route, search] = mark < 0 ? [pathname, ''] : [pathname.slice(0, mark), pathname.slice(mark + 1)];
     const body = init.body ? JSON.parse(init.body) : undefined;
@@ -234,14 +253,18 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
       return { ...answer, ...(answer.solve ? { solve: s.solve } : {}) };
     },
     ...own } });
+  const count = bounded();
+  const { fetcher } = svc;
+  svc.fetcher = async (pathname, init) => { count(pathname, init); return fetcher(pathname, init); };
   const headsUp = svc.at;
   // How far the solve is, in the fields a status of three has (tools/lab-service.js threewayStatus); of two, as the harness says it.
   svc.stand = (iteration, state, more = {}) => {
     const { done } = kept.get(svc.solve.spotId);
     const running = state === 'running';
     const { stopped = running ? null : 'stopped', ...rest } = more;
+    const limitMs = svc.solve.street === 'flop' ? 1_800_000 : 300_000;
     svc.solve = { ...done, solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target: svc.solve.target ?? 300, running, stopped, measuredAt: iteration, elapsedMs: iteration * 1000,
-      ...(running ? { limitMs: 1_800_000 } : {}), ...rest };
+      ...(running ? { limitMs } : {}), ...rest };
   };
   svc.at = (...args) => (ofSolve(svc) ? svc.stand(...args) : headsUp(...args));
   return svc;

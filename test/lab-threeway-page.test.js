@@ -10,9 +10,9 @@ import assert from 'node:assert/strict';
 import { createLabController } from '../server/drill-public/lab.js';
 import * as format from '../server/drill-public/lab-format.js';
 import { GAME, HTML, REPLY_MS, open } from './helpers/lab-page-harness.mjs';
-import { BOARD, FLOP, GIB, HEADSUP as HEADSUP_FORM, ICM, RIVER, TURN, labChart, proxied, recorded, scripted, served, solvedOn, visibleText } from './helpers/lab-threeway-page.mjs';
+import { BOARD, FLOP, GIB, HEADSUP as HEADSUP_FORM, ICM, RIVER, TURN, came, labChart, proxied, recorded, scripted, served, solvedOn, visibleText } from './helpers/lab-threeway-page.mjs';
 import * as limits from '../training/solver/threeway-limits.js';
-import { threewayPresetSpot } from '../training/solver/threeway-presets.js';
+import { threewayPresetKeys, threewayPresetSpot } from '../training/solver/threeway-presets.js';
 import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { threewayRoundTripMs } from '../tools/lab-solver-threeway.js';
 
@@ -31,6 +31,8 @@ const LARGE_FLOP = '3인 플랍은 큰 트리로 풀지 않습니다. 목표 시
 const TRAINER_ELSEWHERE = '지금 만들어 둔 것은 3인 스팟입니다. "스팟 풀이" 탭에서 봅니다. 트레이너는 두 명이 남은 팟에서만 씁니다.';
 
 const need = (page, id) => { const node = page.$(id); assert.ok(node, `the page has #${id}`); return node; };
+// What the page and its help say is solved, by a service of two players only and by one of three as well.
+const INTRO = ['intro-two', 'intro-three', 'help-solve-two', 'help-solve-three'];
 const options = (page, id) => [...need(page, id).children].map((node) => [node.value, node.textContent, node.disabled]);
 const without = (key) => (given) => { const { [key]: _gone, ...threeway } = given.threeway; return { ...given, threeway }; };
 /** The form set to three players, with what `form` says of it. */
@@ -90,6 +92,7 @@ test('a service of before three players offers none, whatever else it has, and s
     assert.equal(page.controller.state.node.kind, 'decision', name);
     assert.equal(posts(page).some(([, body]) => Object.hasOwn(body, 'players')), false, name);
     assert.equal(page.$('help-post-solve').hidden, false);
+    assert.deepEqual(INTRO.map((id) => page.$(id).hidden), name === 'three without what is taken' ? [true, false, true, false] : [false, true, false, true], name);
   }
 });
 
@@ -312,12 +315,71 @@ test('what is asked of three players, street by street, with nothing of the two 
   // A table of another size: its own three; the one that was picked is not at it.
   page.pick('f-seated', '4');
   assert.deepEqual(options(page, 'f-three-pair').map(([, text]) => text), ['CO 오픈 · BTN 콜 · BB 콜', 'CO 오픈 · SB 콜 · BB 콜', 'BTN 오픈 · SB 콜 · BB 콜']);
+  // Three that sit at the smaller table too stay picked.
+  page.pick('f-seated', '6');
+  for (const [trio, seated, left] of [['BTN:SB', '4', 'BTN:SB'], ['HJ:SB', '4', 'CO:BTN'], ['CO:SB', '3', 'BTN:SB']]) {
+    page.pick('f-seated', '6');
+    page.pick('f-three-pair', trio);
+    page.pick('f-seated', seated);
+    assert.equal(page.$('f-three-pair').value, left, `${trio} at a table of ${seated}`);
+  }
+  page.pick('f-seated', '4');
   // On the trainer's tab no spot of three is made, and why is said.
   await page.controller.setMode('trainer');
   assert.deepEqual([page.$('spot-submit').disabled, page.$('f-street-note').hidden, page.$('f-street-note').textContent], [true, false, '3인 스팟은 "스팟 풀이" 탭에서만 씁니다. 트레이너는 두 명이 남은 팟에서만 씁니다.']);
   const before = page.svc.sent('/api/lab/spot').length;
   await submit(page);
   assert.equal(page.svc.sent('/api/lab/spot').length, before);
+});
+
+test('a board, a stack or prizes that cannot be read: that is said at the form, nothing is asked for, and the spot on the page stays', async (t) => {
+  const page = await open(t, { svc: await scripted() });
+  await stoodThree(page, { street: 'river' });
+  const { spotId } = page.controller.state.spot;
+  const from = page.svc.requests.length;
+  const errors = () => ['f-board-error', 'f-three-icm-error', 'f-icm-error'].map((id) => page.$(id).textContent);
+  const cases = {
+    'a card twice': [{ board: ['Ks', 'Ks', '4c', '7h', '2s'] }, ['보드는 서로 다른 카드 5장입니다(예: Ks 9d 4c 7h 2s).', '', '']],
+    'a card short': [{ board: BOARD.slice(0, 4) }, ['보드는 서로 다른 카드 5장입니다(예: Ks 9d 4c 7h 2s).', '', '']],
+    'a seat without a stack': [{ board: BOARD, icm: { ...ICM.icm, stacks: [30, 25, 20, '', 8, 20.5] } }, ['', '좌석마다 0보다 큰 스택(BB)을 적어 주세요.', '']],
+    'prizes that are no numbers': [{ board: BOARD, icm: { ...ICM.icm, payouts: ['half', 'half'] } }, ['', '상금 지분은 쉼표로 나눈 양의 정수입니다(합 10000).', '']],
+  };
+  for (const [what, [form, said]] of Object.entries(cases)) {
+    threeForm(page, { street: 'river', depth: 20, ...form });
+    await submit(page);
+    assert.deepEqual([errors(), page.svc.requests.length - from, page.controller.state.spot?.spotId, gains(page)?.length], [said, 0, spotId, 4], what);
+  }
+  threeForm(page, { street: 'river', depth: 20, board: BOARD, icm: ICM.icm, ante: true });
+  await submit(page);
+  assert.deepEqual([errors(), page.svc.sent('/api/lab/spot').at(-1).body], [['', '', ''], ICM]);
+});
+
+test('what was wrong with the stacks of one number of players is not said of the other\'s', async (t) => {
+  const page = await open(t, { svc: await scripted() });
+  const WRONG = '좌석마다 0보다 큰 스택(BB)을 적어 주세요.';
+  const shown = () => ['f-icm-error', 'f-three-icm-error'].map((id) => (page.$(id).hidden ? null : page.$(id).textContent));
+  page.pick('f-street', 'turn');
+  page.pick('f-utility', 'icm');
+  page.$('f-icm-equal').click();
+  assert.deepEqual(shown(), ['', null]);
+  threeForm(page, { street: 'turn', depth: 40, icm: { ...ICM.icm, stacks: [40, 40, 40, 0, 40, 40] } });
+  await submit(page);
+  assert.deepEqual(shown(), [null, WRONG]);
+  page.pick('f-players', '2');
+  assert.deepEqual(shown(), ['', null]);
+  // And the other way round; what is wrong with one's own is still said as one comes back.
+  [...page.$('f-icm-stacks').querySelectorAll('input')][2].value = '0';
+  await submit(page);
+  assert.deepEqual(shown(), [WRONG, null]);
+  page.pick('f-players', '3');
+  assert.deepEqual(shown(), [null, WRONG]);
+  [...page.$('f-three-stacks').querySelectorAll('input')][3].value = '40';
+  page.pick('f-icm-payouts', 'sng-50-30-20');
+  await submit(page);
+  assert.deepEqual(shown(), [null, '']);
+  page.pick('f-players', '2');
+  assert.deepEqual(shown(), [WRONG, null]);
+  assert.equal(page.svc.sent('/api/lab/spot').length, 1);
 });
 
 test('the fields of the form: each number of players has its own, and the names of the lines, the sizes and the stacks', async (t) => {
@@ -329,6 +391,15 @@ test('the fields of the form: each number of players has its own, and the names 
   const players = /<select id="f-players"[^>]*>([\s\S]*?)<\/select>/.exec(HTML)[1];
   assert.deepEqual([...players.matchAll(/<option value="(\d)"( selected)?>([^<]*)<\/option>/g)].map(([, value, , text]) => [value, text]), [['2', '2명'], ['3', '3명 · 오픈, 콜, BB 콜']]);
   assert.equal(page.$('f-three').hidden, true);
+  assert.deepEqual(INTRO.map((id) => page.$(id).hidden), [true, false, true, false]);
+  // (Two players' own sizes on a flop: their fields are the two players' too.)
+  page.pick('f-street', 'flop');
+  page.pick('f-tree', 'custom');
+  assert.equal(page.$('f-custom').hidden, false);
+  page.pick('f-players', '3');
+  assert.equal(page.$('f-custom').hidden, true);
+  page.pick('f-players', '2');
+  assert.equal(page.$('f-custom').hidden, false);
   threeForm(page, { street: 'river' });
   assert.deepEqual([shown(...three), shown(...two)], [['f-three', 'f-three-flop-field', 'f-three-turn-field'], []]);
   threeForm(page, { street: 'turn', icm: ICM.icm });
@@ -402,6 +473,27 @@ test('what is said to be taken is made from what the service says it takes', asy
   page.svc.refusals['/api/lab/spot'] = { ok: false, code: 'LAB_TOO_LARGE', reason: 'threeway-tree', ends: 943_455, mostEnds: 73_062 };
   await submit(page);
   assert.equal(page.status(), `${FLOP_FIRST} 이 스팟의 트리는 그보다 큽니다. 큰 트리는 시작 스택 5BB를 받습니다.`);
+});
+
+test('where a stack or a tree is moved to, of whatever the service takes: 100 big blinds if all of it is taken, or the largest that is; the first time that is not said', async (t) => {
+  const takes = { flop: { small: { all: [5, 20], some: [] }, medium: { all: [5], some: [] }, large: { all: [], some: [] } },
+    turn: { small: { all: [5, 20], some: [40, 100] }, medium: { all: [], some: [10, 40] }, large: { all: [5, 100], some: [200] } },
+    river: { small: { all: [5, 10], some: [] }, medium: { all: [5, 10], some: [] }, large: { all: [5, 10], some: [] } } };
+  const page = await open(t, { svc: await scripted({ presets: (given) => ({ ...given, threeway: { ...given.threeway, takes, depths: { ...given.threeway.depths, flop: [5, 20, 60] } } }) }) });
+  const picked = () => [page.$('f-three-tree').value, page.$('f-three-depth').value, page.$('f-three-moved').textContent];
+  const moved = (from, to) => `시작 스택 ${from}BB는 이 스트리트와 트리에서 받지 않아 ${to}BB로 바꿨습니다.`;
+  page.pick('f-street', 'river');
+  page.pick('f-players', '3');
+  assert.deepEqual(picked(), ['small', '10', '']);
+  page.pick('f-street', 'turn');
+  assert.deepEqual(picked(), ['small', '20', moved(10, 20)]);
+  page.pick('f-three-tree', 'medium');
+  assert.deepEqual(picked(), ['medium', '40', moved(20, 40)]);
+  page.pick('f-three-tree', 'large');
+  assert.deepEqual(picked(), ['large', '100', moved(40, 100)]);
+  // (Which stacks lie side by side is by those of the street: a flop of this service has none between 5 and 20.)
+  page.pick('f-street', 'flop');
+  assert.equal(page.$('f-three-why').children[0].textContent, `${FLOP_FIRST} 작은 트리는 시작 스택 5~20BB를 받습니다.`);
 });
 
 test('a service that does not say what it takes marks nothing and moves nothing but a stack the street does not have', async (t) => {
@@ -553,7 +645,7 @@ test('a refusal is said by what was asked for, whatever spot is on the page and 
   let held = page.svc.hold('/api/lab/spot');
   page.svc.refusals['/api/lab/spot'] = TOO_LARGE;
   page.$('spot-form').dispatch('submit');
-  await held.reached;
+  await came(held);
   page.pick('f-players', '3');
   held.go();
   await page.settled();
@@ -566,7 +658,7 @@ test('a refusal is said by what was asked for, whatever spot is on the page and 
   held = page.svc.hold('/api/lab/spot');
   page.svc.refusals['/api/lab/spot'] = { ...TOO_LARGE, reason: 'threeway-tree', ends: 5, mostEnds: 4 };
   page.$('spot-form').dispatch('submit');
-  await held.reached;
+  await came(held);
   page.pick('f-players', '2');
   page.pick('f-street', 'turn');
   held.go();
@@ -584,7 +676,7 @@ test('a refusal of three that comes when the page shows another tab, or is cover
     const held = page.svc.hold('/api/lab/spot');
     page.svc.refusals['/api/lab/spot'] = { ok: false, code: 'LAB_TOO_LARGE', reason: 'threeway-tree', ends: 5, mostEnds: 4 };
     page.$('spot-form').dispatch('submit');
-    await held.reached;
+    await came(held);
     void away(page);
     held.go();
     await page.settled();
@@ -599,6 +691,35 @@ test('a refusal of three that comes when the page shows another tab, or is cover
     assert.deepEqual(page.svc.sent('/api/lab/spot').at(-1).body, body);
     assert.equal(page.controller.state.spot.spec.kind, 'threeway');
   }
+});
+
+test('a flop of two or a spot of three that is asked for, and refused, while the page is covered or locked: no number either, and why once it is asked again', async (t) => {
+  const TWO = '플랍 화면을 떠나 있는 동안 거절된 요청이 있습니다. 이유를 보려면 다시 시도해 주세요.';
+  const LATE = '3인 스팟 화면을 떠나 있는 동안 거절된 요청이 있습니다. 이유를 보려면 "스팟 풀이" 탭에서 다시 시도해 주세요.';
+  const forms = { two: [(page) => { page.pick('f-street', 'flop'); page.pick('f-depth', '40'); }, { reason: 'shape', actions: 9_999_999, maxActions: 3_583_512, depth: 40 }, TWO, /9,999,999/],
+    three: [(page) => threeForm(page, { street: 'flop', tree: 'small', depth: 5 }), { reason: 'threeway-tree', ends: 943_455, mostEnds: 73_062 }, LATE, new RegExp(FLOP_FIRST)] };
+  const ways = { covered: [(page) => page.hide(), (page) => page.back()],
+    locked: [async (page) => { page.svc.locked = 'GRID_LOCKED'; page.checkGate(); await page.settled(); page.svc.locked = null; }, (page) => page.checkGate()] };
+  for (const [who, [fill, numbers, late, why]] of Object.entries(forms)) for (const [how, [away, back]] of Object.entries(ways)) await t.test(`${who}, ${how}`, async (tt) => {
+    const page = await open(tt, { svc: await scripted() });
+    page.pick('f-street', 'river');
+    await submit(page);
+    await away(page);
+    await page.settled();
+    assert.deepEqual([page.controller.state.veiled, page.controller.state.locked], [how === 'covered', how === 'locked']);
+    fill(page);
+    const refused = () => { page.svc.refusals['/api/lab/spot'] = { ok: false, code: 'LAB_TOO_LARGE', ...numbers }; };
+    refused();
+    await submit(page);
+    assert.deepEqual([page.controller.state.error, page.controller.state.refused], [who === 'two' ? 'FLOP_LATE' : 'THREE_LATE', null]);
+    await back(page);
+    await page.settled();
+    assert.deepEqual([page.status(), page.$('lab-retry-change').hidden, page.controller.state.veiled, page.controller.state.locked], [late, false, false, false]);
+    refused();
+    page.$('lab-retry-change').click();
+    await page.settled();
+    assert.match(page.status(), why);
+  });
 });
 
 test('a spot or a solve of three that is gone is said to be one of three', async (t) => {
@@ -617,6 +738,7 @@ test('on every street a spot of three is made, what it takes is said, and it is 
     const page = await open(t, { svc: await scripted() });
     await makeThree(page, { street, depth });
     const at = page.controller.state.flop.estimate;
+    assert.equal(page.$('flop-panel').getAttribute('aria-label'), '3인 풀이 시작');
     assert.deepEqual([page.svc.sent('/api/lab/solve').length, page.$('flop-panel').hidden, page.$('flop-solve').hidden, page.$('flop-solve').disabled, page.$('flop-solve').textContent], [0, false, false, false, '풀기'], street);
     const time = (ms) => (ms < 100 ? '0.1초 미만' : `약 ${format.durationLabel(ms)}`);
     assert.deepEqual(panel(page), [
@@ -652,7 +774,7 @@ test('the panel of three: a tenth of a second is not said as none, a tournament\
   page.svc.threeEstimate = base;
   const held = page.svc.hold('/api/lab/estimate');
   page.pick('flop-threads', '');
-  await held.reached;
+  await came(held);
   assert.deepEqual([panel(page), page.$('flop-solve').disabled], [['이 풀이에 드는 메모리와 시간을 계산하고 있습니다.'], true]);
   held.go();
   await page.settled();
@@ -661,6 +783,10 @@ test('the panel of three: a tenth of a second is not said as none, a tournament\
   page.pick('flop-threads', '1');
   await page.settled();
   assert.deepEqual([page.$('flop-solve').disabled, page.$('flop-estimate-again').hidden], [true, false]);
+  page.svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_TOO_LARGE' };
+  page.$('flop-estimate-again').click();
+  await page.settled();
+  assert.equal(panel(page)[0], '이 3인 스팟은 풀이 한도를 넘습니다.');
   assert.equal(page.svc.sent('/api/lab/solve').length, 0);
 });
 
@@ -738,8 +864,12 @@ for (const [street, form] of Object.entries(STREET_FORMS)) {
 
 test('on another tab a spot of three is said to be on the spot tab, and nothing of it is there', async (t) => {
   const page = await open(t, { svc: await scripted(), search: `?game=${GAME}&hand=3` });
+  const [OF_TWO, OF_THREE] = [['solve', 'edit', 'flop', 'distance', 'value', 'gap', 'novalue', 'mine'].map((name) => `help-post-${name}`), ['solve', 'gain', 'value', 'use'].map((name) => `help-three-${name}`)];
+  const help = () => [...OF_TWO, ...OF_THREE].filter((id) => !need(page, id).hidden);
   await page.controller.setMode('spot');
+  assert.deepEqual(help(), OF_TWO);
   await stoodThree(page, { street: 'river' });
+  assert.deepEqual(help(), OF_THREE);
   await page.controller.setMode('trainer');
   await page.settled();
   assert.equal(page.line(), ELSEWHERE);
@@ -748,6 +878,7 @@ test('on another tab a spot of three is said to be on the spot tab, and nothing 
   assert.equal(page.svc.sent('/api/lab/deal').length, 0);
   // (What the foot of the page says is of the tab: this one's spots are of two.)
   assert.equal(page.$('lab-honesty').textContent, format.LAB_HONESTY_KO);
+  assert.deepEqual(help(), OF_TWO);
   assert.doesNotMatch(saidOfThree(page).replace(TRAINER_ELSEWHERE, '').replace(format.LAB_HONESTY_KO, ''), HEADS_UP);
   await page.controller.setMode('mine');
   await page.settled();
@@ -771,26 +902,30 @@ test('where a solve of three stands, and the gains of each', async (t) => {
   // (Of the three the big blind acts first, then the cutoff and the button.)
   const measured = { gains: [0.012, 0.096, 0.004], gainShares: [0.0015, 0.012, 0.0005], maxGainShare: 0.012 };
   const TABLE = [['자리', '이득', '팟 대비'], ['BB', '0.01BB', '0.15%'], ['CO', '0.1BB', '1.20% · 최대'], ['BTN', '0.004BB', '0.05%']];
-  assert.deepEqual(await at(40, 'running', { ...measured, converged: false, elapsedMs: 40_000, limitMs: 1_800_000 }),
-    ['푸는 중 · 반복 40/300 · 플레이어별 최적 대응 이득 최대 팟의 1.20% · 40초/30분 · 길어야 4분 20초 남음', TABLE]);
+  // (Told to go on, it may take as much again: `limitMs` counts what it took before.)
+  assert.deepEqual(await at(40, 'running', { ...measured, converged: false, elapsedMs: 360_000, limitMs: 600_000 }),
+    ['푸는 중 · 반복 40/300 · 플레이어별 최적 대응 이득 최대 팟의 1.20% · 6분/10분 · 길어야 4분 남음', TABLE]);
+  assert.deepEqual(await at(40, 'running', { ...measured, converged: false, elapsedMs: 100_000 }),
+    ['푸는 중 · 반복 40/300 · 플레이어별 최적 대응 이득 최대 팟의 1.20% · 1분 40초/5분 · 길어야 3분 20초 남음', TABLE]);
   const said = () => [...page.$('lab-view').querySelectorAll('.lab-gains-note')].map((node) => node.textContent);
   assert.deepEqual(said(), ['한 사람만 전략을 바꿔 더 얻을 수 있는 최대치입니다. 반복 40에서 쟀고, 이 풀이 전체의 수치이지 손패 하나의 오차가 아닙니다. 비율은 시작 팟에 대한 것입니다.']);
   assert.equal(page.$('solve-note').textContent, NOTE);
   // Between two looks at the gains it says when they were measured.
-  assert.deepEqual(await at(47, 'running', { ...measured, measuredAt: 40, converged: null, elapsedMs: 47_000, limitMs: 1_800_000 }),
-    ['푸는 중 · 반복 47/300 · 플레이어별 최적 대응 이득 최대 팟의 1.20%(반복 40에서 잰 값) · 47초/30분 · 길어야 4분 13초 남음', TABLE]);
+  assert.deepEqual(await at(47, 'running', { ...measured, measuredAt: 40, converged: null, elapsedMs: 4_700 }),
+    ['푸는 중 · 반복 47/300 · 플레이어별 최적 대응 이득 최대 팟의 1.20%(반복 40에서 잰 값) · 4.7초/5분 · 길어야 25초 남음', TABLE]);
   assert.match(said()[0], /반복 40에서 쟀고/);
+  assert.deepEqual([...page.$('lab-view').querySelector('.lab-gains').querySelectorAll('tr')].map((row) => row.classList.contains('is-most')), [false, false, true, false]);
   const small = { gains: [0.012, 0.0224, 0.004], gainShares: [0.0015, 0.0028, 0.0005], maxGainShare: 0.0028 };
   assert.deepEqual((await at(240, 'done', { ...small, stopped: 'goal', converged: true }))[0], '목표 도달 · 반복 240 · 플레이어별 최적 대응 이득 최대 팟의 0.28%');
   assert.deepEqual((await at(100, 'done', { ...measured, stopped: 'deadline', converged: false }))[0], '시간 한도 · 반복 100 · 플레이어별 최적 대응 이득 최대 팟의 1.20% · 덜 풀림');
   assert.deepEqual((await at(300, 'done', { ...small, stopped: 'target', converged: true }))[0], '반복 완료 · 반복 300 · 플레이어별 최적 대응 이득 최대 팟의 0.28%');
-  assert.deepEqual(await at(47, 'done', { ...measured, measuredAt: 40, stopped: 'stopped', converged: null }), ['중지함 · 반복 47 · 플레이어별 최적 대응 이득 최대 팟의 1.20%(반복 40에서 잰 값)', TABLE]);
-  const none = { gains: null, gainShares: null, maxGainShare: null, measuredAt: null, converged: null };
-  assert.deepEqual(await at(7, 'done', { ...none, stopped: 'stopped' }), ['중지함 · 반복 7 · 플레이어별 최적 대응 이득 측정 전', null]);
+  // (One that is over was measured as it ended, unless it made no iteration: the service takes nothing else from its solver.)
+  assert.deepEqual(await at(47, 'done', { ...measured, stopped: 'stopped', converged: false }), ['중지함 · 반복 47 · 플레이어별 최적 대응 이득 최대 팟의 1.20% · 덜 풀림', TABLE]);
   assert.equal(page.$('solve-note').textContent, NOTE);
+  const none = { gains: null, gainShares: null, maxGainShare: null, measuredAt: null, converged: null };
   assert.deepEqual(await at(0, 'done', { ...none, stopped: 'stopped' }), ['중지함 · 반복 0 · 플레이어별 최적 대응 이득 측정 전', null]);
   assert.equal(page.$('solve-note').textContent, '한 번도 반복하지 않고 멈춘 풀이입니다. "더 풀기"를 누르면 이어서 풉니다.');
-  assert.deepEqual(await at(3, 'running', { ...none, elapsedMs: 3000, limitMs: 1_800_000 }), ['푸는 중 · 반복 3/300 · 플레이어별 최적 대응 이득 측정 전 · 3.0초/30분 · 길어야 4분 57초 남음', null]);
+  assert.deepEqual(await at(3, 'running', { ...none, elapsedMs: 3000 }), ['푸는 중 · 반복 3/300 · 플레이어별 최적 대응 이득 측정 전 · 3.0초/5분 · 길어야 4분 57초 남음', null]);
 });
 
 test('the gains of a tournament spot are shares of what the pot is worth to each, and the largest share may be another\'s than the largest gain', async (t) => {
@@ -815,7 +950,7 @@ test('a solve of three that failed, moved on, or is asked to start again: nothin
   // It goes on: until it says how it stands, nothing of it.
   let held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined);
   page.$('solve-more').click();
-  await held.reached;
+  await came(held);
   nothingSaid(page, 'told to go on');
   held.go();
   await page.settled();
@@ -827,12 +962,12 @@ test('a solve of three that failed, moved on, or is asked to start again: nothin
   page.pick('flop-threads', '1');
   await page.settled();
   held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined);
-  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_STUCK' };
-  await Promise.all([held.reached, page.$('flop-solve').click()]);
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_TOO_LARGE', reason: 'memory', needed: 9.05 * GIB, limit: 6.45 * GIB };
+  await Promise.all([came(held), page.$('flop-solve').click()]);
   nothingSaid(page, 'another start');
   held.go();
   await page.settled();
-  assert.equal(page.status(), format.labError('LAB_STUCK'));
+  assert.equal(page.status(), '스레드 하나로도 필요한 메모리 9.1GB가 한도 6.4GB를 넘어 시작하지 않습니다.');
   assert.equal(gains(page).length, 4);
   // It failed.
   page.svc.failed = true;
@@ -840,6 +975,29 @@ test('a solve of three that failed, moved on, or is asked to start again: nothin
   nothingSaid(page, 'failed');
   assert.equal(page.line(), '풀이가 실패했습니다.');
   assert.doesNotMatch(saidOfThree(page), HEADS_UP);
+  // (Were it told with the gains it had, none would be shown: only of a solve that runs or stands.)
+  Object.assign(page.controller.state.solve, { gains: [0.012, 0.0224, 0.004], gainShares: [0.0015, 0.0028, 0.0005], maxGainShare: 0.0028, measuredAt: 480 });
+  page.controller.repaint();
+  assert.equal(gains(page), null);
+});
+
+test('a start that found the solve before it still going down: that one is gone from the service by then, and from the page', async (t) => {
+  const page = await open(t, { svc: await scripted() });
+  page.svc.stamp = true;
+  await stoodThree(page, { street: 'river' });
+  page.pick('flop-threads', '1');
+  await page.settled();
+  const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined);
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_STUCK' };
+  page.$('flop-solve').click();
+  await came(held);
+  // (The answer is made; the service has nothing in the place any more: tools/lab-service.js vacate.)
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_NOT_FOUND' };
+  held.go();
+  await page.settled();
+  nothingSaid(page, 'gone');
+  assert.deepEqual([page.controller.state.spot, page.$('solve-panel').hidden, page.$('flop-panel').hidden], [null, true, true]);
+  assert.notEqual(page.status(), '');
 });
 
 test('another window\'s solve in the way of a start of three: that is said, and it is replaced only when told', async (t) => {
@@ -892,11 +1050,15 @@ test('what a spot of three is: who, in which order, for how much, by which sizes
   const turn = await of(TURN);
   assert.ok(turn.includes('이전 라인: 플랍 — 세 명 모두 체크'), turn.join('\n'));
   assert.equal((await of(FLOP)).some((line) => /이전 라인/.test(line)), false);
+  // A tournament is reason enough, at a hundred big blinds and without an ante too.
+  const deep = { ...RIVER, depth: 100, icm: { stacks: Array(6).fill(100), payouts: [5000, 3000, 2000] } };
+  const { icm: _prizes, ...chips } = deep;
+  assert.deepEqual([(await of(deep)).includes(CAVEAT), (await of(chips)).includes(CAVEAT)], [true, false]);
   // The big blind has 17 left and the opener 17.5: half a big blind the third could play for is left out.
   const icm = await of(ICM);
   assert.deepEqual([CAVEAT, OVERCALL, SIDEPOT, NO_PROMISE].map((line) => icm.includes(line)), [true, true, true, true]);
   assert.equal(icm.some((line) => line.endsWith(ICM_VALUES)), true);
-  assert.equal(icm.includes(CHIP_VALUES), false);
+  assert.deepEqual([CHIP_VALUES, format.LAB_ICM_SPOT_KO, format.LAB_PRIZE_SPOT_KO, format.LAB_EXPLOIT_SHARES_KO].filter((line) => icm.includes(line)), []);
   assert.ok(icm.includes('시작 스택 20BB(세 사람 가운데 가장 작은 쪽) · 빅블라인드 앤티 1BB'), icm.join('\n'));
   assert.ok(icm.includes('시작 팟 9BB · 남은 스택 BB 17BB · CO 17.5BB · BTN 19.5BB'), icm.join('\n'));
 });
@@ -995,7 +1157,7 @@ test('a node of three: the strategy of the one who acts and the range of each, w
   assert.doesNotMatch(saidOfThree(page), HEADS_UP);
 });
 
-test('the combos of a class: one without a value is said to have none, not that it cannot be held; an action hardly used has none either', async (t) => {
+test('the combos of a class: one without a value is said to have none, not that it cannot be held', async (t) => {
   const page = await open(t, { svc: await scripted() });
   await stoodThree(page, { street: 'turn', depth: 5 });
   const { spots: { turn: { nodes } } } = await recorded();
@@ -1033,7 +1195,7 @@ test('the choices of a node are the node\'s: a bet that is all in, an all-in bes
   assert.match(head(page), /BTN 차례 · .* · CO 폴드$/);
 });
 
-test('a line that hardly comes: its board and who acts, that it has no strategy to show, and no range to pick', async (t) => {
+test('an action hardly taken has no value, in the list and of each combo; the line behind it says its board and who acts, that it has no strategy to show, and no range to pick', async (t) => {
   const real = await served(t);
   const page = await open(t, { svc: proxied(real) });
   await page.controller.build({ ...RIVER, tree: 'medium', depth: 40 });
@@ -1044,7 +1206,12 @@ test('a line that hardly comes: its board and who acts, that it has no strategy 
   await page.settled();
   await start(page);
   await solvedOn(page);
-  assert.ok(rows(page).includes('벳 4'), page.status());
+  assert.deepEqual([rows(page), page.controller.state.node.actions.map((action) => action.supported)], [['체크', '벳 4'], [true, false]], page.status());
+  assert.deepEqual(inside(page, '.lab-node', '.lab-action').map((row) => row.textContent.includes('모델이 거의 쓰지 않음 · 값 없음')), [false, true]);
+  page.controller.select('JJ');
+  await page.settled();
+  const combos = [...page.$('lab-view').querySelector('.lab-detail').querySelectorAll('tr')].slice(1).map((row) => [...row.querySelectorAll('td')].map((cell) => cell.textContent.endsWith(' · 값 없음')));
+  assert.deepEqual(combos, Array.from({ length: 6 }, () => [false, true]));
   page.after('벳 4');
   await page.settled();
   assert.equal(page.controller.state.node.reached, false, 'the big blind has the worst of the three and hardly bets');
@@ -1098,7 +1265,7 @@ test('each range is asked for as it is picked: one read of the same node, and no
     const from = page.svc.requests.length;
     const held = page.svc.hold('/api/lab/node');
     page.press(label);
-    await held.reached;
+    await came(held);
     assert.equal(page.$('lab-view').querySelector('.lab-node'), null, `${label}: not said yet`);
     held.go();
     await page.settled();
@@ -1124,7 +1291,7 @@ test('a range on its way when the page is covered, locked, or the solve moves on
     await stoodThree(page, { street: 'river' });
     const held = page.svc.hold('/api/lab/node');
     page.press('CO 레인지');
-    await held.reached;
+    await came(held);
     const late = 240_000 + page.svc.nodes; // the pot the answer on its way says
     const from = page.views.length;
     away(page);
@@ -1142,7 +1309,7 @@ test('a range on its way when the page is covered, locked, or the solve moves on
     await stoodThree(page, { street: 'river' });
     const held = page.svc.hold('/api/lab/node', { answered: false });
     page.press('CO 레인지');
-    await held.reached;
+    await came(held);
     page.svc.locked = 'GRID_LOCKED';
     held.go();
     await page.settled();
@@ -1166,6 +1333,43 @@ test('a range on its way when the page is covered, locked, or the solve moves on
     assert.equal(page.$('lab-retry').hidden, true);
     assert.deepEqual(toggles(page).filter(([, on]) => on === 'true').map(([text]) => text), ['BTN 레인지']);
   });
+});
+
+test('another range is of the node on screen, not of one further on that could not be read; of one on its way, it is of that', async (t) => {
+  const page = await open(t, { svc: await scripted() });
+  await stoodThree(page, { street: 'river' });
+  page.after(rows(page)[0]);
+  await page.settled();
+  const steps = crumbs(page);
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_BUSY' };
+  page.after(rows(page)[0]);
+  await page.settled();
+  assert.deepEqual([page.controller.state.path, page.$('lab-retry').hidden], [[0], false]);
+  await pressSeat(page, 'BTN 레인지');
+  assert.deepEqual([nodesRead(page).at(-1).path, page.controller.state.path, crumbs(page), page.$('lab-retry').hidden], [[0], [0], steps, true]);
+  await pressSeat(page, '전략');
+  assert.deepEqual([page.controller.state.path, crumbs(page)], [[0], steps]);
+  const held = page.svc.hold('/api/lab/node');
+  page.after(rows(page)[0]);
+  await came(held);
+  page.press('CO 레인지');
+  held.go();
+  await page.settled();
+  assert.deepEqual([page.controller.state.path, page.controller.state.seat, crumbs(page).length], [[0, 0], 1, 3]);
+  // Of two players it is of where the read that failed was to go, as it was.
+  const two = await open(t, { svc: await scripted() });
+  two.pick('f-street', 'flop');
+  two.pick('f-depth', '40');
+  await submit(two);
+  await start(two);
+  two.svc.at(40, 'done');
+  await two.poll();
+  two.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_BUSY' };
+  two.after(rows(two)[0]);
+  await two.settled();
+  assert.deepEqual([two.controller.state.path, two.$('lab-retry').hidden], [[], false]);
+  await pressSeat(two, '상대 레인지');
+  assert.deepEqual([nodesRead(two).at(-1).path, two.controller.state.path], [[0], [0]]);
 });
 
 test('a spot of another number of players starts from the strategy; of the same, what was picked stays', async (t) => {
@@ -1327,6 +1531,8 @@ test('as many iterations as a flop may be told to go on to', async (t) => {
 });
 
 // ---------------------------------------------------------------- C18: end to end
+// A practice under way in the drill: no run that hides a chart, and another session than none.
+const PRACTICE = { sessionId: '22222222-2222-4222-8222-222222222222', mode: 'free', queue: [{}, {}], index: 0, answers: [], pending: null };
 test('a river of three in chips and one in prize money, made, solved and read on the real service: the page says what it answered; the charts seen are on record and no answer of a trainer is', async (t) => {
   for (const [form, unit] of [[{ street: 'river', board: BOARD, depth: 20 }, 'BB'], [{ street: 'river', board: BOARD, depth: 20, ante: true, icm: ICM.icm }, ' 상금 등가 BB']]) {
     const real = await served(t);
@@ -1347,28 +1553,61 @@ test('a river of three in chips and one in prize money, made, solved and read on
       const said = page.svc.sent('/api/lab/node').at(-1).answer.node;
       shows(page, seat === said.player ? said.classes : said.opponents.find((other) => other.player === seat).classes, spot.context.positions[seat]);
     }
-    assert.ok(real.read('grid-exposure-log.json').rows.length > 0);
+    const charts = () => real.read('grid-exposure-log.json').rows.map(({ spotKey }) => spotKey);
+    const keys = [...threewayPresetKeys(RIVER)].sort();
+    assert.deepEqual(charts().sort(), keys);
+    // Under another session they are on record again as one of its nodes is read.
+    real.write('drill-session.json', PRACTICE);
+    await pressSeat(page, '전략');
+    assert.deepEqual(charts().slice(keys.length).sort(), keys);
     assert.deepEqual([real.read('lab-trainer.json'), real.read('lab-trainer-flop-icm.json')], [null, null]);
   }
 });
 
 // ---------------------------------------------------------------- C19: whose request it is
+const PLAYED_TURN = { '/api/lab/hand-spot': (_body, _query, svc) => { svc.streets['spot-h1'] = 'turn'; return { ok: true, eligible: true, spotId: 'spot-h1', spec: { street: 'turn', board: BOARD.slice(0, 4), pot: 5.5, stack: 37.5, tree: { bet: [0.5], raise: [0.6], maxRaises: 1 }, line: [] },
+  context: { origin: 'replay', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], lines: [], tree: 'light', gameId: GAME, handNo: 3, decisionId: 'd1', depthBb: 40 },
+  hero: { side: 0, hand: ['As', 'Kd'], line: [], chosen: { player: 0, kind: 'check' }, path: [], action: 0 } }; } };
+/** The page with a decision of a played hand on it, on the spot tab. */
+async function afterPlayed(t) {
+  const page = await open(t, { svc: await scripted({ answers: PLAYED_TURN }), search: `?game=${GAME}&hand=3` });
+  await page.settled();
+  await page.controller.pick('d1', 'light');
+  await page.settled();
+  assert.equal(page.controller.state.spot?.hero?.side, 0, page.status());
+  page.$('tab-spot').click();
+  await page.settled();
+  return page;
+}
+
+test('a flop of two is made by the requests it was made by, whatever spot the page holds; one of three says what it takes at once', async (t) => {
+  const flopOfTwo = (page) => { page.pick('f-players', '2'); page.pick('f-street', 'flop'); page.pick('f-depth', '40'); page.pick('f-tree', 'light'); };
+  const made = async (page, fill) => {
+    fill(page);
+    const from = page.svc.requests.length;
+    await submit(page);
+    assert.ok(page.estimate().length > 0, page.status());
+    return page.svc.requests.slice(from).map(({ route }) => route.slice('/api/lab/'.length));
+  };
+  assert.deepEqual(await made(await afterPlayed(t), flopOfTwo), ['spot', 'estimate']);
+  assert.deepEqual(await made(await afterPlayed(t), (page) => threeForm(page, { street: 'river', depth: 20 })), ['spot']);
+  assert.deepEqual(await made(await open(t, { svc: await scripted() }), flopOfTwo), ['spot']);
+  // On the trainer's tab, with a spot of three on the page.
+  const page = await open(t, { svc: await scripted() });
+  await stoodThree(page, { street: 'river' });
+  page.$('tab-trainer').click();
+  await page.settled();
+  assert.deepEqual(await made(page, flopOfTwo), ['spot', 'estimate']);
+  assert.deepEqual([page.controller.state.spot.spec.street, page.controller.state.spot.spec.kind, page.controller.state.mode], ['flop', undefined, 'trainer']);
+});
+
 test('a spot refused on the spot tab says why, whatever spot the page holds: a played hand\'s too', async (t) => {
-  const played = { '/api/lab/hand-spot': (_body, _query, svc) => { svc.streets['spot-h1'] = 'turn'; return { ok: true, eligible: true, spotId: 'spot-h1', spec: { street: 'turn', board: BOARD.slice(0, 4), pot: 5.5, stack: 37.5, tree: { bet: [0.5], raise: [0.6], maxRaises: 1 }, line: [] },
-    context: { origin: 'replay', seated: 6, potType: 'srp', positions: ['BB', 'BTN'], lines: [], tree: 'light', gameId: GAME, handNo: 3, decisionId: 'd1', depthBb: 40 },
-    hero: { side: 0, hand: ['As', 'Kd'], line: [], chosen: { player: 0, kind: 'check' }, path: [], action: 0 } }; } };
   const cases = {
     'a flop of two': [(page) => { page.pick('f-street', 'flop'); page.pick('f-depth', '40'); }, { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: 9_999_999, maxActions: 3_583_512, depth: 40 }, /이 연구실이 푸는 플랍의 크기를 넘습니다\(행동 9,999,999개/],
     'a river of three': [(page) => threeForm(page, { street: 'river', depth: 20 }), { ok: false, code: 'LAB_SPEC_INVALID', reason: 'depth' }, /^앞 스트리트의 벳과 콜 뒤에 남는 스택이 없거나/],
   };
   for (const [what, [fill, refusal, text]] of Object.entries(cases)) await t.test(what, async (tt) => {
-    const page = await open(tt, { svc: await scripted({ answers: played }), search: `?game=${GAME}&hand=3` });
-    await page.settled();
-    await page.controller.pick('d1', 'light');
-    await page.settled();
-    assert.equal(page.controller.state.spot?.hero?.side, 0, page.status());
-    page.$('tab-spot').click();
-    await page.settled();
+    const page = await afterPlayed(tt);
     fill(page);
     page.svc.refusals['/api/lab/spot'] = refusal;
     await submit(page);
@@ -1392,7 +1631,7 @@ test('where a solve stands is not asked from another tab, however that was asked
       page.svc.answers['/api/lab/solve'] = (body, query) => { const answer = inner(body, query); if (body !== undefined) { page.svc.answers['/api/lab/solve'] = inner; return { ok: false, code: 'CONNECTION', [LOST]: true }; } return answer; };
       const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined);
       page.$('solve-more').click();
-      await held.reached;
+      await came(held);
       page.$('tab-icm').click();
       const before = looks(page);
       held.go();
@@ -1407,7 +1646,7 @@ test('where a solve stands is not asked from another tab, however that was asked
       await stand(page);
       const held = page.svc.hold('/api/lab/node');
       page.after(rows(page)[0]);
-      await held.reached;
+      await came(held);
       const before = looks(page);
       void page.controller.recheck();
       page.$('tab-icm').click();

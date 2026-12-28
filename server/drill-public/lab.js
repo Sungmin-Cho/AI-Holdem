@@ -635,17 +635,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /**
    * Taken as a request is sent: what hears its answer, in the turn of whoever uses it (as `usable` does). It gives
    * { answer, current }, `current` when the answer may be shown: of a turn or river solve always, of a flop as said above.
-   * `onTab`: whether the page is on the tab the request is of — the one that shows the spot on screen, or, of a request that makes
-   * a spot, the one with its form (the spot on screen, if any, is another's: a played hand's, say).
+   * `here`: whether what was said to a request that makes a spot may be said on the page: on a tab with its form (`formTab`),
+   * whatever spot is installed. That one may be of another tab (a played hand's, say), and `current` is about its tab.
    */
-  function hearing(flop, onTab = flopTab) {
-    if (!flop) return (raw) => ({ answer: usable(raw), current: true });
+  function hearing(flop, formTab = flopTab) {
+    if (!flop) return (raw) => ({ answer: usable(raw), current: true, here: true });
     const gen = flopGen;
     return (raw) => {
       const answer = usable(raw);
       // It came through the gate just now: a run that had locked the page is over.
-      if (answer.ok && gen === flopGen && onTab() && !state.veiled) { opened(); unlock(); }
-      return { answer, current: gen === flopGen && onTab() && !state.veiled && !state.locked };
+      if (answer.ok && gen === flopGen && flopTab() && !state.veiled) { opened(); unlock(); }
+      const open = gen === flopGen && !state.veiled && !state.locked;
+      return { answer, current: open && flopTab(), here: open && formTab() };
     };
   }
   // Whether the solve on the page may be asked about on a timer. A flop's only from its place on the screen, neither from
@@ -825,14 +826,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       const hear = hearing(flop, onTab);
       // (A bot to solve against is the solve's, not the spot's: it is not sent with the spot.)
       const { exploit = null, ...spotForm } = form;
-      const { answer: made, current } = hear(await ask('/api/lab/spot', { method: 'POST', body: spotForm }));
+      const { answer: made, current, here } = hear(await ask('/api/lab/spot', { method: 'POST', body: spotForm }));
       state.notice = '';
       // A change voids the selections before it. This one did not take the screen: what the tab shows of the solve
       // that is still there is read again.
       if (!made.ok) {
         const again = () => build(form);
         // (Making a spot names none: that the lab is closed is heard as on main.)
-        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current, asked: three }, again, three ? onTab : undefined);
+        if (flop && made.code !== 'LAB_NOT_FOUND') refuseFlop({ answer: made, current: here, asked: three }, again, three ? onTab : undefined);
         else {
           refuse(made.code, again);
           // (Why a turn or river spot was refused, as the service said: a tournament spot's stacks or prizes, its depth.)
@@ -841,7 +842,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         void enqueue(show);
         return;
       }
-      install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: null, form, exploit: flop ? null : exploit, estimate: current ? made.estimate : null });
+      // (What a flop of two players takes is asked for once more where the spot before it was of another tab, as it was.)
+      install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: null, form, exploit: flop ? null : exploit, estimate: (three ? here : current) ? made.estimate : null });
       await begun();
     });
   }
@@ -1484,6 +1486,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // (`seat`: of three players, whose range `opponent` shows. The view is the two of them: another seat's range is another view.)
   function setView(view, seat = 0) {
     if (isFlop() && (view !== state.view || seat !== state.seat)) {
+      // (Of three players the node on screen is the one whose other range is read: not one further on whose read has failed.)
+      if (isThree() && state.node && state.retryContent) flopWanted = { ...flopWanted, path: state.path, steps: state.steps, detail: state.detail };
       Object.assign(state, { view, seat });
       // The other view is a node of its own to be read (the solver may be gone since this one was); one on its way is not it.
       // So is everything else a flop solve said on any tab — a trainer question and its grade, a played decision's comparison
@@ -3467,15 +3471,17 @@ export function mountLab({ doc = document, location = window.location, history =
     for (const input of spotIcm.stacks.querySelectorAll('input')) input.disabled = !icm || three;
     for (const input of threeForm.stacks.querySelectorAll('input')) input.disabled = !icm || !three;
     spotIcm.stacks.hidden = three;
+    // (What was wrong with the stacks and the prizes is said of the form they were read for.)
+    $('f-icm-error').hidden = three;
+    $('f-three-icm-error').hidden = !three;
     threeForm.stacks.hidden = !icm || !three;
     $('f-three-depth-label').textContent = icm ? '시작 스택(세 사람 가운데 가장 작은 쪽)' : '시작 스택';
     $('f-street-depth-field').hidden = isFlopForm() || three;
     $('f-icm-custom-field').hidden = spotIcm.payouts.value !== 'custom';
     $('f-icm-note').textContent = icm ? LAB_RANGE_CAVEAT_KO : '';
   }
-  // The stacks of the list `box` and the prizes, or null (and a notice).
-  function readIcmTable(box) {
-    const error = $('f-icm-error');
+  // The stacks of the list `box` and the prizes, or null (and a notice in `error`).
+  function readIcmTable(box, error) {
     const stacks = [...box.querySelectorAll('input')].map((input) => Number(input.value));
     if (!stacks.length || stacks.some((value) => !Number.isFinite(value) || value <= 0)) { error.textContent = '좌석마다 0보다 큰 스택(BB)을 적어 주세요.'; return null; }
     let payouts = spotIcm.payouts.value;
@@ -3484,7 +3490,7 @@ export function mountLab({ doc = document, location = window.location, history =
     return { stacks, payouts };
   }
   function readIcmForm(input) {
-    const icm = readIcmTable(spotIcm.stacks);
+    const icm = readIcmTable(spotIcm.stacks, $('f-icm-error'));
     return icm && { ...input, ...(isFlopForm() ? {} : { depth: formDepth() }), icm, ...(spotIcm.ante.checked ? { ante: 'bb' } : {}) };
   }
   spotIcm.utility.addEventListener('change', () => { syncIcmForm(); syncSubmit(); });
@@ -3525,7 +3531,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const street = form.street.value;
     const board = readBoard(street);
     if (board === null) return null;
-    const icm = isIcmForm() ? readIcmTable(threeForm.stacks) : undefined;
+    const icm = isIcmForm() ? readIcmTable(threeForm.stacks, $('f-three-icm-error')) : undefined;
     if (icm === null) return null;
     return { players: 3, seated: Number(form.seated.value), opener, caller, street, tree: threeForm.tree.value, depth: Number(threeForm.depth.value),
       ...(street === 'flop' ? {} : { flopLine: threeForm.flopLine.value }), ...(street === 'river' ? { turnLine: threeForm.turnLine.value } : {}),
@@ -4091,10 +4097,11 @@ export function mountLab({ doc = document, location = window.location, history =
       renderDetail(box, node, picked, { more, unit, filter: views ? state.filter : null });
     } else box.append(el('p', `칸에 초점을 두거나 마우스를 올리면 그 패가 ${seat ?? '상대'} 레인지에서 차지하는 비율을 읽을 수 있습니다.`, 'ui-caption'));
   }
-  // What each of three players could still gain, under the spot: while its solve runs or stands, once that was measured (#521).
+  // What each of three players could still gain, under the spot, once that was measured (#521). (Of a solve that starts, failed or is
+  // not to be shown the page holds no gains.)
   function renderGains(box) {
     const { solve, spot } = state;
-    if (solve?.spotId !== spot.spotId || !['running', 'done'].includes(solve.state)) return;
+    if (solve?.spotId !== spot.spotId) return;
     const gains = gainTable(solve, spot.context.positions, unitOnScreen());
     if (!gains) return;
     const table = el('table', null, 'lab-gains');
@@ -5255,7 +5262,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (!three && (tournament() || (!state.spot.hero && (state.spot.context.ante !== undefined || (Number.isFinite(state.spot.context.depth) && state.spot.context.depth !== 100))))) {
       summary.append(el('p', LAB_RANGE_CAVEAT_KO, 'ui-caption'));
     }
-    if (tournament() && !three && Array.isArray(state.solve?.icm?.gainShares)) summary.append(el('p', LAB_EXPLOIT_SHARES_KO, 'ui-caption'));
+    if (tournament() && Array.isArray(state.solve?.icm?.gainShares)) summary.append(el('p', LAB_EXPLOIT_SHARES_KO, 'ui-caption'));
     // About the solve, not the spot: said only while the solve on screen is this spot's.
     if (edited && state.solve?.spotId === state.spot.spotId) summary.append(el('p', LAB_EDITED_NOTE_KO, 'ui-caption'));
     // The bot it is solved against (#487), and what that found: content, read with the solution and shown with it.
