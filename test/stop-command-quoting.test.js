@@ -17,6 +17,7 @@ const STORES = [
   "/tmp/back\\slash\\'and\\/game",
   "/tmp/glob[12] * ?;&|<>(){}~#!/game",
   "/tmp/한글 store's/game",
+  '/tmp/trailing space/game ',
 ];
 
 // POSIX words of single-quoted text, backslash escapes outside quotes and bare characters: the only forms these
@@ -87,7 +88,7 @@ for (const store of STORES) {
 }
 
 test('#555: a path without a single quote leaves both messages as they were', () => {
-  const store = '/tmp/a b $c \\d/game';
+  const store = '/tmp/a b $c \\d/game ';
   const head = '실행 중인 학습 서비스가 이 게임 루프의 락을 확인하지 못했습니다. 업그레이드 전에 시작한 서비스라면 '
     + `\`node tools/study-service.js stop '${store}'\`로 멈춘 뒤 `;
   assert.equal(refusal(store).message, `${head}다시 시작하세요.`);
