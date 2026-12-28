@@ -202,7 +202,6 @@ test('S7: a hand of a two-seat table with an ante: its decisions are listed as o
     const { ranges } = got.context;
     assert.deepEqual([ranges.source, ranges.history, ranges.eqr.id, ranges.projection, ranges.depthBb], ['preflop-solver', '0r300 1c', 'v1', [], 40]);
     assert.deepEqual([ranges.played.blind, ranges.played.pot, ranges.played.behind], [50, { chips: 350, solved: 7 }, { chips: 1800, solved: 36 }]);
-    assert.deepEqual([ranges.played.start.pot / 50, ranges.played.start.behind / 50], [got.spec.pot, got.spec.stack], 'as the street began');
   }
   // the turn decision is solved as any turn decision
   const turn = await json('POST', 'hand-spot', askFor(game, 'turn'));

@@ -238,7 +238,7 @@ test('S5, S6: a heads-up hand with an ante becomes a spot: the solve\'s ranges, 
     if (street === 'flop') assert.deepEqual(made.spec.ranges, [reach[1], reach[0]], 'as they are');
     else assert.equal(Math.max(...Object.values(made.spec.ranges[0])), 1);
     assert.deepEqual(made.context.ranges.played, { blind: 100, stacks: [{ position: 'SB', chips: 4000, solved: 40 }, { position: 'BB', chips: 4000, solved: 40 }], raises: [{ name: 'open-size', chips: 330, solved: 3 }],
-      pot: { chips: 760, solved: 7 }, behind: { chips: 3570, solved: 36 }, start: { pot: 760, behind: 3570 } });
+      pot: { chips: 760, solved: 7 }, behind: { chips: 3570, solved: 36 } });
     assert.deepEqual([made.context.ranges.source, made.context.ranges.history, made.context.ranges.projection], ['preflop-solver', '0r300 1c', []]);
     assert.deepEqual([Object.hasOwn(made.context.ranges, 'method'), made.context.ranges.method], street === 'flop' ? [false, undefined] : [true, COACH_RANGE_METHOD.id], 'whether they were reweighted since the flop is said');
   }
@@ -262,12 +262,14 @@ test('S6: what was played goes as chips and the blind they are of, and is told r
   // a big blind of 100000: a chip more than 3 of it, and a stack a little over the other
   const little = lines({ bb: 100_000, stack: 4_000_000, other: 4_000_100, to: 300_001 });
   assert.match(little, /오픈 실제 3\.00001BB, 푼 판 3BB/);
-  assert.match(little, /실제 팟 7\.00002BB·남은 스택 35\.99999BB, 푼 판 팟 7BB·남은 스택 36BB/);
+  assert.match(little, /플랍에 들어갈 때의 팟·남은 스택이 푼 판\(팟 7BB·남은 스택 36BB\)과 다릅니다/);
   assert.match(little, /시작 스택: (SB|BB) 실제 40\.001BB, 푼 판 40BB$/m, 'the one that differs');
-  // the same pot and stack said twice are said alike, whatever the page's two places would make of either (5.015 of a big blind of 400)
-  const alike = lines({ bb: 400, stack: 16_000, to: 803 });
-  assert.match(alike, /시작 팟 5\.015BB · 남은 스택 36\.9925BB/);
-  assert.match(alike, /실제 팟 5\.015BB·남은 스택 36\.9925BB, 푼 판 팟/);
+  // no pot and no stack behind of the hand is told but the ones that are solved, as every spot's are: nothing for two roundings to disagree on
+  for (const [bb, to] of [[400, 803], [40_000, 80_049], [100_000, 300_001]]) {
+    const told = lines({ bb, stack: 40 * bb, to });
+    assert.equal((told.match(/팟 [0-9.]+BB/g) ?? []).length, 2, told);
+    assert.match(told, /시작 팟 [0-9.]+BB · 남은 스택 [0-9.]+BB[\s\S]*푼 판\(팟 7BB·남은 스택 36BB\)과 다릅니다/);
+  }
   // rounded once, the half up
   assert.match(lines({ bb: 100_000, stack: 4_000_499, to: 310_499 }), /시작 스택: SB 실제 40\.005BB, 푼 판 40BB · BB 실제 40\.005BB, 푼 판 40BB[\s\S]*오픈 실제 3\.105BB, 푼 판 3BB/);
   assert.match(lines({ bb: 100_000, stack: 4_000_000, to: 300_401 }), /오픈 실제 3\.004BB, 푼 판 3BB/);
@@ -278,7 +280,7 @@ test('S6: what was played goes as chips and the blind they are of, and is told r
   for (const [hand, said, not] of [
     [{ bb: 1_000_000_000_000, stack: 40_000_000_000_001, to: 3_000_000_000_001 }, [/SB 실제 40\.000000000001BB, 푼 판 40BB/, /오픈 실제 3\.000000000001BB, 푼 판 3BB/]],
     [{ bb: 1_000_000_000_000, stack: 40_000_000_000_000, to: 3_104_999_999_999 }, [/오픈 실제 3\.105BB, 푼 판 3BB/]],
-    [{ bb: 99_999_999_999_998, stack: 4_000_249_999_999_920, to: 299_999_999_999_994 }, [/SB 실제 40\.0025BB, 푼 판 40BB/, /남은 스택 36\.0025BB, 푼 판 팟 7BB/], /오픈 실제/],
+    [{ bb: 99_999_999_999_998, stack: 4_000_249_999_999_920, to: 299_999_999_999_994 }, [/SB 실제 40\.0025BB, 푼 판 40BB/, /푼 판\(팟 7BB·남은 스택 36BB\)과 다릅니다/], /오픈 실제/],
     [{ bb: 100_000_000_000_002, stack: 2_500_500_000_000_050 }, [/SB 실제 25\.005BB, 푼 판 25BB/]],
     [{ bb: 100_000_000_000_002, stack: 2_501_000_000_000_050 }, [/SB 실제 25\.00999999999999\d*BB, 푼 판 25\.01BB/]],
     [{ bb: 100_000_000_000_002, stack: 4_000_000_000_000_080, to: 300_050_000_000_006 }, [/오픈 실제 3\.0005BB, 푼 판 3BB/]],

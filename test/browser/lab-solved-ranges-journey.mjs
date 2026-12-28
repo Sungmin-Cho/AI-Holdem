@@ -18,7 +18,7 @@ import { createBrowserWorkspace, runOwnedCommand } from '../helpers/learning-bro
 import { playScriptedHands } from '../helpers/solver-replay-fixture.mjs';
 
 export const requiredJourneyChecks = Object.freeze([
-  'ante-hand-refused-with-the-charts-ranges',
+  'two-seat-hand-has-no-chart-ranges',
   'decision-without-a-solve-says-so',
   'its-game-is-solved-first',
   'back-at-the-hand-it-is-compared',
