@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 import { timingSafeEqual } from "node:crypto";
 import os from "node:os";
 import { loadUiState, publicSnapshot } from "../server/server.js";
-import { ensureStudyService } from "./study-service.js";
+import { ensureStudyService, inspectStudyService, stopStudyService } from "./study-service.js";
+import { studyVersionState } from "./study-code-version.js";
 import { createRoomManager } from "./room-manager.js";
 import { createSessionSummaryCache } from "./session-summary.js";
 import { RelayDenied } from "./relay-access.js";
@@ -43,6 +44,12 @@ const json = (res, status, value) => {
   });
   res.end(JSON.stringify(value));
 };
+// #446: what the lobby is told of the study service it was just given: whether its code is the disk's now, and - only when it is
+// not - which instance that was (a restart is asked for that one, never for whatever runs by then).
+function studyVersionOf(service) {
+  const state = studyVersionState(service.serviceCodeVersion);
+  return state === "stale" ? { state, instanceId: service.instanceId } : { state };
+}
 const equal = (a, b) =>
   typeof a === "string" &&
   Buffer.byteLength(a) === Buffer.byteLength(b) &&
@@ -246,7 +253,8 @@ export function remoteRouteOf(pathname) {
   if (pathname === "/api/host/login") return "login";
   if (pathname === "/api/host/logout") return "logout";
   if (pathname === "/api/stop" || pathname === "/api/prefill") return "forbidden";
-  if (pathname === "/api/study") return "study";
+  // #446: the restart of the study service is a loopback host call like opening it: a remote host is refused before it authenticates.
+  if (pathname === "/api/study" || pathname === "/api/study/restart") return "study";
   return REMOTE_HOST_ROUTES.some((route) => route.test(pathname)) ? "host" : "not-found";
 }
 // Both sides are canonical URL.host values, so "name" and "name:443" compare equal.
@@ -301,6 +309,8 @@ export async function startAppServer({
   progressWaitMs = 2500,
   progressWorkMs = 60_000,
   progressFreshMs = 15_000,
+  // #446: the three calls of the study service this server makes, so a test can count them (only in-process callers pass it).
+  studyService = { ensure: ensureStudyService, inspect: inspectStudyService, stop: stopStudyService },
 }) {
   if ((tlsCert && !tlsKey) || (!tlsCert && tlsKey)) {
     usage("--tls-cert와 --tls-key는 함께 필요합니다.");
@@ -955,8 +965,36 @@ export async function startAppServer({
       return;
     }
     if (req.method === "POST" && pathname === "/api/study") {
-      const service = await ensureStudyService(storeDir);
-      json(res, 200, { url: service.studyUrl });
+      const service = await studyService.ensure(storeDir);
+      json(res, 200, { url: service.studyUrl, version: studyVersionOf(service) });
+      return;
+    }
+    if (req.method === "POST" && pathname === "/api/study/restart") {
+      // #446: restart the study service the user was told is running other code than the disk's - only on this click, only the
+      // very instance named, and with a measured run open only when the click says so a second time.
+      const body = await bodyOf(req);
+      const keys = body && typeof body === "object" && !Array.isArray(body) ? Object.keys(body) : null;
+      if (!keys || keys.some((key) => key !== "expectedInstanceId" && key !== "confirmOpenRun")
+        || typeof body.expectedInstanceId !== "string" || !/^[0-9a-f-]{36}$/.test(body.expectedInstanceId)
+        || (keys.includes("confirmOpenRun") && body.confirmOpenRun !== true)) {
+        throw Object.assign(new Error(), { code: "USAGE" });
+      }
+      const stale = () => Object.assign(new Error(), { code: "STALE_SERVICE" });
+      const running = await studyService.inspect(storeDir);
+      if (running.status !== "running" || running.instanceId !== body.expectedInstanceId) throw stale();
+      // A service that says no version is not one this flow restarts: the guard is a field it would not know.
+      if (running.serviceCodeVersion === null) throw Object.assign(new Error(), { code: "UNVERSIONED_SERVICE" });
+      let stopped;
+      try {
+        stopped = await studyService.stop(storeDir, { expectedInstanceId: body.expectedInstanceId, guard: body.confirmOpenRun === true ? "confirmed" : "unless-open-run" });
+      } catch (error) {
+        if (error?.code === "STUDY_IDENTITY_MISMATCH") throw stale();
+        throw error;
+      }
+      // Never start one after a stop that did not happen as asked: the service was gone already, or another's.
+      if (stopped?.stopped !== true || stopped.alreadyStopped === true) throw stale();
+      const service = await studyService.ensure(storeDir, { replacing: body.expectedInstanceId });
+      json(res, 200, { url: service.studyUrl, version: studyVersionOf(service) });
       return;
     }
     if (pathname === "/api/training-progress") {
@@ -1045,7 +1083,10 @@ export async function startAppServer({
       // caller invented is never echoed back.
       code === "INVALID_SETUP" && SETUP_FIELD_NAMES.has(error.field)
         ? { code, field: error.field }
-        : { code },
+        // #446: whether the open measured run is known (true) or only not ruled out (null).
+        : code === "OPEN_RUN"
+          ? { code, measuredRunOpen: error.measuredRunOpen === true ? true : null }
+          : { code },
     );
   }
   function hostSecurityHeaders(res) {

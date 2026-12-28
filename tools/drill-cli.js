@@ -782,6 +782,43 @@ function recordChartViews(storeDir, { ledger, file }, at, fault) {
 }
 
 /**
+ * What the drill session on disk says, judged under the drill lock (the caller holds it). Throws what `labGate` has always
+ * thrown: `GRID_LOCKED` while an assessment, retest or transfer run is open, `STUDY_BUSY` when the state cannot be proven.
+ * Returns `{ session, present }` otherwise (#446: the restart guard asks the same question).
+ */
+export function judgeDrillSession(storeDir) {
+  let session = null;
+  let present = true;
+  try {
+    session = JSON.parse(openContained(trainingRoot(storeDir), SESSION_SEGMENTS, { maxBytes: SESSION_MAX_BYTES }).toString('utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw coded('STUDY_BUSY', 'the drill session cannot be read');
+    present = false;
+  }
+  if (present) {
+    if (!object(session) || typeof session.mode !== 'string') throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
+    // A session holds, for every question it has gone past, the answer to that very question (assertSession). A
+    // measurement run counts as finished only when it went past all of them that way: a file that merely says
+    // "index at the end", or carries as many answers of some other kind, does not.
+    const named = (entry) => object(entry) && typeof entry.questionId === 'string' && entry.questionId.length > 0;
+    const answered = Array.isArray(session.queue) && Array.isArray(session.answers) && session.answers.length === session.index
+      && session.answers.every((answer, at) => named(answer) && named(session.queue[at]) && answer.questionId === session.queue[at].questionId);
+    // A run with no questions at all, which the drill itself reports as done, is finished the moment it starts:
+    // but only if it is a session the drill would read (its own check of the record: schema, header, source, what
+    // each schema allows). An empty queue in any other record is a damaged record, not a finished run.
+    // (Asked for measurement runs only: the check loads the session's dataset, and nothing else needs its answer.)
+    const drills = () => { try { assertSession(session); return true; } catch { return false; } };
+    if (LOCKED_RUN_MODES.has(session.mode) && !(runProvenFinished(session) && answered && (session.queue.length > 0 || drills()))) {
+      throw coded('GRID_LOCKED', 'charts are hidden while an assessment, retest or transfer run is open');
+    }
+    const shaped = QUIZ_DRILL_MODES.has(session.mode) && Array.isArray(session.queue) && answered
+      && Number.isSafeInteger(session.index) && session.index >= 0 && session.index <= session.queue.length;
+    if (!shaped) throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
+  }
+  return { session, present };
+}
+
+/**
  * The lab's gate, under the drill lock: nothing derived from a chart leaves while a measurement run may be open,
  * the chart views are written before anything is released, and the release itself happens inside the lock.
  *
@@ -815,34 +852,7 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
   clock = () => new Date().toISOString(), fault = () => {}, entered = () => {}, lockHooks } = {}) {
   return withDrillLockNow(storeDir, () => {
     entered();
-    let session = null;
-    let present = true;
-    try {
-      session = JSON.parse(openContained(trainingRoot(storeDir), SESSION_SEGMENTS, { maxBytes: SESSION_MAX_BYTES }).toString('utf8'));
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw coded('STUDY_BUSY', 'the drill session cannot be read');
-      present = false;
-    }
-    if (present) {
-      if (!object(session) || typeof session.mode !== 'string') throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
-      // A session holds, for every question it has gone past, the answer to that very question (assertSession). A
-      // measurement run counts as finished only when it went past all of them that way: a file that merely says
-      // "index at the end", or carries as many answers of some other kind, does not.
-      const named = (entry) => object(entry) && typeof entry.questionId === 'string' && entry.questionId.length > 0;
-      const answered = Array.isArray(session.queue) && Array.isArray(session.answers) && session.answers.length === session.index
-        && session.answers.every((answer, at) => named(answer) && named(session.queue[at]) && answer.questionId === session.queue[at].questionId);
-      // A run with no questions at all, which the drill itself reports as done, is finished the moment it starts:
-      // but only if it is a session the drill would read (its own check of the record: schema, header, source, what
-      // each schema allows). An empty queue in any other record is a damaged record, not a finished run.
-      // (Asked for measurement runs only: the check loads the session's dataset, and nothing else needs its answer.)
-      const drills = () => { try { assertSession(session); return true; } catch { return false; } };
-      if (LOCKED_RUN_MODES.has(session.mode) && !(runProvenFinished(session) && answered && (session.queue.length > 0 || drills()))) {
-        throw coded('GRID_LOCKED', 'charts are hidden while an assessment, retest or transfer run is open');
-      }
-      const shaped = QUIZ_DRILL_MODES.has(session.mode) && Array.isArray(session.queue) && answered
-        && Number.isSafeInteger(session.index) && session.index >= 0 && session.index <= session.queue.length;
-      if (!shaped) throw coded('STUDY_BUSY', 'the drill session state cannot be proven');
-    }
+    const { session, present } = judgeDrillSession(storeDir);
     const token = !present ? 'none' : JSON.stringify([session.sessionId ?? null, session.mode, session.index, session.queue.length, session.pending ? 1 : 0]);
     const at = clock();
     check();
@@ -863,6 +873,35 @@ export async function labGate(storeDir, { plan = () => ({ ledger: [], file: [] }
   }, lockHooks);
 }
 
+/**
+ * #446: the study service's decision to restart, taken under the drill lock and held through to the end of the retirement.
+ * The lock is tried once (never waited for) and the session judged as `labGate` judges it. A run that is open (`GRID_LOCKED`),
+ * a state that cannot be proven (`STUDY_BUSY`) or a lock that cannot be had (`LOCKED`) refuses: nothing is committed and the
+ * error is thrown as it came (the caller says "open run" for all of them, `true` only for the first). A refusal whose lock
+ * could not be released is told apart (`STUDY_RESTART_RELEASE_FAILED`): the release is the engine's, shared with every
+ * request that takes this lock, and this does not hide a failure of it behind the refusal.
+ * When the judgment passes, `commit()` is called inside the lock without an await before it - the moment the restart can no
+ * longer be refused - and the lock is kept until the promise it returns settles. Nothing that starts a run, in this process or
+ * another, can take the lock meanwhile. A release that fails after the commit changes nothing: the owner is leaving.
+ */
+export async function restartGuard(storeDir, { commit, lockHooks }) {
+  let entered = false, verdict = null, committed = false;
+  try {
+    await withDrillLockNow(storeDir, async () => {
+      entered = true;
+      try { judgeDrillSession(storeDir); } catch (error) { verdict = error; return; }
+      committed = true;
+      await commit();
+    }, lockHooks);
+  } catch (error) {
+    if (committed) return { committed: true };
+    if (entered) throw coded('STUDY_RESTART_RELEASE_FAILED', 'the drill lock could not be released after the refusal');
+    throw error;
+  }
+  if (verdict) throw verdict;
+  return { committed: true };
+}
+
 // A run is provably finished only when its whole shape says so. Anything else
 // (a foreign shape, a non-list queue, a bad index, a pending answer) is treated as
 // unfinished by a protected start.
@@ -879,11 +918,14 @@ function runProvenFinished(session) {
 export async function startDrill(storeDir, {
   mode = 'free', seed = '0', idempotencyKey, spotKey, handClass,
   assessmentId, source: requestedSource, protectUnfinished,
-} = {}) {
+} = {}, { beforeLock } = {}) {
   if (protectUnfinished !== undefined && typeof protectUnfinished !== 'boolean') {
     throw coded('USAGE', 'protectUnfinished must be a boolean');
   }
   const unfinished = () => coded('UNFINISHED_RUN', 'an unfinished practice run exists; replace it with the ordinary start');
+  // #446: the study service refuses a start here, before the lock is tried, once it is committed to restart: the check and the
+  // lock's (synchronous) acquisition are one step, with nothing awaited between them.
+  beforeLock?.();
   return withDrillLock(storeDir, async () => {
     let existing;
     try { existing = loadSession(storeDir); }
