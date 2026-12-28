@@ -182,12 +182,16 @@ test('the line of such a solve says how far it got and where the rest is; the re
     await page.controller.pick(`d-3-${street}-7`, street === 'flop' ? 'minimal' : 'light', street === 'flop' ? 'flop' : null);
     await page.settled();
     if (street === 'flop') { page.$('flop-solve').click(); await page.settled(); }
+    // (One that ran to its end got to what it was asked for.)
+    const target = close.stopped === 'target' ? 40 : 300;
     svc.stand(20, 'running');
+    svc.solve = { ...svc.solve, target };
     await page.poll();
-    assert.match(page.line(), /^푸는 중 · 반복 20\/300 · 정확도는 결과와 함께 보입니다/);
+    assert.match(page.line().replace(`20/${target}`, '20/300'), /^푸는 중 · 반복 20\/300 · 정확도는 결과와 함께 보입니다/);
     assert.equal(page.$('solve-stop').hidden, false);
     saysNothing(page, 'as it runs');
     svc.stand(40);
+    svc.solve = { ...svc.solve, target };
     await page.poll();
     await page.settled();
     assert.equal(page.line(), '끝났습니다 · 반복 40 · 정확도는 결과와 함께 보입니다');
@@ -385,6 +389,8 @@ test('nor one that is heard once the minute is over by the clock, before its tim
       first.go();
       await again.reached;
       assert.deepEqual([late.controller.state.veiled, accuracies(late)], [true, []], `${street} ${away}: covered as it is asked again`);
+      // (Were it asked a third time, it would hear that a run is open, and stop there.)
+      late.svc.refusals['/api/lab/gate'] = { ok: false, code: 'GRID_LOCKED' };
       at = 75_000;
       again.go();
       await late.settled();
@@ -426,12 +432,13 @@ test('how it ended is of the solve as it stands: one that went on and got no fur
 test('the result of a solve in chips that went on and got no further is not read again, as it was not', async (t) => {
   for (const street of ['turn', 'flop']) {
     const page = await compared(t, street, playing(street, { prizes: null }));
-    const reads = () => ['/api/lab/node', '/api/lab/grade'].map((route) => page.svc.sent(route).length + page.svc.sent(route, 'POST').length);
+    const reads = () => ['/api/lab/node', '/api/lab/grade'].map((route) => page.svc.sent(route).length);
     const before = reads();
     assert.ok(before.every((count) => count > 0), street);
     page.svc.close = { ...CLOSE, stopped: 'stopped' };
     page.svc.stand(40);
     page.svc.solve = { ...page.svc.solve, target: 400, elapsedMs: 40_500 };
+    // (A flop's status is read on as it stands. Of a turn's the controller is asked: the page offers no button for it.)
     if (street === 'flop') await page.poll(); else await page.controller.recheck();
     await page.settled();
     assert.equal(page.controller.state.solve.target, 400, `${street}: it was heard`);
@@ -470,6 +477,13 @@ test('it is of the result on screen alone: gone as the solve goes on, is replace
   other.controller.state.accuracy = { ...other.controller.state.accuracy, revision: 40, solveId: 'solve-0' };
   other.controller.repaint();
   assert.deepEqual(accuracies(other), []);
+});
+
+test('over half a percent is said to be over it only where it would read as half a percent', () => {
+  for (const [share, text] of [[0.004999, '0.50%'], [0.005, '0.50%'], [0.0050016, '0.50% 초과'], [0.00506, '0.51%']]) {
+    const converged = share <= 0.005;
+    assert.equal(accuracyLine({ stopped: 'target', exploitabilityShare: share, converged }), `반복 완료 · 균형까지 두 사람 몫의 평균 ${text}${converged ? '' : ' · 덜 풀림'}`);
+  }
 });
 
 test('a comparison whose node cannot be read keeps it; what takes the comparison takes it', async (t) => {

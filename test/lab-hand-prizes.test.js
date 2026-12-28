@@ -118,12 +118,14 @@ test('the table it is solved at is the one of that street: every seat dealt in w
   const LOST = { hero: 'UTG', holes: { user: ['Ah', 'Ad'], p4: ['8c', '3s'] }, board: ['Kc', '9s', '4d', '7h', '2h'], script: { preflop: { UTG: [['raise', 300]], BB: [['call']] } } };
   for (const hero of ['BTN', 'BB']) {
     for (const [dealt, before] of [[{ user: 5000, p1: 4100, p2: 6200, p3: 7300 }, []], [{ user: 5000, p1: 4100, p2: 6200, p3: 7300, p4: 100 }, [LOST]]]) {
-      const game = await playScriptedHands(newStore(), { aiCount: Object.keys(dealt).length - 1, stacks: dealt, hands: [...before, { ...HAND, hero }] });
+      const game = await playScriptedHands(newStore(), { aiCount: Object.keys(dealt).length - 1, stacks: dealt, carry: true, hands: [...before, { ...HAND, hero }] });
       const replay = game.replays[before.length];
       const seat = Object.fromEntries(Object.entries(game.positions[before.length]).map(([id, label]) => [label, id]));
       const order = ['UTG', 'BTN', 'SB', 'BB'];
       assert.deepEqual(Object.keys(seat).sort(), [...order].sort(), 'four are dealt in');
-      const stacks = before.length ? replay.startStacks : dealt;
+      const stacks = replay.startStacks;
+      const all = (of) => Object.values(of).reduce((sum, chips) => sum + chips, 0);
+      assert.deepEqual([all(stacks), before.length > 0 && stacks.user], [all(dealt), before.length > 0 && 5000 + 100 + 25], 'what the seat that is out had is won');
       const it = await lab(t, { game });
       const decisionId = replay.actions.find((action) => action.playerId === 'user' && action.street === 'turn').decisionId;
       const { spec, hero: own } = await it.service.handSpot({ gameId: 'g1', handNo: before.length + 1, decisionId, tree: 'light', prizes: true }, () => {});
