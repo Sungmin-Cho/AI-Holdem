@@ -135,6 +135,24 @@ test('the strength is the equity against the opponent reach at the node: of a be
   assert.deepEqual(support(filled.result.strategy[1]), [0], 'the first AKs alone calls');
 });
 
+test('the strength is the equity against the opponent reach at the node, IP\'s as OOP\'s: facing a bet only sets of nines make, the tie goes by the range (c3)', async () => {
+  // River 2c 7d 9h 3s 4c. OOP holds AKs (hands 0-3) and 22 (4-6, a set) and checks (locked); IP bets its nines (a set) and
+  // checks its queens (locked). Facing that bet both lose to every hand that bets: equity 0 each, so the order is the range's
+  // and the call of the fill goes to an AKs. (Against IP's whole range, the queens included, the set of twos would be the
+  // stronger: astra, round c3. The test above is the same with OOP as the opponent.)
+  const spec = normalizeSpec(spotOf({ street: 'river', board: ['2c', '7d', '9h', '3s', '4c'], pot: 10, stack: 10,
+    ranges: [{ AKs: 1, 22: 1 }, { QQ: 1, 99: 1 }], tree: { bet: [1], raise: [], maxRaises: 0 } }));
+  const { hands } = prepareSpot(spec);
+  const [oop, ip] = [hands[0].c1.length, hands[1].c1.length];
+  const nine = cardInt('9s') >> 2;
+  const nines = Array.from({ length: ip }, (_, j) => hands[1].c1[j] >> 2 === nine);
+  assert.deepEqual([oop, nines.filter(Boolean).length, ip], [7, 3, 9]);
+  const { lab, revision } = await standing(spec, [{ path: [], strategy: always(oop, 0) }, { path: [0], strategy: [nines.map((x) => (x ? 0 : 1)), nines.map((x) => (x ? 1 : 0))] }]);
+  const filled = await lab.ask('fill', { path: [0, 1], frequencies: [0.99, 0.01], revision });
+  assert.equal(filled.ok, true, filled.code);
+  assert.deepEqual(support(filled.result.strategy[1]), [0], 'the first AKs alone calls');
+});
+
 test('the strength at a river decision of a turn solve is the equity on the board with the river dealt', async () => {
   // Turn Ks 9d 4c 2h: OOP holds AA and 65s, IP KJs and K9s; both check the turn (locked). Over the rivers to come the aces are
   // the stronger (they beat KJs but for a king or a jack, where 65s wins with a three only); on the river 3d 65s makes a

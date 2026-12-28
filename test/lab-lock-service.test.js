@@ -214,6 +214,22 @@ test('a solve with locks that failed says where it stood and nothing it measured
   assert.equal(plain.service.status(plain.solveId).exploitabilityBb, 1.697);
 });
 
+test('a solve with locks whose solver ends after it measured is failed, and says nothing it measured, standing or running (c3)', async (t) => {
+  // The child exits (no failed event): the service marks the solve failed and lets it go, its state as it was (astra c3).
+  const FAILED = ['decisions', 'elapsedMs', 'hands', 'iteration', 'locks', 'revision', 'running', 'solveId', 'spotId', 'state', 'stopped', 'target'];
+  for (const [what, event] of [['standing', { event: 'done', status: status({ iteration: 80, revision: 80, measuredAt: 80, exploitabilityBb: 0.5, exploitabilityShare: 0.1, converged: true }) }],
+    ['running', { event: 'progress', status: status({ iteration: 20, revision: 20, measuredAt: 20, exploitabilityBb: 0.5, exploitabilityShare: 0.1, running: true, stopped: null }) }]]) {
+    const { service, workers, spot, solveId, facing } = await basis(t);
+    const started = await service.solve({ spotId: spot.spotId, replace: solveId, locks: [lockAt(facing, [0, 1, 0])], basis: { revision: 40 } }, sender());
+    workers[1].event(event);
+    await until(() => service.status(started.solveId).measuredAt === event.status.measuredAt, `${what}: it measured`);
+    assert.equal(service.status(started.solveId).exploitabilityBb, 0.5, `${what}: said while it is alive`);
+    workers[1].emit('exit', 1);
+    await until(() => service.status(started.solveId).state === 'failed', `${what}: it failed`);
+    assert.deepEqual(Object.keys(service.status(started.solveId)).sort(), FAILED.sort(), what);
+  }
+});
+
 test('an analysis asked for while a solve with locks holds the place hears of it as it stands when told; one that failed meanwhile holds no place (c1)', async (t) => {
   // The hold of the gate the analysis waits at (counted from when it is asked for) waits until the test lets it go, as when
   // another process holds the drill lock: the first is its turn's own, the second any that comes after it. (Where the
@@ -483,6 +499,30 @@ test('locks that would not fit in memory are refused with what they need, and th
   assert.deepEqual([refused?.code, refused?.reason, refused?.limit], ['LAB_TOO_LARGE', 'memory', 4096]);
   assert.ok(refused.needed > 4096);
   assert.deepEqual([workers[0].terminated, workers.length], [0, 1]);
+});
+
+test('a solve with locks that fits is started with the limit it was let in with, though the machine says less since (c3)', async (t) => {
+  // Once `fallTo` is set, the limit read next is the last one at that size: the machine says one byte less from then on. The
+  // locks are let in at the first read; a start that read the limit again would send less (sol, round c3; the bot's is in
+  // test/lab-exploit-service.test.js).
+  const FULL = 16 * 2 ** 30;
+  let limit = FULL;
+  let fallTo = null;
+  const reads = [];
+  const memory = (...asked) => {
+    const read = limit;
+    reads.push(asked.length);
+    if (fallTo !== null) { limit = fallTo; fallTo = null; }
+    return read;
+  };
+  const { service, workers, spot, solveId, root } = await basis(t, { service: { memory } });
+  reads.length = 0;
+  fallTo = FULL - 1;
+  const started = await service.solve({ spotId: spot.spotId, replace: solveId, locks: [lockAt(root)], basis: { revision: 40 } }, sender());
+  assert.equal(service.status(started.solveId).state, 'running');
+  assert.equal(limit, FULL - 1, 'the machine said less after the first read');
+  assert.equal(workers[1].posted.find((message) => message.type === 'start').maxBytes, FULL);
+  assert.deepEqual(reads, [0], 'the limit is read once, by the admission');
 });
 
 test('a solver that does not say it took the locks, or says another count or digest, is let go of; so is a content answer that does', async (t) => {
