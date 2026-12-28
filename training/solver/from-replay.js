@@ -47,8 +47,9 @@ export const FLOP_STREETS = Object.freeze(['flop']);
 // Whoever asks for ante hands (`{ ante: true }`: the tournament analysis, #545 PR-C, and the lab's hand tab, #587) has them
 // replayed with the ante the big blind paid as dead money: it is in the pot and in nobody's bet. The ranges stay the chart's,
 // which knows no ante; the spot's context says so (`projection` names 'ante'). The hand may then be a reduced one, without the
-// ledger of its end. Where the depth of its stacks alone rules an ante hand out (`no-preflop-range`), that depth is said with it,
-// `depthBb`, for it is not the ante that does. (A two-handed table has no range at any depth: nothing is said of its own.)
+// ledger of its end. Where the chart has the line of an ante hand and only the depth of its stacks leaves it without a range
+// (`no-preflop-range`), that depth is said with it, `depthBb`, for it is not the ante that does. (A line or a size the chart does
+// not have, and a two-handed table, have no range at any depth: nothing is said of theirs.)
 export const INELIGIBLE = Object.freeze(['street', 'forced', 'multiway', 'all-in', 'no-preflop-range', 'action', 'limit', 'legacy', 'evidence', 'ante']);
 const STREETS = Object.freeze(['preflop', 'flop', 'turn', 'river']);
 export const ACTION_KEYS = Object.freeze(['playerId', 'action', 'amount', 'street', 'potTotal', 'callAmount', 'minRaiseTo', 'maxRaiseTo', 'currentBet', 'board', 'decisionId', 'forced']);
@@ -369,14 +370,15 @@ function analyze(prefix, chartOf, tree, memo = null, trace = null, streets = REP
   if (!(pot >= SPOT_LIMITS.minPotBb && pot <= SPOT_LIMITS.maxPotBb && stack >= SPOT_LIMITS.minStackBb && stack <= SPOT_LIMITS.maxStackBb)) return refuse('evidence');
 
   const situation = preflopLine(prefix, dealt.length, bb);
-  const depth = Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb;
-  const charts = within(depth, V3_BANDS.deepProjected);
-  if (!charts && prefix.rulesVersion === 3 && dealt.length > 2) return { ...refuse('no-preflop-range'), depthBb: round4(depth) };
-  if (!situation || ![situation.openerId, situation.defenderId].every((pid) => sawFlop.includes(pid)) || !charts) return refuse('no-preflop-range');
-  // (The chart is of a game without an ante, whatever this one's was.)
-  const projected = [...(within(depth, V3_BANDS.deepExact) ? [] : ['depth']), ...(prefix.rulesVersion === 3 ? ['ante'] : []), ...situation.projected];
+  if (!situation || ![situation.openerId, situation.defenderId].every((pid) => sawFlop.includes(pid))) return refuse('no-preflop-range');
   const charted = preflopSituation(situation, chartOf);
   if (!charted) return refuse('no-preflop-range');
+  // The chart has the line and its sizes: what is left to keep the hand without a range is how deep the two were. (Said as it is:
+  // rounded, a chip less than the chart begins at would read as where it begins.)
+  const depth = Math.min(...sawFlop.map((pid) => prefix.startStacks[pid])) / bb;
+  if (!within(depth, V3_BANDS.deepProjected)) return { ...refuse('no-preflop-range'), ...(prefix.rulesVersion === 3 ? { depthBb: depth } : {}) };
+  // (The chart is of a game without an ante, whatever this one's was.)
+  const projected = [...(within(depth, V3_BANDS.deepExact) ? [] : ['depth']), ...(prefix.rulesVersion === 3 ? ['ante'] : []), ...situation.projected];
 
   // Out of position: whichever of the two acted first on the flop.
   const ids = prefix.actions[flopAt].playerId === HOST_ID ? [HOST_ID, villainId] : [villainId, HOST_ID];

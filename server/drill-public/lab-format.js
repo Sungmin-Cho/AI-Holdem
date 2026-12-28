@@ -24,7 +24,7 @@ const STREETS = { flop: '플랍', turn: '턴', river: '리버' };
 const LINES = { xx: '체크-체크', 'bet33-call': '벳 33% - 콜', 'bet75-call': '벳 75% - 콜' };
 const TREES = { minimal: '최소 · 벳 50%, 레이즈 없음', custom: '직접 정한 크기', light: '가벼움 · 벳 50%, 레이즈 1회', standard: '표준 · 벳 33/75%, 레이즈 2회', big: '큰 벳 · 벳 33/75/125%, 레이즈 1회' };
 const REASONS = {
-  street: '플랍 결정은 아직 풀지 않습니다(턴·리버만).',
+  street: '이 목록에서는 턴·리버의 결정만 풉니다.',
   forced: '시간 초과 등으로 자동 처리된 행동이 있는 핸드입니다.',
   multiway: '플랍을 세 명 이상이 본 핸드입니다(헤즈업만 풉니다).',
   'all-in': '더 베팅할 칩이 없는 상황입니다.',
@@ -32,9 +32,9 @@ const REASONS = {
   action: '모델 게임에 없는 행동입니다(콜할 것이 없는데 폴드).',
   limit: '이 스트리트의 레이즈가 모델이 따라가는 한도보다 많습니다.',
   legacy: '이전 규칙 버전으로 기록된 핸드라 풀지 않습니다.',
-  evidence: '기록이 불완전하거나 서로 맞지 않습니다.',
+  evidence: '기록이 불완전하거나 서로 맞지 않거나, 팟이나 남은 스택이 푸는 범위 밖입니다.',
   // (Said by a service from before #587, or one that was not asked for ante hands.)
-  ante: '앤티가 있는 핸드는 지금 떠 있는 학습 서비스가 풀지 않습니다(업데이트했다면 학습 서비스를 다시 시작하면 풉니다).',
+  ante: '앤티가 있는 핸드입니다. 이런 핸드를 푸는 학습 서비스인지 확인되지 않아 풀지 않습니다. 이 화면을 새로 고치고, 그래도 같으면 학습 서비스를 다시 시작하세요.',
 };
 /** Why a hand with an ante is not solved where its depth alone rules it out (`depthBb` of its row). A depth just outside is not rounded to one that is covered. */
 const depthReason = (depth) => `스택 깊이 때문에 풀지 않습니다(앤티 때문이 아닙니다). 두 사람 가운데 작은 시작 스택이 ${bb(depth < 25 ? Math.min(depth, 24.99) : Math.max(depth, 250.01))}BB인데, 기준표의 레인지는 25~250BB만 다룹니다.`;

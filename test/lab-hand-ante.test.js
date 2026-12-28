@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createLabService } from '../tools/lab-service.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { labChart } from '../tools/drill-cli.js';
+import { decisionRow, reasonText } from '../server/drill-public/lab-format.js';
 import { createReplayLibrary } from '../tools/replay-library.js';
 import { handInput, planDecision } from '../training/solver/analysis-plan.js';
 import { replayDecisions } from '../training/solver/from-replay.js';
@@ -99,6 +100,15 @@ test('a big blind that cannot pay its whole ante is all in: the hand is read, an
   assert.deepEqual([...new Set(rowsOf(await it.lists()).map((row) => row.reason))], ['ante']);
 });
 
+test('an ante hand whose big blind has less left than is solved is refused for what is left, and the page does not call its record broken alone', async (t) => {
+  // Blinds of 100 and 200, 20,000 each: before the flop 500 and the ante of 200, on the flop 19,299 of the big blind's 19,300.
+  const game = await playScriptedHands(newStore(), { aiCount: 2, startStack: 20_000, blinds0: [100, 200], ante: 100, hands: [{ ...HAND,
+    script: { preflop: { BTN: [['raise', 500]], BB: [['call']] }, flop: { BB: [['raise', 19_299]], BTN: [['call']] } } }] });
+  const it = await lab(t, game);
+  assert.deepEqual(rowsOf(await it.lists({ ante: true })).map((row) => [row.street, row.reason]), [['flop', null], ['turn', 'evidence'], ['river', 'evidence']]);
+  assert.match(reasonText('evidence'), /남은 스택이 푸는 범위 밖/);
+});
+
 test('without being asked for with it an ante hand is refused as it was, listed or solved', async (t) => {
   for (const percent of [100, 40]) {
     const it = await lab(t, await played(percent), { percent });
@@ -121,8 +131,8 @@ test('a hand without an ante, of a tournament or a cash game, is answered to the
 });
 
 test('the depth that alone keeps an ante hand from being solved is said with it, and of no other hand', async (t) => {
-  const at = async (stack, { ante = 100, ...options } = {}) => {
-    const game = await playScriptedHands(newStore(), { aiCount: 3, startStack: stack, ante, ...options, hands: [{ ...HAND, script: { preflop: HAND.script.preflop } }] });
+  const at = async (stack, { ante = 100, preflop = HAND.script.preflop, ...options } = {}) => {
+    const game = await playScriptedHands(newStore(), { aiCount: 3, startStack: stack, ante, ...options, hands: [{ ...HAND, script: { preflop } }] });
     const it = await lab(t, game);
     return rowsOf(await it.lists({ ante: true })).map((row) => [row.reason, row.depthBb ?? null, Object.hasOwn(row, 'depthBb')]);
   };
@@ -132,10 +142,17 @@ test('the depth that alone keeps an ante hand from being solved is said with it,
   assert.deepEqual(await at(12551), three(['no-preflop-range', 251.02, true]));
   assert.deepEqual([...await at(1250), ...await at(12500)], [...three([null, null, false]), ...three([null, null, false])], 'the ends of what the chart covers are in it');
   assert.deepEqual(await at(1000, { ante: null, payouts: 'sng-50-30-20' }), three(['no-preflop-range', null, false]), 'a hand without an ante says what it did');
+  // One chip less than 25 big blinds is less than 25: the depth is said as it is, and not rounded to one that is covered.
+  const [least] = (await at(999_999, { blinds0: [20_000, 40_000], preflop: { BTN: [['raise', 100_000]], BB: [['call']] } }));
+  assert.deepEqual(least, ['no-preflop-range', 999_999 / 40_000, true]);
+  assert.match(decisionRow({ decisionId: 'd', street: 'turn', action: 'check', amount: 0, eligible: false, reason: least[0], depthBb: least[1] }, 40_000).reason, / 24\.99BB인데/);
   // It is that of the shorter of the two, whoever of them that is.
   const big = Object.entries((await played(100)).positions[0]).find(([, label]) => label === 'BB')[0];
   for (const stacks of [{ user: 900 }, { [big]: 900 }]) assert.deepEqual(await at(5000, { stacks }), three(['no-preflop-range', 18, true]), JSON.stringify(stacks));
-  // Two seats have no range at any depth: it is not for the depth.
+  // A line or a size the chart does not have, and two seats, have no range at any depth: it is not for the depth.
+  for (const preflop of [{ BTN: [['call']], BB: [['check']] }, { BTN: [['raise', 400]], BB: [['call']] }, { BTN: [['raise', 125], ['call']], BB: [['raise', 850]] }]) {
+    for (const stack of [1000, 5000]) assert.deepEqual(await at(stack, { preflop }), three(['no-preflop-range', null, false]), `${stack} ${JSON.stringify(preflop)}`);
+  }
   const pair = await playScriptedHands(newStore(), { aiCount: 1, startStack: 1000, ante: 100, hands: [{ hero: 'BTN/SB', holes: HAND.holes, board: HAND.board, script: { preflop: { 'BTN/SB': [['raise', 125]], BB: [['call']] } } }] });
   const rows = rowsOf(await (await lab(t, pair)).lists({ ante: true }));
   assert.deepEqual([rows.length, ...new Set(rows.map((row) => `${row.reason} ${Object.hasOwn(row, 'depthBb')}`))], [3, 'no-preflop-range false']);

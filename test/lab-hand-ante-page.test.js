@@ -18,16 +18,18 @@ const idOf = (street) => `d-3-${street}-7`;
  * A service with one decision on `street` of a tournament hand. `offered` is what its health says; as the real one, it refuses an
  * ante hand it is not asked for with the ante, and does not know the field unless it says so.
  */
-function playing(street = 'turn', { offered = BOTH, ante = true, prizes = null, depthBb = null } = {}) {
+function playing(street = 'turn', { offered = BOTH, ante = true, prizes = null, depthBb = null, health = null } = {}) {
   const flop = street === 'flop';
   const takes = offered?.labHandAnte === 1;
   const rowOf = (asked) => {
     const reason = ante && !asked ? 'ante' : depthBb !== null ? 'no-preflop-range' : null;
     return { decisionId: idOf(street), street, action: 'check', amount: 0, eligible: reason === null, reason, ...(reason === 'no-preflop-range' && ante ? { depthBb } : {}) };
   };
+  // (The list of the turn and the river has a flop's decision too, as one it does not solve.)
+  const listOf = (asked, ofFlop) => (ofFlop === flop ? [rowOf(asked)] : ofFlop ? [] : [{ ...rowOf(asked), eligible: false, reason: ante && !asked ? 'ante' : 'street' }]);
   return service({ presets: VIEWS, answers: {
-    '/api/health': () => ({ ok: true, capabilities: offered }),
-    '/api/lab/hand': (body, query) => ({ ok: true, gameId: GAME, handNo: 3, bigBlind: 100, tournament: true, decisions: (query.get('street') === 'flop') === flop ? [rowOf(takes && query.get('ante') === '1')] : [] }),
+    '/api/health': () => health ?? { ok: true, capabilities: offered },
+    '/api/lab/hand': (body, query) => ({ ok: true, gameId: GAME, handNo: 3, bigBlind: 100, tournament: true, decisions: listOf(takes && query.get('ante') === '1', query.get('street') === 'flop') }),
     '/api/lab/hand-spot': (body, query, s) => {
       if (body.ante !== undefined && !takes) return { ok: false, code: 'USAGE' };
       const row = rowOf(body.ante === true);
@@ -79,6 +81,14 @@ test('a hand is asked for with its ante of a service that says it takes one, in 
   assert.match(HTML, /<span id="help-mine-ante" hidden>/, 'an older service\'s page says nothing of it');
 });
 
+test('a flop decision in the list of the turn and the river is said to be of the other list, not to be one that is not solved', async (t) => {
+  const page = await listed(t, playing('flop'));
+  const [inList] = buttonsOf(page, 'turn');
+  const [inFlops] = buttonsOf(page, 'flop');
+  assert.deepEqual([inList.disabled, inFlops.disabled], [true, false]);
+  assert.ok(inList.parentNode.textContent.includes('이 목록에서는 턴·리버의 결정만 풉니다.'));
+});
+
 test('what the ranges of an ante hand leave out is said above its values, from the spot on, and of no hand without one', async (t) => {
   for (const street of ['turn', 'flop']) {
     for (const prizes of [null, { basis: 'icm', contested: 10000 }]) {
@@ -96,14 +106,17 @@ test('what the ranges of an ante hand leave out is said above its values, from t
   }
 });
 
-test('a service that does not take one is left as it was: its refusal is on the row, which cannot be picked, and says what would help', async (t) => {
+test('a service that does not take one, or does not say, is left as it was: its refusal is on the row, which cannot be picked, and says what would help', async (t) => {
+  // So it is where the service could not be asked: the row then does not say that the service cannot, for that is not known.
   for (const street of ['turn', 'flop']) {
-    const page = await listed(t, playing(street, { offered: { labHandPrizes: 1 } }));
-    const [row] = buttonsOf(page, street);
-    assert.equal(row.disabled, true);
-    assert.ok(row.parentNode.textContent.includes(reasonText('ante')));
-    assert.match(reasonText('ante'), /학습 서비스를 다시 시작하면/);
+    for (const asked of [{ offered: { labHandPrizes: 1 } }, { health: { ok: false, code: 'INTERNAL' } }]) {
+      const page = await listed(t, playing(street, asked));
+      const [row] = buttonsOf(page, street);
+      assert.equal(row.disabled, true);
+      assert.ok(row.parentNode.textContent.includes(reasonText('ante')));
+    }
   }
+  assert.equal(reasonText('ante'), '앤티가 있는 핸드입니다. 이런 핸드를 푸는 학습 서비스인지 확인되지 않아 풀지 않습니다. 이 화면을 새로 고치고, 그래도 같으면 학습 서비스를 다시 시작하세요.');
 });
 
 test('an ante hand that is too shallow is left out for its depth, in so many words', async (t) => {
