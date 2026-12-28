@@ -100,15 +100,16 @@ export function prizeSpec(spec, table, prizes) {
  * chips, `icm` for the prizes (`spec.utility`), and `unsolvable` is an `icm` whose table makes no such spot, solved in chips. So
  * is `rounded`, a hand with a bet or a raise that would be solved as the all-in it was not: no loss of prize money is said of
  * it (the analysis gives such a decision no value). It is null, and the spec the one it was, where one place is paid.
+ * `ante`: `made` was asked for with it, and so is the hand read here.
  */
-export function handPrizes(replay, decisionId, made, shares) {
-  const prefix = replayPrefix(replay, decisionId);
+export function handPrizes(replay, decisionId, made, shares, { ante = false } = {}) {
+  const prefix = replayPrefix(replay, decisionId, { ante });
   const prizes = prizesOf(shares, Object.keys(prefix.startStacks).length);
   const { basis, contested } = prizes;
   if (basis === 'winner-take-all') return { spec: made.spec, prizes: null };
   if (basis !== 'flat' && [...made.hero.line, made.hero.chosen].some((step) => roundedAllIn(step, made.spec.stack))) return { spec: made.spec, prizes: { basis: 'rounded', contested } };
   if (basis !== 'icm') return { spec: made.spec, prizes: { basis, contested } };
-  const before = replayChips(prefix);
+  const before = replayChips(prefix, { ante });
   const spec = before && prizeSpec(made.spec, tableAt(prefix, before, made.hero.side), prizes);
   return spec ? { spec, prizes: { basis, contested } } : { spec: made.spec, prizes: { basis: 'unsolvable', contested } };
 }
