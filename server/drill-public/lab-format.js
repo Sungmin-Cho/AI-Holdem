@@ -6,6 +6,8 @@ import { chartClassAt } from './spot-chart.js';
 
 export const LAB_HONESTY_KO = '이 풀이는 입력한 레인지와 벳 크기만 있는 단순화한 게임의 균형 근사입니다. 레인지는 기준표와 공개 행동으로 추정한 값이고(보정되지 않음. 레인지 편집으로 고쳤다면 직접 고친 값), 실제 상대는 이대로 플레이하지 않습니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가에 들어가지 않습니다.';
 export const LAB_CHIP_EV_KO = '값은 칩(BB) 기준입니다. 토너먼트 핸드에서도 상금 가치(ICM)는 반영하지 않습니다.';
+/** In its place where the service solves a played hand for the prizes of its game (`labHandPrizes`). */
+export const LAB_HAND_PRIZES_KO = '토너먼트 핸드는 상금 구조가 여러 자리이고 그 스택에 적용할 수 있으면 상금으로 풉니다. 그 밖에는 칩(BB) 기준이고 상금 가치(ICM)는 반영하지 않습니다. 어느 쪽으로 풀었는지는 스팟마다 적습니다.';
 export const LAB_FOCUS_MENU_KO = '이 자리의 비교는 프리셋 벳 크기들과 실제로 쓴 크기 가운데서 한 것입니다(실제 크기가 프리셋과 거의 같으면 그 프리셋 자리를 대신합니다). 다른 크기는 이 풀이에 없고, 모델이 실제 크기를 거의 쓰지 않으면 값을 견줄 수 없습니다.';
 export const LAB_SAMPLING_KO = '문제는 고른 자리(무작위면 두 자리 중 하나를 반반으로)에서, 모델이 스스로 플레이할 때 그 자리의 결정이 나오는 빈도대로 뽑습니다.';
 // What becomes of an answer: kept in the lab's trainer record (a service that says so), or nowhere but this window.
@@ -260,6 +262,8 @@ export const fineAmount = (value, unit) => {
   const third = Math.round(value * 1000) / 1000;
   return third !== 0 ? `${third}${unit}` : `0.001${unit} 미만`;
 };
+/** One that was rounded to thousandths before it came here (the service's gaps): under a hundredth it is said as it is, for rounding it again could double it. */
+const roundedAmount = (value, unit) => (value < 0.01 ? `${value}${unit}` : fineAmount(value, unit));
 export const pct = (share, digits = 0) => (Number.isFinite(share) ? `${(share * 100).toFixed(digits)}%` : '—');
 const signed = (value) => (Number.isFinite(value) ? `${value >= 0 ? '+' : ''}${(Math.round(value * 100) / 100).toFixed(2)}` : '—');
 
@@ -349,8 +353,15 @@ export function actionRows(node) {
   }));
 }
 
-/** One line on where a solve stands (`stopping`: it was asked to stop and has not answered; its `limitMs`, what its time may come to, is said of a flop's). */
-export function solveLine(solve, { stopping = false } = {}) {
+// How a solve ended, as its status says it.
+const ENDED = { goal: '목표 도달', target: '반복 완료', deadline: '시간 한도', stopped: '중지함' };
+/** Of a played hand solved for the prizes: how close it is, and how it ended, are said with its result alone (`accuracyLine`). */
+const LAB_PRIZE_UNTOLD_KO = '정확도는 결과와 함께 보입니다';
+/**
+ * One line on where a solve stands (`stopping`: it was asked to stop and has not answered; its `limitMs`, what its time may come
+ * to, is said of a flop's; `untold`: it is a played hand's for the prizes).
+ */
+export function solveLine(solve, { stopping = false, untold = false } = {}) {
   if (!solve) return '';
   if (solve.state === 'failed') return '풀이가 실패했습니다.';
   if (stopping) return '멈추는 중입니다. 진행 중인 반복이 끝나면 멈춥니다.';
@@ -358,10 +369,11 @@ export function solveLine(solve, { stopping = false } = {}) {
   if (solve.state === 'starting') return '풀이를 시작하는 중입니다. 메모리를 잡고 스레드를 준비합니다.';
   // (A tournament spot's is the mean of the two players' shares, each of what the starting pot is worth to that player: both are said.)
   const shares = solve.icm?.gainShares;
-  const gap = solve.exploitabilityShare == null ? '측정 전' : Array.isArray(shares) && shares.length === 2
+  const gap = untold ? LAB_PRIZE_UNTOLD_KO : solve.exploitabilityShare == null ? '측정 전' : Array.isArray(shares) && shares.length === 2
     ? `균형까지 두 사람 몫의 평균 ${pct(solve.exploitabilityShare, 2)}(각 ${pct(shares[0], 2)}·${pct(shares[1], 2)})` : `균형까지 팟의 ${pct(solve.exploitabilityShare, 2)}`;
   if (solve.running || solve.state === 'running') return `푸는 중 · 반복 ${solve.iteration ?? 0}/${solve.target ?? '?'} · ${gap}${Number.isFinite(solve.limitMs) ? timeLeft(solve) : ''}`;
-  const why = { goal: '목표 도달', target: '반복 완료', deadline: '시간 한도', stopped: '중지함' }[solve.stopped] ?? '완료';
+  if (untold) return `끝났습니다 · 반복 ${solve.iteration} · ${gap}`;
+  const why = ENDED[solve.stopped] ?? '완료';
   return `${why} · 반복 ${solve.iteration} · ${gap}${solve.converged ? '' : ' · 덜 풀림'}`;
 }
 
@@ -446,11 +458,20 @@ export function flopEstimateNotes({ icm = false } = {}) {
 
 // ---- the lab's views (#445 PR-D) -----------------------------------------------------------------------------------
 export const ICM_UNIT_KO = ' 상금 등가 BB';
+/** The same where part of the prize pool is certain already: of what is still played for. */
+export const PRIZE_UNIT_KO = ' 다투는 상금 기준 BB';
+const WHOLE_POOL = 10_000;
+/** What a spot's values are in (`spec` and `context`, as the service says them). */
+export const spotUnit = (spec, context) => (spec?.utility == null ? 'BB' : Number.isFinite(context?.prizes?.contested) && context.prizes.contested !== WHOLE_POOL ? PRIZE_UNIT_KO : ICM_UNIT_KO);
 export const VIEW_LABELS = Object.freeze({ strategy: '전략', ev: 'EV', equity: '에퀴티', opponent: '상대 레인지' });
 const MADE_LABELS = { 'plays-board': '보드 플레이', 'straight-flush': '스트레이트 플러시', quads: '포카드', 'full-house': '풀하우스', flush: '플러시',
   straight: '스트레이트', set: '셋', trips: '트립스', 'board-trips': '보드 트리플', 'two-pair': '투페어', overpair: '오버페어', 'top-pair': '탑페어',
   'middle-pair': '미들 포켓페어', 'second-pair': '세컨드페어', underpair: '언더페어', 'weak-pair': '약한 페어', 'board-pair': '보드 페어', 'high-card': '하이카드' };
 const DRAW_LABELS = { 'flush-draw': '플러시 드로', 'open-ended': '오픈엔드 스트레이트 드로', 'double-gutshot': '더블 거트샷', gutshot: '거트샷' };
+/** How a played hand's solve for the prizes ended and how close it is, as an answer that brought its result said. */
+export const accuracyLine = ({ stopped, exploitabilityShare, converged }) => `${ENDED[stopped] ?? '완료'} · ${exploitabilityShare == null ? '균형까지의 거리는 재지 못함'
+  : `균형까지 두 사람 몫의 평균 ${measureOf(exploitabilityShare, SHARE_BOUND, (share) => pct(share, 2))}`}${converged ? '' : ' · 덜 풀림'}`;
+
 /** A hand category's name: `group` 'made' (one per hand) or 'draws' (a hand may have several). */
 export const categoryLabel = (group, id) => (group === 'made' ? MADE_LABELS : DRAW_LABELS)[id] ?? id;
 export const LAB_EV_NOTE_KO = '칸마다 그 패가 이 노드에서 실제로 섞어 쓰는 전략의 값(콤보별 빈도×값을 도달 무게로 모은 것)입니다. 근사 균형에서 두 사람 모두 이 풀이의 평균 전략으로 이후를 플레이한다고 볼 때의 값이며, 값 없는 행동을 쓰는 콤보가 있는 패는 "값 없음"입니다.';
@@ -461,9 +482,20 @@ export const handEquityLine = (value) => (Number.isFinite(value)
 export const LAB_EQUITY_NOTE_KO = '칸마다 그 풀이에서 이 노드까지 온 상대 레인지에 대한 승률(남은 카드를 모두 깔았을 때, 비기면 절반)입니다. 베팅은 보지 않으므로 EV와 다릅니다. 표시는 반올림 경계에서 한 단위 다를 수 있습니다.';
 export const LAB_FILTER_NOTE_KO = '분류는 이 노드의 보드에서 행동하는 쪽 레인지의 패를 나눈 것입니다. 메이드 핸드는 한 패가 한 곳에만, 드로는 여러 곳에 들 수 있습니다. 비율은 이 노드에 오는 무게 기준입니다.';
 export const LAB_ICM_SPOT_KO = '토너먼트($EV) 스팟입니다. 행동 값·EV·차이는 상금 등가 BB이고, 벳·팟·스택은 칩 BB입니다.';
+export const LAB_PRIZE_SPOT_KO = '토너먼트($EV) 스팟입니다. 행동 값·EV·차이는 다투는 상금을 100%로 본 상금 등가 BB이고, 벳·팟·스택은 칩 BB입니다.';
 export const LAB_RANGE_CAVEAT_KO = '레인지는 100BB 현금 기준표에서 추정한 것입니다. 앤티나 다른 스택 깊이, 토너먼트 상황에 맞춘 레인지가 아닙니다.';
 export const LAB_EXPLOIT_SHARES_KO = '토너먼트 스팟의 균형까지의 거리는 두 사람 몫의 평균입니다.';
 export const LAB_MINE_CHIP_ONLY_KO = '칩 EV로 풀었습니다(ICM 아님). 토너먼트 핸드지만 상금 가치는 반영하지 않았습니다.';
+/** What a played tournament hand's spot is solved for, before its solve and after (`context.prizes` of it, { basis, contested }); null for a basis this page does not know. */
+export function prizesLine({ basis, contested }) {
+  const part = `다투는 상금은 전체의 ${partOf(contested / WHOLE_POOL)}`;
+  if (basis === 'icm') return `이 게임의 상금(ICM)으로 푸는 스팟입니다.${contested === WHOLE_POOL ? '' : ` ${part}이고, 나머지는 이미 정해졌습니다.`}`;
+  if (basis === 'linear') return `칩 EV로 푸는 스팟입니다. 이 자리에서 $EV의 변화는 칩에 비례하므로(${part}) 상금으로 풀어도 같은 전략입니다.`;
+  if (basis === 'flat') return '칩 EV로 푸는 스팟입니다. 남은 상금이 모두 같아 $EV 손실이 없습니다.';
+  if (basis === 'rounded') return '칩 EV로 푸는 스팟입니다(ICM 아님). 이 핸드에는 칩을 조금 남긴 벳·레이즈가 있는데, 반올림하면 남은 스택 전부라 모델에서는 올인으로 봅니다. 실제로 한 행동과 다르므로 상금 기준의 차이는 내지 않습니다. 아래는 칩 값뿐입니다.';
+  if (basis === 'unsolvable') return '칩 EV로 푸는 스팟입니다(ICM 아님). 상금 순위가 여럿이지만 이 핸드의 스택으로는 상금 풀이를 만들 수 없어, 아래는 칩 값뿐입니다.';
+  return null;
+}
 /** Said in its place while whether the played hand is a tournament's is not known (its flop list was refused). */
 export const LAB_MINE_CHIP_UNKNOWN_KO = '칩 EV로 풀었습니다(ICM 아님). 이 핸드가 토너먼트 핸드인지 아직 확인하지 못했습니다. 토너먼트 핸드라면 상금 가치는 반영하지 않은 값입니다.';
 export const LAB_FLOP_ROW_WAIT_KO = '플랍 결정은 연구실 내용을 보여도 되는지 확인한 뒤에 읽습니다.';
@@ -600,13 +632,14 @@ const BANDS = { close: '거의 같음', clear: '차이 있음', wide: '큰 차�
  * A graded action as lines of text. `title` says what was compared, `lines`
  * give the numbers, `notes` the caveats that apply to this very answer.
  */
-export function gradeView(grade, { own = '고른 행동', icm = false, potValue = null } = {}) {
+export function gradeView(grade, { own = '고른 행동', icm = false, potValue = null, unit = icm ? ICM_UNIT_KO : 'BB', fine = false } = {}) {
   const node = grade.node;
   // A tournament spot's values are in prize-equivalent big blinds, and its gap a share of what the pot at this decision is worth
   // to the player who acts (`potValue`, read with the lab's views; said when it is known).
-  const unit = icm ? ICM_UNIT_KO : 'BB';
+  // (`unit`: of a played hand's, those of what is still played for, spotUnit. `fine`: of one solved for the prizes, a gap under a
+  // hundredth is said in the thousandths it came in.)
   const shareOf = (share) => (!icm ? `팟의 ${pct(share, 1)}` : Number.isFinite(potValue)
-    ? `그 사람 몫의 팟 값 ${fineAmount(potValue, ICM_UNIT_KO)} 대비 ${pct(share, 1)}` : `그 사람 몫의 팟 값 대비 ${pct(share, 1)}`);
+    ? `그 사람 몫의 팟 값 ${fineAmount(potValue, unit)} 대비 ${pct(share, 1)}` : `그 사람 몫의 팟 값 대비 ${pct(share, 1)}`);
   const chosen = actionLabel(node.actions[grade.action], node);
   const notes = [];
   if (!grade.comparable) return { title: `${own}: ${chosen}`, comparable: false, band: null, lines: [INCOMPARABLE[grade.reason] ?? '견줄 수 없습니다.'], notes, rows: [] };
@@ -618,7 +651,12 @@ export function gradeView(grade, { own = '고른 행동', icm = false, potValue 
   // (Of a tournament spot, a gap of nothing in prize-equivalent big blinds can be much of what a short stack's pot is worth:
   // its share and that worth are said all the same, dd3.)
   else if (grade.gap === 0) lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: 0.001${unit} 미만${icm ? `(${shareOf(grade.gapShare)})` : ''}.`);
-  else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${fineAmount(grade.gap, unit)}(${shareOf(grade.gapShare)}).`);
+  else lines.push(`이 패에서 값이 가장 높은 행동: ${best}. 고른 행동과의 차이: ${(fine ? roundedAmount : fineAmount)(grade.gap, unit)}(${shareOf(grade.gapShare)}).`);
+  // (What the same gap is of the whole prize pool, where the service says it. A loss that rounds to nothing is not one of nothing.)
+  if (grade.prize && grade.alternatives >= 2 && grade.bestAction !== grade.action) {
+    const { gap } = grade.prize;
+    lines.push(`전체 상금을 100%로 보면 그 차이는 ${gap === 0 ? `0.001${ICM_UNIT_KO} 미만` : roundedAmount(gap, ICM_UNIT_KO)}입니다.`);
+  }
   if (grade.frequency != null) lines.push(`모델이 이 패로 고른 행동을 쓰는 빈도: ${pct(grade.frequency)}.`);
   // What the gap is a gap of depends on how the hand's values were computed: one explanation, never both.
   if (grade.outside) notes.push('이 패는 추정 레인지에 없습니다. 상대는 이 풀이의 평균 전략 그대로, 이 패는 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교입니다. 레인지 안의 패와 같은 기준이 아니고, 오차 한계도 아닙니다.');

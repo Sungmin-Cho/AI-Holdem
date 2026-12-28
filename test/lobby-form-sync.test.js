@@ -115,6 +115,8 @@ function lobbyForm(over = {}) {
   add('resultHoldSec', '4', { type: 'select-one' });
   add('playerSoftMs', '25000', { type: 'number' });
   add('playerHardMs', '300000', { type: 'number' });
+  add('ante', 'off', { type: 'select-one' });
+  add('anteBbPercent', '100', { type: 'number' });
   const mode = ['cash-training', 'tournament'].map((value) => ({ name: 'mode', type: 'radio', value, checked: value === 'cash-training', disabled: false }));
   for (const [name, value] of Object.entries(over)) {
     if (name === 'mode') for (const radio of mode) radio.checked = radio.value === value;
@@ -275,10 +277,11 @@ test('427-4: a prefill that names guests fills the AI count with totalSeats - 1'
   const guest = { playerId: 'h1', name: 'Guest', participantId: 'guest' };
   const fill = (defaults) => {
     const page = lobby({ defaults });
-    Object.assign(page.context, { defaults, appliedDefaults: false });
-    page.form.form.elements.mode = [];
+    Object.assign(page.context, { snapshot: { ...page.context.snapshot, defaultSetup: defaults }, appliedDefaults: false });
     page.form.form.elements.levelMode = { value: '' };
-    vm.runInContext(between('for (const [key, value] of Object.entries(defaults))', 'appliedDefaults = true;'), page.context);
+    // (the whole block that puts the server's default setup on the form, the mode radios included)
+    vm.runInContext(between('if (!appliedDefaults && snapshot.defaultSetup) {', '\n  render();\n}\nconst BOOT_ORDER'), page.context);
+    assert.equal(page.context.appliedDefaults, true);
     return page;
   };
   const prefill = normalizeSetup({ aiCount: 1, totalSeats: 3, participants: [guest], actionTimeoutSec: 60 });

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ANALYSIS_FOUND_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNKNOWN_KO, ANALYSIS_UNSEEN_KO, ANALYSIS_UNSURE_KO } from '../server/drill-public/lab-format.js';
 import { GAMES, allOf, analysisService, analysisTab, gameRow, recordOf, running } from './helpers/lab-analysis-page.mjs';
-import { PRESETS, open, riverThenFlopForm, stoppedFlop } from './helpers/lab-page-harness.mjs';
+import { PRESETS, flopSpot, open, riverThenFlopForm, stoppedFlop } from './helpers/lab-page-harness.mjs';
 import { solvedRow } from './helpers/lab-analysis-rows.mjs';
 
 const [A, B, C] = GAMES;
@@ -91,6 +91,17 @@ test('a longer list is read page by page, each game once; a page that cannot be 
   for (let k = 0; k < 6; k += 1) { said.push(none.$('an-more').textContent); none.$('an-more').click(); await none.settled(); }
   assert.deepEqual(none.svc.sent('/api/replays/games').map(({ search }) => search.split('limit=')[1]), ['25', '12', '6', '3', '1', '1', '1']);
   assert.deepEqual(said, [...Array(4).fill('줄여서 다시 읽기'), '목록 다시 읽기', '목록 다시 읽기']);
+  // Nor by a click that waits its turn: what the button says is what the next one does.
+  const slow = await analysisTab(t, { svc: analysisService({ answers: { '/api/replays/games': () => ({ ok: false, code: 'REPLAY_LIMIT_EXCEEDED' }) } }) });
+  for (let k = 0; k < 3; k += 1) { slow.$('an-more').click(); await slow.settled(); }
+  const all = slow.svc.hold('/api/lab/analyses');
+  slow.$('an-all').click();
+  await all.reached;
+  assert.equal(slow.$('an-more').textContent, '줄여서 다시 읽기');
+  slow.$('an-more').click();
+  assert.deepEqual([slow.an().limit, slow.$('an-more').textContent], [1, '목록 다시 읽기']);
+  all.go();
+  await slow.settled();
   // A connection that is lost: said beside the list, and the list can be asked for again.
   const lost = await analysisTab(t, { svc: analysisService({ answers: { '/api/replays/games': (_b, _q, s, base) => { s.lists = (s.lists ?? 0) + 1; return s.lists === 1 ? HELD : { ok: true, games: s.an.games, nextOffset: null }; } } }) });
   assert.deepEqual([lost.an().games, lost.$('an-more').textContent], [null, '목록 다시 읽기']);
@@ -1106,6 +1117,21 @@ test('an offer to end a solve goes from every tab as another of this page takes 
     await other.replace(second, '그 풀이를 닫고 풀기');
     assert.deepEqual(offered(other.controller), [null, null, null, null], second);
   }
+  // A start of this page's that waited to be retried takes the place while another tab is open, which was told of what held it.
+  for (const [tab, k] of [['pushfold', 1], ['preflop', 2], ['analysis', 3]]) {
+    const late = await page({ solveId: 'other-1' });
+    await late.ask('spot');
+    late.svc.refusals[routes.spot] = { ok: false, code: 'LAB_BUSY' };
+    await late.replace('spot');
+    await late.ask(tab);
+    assert.equal(offered(late.controller)[k], 'other-1', tab);
+    assert.match(late.view(), /풀이가 있습니다/, tab);
+    late.$('lab-retry-change').click();
+    await late.settled();
+    assert.deepEqual([late.controller.state.mode, late.svc.sent(routes.spot, 'POST').at(-1).body.replace, late.controller.state.solve?.solveId], [tab, 'other-1', 'solve-1'], tab);
+    assert.deepEqual(offered(late.controller), [null, null, null, null], tab);
+    assert.doesNotMatch(late.view(), /풀이가 있습니다|그 풀이를 닫고/, tab);
+  }
   // A result that was there takes nothing: what holds the place holds it still.
   const hit = await page({ solveId: 'other-1' });
   await hit.ask('pushfold');
@@ -1116,10 +1142,10 @@ test('an offer to end a solve goes from every tab as another of this page takes 
 
 test('the box of a postflop start that is refused for an analysis says so when the page may show it, not under a cover', async (t) => {
   const page = await open(t, { svc: analysisService({ answers: { '/api/lab/solve': (body, query, s, base) => (body !== undefined && s.an.holder ? { ok: false, code: 'LAB_OCCUPIED', solve: s.an.holder } : base(body, query)) } }) });
-  await stoppedFlop(page);
+  await flopSpot(page);
   page.svc.an.begin(A);
   const late = page.svc.hold('/api/lab/solve');
-  page.$('solve-more').click();
+  page.$('flop-solve').click();
   await late.reached;
   page.endMinute();
   late.go();

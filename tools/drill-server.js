@@ -301,9 +301,10 @@ const LAB_FIELDS = {
     // A tournament spot (#445): a big-blind ante, and every seat's stack with the payouts. Shapes only, as the calculator's.
     ante: (value) => value === 'bb', icm: labSpotIcm },
   ['seated', 'potType', 'opener', 'defender', 'street']],
-  // (`street: 'flop'`: a flop decision's spot, made inside the gate; without it, what it always was.)
+  // (`street: 'flop'`: a flop decision's spot, made inside the gate; without it, what it always was. `prizes: true`: a tournament
+  // hand's is solved for what it was played for, and says so; without it, in chips.)
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16),
-    street: (value) => value === 'flop' }, ['gameId', 'handNo', 'decisionId']],
+    street: (value) => value === 'flop', prizes: (value) => value === true }, ['gameId', 'handNo', 'decisionId']],
   // (One range of each player: how many those are, the spot's id says, below.)
   'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length <= 3 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
@@ -431,10 +432,11 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // (`labViews`: the lab's views of #445 PR-D — what a node says besides, the flop's trainer and played hands, tournament
         // spots from the form. `solverLab` stays 1: pages of the drill and the replay compare it with 1.
         // `labAnalysis`: the analysis of a finished tournament, #545, whose hands the replay library reads. 2: its losses of prize
-        // money are not always those of chips, which the pages of 1 say they are.)
-        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, ...inherited } = health.capabilities ?? {};
+        // money are not always those of chips, which the pages of 1 say they are. `labHandPrizes`: a played tournament hand's spot can be
+        // asked for with the prizes, `prizes: true`.)
+        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, labHandPrizes: _ignoredPrizes, ...inherited } = health.capabilities ?? {};
         sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, ...(typeof codeVersion === 'string' && /^[0-9a-f]{16}$/.test(codeVersion) ? { studyCodeVersion: codeVersion } : {}), capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}),
-          ...(labOffered && replayEnabled ? { labAnalysis: 2 } : {}) } }); return;
+          ...(labOffered && replayEnabled ? { labAnalysis: 2, labHandPrizes: 1 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
         if (!labOffered) fail('NOT_FOUND');
