@@ -1,8 +1,8 @@
 // Library items (#577) solved in the real solver child: the same bytes whatever the number of threads and whichever engine its hot
 // loops run on, the same bytes as when these lines were written, and nothing kept of a child that was ended or ran out of time.
 //
-// THE PINS: an item is found by its spot and `solve.rules` alone (training/solver/library/item.js). A change of the kernel, of the reader
-// or of the content's form that changes one of these bytes has to raise SOLVE.rules, or the libraries people have would hold both.
+// THE PINS: of the code that solved an item its address holds `solve.rules` alone (training/solver/library/item.js). A change of the
+// kernel, of the reader or of the content's form that changes one of these bytes has to raise SOLVE.rules, or the libraries people have would hold both.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
