@@ -1566,11 +1566,18 @@ function icmSixCapsLine(digits) {
 export const LAB_EQR_TABLE = 'v2';
 // What the validation of table v2 found (training/preflop-solver/eqr-v2-validation.json; a test reads the numbers there): over how many situations,
 // and the error of a class's share, of the table and of v1, as toldError tells it (percentage points).
-export const EQR_V2_FOUND = Object.freeze({ situations: 24, v2: Object.freeze({ kind: 'about', points: 0 }), v1: Object.freeze({ kind: 'about', points: 0 }) });
+// and `fourbet`, the same of the four-bet pots that were measured beside it (eqr-v2-fourbet.json), which it has none of. `worse`: v2's squared error there is above v1's.
+export const EQR_V2_FOUND = Object.freeze({ situations: 24, v2: Object.freeze({ kind: 'about', points: 0 }), v1: Object.freeze({ kind: 'about', points: 0 }),
+  fourbet: Object.freeze({ situations: 2, v2: Object.freeze({ kind: 'about', points: 0 }), v1: Object.freeze({ kind: 'about', points: 0 }), worse: false }) });
+const sizeKo = ({ kind, points }) => (kind === 'about' ? `약 ${points}%p` : kind === 'at-most' ? `${points}%p 이하` : '잡음과 구별되지 않는 정도');
+/** What was found of four-bet pots, whichever way it came out. */
+export function fourbetKo({ situations, v2, v1, worse }) {
+  return `4벳 팟은 그 상황에 없습니다. 따로 잰 4벳 팟 ${situations}개에서는 ${sizeKo(v2)}였고 표 v1은 ${sizeKo(v1)}였습니다${worse ? '. 4벳 팟에서는 표 v1보다 나쁩니다' : ''}.`;
+}
 function eqrV2Line(icm, summary) {
-  const { situations, v2, v1 } = EQR_V2_FOUND;
+  const { situations, v2, v1, fourbet } = EQR_V2_FOUND;
   const size = v2.kind === 'about' ? `RMS 약 ${v2.points}%p로 추정했습니다` : v2.kind === 'at-most' ? `RMS ${v2.points}%p 이하로 추정했습니다` : '잡음과 구별되지 않았습니다';
-  const made = `플랍까지 간 두 좌석의 팟 몫은 실현 에퀴티(EQR) 표 v2의 값입니다: 쇼다운 에퀴티에 그 손패 분류의 보정을 더하고 상대의 보정을 뺍니다. 보정은 이 연구실의 헤즈업 플랍 풀이(칩 EV, 벳 50%·레이즈 60% 한 번·올인만 있는 작은 트리)에 맞춘 값이고, 같은 스택의 판에서 골라 따로 둔 상황 ${situations}개에서 손패 분류별 팟 몫이 그 풀이와 다른 정도를 ${size}(보정하지 않은 표 v1은 약 ${v1.points}%p).`;
+  const made = `플랍까지 간 두 좌석의 팟 몫은 실현 에퀴티(EQR) 표 v2의 값입니다: 쇼다운 에퀴티에 그 손패 분류의 보정을 더하고 상대의 보정을 뺍니다. 보정은 이 연구실의 헤즈업 플랍 풀이(칩 EV, 벳 50%·레이즈 60% 한 번·올인만 있는 작은 트리)에 맞춘 값이고, 같은 스택의 판에서 골라 따로 둔 상황 ${situations}개에서 손패 분류별 팟 몫이 그 풀이와 다른 정도를 ${size}(보정하지 않은 표 v1은 약 ${v1.points}%p). ${fourbetKo(fourbet)}`;
   // (DESIGN §14.5.2: each deal's share is cut to nothing and all of the pot where who takes the pot is what is paid)
   if (icm) return `${made} 상금 모드에서는 강한 패의 몫이 팟을 넘지 못합니다. 맞춘 풀이는 칩 EV이고 ICM으로 맞추지 않았습니다.`;
   // (what a gain is on this table is said of every result, whatever the average play gives up: another play may make a class give up)

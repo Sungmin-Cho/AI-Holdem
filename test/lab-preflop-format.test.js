@@ -4,7 +4,7 @@
 // finds its cell of the 13x13 grid.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { EQR_V2_FOUND } from '../server/drill-public/lab-format.js';
+import { EQR_V2_FOUND, fourbetKo } from '../server/drill-public/lab-format.js';
 import { PREFLOP_CLAIM_KO, PREFLOP_GONE_KO, PREFLOP_HONESTY_KO, PREFLOP_ICM_CLAIM_KO, PREFLOP_ICM_FLAT_KO, PREFLOP_UNSUPPORTED_KO, abstractionLine, preflopActionLabel, preflopCells,
   preflopDetail, preflopError, preflopHistoryLine, preflopPositions, preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView, preflopUnits } from '../server/drill-public/lab-format.js';
 import { PREFLOP_ORDERS_V3 } from '../shared/preflop-key.js';
@@ -342,6 +342,16 @@ test('C2: what a result on table v2 says of its flop ends: where the numbers com
   assert.doesNotMatch(line, /보정 전|정답|GTO|ICM|상금/);
   // v1 is said as it was
   assert.equal(abstractionLine('eqr-v1-uncalibrated'), '플랍까지 간 끝의 실현 에퀴티(EQR)는 표 v1의 값이고, 보정 전입니다.');
+});
+
+test('C2: what was found of four-bet pots, which the validation has none of, is said whichever way it came out', () => {
+  const about = (points) => ({ kind: 'about', points });
+  assert.equal(fourbetKo({ situations: 2, v2: about(6), v1: about(11), worse: false }), '4벳 팟은 그 상황에 없습니다. 따로 잰 4벳 팟 2개에서는 약 6%p였고 표 v1은 약 11%p였습니다.');
+  assert.equal(fourbetKo({ situations: 2, v2: about(12), v1: about(9), worse: true }), '4벳 팟은 그 상황에 없습니다. 따로 잰 4벳 팟 2개에서는 약 12%p였고 표 v1은 약 9%p였습니다. 4벳 팟에서는 표 v1보다 나쁩니다.');
+  assert.match(fourbetKo({ situations: 2, v2: { kind: 'at-most', points: 7 }, v1: { kind: 'unresolved' }, worse: false }), /7%p 이하였고 표 v1은 잡음과 구별되지 않는 정도였습니다\.$/);
+  // said of every result on the table, in chips and in prize money
+  for (const summary of [V2(), PRIZES([5000, 3000, 2000])]) assert.ok(abstractionLine('eqr-v2-calibrated', summary).includes(fourbetKo(EQR_V2_FOUND.fourbet)));
+  assert.equal(EQR_V2_FOUND.fourbet.situations, 2);
 });
 
 test('C2: what a gain is on table v2 is said of every result in chips; how much was given up only where something was', () => {
