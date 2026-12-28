@@ -532,6 +532,24 @@ test('the views owed to another node of a hand locked by hand are read of that n
   assert.equal(grades(), 1, 'not compared');
 });
 
+test('a hand locked by hand, a class open, whose views went with a failure: the opponent\'s view reads its node again, without the class (c4)', async (t) => {
+  // (That view has no class: a read asked with one is not sent, and the page stayed without the views — sol c4.)
+  const { page, reads } = await heldHand(t);
+  const { state } = page.controller;
+  await page.controller.select('AA');
+  await page.settled();
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+  page.press('에퀴티');
+  await page.settled();
+  assert.deepEqual(reads().at(-1), { solveId: 'locked-1', revision: 80, path: [0], detail: 'AA', extra: true, equity: true }, 'asked with the class open');
+  assert.deepEqual([state.more, state.detail], [null, 'AA'], 'its views went with the failure, the class did not');
+  const before = reads().length;
+  page.press('상대 레인지');
+  await page.settled();
+  assert.deepEqual(reads().slice(before), [{ solveId: 'locked-1', revision: 80, path: [0], extra: true }]);
+  assert.ok(state.more?.extra, 'its values are on the page again');
+});
+
 test('a solve that holds as many locks as it may offers no other: the lock of a node says why, and none is opened or sent (c3)', async (t) => {
   // (The route takes at most 64 decisions; a 65th was sent, and refused for its form — astra c3.)
   const page = await open(t, { svc: lockService() });

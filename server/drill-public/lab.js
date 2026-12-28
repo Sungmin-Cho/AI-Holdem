@@ -1433,9 +1433,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   function readViews() {
     if (!viewsMissing()) return Promise.resolve();
     // (A played hand's comparison has its views read beside it; a hand whose decision of the host's is locked has none: its nodes
-    // are read again, as a spot's.)
+    // are read again, as a spot's — on the opponent's view without the class open, which that view has none of: asked with it,
+    // nothing is read; sol c4.)
     return state.spot?.hero && !heldHero() ? selection((latest) => moreNow(state.path, latest), refusalKey(state.path, state.view !== 'opponent' ? state.detail : null))
-      : go(state.path, state.steps, state.detail);
+      : go(state.path, state.steps, heldHero() && state.view === 'opponent' ? null : state.detail);
   }
   // What a `show` waiting in the queue reads of the views on screen: those of the spot tab's node, or of a played decision's
   // compared node, when they are not all there — under the conditions `show` reads them under, as the page stands: not on a page
