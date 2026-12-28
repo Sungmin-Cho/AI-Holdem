@@ -861,15 +861,16 @@ function acquireMutex(dir, ctx) {
 // releaseMutex names where its pid file is found gone); a lock replaced by hand between a look and the removal
 // that follows it is beyond what a removal by path can tell apart.
 //
-// #578: a release that fails otherwise — any error elsewhere than on Windows, there any but a sharing refusal — is still
-// thrown at once, as that very error, over the critical section's outcome: callers tell such a failure apart. But the lock
-// is left for this process to finish all the same, by the same take-back and the same timer; before, one failed removal
-// (EIO, say) left it naming this process until it exited. That includes a look that failed, when nothing says yet whose
-// lock is there: the record only has it looked at again, and whatever is done then follows the full look above. The
-// section is over by then (its release is what threw), so a take-back overlaps nothing. Every failed turn of such a lock
-// counts, a sharing refusal too: the timer stops trying it after UNFINISHED_ODD_TURNS, at most 42.75 s of waits (less
-// when other locks are left meanwhile: each brings the next turn forward), not counting time the process was suspended.
-// A directory left without our pid file is not recorded: it goes stale, as above.
+// #578: a release that fails otherwise — any error elsewhere than on Windows, there any but a sharing refusal or a look
+// that fails after one — is still thrown at once, as that very error, over the critical section's outcome: callers tell
+// such a failure apart. But the lock is left for this process to finish all the same, by the same take-back and the same
+// timer; before, one failed removal (EIO, say) left it naming this process until it exited. That includes a look that
+// failed, when nothing says yet whose lock is there: the record only has it looked at again, and whatever is done then
+// follows the full look above. The section is over by then (its release is what threw), so a take-back overlaps nothing.
+// Every failed turn of such a lock counts, a sharing refusal too: the timer stops trying it after UNFINISHED_ODD_TURNS,
+// at most 42.75 s of scheduled waits in all (less when other locks are left meanwhile: each brings the next turn
+// forward; a busy or suspended process stretches them). A directory left without our pid file is not recorded: it goes
+// stale, as above.
 const RELEASE_HELD = new Set(['EPERM', 'EBUSY', 'EACCES']);
 const UNFINISHED_RETRY_MS = 250;
 const UNFINISHED_RETRY_MAX_MS = 5000;

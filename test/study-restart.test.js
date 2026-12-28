@@ -213,7 +213,8 @@ test('#446: a refusal whose drill lock cannot be released is its own error: noth
   stopAfter(t, storeDir);
   const counted = countingStudy();
   const app = await appOn(t, storeDir, { studyService: counted.studyService });
-  await openRun(storeDir);
+  const run = await openRun(storeDir);
+  const drillLock = lockPath(storeDir).replace('study.lock.d', 'drill.lock.d');
   const refused = await post(app, '/api/study/restart', { expectedInstanceId: handle.instanceId });
   assert.equal(refused.body.code, 'STUDY_RESTART_RELEASE_FAILED', JSON.stringify(refused.body));
   assert.equal(readDescriptor(storeDir).instanceId, handle.instanceId, 'not stopped, and no other service ensured');
@@ -225,9 +226,10 @@ test('#446: a refusal whose drill lock cannot be released is its own error: noth
   // or its timer has let it go by then. The same service serves the same run, and the lock is free again.
   const descriptor = readDescriptor(storeDir);
   const served = await fetch(`http://127.0.0.1:${descriptor.port}/api/current`, { headers: { 'x-drill-token': descriptor.drillToken }, signal: AbortSignal.timeout(60_000) });
-  assert.equal(served.status, 200, JSON.stringify(await served.json()));
+  const seen = await served.json();
+  assert.deepEqual([served.status, seen.sessionId], [200, run.sessionId], JSON.stringify(seen));
   assert.ok(alive(handle.pid));
-  assert.equal(lockOwner(storeDir), null, 'the lock was let go');
+  assert.throws(() => fs.lstatSync(drillLock), { code: 'ENOENT' }, 'the lock was let go');
   // The confirmed restart is what it was: the service goes down and a new one comes up.
   const confirmed = await post(app, '/api/study/restart', { expectedInstanceId: handle.instanceId, confirmOpenRun: true });
   assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
@@ -236,8 +238,8 @@ test('#446: a refusal whose drill lock cannot be released is its own error: noth
   assert.notEqual(next.instanceId, handle.instanceId);
   assert.equal(alive(handle.pid), false);
   const current = await request(next.port, next.drillToken, '/api/current');
-  assert.equal(current.status, 200, JSON.stringify(current.body));
-  assert.equal(lockOwner(storeDir), null, 'taken and let go');
+  assert.deepEqual([current.status, current.body.sessionId], [200, run.sessionId], JSON.stringify(current.body));
+  assert.throws(() => fs.lstatSync(drillLock), { code: 'ENOENT' }, 'taken and let go');
 });
 
 test('#446: a commit whose lock release fails still stops the service, and the next service and the next start are fine', async (t) => {
