@@ -22,6 +22,7 @@ import { CHILD_FLAG, CHILD_PROTOCOL, END_ASKS, PARENT_PIPE, startLabSolver } fro
 import { relayChild } from '../tools/lab-solver-relay.js';
 import { presetOptions } from '../training/solver/presets.js';
 import { normalizeSpec, normalizeSpotFields, prepareSpot, SOLVED_STREETS } from '../training/solver/spot.js';
+import { normalizeThreewaySpot } from '../training/solver/threeway-spot.js';
 import { LOCK_LIMITS } from '../training/solver/locks.js';
 import { childSpawnOptions } from '../shared/child-spawn-options.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -1314,7 +1315,7 @@ test('a child that was never made: the relay ends at once and signals nothing; a
 // observed step; a played hand's (#445 PR-D) has them, on a preset tree and in chips. The largest request was a node with the
 // lab's views asked for besides (#445 PR-D: `extra` and `equity`); since #487 PR-C it is a fill (a path and at most 16
 // frequencies, as the route takes them), of a solve with locks or without.
-test('the relay\'s write queue to a child that reads nothing holds at most 5,685 + 8 × (517 + 35) + 35 = 10,136 bytes, a flop\'s two stops (34 each) more', async () => {
+test('the relay\'s write queue to a child that reads nothing holds at most 5,685 + 8 × (517 + 35) + 35 = 10,136 bytes, a flop\'s two stops (34 each) more; of three players 7,703 in place of 5,685, and no fill', async () => {
   const across = (value) => new Promise((resolve) => {
     const { port1, port2 } = new MessageChannel();
     port2.once('message', (got) => { port1.close(); port2.close(); resolve(got); });
@@ -1339,6 +1340,7 @@ test('the relay\'s write queue to a child that reads nothing holds at most 5,685
     { id, type: 'node', path: Array.from({ length: pathSteps }, () => 'Ah'), side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision },
     { id, type: 'node', path: path24, side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision, extra: true, equity: true },
     { id, type: 'node', path: Array.from({ length: pathSteps }, () => 'Ah'), side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision, extra: true, equity: true },
+    { id, type: 'node', path: path24, side: 2, hand: ['Ah', 'Kd'], detail: 'AKs', revision },
     { id, type: 'deal', side: -0, seed: 0xffffffff, revision },
     { id, type: 'fill', path: path24, frequencies: Array.from({ length: 16 }, () => 0.123456789012345), revision },
     { id, type: 'fill', path: Array.from({ length: pathSteps }, () => 'Ah'), frequencies: Array.from({ length: 16 }, () => 0.123456789012345), revision },
@@ -1364,6 +1366,19 @@ test('the relay\'s write queue to a child that reads nothing holds at most 5,685
   const playedStart = await frame({ id, type: 'start', spec: played, target: 1e9, goal: 0.123456789, deadlineMs: 1e12, workers: 64, active: 64, maxBytes: 2 ** 38 });
   assert.ok(playedStart <= 5685, `${playedStart}`);
   assert.equal(await frame({ id, type: 'stop' }), 34);
+  // Three players' (issue 521): three ranges, and of nine seats what each has behind and what it began the hand with. It is asked for
+  // nodes alone, without the views, and to stop beside its places as a flop solve is.
+  const behind = [93.4567, 93.5678, 94.1234, ...nine.stacks.slice(3)];
+  const pot = 28.6543;
+  const starts = behind.map((stack, seat) => Math.round((stack + (seat < 3 ? [9.5511, 9.5512, 9.552][seat] : 0)) * 1e4) / 1e4);
+  const three = normalizeThreewaySpot({ schemaVersion: 1, kind: 'threeway', street: 'river', board: big.board, pot, stacks: behind.slice(0, 3), ranges: [full, full, full], tree: 'medium', line: null, observed: null,
+    utility: { kind: 'icm', stacks: behind, starts, payouts: nine.payouts, seats: [0, 1, 2] } });
+  assert.deepEqual([three.utility.stacks, three.utility.starts], [behind, starts]);
+  const threeStart = await frame({ id, type: 'start', spec: three, target: 1e9, goal: 0.123456789, deadlineMs: 1e12, workers: 64, active: 64, maxBytes: 2 ** 38 });
+  assert.equal(threeStart, 7703, 'the largest start there is');
+  // (No lock is set by hand in a solve of three, so none is filled in from it: its largest request is a node, without the views.)
+  assert.equal(Math.max(...[1, 2, 5].map((k) => requests[k])), 374);
+  assert.equal(7703 + LAB_LIMITS.pending * (374 + 35) + 35 + 2 * 34, 11_078);
 });
 
 // A start with locks set by hand (#487 PR-C, design 2.7 and 4.6): the service sends at most LOCK_LIMITS of them (it refuses

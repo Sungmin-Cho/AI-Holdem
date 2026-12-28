@@ -270,9 +270,9 @@ test('a game that runs between two looks at the others is found: each game is lo
 });
 
 test('the presets are main\'s with `locks: 1`, and `tendency: true` only where played games are; nothing else is added', async (t) => {
-  // The keys of main's presets (before #487 PR-C), in their order.
+  // The keys of main's presets (before #487 PR-C), in their order, and `threeway`, which #521 PR-B adds on purpose.
   const MAIN = ['seated', 'pairs', 'potTypes', 'streets', 'lines', 'trees', 'stackBb', 'streetTrees', 'flopTrees', 'flopDepths', 'streetDepths', 'positions', 'custom',
-    'boardCards', 'edit', 'trainerLog', 'labViews', 'limits', 'limitsVersion', 'replay', 'pushFold', 'fieldIcm', 'exploit', 'preflop'];
+    'boardCards', 'edit', 'trainerLog', 'labViews', 'limits', 'limitsVersion', 'replay', 'pushFold', 'fieldIcm', 'exploit', 'threeway', 'preflop'];
   const withGames = lab(t, library({})).service.presets();
   const without = createLabService({ storeDir: createOwnedTempDir('lab-tendency-presets') });
   t.after(() => without.dispose());

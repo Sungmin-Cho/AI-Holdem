@@ -1,7 +1,8 @@
 // A worker thread of the preflop solver (tools/lab-solver-preflop.js is the coordinator, #498 DESIGN §4.9). It holds
 // the units the coordinator gives it: it builds the same tree from the spec (and checks its hash), reads the model's
 // three-seat tensors, the factors (decomposed by the coordinator) and the symmetrized S from shared memory without
-// copying them, and answers each request of split.js's order for its units (training/preflop-solver/split.js
+// copying them (with ICM also the ordering tensors, the ordering families' factors, the clipping lists and the exact
+// mode's ordering rows), and answers each request of split.js's order for its units (training/preflop-solver/split.js
 // createHolder).
 //
 // Every message carries `protocol` and the coordinator's `seq`; a failure inside is answered as { type: 'error',
@@ -50,17 +51,20 @@ export function createPreflopWorkerHandler(post) {
   const handlers = {
     __proto__: null,
     init({
-      spec, tables, model, factors, Ssym, exact, units, treeHash,
+      spec, tables, model, factors, Ssym, exact, units, treeHash, clip, orderRows,
     }) {
       const tree = buildTree(spec, tables);
       if (tree.hash !== treeHash) throw new Error('the tree built here has another hash');
+      const icm = spec.utility?.kind === 'icm';
       shared = prepareShared({
-        tree, tables, model, exact: exact === true, factors: factors ?? null, Ssym: Ssym ?? null,
+        tree, tables, model, exact: exact === true, factors: factors ?? null, Ssym: Ssym ?? null, ...(icm ? { clip: clip ?? null, orderRows: orderRows ?? null } : {}),
       });
       holder = createHolder(shared, units, { bb: BB });
       // whether every big array arrived on shared memory: read in place, not copied into this worker
       const big = [model.W3, ...(model.WS ?? []), model.WQ01, model.WQ02, model.WQ12, model.S, model.Q, Ssym,
-        ...(factors === null || factors === undefined ? [] : [factors.U, factors.lam, factors.P, factors.Qr, factors.sig])]
+        ...(factors === null || factors === undefined ? [] : [factors.U, factors.lam, factors.P, factors.Qr, factors.sig]),
+        ...(icm ? [...(model.orders ?? []), model.WT01, model.WT02, model.WT12, ...(factors?.icm?.mats ?? []), ...(factors?.icm?.vals ?? []),
+          clip?.cells, orderRows?.probs, orderRows?.scale] : [])]
         .filter((x) => x !== null && x !== undefined);
       return {
         type: 'ready',

@@ -1,17 +1,21 @@
 // The value of a given strategy (DESIGN §4.6 evaluateProfile): each seat's EV and best-response gain, and the per-node
 // own reach, counterfactual mass and counterfactual value, with nothing updated. Used by the oracles (B2, B9, B13).
+// It also gives every edge's counterfactual value (the oracles of #498 PR-B2b read a folded seat's) and, for an ICM
+// spec, the three-seat flop clipping figures of the pass.
 import { BB } from './spec.js';
 import { createPart } from './kernel.js';
 import { invalid } from './errors.js';
 import { prepareSolve } from './solver.js';
 import { rootValues } from './split.js';
+import { sumByUnit } from './icm-prep.js';
 import { joinUsage } from './labels.js';
 
 const SUM_SLACK = 1e-9;
 
 /**
  * `strategy`: Float64Array, edges x classes in the tree's order (a result's `strategy`); each node's rows add up to 1.
- * Returns { ev, gains, ownReach, cfMass, classValue (nodes x classes), usage, hash }.
+ * Returns { ev, gains, ownReach, cfMass, classValue (nodes x classes), edgeValues (edges x classes), usage, hash }, and
+ * for an ICM spec `clip` ([reach mass of the three-seat flop ends, clipped mass, correction]; DESIGN §13.4.6).
  */
 export function evaluateProfile(spec, tables, model, strategy, { exact = false, rank = null } = {}) {
   const prep = prepareSolve(spec, tables, model, { exact, rank });
@@ -50,7 +54,9 @@ export function evaluateProfile(spec, tables, model, strategy, { exact = false, 
   const ownReach = new Float64Array(tree.nodes.length * C);
   const cfMass = new Float64Array(tree.nodes.length * C);
   const classValue = new Float64Array(tree.nodes.length * C);
+  const edgeValues = new Float64Array(tree.edges * C);
   for (const part of [root, ...units]) {
+    part.edgeList.forEach((e, le) => edgeValues.set(part.T.subarray(le * C, le * C + C), e * C));
     part.nodeList.forEach((k, j) => {
       ownReach.set(part.nodeOutputs.ownReach.subarray(j * C, j * C + C), k * C);
       cfMass.set(part.nodeOutputs.cfMass.subarray(j * C, j * C + C), k * C);
@@ -58,6 +64,16 @@ export function evaluateProfile(spec, tables, model, strategy, { exact = false, 
     });
   }
   return {
-    ev, gains, ownReach, cfMass, classValue, usage: joinUsage([root.usage, ...units.map((p) => p.usage)]), hash: prep.hash,
+    ev,
+    gains,
+    ownReach,
+    cfMass,
+    classValue,
+    edgeValues,
+    usage: joinUsage([root.usage, ...units.map((p) => p.usage)]),
+    hash: prep.hash,
+    ...(shared.icm === null ? {} : {
+      clip: [...sumByUnit([{ unit: -1, values: root.clipStats }, ...units.map((part, u) => ({ unit: u, values: part.clipStats }))], 3)],
+    }),
   };
 }

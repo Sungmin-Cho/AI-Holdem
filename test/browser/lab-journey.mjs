@@ -1,8 +1,9 @@
 // Solver lab journey: a turn spot is made and solved by the real study server and its real worker thread, solved
 // further, and walked through down to a river decision in a real browser; then a flop of the smallest tree, started once
-// what it takes was shown, and read down to a turn decision; then the preflop tab (#498): the refusal of what it does not
-// take yet in its own words, a heads-up solve of two stacks (PR-B2a) by the real service and child from an empty result
-// cache, read down an action, and the same request to a new service, answered from the cache on disk.
+// what it takes was shown, and read down to a turn decision; then the preflop tab (#498): the refusal of prizes that pay every
+// seat the same in its own words, a heads-up solve of two stacks (PR-B2a) by the real service and child from an empty result
+// cache, read down an action, the same request to a new service, answered from the cache on disk, and the same stacks solved
+// in prize money (PR-B2b), its values in prize-equivalent big blinds.
 import { finishJourney, selfTestJourney, cleanupJourney } from './journey-exit.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -25,12 +26,13 @@ export const requiredJourneyChecks = Object.freeze([
   'flop-estimate-shown',
   'flop-solve-finishes',
   'flop-turn-decision-shown',
-  'preflop-payouts-refused-in-its-words',
+  'preflop-flat-prizes-refused-in-its-words',
   'preflop-solve-finishes',
   'preflop-stacks-per-seat-said',
   'preflop-node-after-an-action',
   'preflop-result-cached',
   'preflop-cache-hit-from-disk',
+  'preflop-icm-solve-in-prize-money',
   'no-uncaught-errors',
   'owned-cleanup',
 ]);
@@ -61,10 +63,12 @@ const PRE_EXPRESSION = `JSON.stringify((() => {
     back: document.querySelectorAll('#lab-view .lab-pre-where button').length, cells: document.querySelectorAll('#lab-view [data-lab-cell^="pre:"]').length,
     actions: [...document.querySelectorAll('#lab-view .lab-actions .lab-action')].map((node) => [node.querySelector('.lab-action-label').textContent, node.querySelector('button') ? 'down' : 'ends']) };
 })())`;
-// Sets the preflop form: the seat count (its stack fields made anew), the stacks, the value basis; then submits it.
-const PRE_SUBMIT = (seats, stacks, payouts) => `(() => { const seatsNode = document.querySelector('#pre-seats'); seatsNode.value = ${JSON.stringify(String(seats))}; seatsNode.dispatchEvent(new Event('change'));
+// Sets the preflop form: the seat count (its stack fields made anew), the stacks, the value basis (and the custom prize list when it
+// is 'custom'); then submits it.
+const PRE_SUBMIT = (seats, stacks, payouts, custom = '') => `(() => { const seatsNode = document.querySelector('#pre-seats'); seatsNode.value = ${JSON.stringify(String(seats))}; seatsNode.dispatchEvent(new Event('change'));
   const inputs = [...document.querySelectorAll('#pre-stacks input')]; ${JSON.stringify(stacks)}.forEach((value, i) => { inputs[i].value = String(value); });
   const basis = document.querySelector('#pre-payouts'); basis.value = ${JSON.stringify(payouts)}; basis.dispatchEvent(new Event('change'));
+  document.querySelector('#pre-custom').value = ${JSON.stringify(custom)};
   document.querySelector('#pre-submit').click(); return inputs.length; })()`;
 // The files of the result cache, under any subfolder.
 const cacheFiles = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
@@ -171,14 +175,15 @@ export async function runLabJourney(outDir) {
     check('flop-turn-decision-shown', { head: turn.head, crumbs: turn.crumbs, actions: turn.actions });
     await browser(['screenshot', path.join(outDir, 'flop-turn-decision.png')]);
 
-    // The preflop tab: what it does not take yet is said in its own words, through the real form and the real service.
+    // The preflop tab: prizes that pay every seat the same (nothing to solve, #498 PR-B2b) are said so in the tab's own words,
+    // through the real form and the real service.
     await browser(['click', '#tab-preflop']);
     await waitPre((value) => value.form, 'the preflop form');
-    await evaluate(PRE_SUBMIT(3, [15, 20, 15], 'sng-50-30-20'));
-    const payouts = await waitPre((value) => value.view.includes('상금 구조의 ICM 은 아직 풀지 않습니다.'), 'the refusal of a prize structure');
-    assert.match(payouts.view, /이 판은 아직 프리플랍 풀이가 받지 않습니다\. 상금 구조의 ICM 은 아직 풀지 않습니다\. 다음 단계에서 지원합니다\./);
-    assert.doesNotMatch(payouts.view, /좌석마다/);
-    check('preflop-payouts-refused-in-its-words', { view: payouts.view });
+    await evaluate(PRE_SUBMIT(2, [15, 20], 'custom', '5000, 5000'));
+    const flat = await waitPre((value) => value.view.includes('풀 것이 없습니다'), 'the refusal of flat prizes');
+    assert.match(flat.view, /모든 자리의 상금이 같아 풀 것이 없습니다\./);
+    assert.doesNotMatch(flat.view, /아직|다음 단계에서 지원합니다|학습 서비스를 다시 띄운/);
+    check('preflop-flat-prizes-refused-in-its-words', { view: flat.view });
     // A heads-up solve of two stacks (20 and 15 BB, #498 PR-B2a) from an empty cache: its summary with each seat's stack, its
     // simplifications with the tree v2's showdown rule and the first decision's grid; down an action.
     // (An ante percentage out of its range, left in its field once the ante is turned off: the browser's own check of the form
@@ -235,6 +240,21 @@ export async function runLabJourney(outDir) {
     assert.match(edited.view, /2인 · 스택 SB 20 · BB 15BB · 앤티 없음 · 칩 EV/);
     assert.doesNotMatch(edited.view, /스택 30BB|SB 30/);
     check('preflop-cache-hit-from-disk', { line: hit.line });
+    // The same stacks in prize money (60/40, #498 PR-B2b): a solve of its own (another result in the cache), every value in
+    // prize-equivalent big blinds, the setup with its prizes, the outcome model's sentence (linear prizes heads-up: chip EV times a
+    // constant).
+    await evaluate(PRE_SUBMIT(2, [20, 15], 'custom', '6000, 4000'));
+    const icm = await waitPre((value) => value.cells === 169 && value.seats.length === 3 && value.view.includes('· ICM'), 'the preflop solve in prize money', SOLVE_MS);
+    assert.match(icm.line, /^풀이 완료 · 반복 \d+ · [^·]+ 경과$/, 'solved here, not read');
+    assert.match(icm.view, /2인 · 스택 SB 20 · BB 15BB · 앤티 없음 · 상금 60\/40 · ICM/);
+    assert.equal(icm.seats[0], '자리EV이득');
+    assert.match(icm.view, /좌석별 EV\(기대 상금 가치의 변화, 상금 등가 BB\)와 이 모델 안 최적 대응 이득/);
+    for (const row of icm.seats.slice(1)) assert.match(row, /^(SB|BB)[+-]\d+\.\d{2} 상금 등가 BB\d+\.\d{4} 상금 등가 BB$/, row);
+    assert.doesNotMatch(icm.view, /시작 스택에서의 변화|이 모델에서 이득 ≤ 0\.01BB/);
+    assert.equal(icm.abstraction[0], 'ICM(icm-outcome-v1): 순위별로 정산한 스택의 기대 상금 가치로 풉니다. 이 상금 구조에서는 정산 결과마다 기대 상금 가치의 변화가 칩 변화에 비례합니다. 그래서 값은 칩 EV의 상수배입니다.');
+    assert.equal(cacheFiles(cacheSpace.root).length, 2, 'its own result in the cache');
+    check('preflop-icm-solve-in-prize-money', { line: icm.line, claim: icm.claim, seats: icm.seats, abstraction: icm.abstraction });
+    await browser(['screenshot', path.join(outDir, 'preflop-icm.png')]);
 
     const errors = await browser(['errors']);
     assert.deepEqual(errors?.errors, []);

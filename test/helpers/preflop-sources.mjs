@@ -33,8 +33,12 @@ function permuteRow(row, perm) {
 /**
  * A bundle { pair, triple } over C classes. Class strength grows with the class number; `seed` picks the jitter.
  * `pairWeight(a, b)` and `tripleWeight(a, b, c)` default to lopsided symmetric weights with some impossible cells.
+ * `tilt` (#498 PR-B2b) is how much a stronger class tends to rank better in a three-seat row: a large tilt makes the weak
+ * class's three-way share small (an ICM fixture whose realized flop shares clip at 0).
  */
-export function syntheticBundle(C, seed, { pairWeight, tripleWeight, jitter = 0.08 } = {}) {
+export function syntheticBundle(C, seed, {
+  pairWeight, tripleWeight, jitter = 0.08, tilt = 0.4,
+} = {}) {
   const rand = prng(seed);
   // pair rows of sorted pairs a <= b: [first wins, tie, second wins]
   const pairRows = new Map();
@@ -64,7 +68,7 @@ export function syntheticBundle(C, seed, { pairWeight, tripleWeight, jitter = 0.
         let row = WEAK_ORDERINGS.map((ranks) => {
           let w = 0.02 + jitter * rand();
           // a seat with the stronger class tends to rank better
-          for (let i = 0; i < 3; i += 1) w *= 1 + 0.4 * (tuple[i] / C) * (2 - ranks[i]);
+          for (let i = 0; i < 3; i += 1) w *= 1 + tilt * (tuple[i] / C) * (2 - ranks[i]);
           if (new Set(ranks).size < 3) w *= 0.3; // ties are rarer
           return w;
         });
@@ -117,8 +121,8 @@ export function syntheticBundle(C, seed, { pairWeight, tripleWeight, jitter = 0.
 }
 
 /** The same rows as raw numbers for P2's independentModel: marginal weights, pair rows, triple rows (unnormalized). */
-export function independentInput(C, seed, { marginal } = {}) {
-  const { pair, triple } = syntheticBundle(C, seed);
+export function independentInput(C, seed, { marginal, tilt } = {}) {
+  const { pair, triple } = syntheticBundle(C, seed, tilt === undefined ? {} : { tilt });
   const weight = marginal ?? Array.from({ length: C }, (_, c) => 1 + (c % 3));
   const pairRaw = new Float64Array(C * C * 3);
   const tripleRaw = new Float64Array(C ** 3 * 13);

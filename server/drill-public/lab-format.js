@@ -1301,14 +1301,28 @@ export function readFgsForm(values) {
 // Words and view models for the deep preflop solve. What the service gives is the summary and the nodes of a finished result
 // (training/preflop-solver/lab-view.js); this file reads them and never computes a value of its own. Nothing here says "GTO
 // answer": the gains are best-response gains inside the simplified game the labels name.
-export const PREFLOP_HONESTY_KO = '프리플랍 풀이는 좌석마다 15~100BB인 판을 칩 EV로, 정해 둔 벳 크기만 있는 단순화한 게임으로 푼 근사 균형입니다. EV는 시작 스택에서의 변화(BB)이고, 이득은 그 단순화한 게임 안에서 잰 최적 대응 이득입니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않고 기준표를 쓰지도 견주지도 않습니다. 끝난 풀이의 결과는 이 컴퓨터의 사용자 캐시 폴더에 남아 같은 설정을 다시 풀 때 쓰입니다(지워도 됩니다).';
+export const PREFLOP_HONESTY_KO = '프리플랍 풀이는 좌석마다 15~100BB인 판을 칩 EV 또는 ICM(상금 구조)으로, 정해 둔 벳 크기만 있는 단순화한 게임으로 푼 근사 균형입니다. EV는 칩 EV면 시작 스택에서의 변화(BB), ICM이면 기대 상금 가치의 변화를 칩으로 환산한 값(상금 등가 BB)이고, 이득은 그 단순화한 게임 안에서 잰 최적 대응 이득입니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않고 기준표를 쓰지도 견주지도 않습니다. 끝난 풀이의 결과는 이 컴퓨터의 사용자 캐시 폴더에 남아 같은 설정을 다시 풀 때 쓰입니다(지워도 됩니다).';
 export const PREFLOP_UNSUPPORTED_KO = '이 판은 아직 프리플랍 풀이가 받지 않습니다.';
-// (#498 PR-B2a: only a study service of before B2a still says 'stacks'; with the new files on disk it cannot solve a new preflop
-// request at all — its solve child is the new one — so the words say to start it again before solving)
-const PREFLOP_UNSUPPORTED_REASONS = { stacks: '좌석마다 스택이 다릅니다 — 지금 떠 있는 학습 서비스가 이전 판입니다. 학습 서비스를 다시 띄운 뒤 푸세요.', payouts: '상금 구조의 ICM 은 아직 풀지 않습니다.' };
-const PREFLOP_UNSUPPORTED_LATER = new Set(['payouts']);
+// (#498 PR-B2a, PR-B2b: only a study service of before B2a still says 'stacks', and one of before B2b 'payouts'; with the new files on
+// disk it cannot solve a new preflop request at all — its solve child is the new one — so the words say to start it again before
+// solving)
+const PREFLOP_OLD_SERVICE_KO = '지금 떠 있는 학습 서비스가 이전 판입니다. 학습 서비스를 다시 띄운 뒤 푸세요.';
+const PREFLOP_UNSUPPORTED_REASONS = { stacks: `좌석마다 스택이 다릅니다 — ${PREFLOP_OLD_SERVICE_KO}`, payouts: `상금 구조의 ICM은 아직 풀지 않습니다 — ${PREFLOP_OLD_SERVICE_KO}` };
+/** Prizes that pay every seat the same (#498 PR-B2b, reason 'icm-flat'): ICM values every seat at 0, so there is nothing to solve. */
+export const PREFLOP_ICM_FLAT_KO = '모든 자리의 상금이 같아 풀 것이 없습니다.';
 export const PREFLOP_GONE_KO = '결과가 더 이상 없습니다 — 다시 풀기';
 export const PREFLOP_CLAIM_KO = '이 모델에서 이득 ≤ 0.01BB';
+/** The claim of a result in prize money (#498 PR-B2b, DESIGN §13.8): its gains are prize-equivalent big blinds. */
+export const PREFLOP_ICM_CLAIM_KO = '이 모델에서 이득 ≤ 0.01 상금 등가 BB';
+/**
+ * The unit a finished result's values are in, by the summary's utility (#498 PR-B2b, DESIGN §13.8): chip EV in big blinds, the
+ * change from the starting stack; ICM in prize-equivalent big blinds, the change of the expected prize value. Never the form's:
+ * what was solved says it. (A summary of before B2b has no utility: chip EV.)
+ */
+export function preflopUnits(summary) {
+  if (summary?.utility?.kind === 'icm') return { icm: true, unit: ' 상금 등가 BB', change: '기대 상금 가치의 변화, 상금 등가 BB' };
+  return { icm: false, unit: 'BB', change: '시작 스택에서의 변화' };
+}
 // A signed amount to the cent, rounded away from zero alike on both sides (two seats' EVs of a zero-sum game read as opposites).
 const evLabel = (value) => (Number.isFinite(value) ? `${value < 0 ? '-' : '+'}${(Math.round(Math.abs(value) * 100) / 100).toFixed(2)}` : '—');
 const PREFLOP_ERRORS = {
@@ -1323,11 +1337,13 @@ const PREFLOP_ERRORS = {
 export function preflopError(code, answer = null) {
   const own = answer?.code === code ? answer : {};
   if (code === 'PREFLOP_UNSUPPORTED') {
-    return [PREFLOP_UNSUPPORTED_KO, PREFLOP_UNSUPPORTED_REASONS[own.reason], PREFLOP_UNSUPPORTED_LATER.has(own.reason) || !(own.reason in PREFLOP_UNSUPPORTED_REASONS) ? '다음 단계에서 지원합니다.' : null].filter(Boolean).join(' ');
+    // (prizes that pay every seat the same are not a request to be taken later: there is nothing to solve)
+    if (own.reason === 'icm-flat') return PREFLOP_ICM_FLAT_KO;
+    return [PREFLOP_UNSUPPORTED_KO, PREFLOP_UNSUPPORTED_REASONS[own.reason], own.reason in PREFLOP_UNSUPPORTED_REASONS ? null : '다음 단계에서 지원합니다.'].filter(Boolean).join(' ');
   }
   if (code === 'LAB_NOT_FOUND' && own.reason === 'gone') return PREFLOP_GONE_KO;
   if (code === 'LAB_TOO_LARGE' && Number.isFinite(own.needed) && Number.isFinite(own.limit)) {
-    return `이 풀이에는 메모리 ${bytesLabel(own.needed)}가 필요한데 허용량은 ${limitLabel(own.limit)}입니다. 인원을 줄이거나 다른 프로그램을 닫은 뒤 다시 시도해 주세요.`;
+    return `이 풀이에는 메모리 ${bytesLabel(own.needed)}가 필요한데 허용량은 ${limitLabel(own.limit)}입니다. 허용량은 이 컴퓨터의 물리 메모리로 정해져(40%, 최대 16 GiB) 다른 프로그램을 닫아도 늘지 않으니, 인원이나 스택을 줄여 주세요.`;
   }
   return PREFLOP_ERRORS[code] ?? pfError(code);
 }
@@ -1357,29 +1373,80 @@ export function preflopSetupLabel(summary) {
   const chips = stacks.map((stack) => Math.round(stack * 100));
   const same = chips.every((value) => value === chips[0]);
   const stack = same ? `${bb(stacks[0])}BB(모든 좌석 같음)` : `${stacks.map((value, s) => `${summary.positions?.[s] ?? `${s + 1}번`} ${bb(value)}`).join(' · ')}BB`;
-  return `${summary.seats}인 · 스택 ${stack} · ${ante} · 칩 EV`;
+  // (#498 PR-B2b: the prizes it was solved for, in percent of the pool by place, and ICM)
+  const basis = preflopUnits(summary).icm ? `상금 ${summary.utility.prizes.map((share) => share / 100).join('/')} · ICM` : '칩 EV';
+  return `${summary.seats}인 · 스택 ${stack} · ${ante} · ${basis}`;
 }
 
-/** The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. */
-export function abstractionLine(label) {
+/** Whether prizes pay every place after the first the same, to the last seat (DESIGN §13.1): ICM then changes with chips linearly. */
+const linearPrizes = (prizes, seats) => Array.isArray(prizes) && prizes.length === seats && prizes.slice(1).every((share) => share === prizes[1]);
+/** The reached share of the clipped three-seat flop mass (the summary's icmClip, DESIGN §13.8), in words. */
+function clipShareLabel(clip) {
+  if (!clip || typeof clip !== 'object') return '알 수 없음';
+  const share = clip.clippedShare;
+  if (share === null) return '해당 없음(3인 플랍 끝에 오지 않음)';
+  if (share === 0) return '0%';
+  if (share < 0.0001) return '0.01% 미만';
+  return `${(share * 100).toFixed(2)}%`;
+}
+// (#498 PR-B2b, DESIGN §13.3 and §13.8: the outcome model in prize money, and beside it the direction of its flop-end bias; prizes
+// that pay every place after the first the same change linearly with chips, so they have no bias, and two seats are then chip EV
+// times a constant)
+const ICM_OUTCOME_KO = 'ICM(icm-outcome-v1): 끝마다 순위(결과)별로 팟을 정산한 스택에 ICM을 매겨 기대 상금 가치로 풉니다. 올인 끝의 순위 확률은 쇼다운 표에서 옵니다(이 풀이가 쓴 표와 근사는 아래 문장들이 밝힙니다). 플랍 끝은 팟 전체를 실현 몫(EQR)의 확률로 한 좌석에 주고 남은 스택은 그대로 둡니다 — 플랍 뒤에 남은 칩이 걸리는 위험이 빠져, 플랍까지 가는 선택을 대개 실제보다 좋게 봅니다.';
+const ICM_LINEAR_KO = 'ICM(icm-outcome-v1): 순위별로 정산한 스택의 기대 상금 가치로 풉니다. 이 상금 구조에서는 정산 결과마다 기대 상금 가치의 변화가 칩 변화에 비례합니다.';
+function icmOutcomeLine(summary) {
+  const seats = summary?.seats;
+  if (!linearPrizes(summary?.utility?.prizes, seats)) return ICM_OUTCOME_KO;
+  return `${ICM_LINEAR_KO} ${seats === 2 ? '그래서 값은 칩 EV의 상수배입니다.' : '다만 3인 플랍 끝의 음의 몫은 ICM에서만 0에서 잘라 다시 나누므로 값이 칩 EV의 상수배와 조금 다를 수 있습니다.'}`;
+}
+
+// (#498 PR-B2b, the coordinator's ruling on the B10 time targets) Six seats in prize money take the caps table icm-v1, where chip EV
+// keeps three seats at every level: the sentence names the first level that keeps two, from the result's own caps. Caps that keep
+// two at no level (a six-seat result in prize money of an earlier service, caps-3333) get no sentence (the closed check of PR-B2b).
+const CAPS_LEVELS_KO = ['블라인드', '오픈', '3벳', '4벳'];
+function icmSixCapsLine(digits) {
+  const from = CAPS_LEVELS_KO[[...digits].findIndex((cap) => cap === '2')];
+  return from === undefined ? '' : ` ICM 6인은 칩 EV 6인(단계마다 3명)과 달리 ${from}부터 두 좌석까지만 팟에 남깁니다. 세 좌석이 남는 끝은 ICM 계산이 무거워 풀이 시간을 맞추려고 줄였고, 이 상한이 ICM 값을 얼마나 바꾸는지는 재지 않았습니다.`;
+}
+
+/**
+ * The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. `summary`, the
+ * result's: some labels say more of a result in prize money (#498 PR-B2b, DESIGN §13.8); without it a label is said as for chip EV.
+ */
+export function abstractionLine(label, summary = null) {
+  // (`labels.map(abstractionLine)` passes an index here: not a summary of a result in prize money, so the chip sentences)
+  const icm = preflopUnits(summary).icm;
   if (label === 'tree-v1') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나(크기 표 v1), 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 뒤에는 레이즈가 없습니다. 올인을 콜한 뒤 남은 칩은 쓰지 않고 바로 쇼다운합니다.';
   // (#498 PR-B2a, DESIGN §12.3: the mixed end of a stack per seat, and its limit by an example; the sentence of v1 stays for an old
   // service's result)
   if (label === 'tree-v2') return '행동을 줄였습니다: 림프는 SB만, 단계마다 레이즈 크기 하나(크기 표 v1), 유효 스택의 40% 이상인 레이즈는 올인, 4벳을 만나면 폴드·콜·올인만, 올인 레이즈 뒤에는 레이즈가 없습니다. 짧은 스택이 콜로 올인한 뒤에도 남은 좌석은 레이즈할 수 있고, 팟에 두 좌석 이상이 남은 채 한 좌석이라도 칩을 다 넣고 베팅이 끝나면 남은 좌석도 더 걸지 않고 바로 쇼다운합니다. 예를 들어 100·100·100·15BB(앤티 100%)에서 두 좌석이 30.36BB씩 넣은 뒤 15BB인 BB가 콜로 올인해 베팅이 끝나면, 두 좌석은 69.64BB씩 남긴 채 쇼다운합니다.';
   const caps = /^caps-([0-9]+)$/.exec(label);
   // (DESIGN §7, J4: what the caps change, as the prototype before the design measured it, and what it did not measure)
-  if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다. 설계 전 시제품에서 3벳부터 2명으로 줄이면 상한 3과 견줘 블라인드 밖 좌석의 EV가 6인 100BB에서 최대 0.018BB, 9인 100BB에서 최대 0.032BB 달라졌습니다(블라인드의 차이와 상한 3 자체의 효과는 재지 않았습니다).`;
+  if (caps) return `팟에 들어가는 인원에 상한을 두었습니다(레이즈 단계마다 ${caps[1].split('').join('/')}명). 상한에 닿으면 폴드·올인만 합니다. 설계 전 시제품에서 3벳부터 2명으로 줄이면 상한 3과 견줘 블라인드 밖 좌석의 EV가 6인 100BB에서 최대 0.018BB, 9인 100BB에서 최대 0.032BB 달라졌습니다(블라인드의 차이와 상한 3 자체의 효과는 재지 않았습니다).${icm && summary?.seats === 6 ? icmSixCapsLine(caps[1]) : ''}`;
   if (label === 'independent-seats') return '좌석 사이의 카드 제거를 무시한 독립 좌석 근사입니다.';
   if (label === 'triple-table-sampled') return '3인 쇼다운 확률은 표본으로 만든 표에서 옵니다(몬테카를로 잡음 RMS 0.45%p). 3인 테이블에서는 한 좌석이 접은 뒤 두 좌석의 올인도 이 표에서 옵니다. 4인 이상에서 두 좌석만 남은 올인은 정확한 2인 표의 값입니다.';
   const rank = /^three-way-rank-([0-9]+)$/.exec(label);
   // (DESIGN §7: the errors of the 16-term decomposition as #498 PR-A's B9 measured them on the product model and the committed
   // tables, so said of 16 terms only)
+  // (#498 PR-B2b: in prize money the seats' order of a three-way all-in is decomposed into five order families, and the three-way
+  // showdown share S that a three-seat flop end's realized share reads is decomposed too; their errors as the ICM B9 measured them on
+  // the product model and the committed tables, against the same tables evaluated without decomposition — not the chip errors of
+  // the shares and their minimum; (implementation review r2) the largest error of one cell over the cells that can be dealt and over
+  // every cell, since the independent-seat model weights cells whose hands share a card too)
+  if (rank && icm) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.${rank[1] === '16' ? ' ICM에서는 3인 올인의 순위 확률을 순서 가족 다섯(A1~A4·T1)으로, 3인 플랍 끝의 실현 몫이 쓰는 3인 쇼다운 몫을 S로 분해하며, 그 오차(실측, 6인 15BB 앤티 100%·상금 50/30/20): 가족과 S 각각의 무게 RMS는 0.07%p~0.68%p, 클래스별 RMS 최악 0.76%p(22), 딜할 수 있는 칸 하나에서 최대 15.8%p(독립 좌석 모델이 무게를 주는, 함께 딜할 수 없는 칸까지 넣으면 36.3%p)이고, 같은 전략을 분해하지 않고 같은 표로 평가한 EV와의 차는 최대 0.00015 상금 등가 BB였습니다.' : ''}`;
   if (rank) return `3인 끝값은 클래스 분해 근사(${rank[1]}항)입니다.${rank[1] === '16' ? ' 그 오차(PR-A 실측): 3인 주 팟 몫은 무게 RMS 0.67%p, 클래스별 RMS 최악 0.76%p(22), 딜할 수 있는 칸 하나에서 최대 15.44%p, 사이드 팟 몫은 무게 RMS 0.40%p, 클래스별 RMS 최악 0.42%p(22), 칸 하나에서 최대 2.61%p입니다. 분해한 몫의 최소는 주 팟 0.0088, 사이드 팟 0.029로 0보다 작지 않습니다.' : ''}`;
   // (DESIGN §7: the folded hand's cards are taken out through the weights alone, not through the pair's equity)
   if (label === 'three-seat-flop-pair-equity') return '3인 테이블에서 한 좌석이 접은 플랍 끝의 에퀴티는 남은 두 좌석의 2인 표 값입니다(접은 패의 카드 제거는 무게에만 반영합니다).';
+  // (#498 PR-B2b: in prize money a negative share is clipped at 0 and the rest renormalized; how much reached mass that was, and — for
+  // a decomposed result only — that the linear part keeps its decomposition error)
+  if (label === 'eqr-three-additive' && icm) {
+    const decomposed = (summary.abstraction ?? []).some((other) => /^three-way-rank-/.test(other));
+    return `3인 실현 몫은 덧셈 정규화라 드물게 0보다 작고, ICM에서는 그 몫을 0에서 잘라 다시 나눕니다. 이 풀이에서 잘린 칸의 도달 비율: ${clipShareLabel(summary.icmClip)}.${decomposed ? ' (보정은 정확한 몫으로 만들고, 분해한 선형 부분의 오차는 남습니다.)' : ''}`;
+  }
   if (label === 'eqr-three-additive') return '3인 실현 에퀴티(EQR)는 덧셈 정규화로 맞췄습니다(몫이 드물게 0보다 조금 작습니다. 정확한 에퀴티에서 표 v1의 최소는 −0.057, PR-A가 잰 6인 15BB 앤티 100% 풀이의 3인 플랍 끝에서 분해한 몫의 최소는 −0.0084입니다).';
   const eqr = /^eqr-(.+)-([a-z]+)$/.exec(label);
   if (eqr) return `플랍까지 간 끝의 실현 에퀴티(EQR)는 표 ${eqr[1]}의 값이고, ${eqr[2] === 'uncalibrated' ? '보정 전' : eqr[2]}입니다.`;
+  if (label === 'icm-outcome-v1') return icmOutcomeLine(summary);
   if (label.startsWith('icm-outcome-')) return 'ICM 결과 분포는 근사입니다.';
   if (label === 'no-equilibrium-guarantee') return '3인 이상의 풀이에는 균형 보장이 없습니다.';
   return `단순화: ${label}`;
@@ -1390,13 +1457,16 @@ export function abstractionLine(label) {
  * 0.01BB (as the service says, and as the numbers say); the exploitability only for two seats.
  */
 export function preflopSummaryView(summary) {
+  const { icm, unit, change } = preflopUnits(summary);
   const gains = Array.isArray(summary.gains) ? summary.gains : [];
   const claimed = summary.claim === true && summary.converged === true && gains.length === summary.seats && gains.every((gain) => Number.isFinite(gain) && gain <= 0.01);
-  const seats = (summary.positions ?? []).map((position, s) => ({ position, ev: `${evLabel(summary.ev?.[s])}BB`, gain: `${BB4(gains[s])}BB` }));
-  const exploitability = summary.seats === 2 && Number.isFinite(summary.exploitability) ? `착취 가능성 ${BB4(summary.exploitability)}BB/핸드(두 자리 최적 대응 이득의 평균)` : null;
-  const progress = `반복 ${summary.iterations} · ${summary.converged ? `목표 이득(${summary.gainTarget}BB)에 닿았습니다` : '반복 한도까지 풀었지만 목표 이득에 닿지 못했습니다'}`;
-  return { tone: claimed ? 'ok' : 'warn', claim: claimed ? PREFLOP_CLAIM_KO : null, unsolved: claimed ? null : '덜 풀림 — 이득이 0.01BB를 넘는 좌석이 있거나 목표에 닿지 못했습니다.',
-    setup: preflopSetupLabel(summary), seats, exploitability, progress, abstraction: (summary.abstraction ?? []).map(abstractionLine) };
+  const seats = (summary.positions ?? []).map((position, s) => ({ position, ev: `${evLabel(summary.ev?.[s])}${unit}`, gain: `${BB4(gains[s])}${unit}` }));
+  const exploitability = summary.seats === 2 && Number.isFinite(summary.exploitability) ? `착취 가능성 ${BB4(summary.exploitability)}${unit}/핸드(두 자리 최적 대응 이득의 평균)` : null;
+  const progress = `반복 ${summary.iterations} · ${summary.converged ? `목표 이득(${summary.gainTarget}${unit})에 닿았습니다` : '반복 한도까지 풀었지만 목표 이득에 닿지 못했습니다'}`;
+  return { tone: claimed ? 'ok' : 'warn', claim: claimed ? (icm ? PREFLOP_ICM_CLAIM_KO : PREFLOP_CLAIM_KO) : null,
+    unsolved: claimed ? null : `덜 풀림 — 이득이 0.01${unit}를 넘는 좌석이 있거나 목표에 닿지 못했습니다.`,
+    caption: `좌석별 EV(${change})와 이 모델 안 최적 대응 이득`,
+    setup: preflopSetupLabel(summary), seats, exploitability, progress, abstraction: (summary.abstraction ?? []).map((label) => abstractionLine(label, summary)) };
 }
 
 /** A preflop action code in words, as the service labels it ("r250" is a raise to 2.5BB). */
@@ -1446,12 +1516,16 @@ export function preflopCells(node) {
   }
   return { cells, slots };
 }
-/** What a picked class shows: its action shares and its EV at this node (conditional on reaching it), or why there is none. */
-export function preflopDetail(node, cls) {
+/**
+ * What a picked class shows: its action shares and its EV at this node (conditional on reaching it), or why there is none. `summary`:
+ * the result's, whose utility says the unit (#498 PR-B2b); without it, chip EV.
+ */
+export function preflopDetail(node, cls, summary = null) {
   const entry = node.classes[cls];
   if (!entry) return null;
   const rows = node.actions.map((action, a) => ({ label: action.label, share: pct(entry.strategy[a], 1) }));
-  const value = entry.mass > 0 && Number.isFinite(entry.value) ? `이 자리에서 ${cls}의 EV ${evLabel(entry.value)}BB(시작 스택 기준, 이 자리에 왔을 때)` : `${cls}는 이 자리에 오지 않아 값이 없습니다.`;
+  const basis = preflopUnits(summary).icm ? ' 상금 등가 BB(기대 상금 가치의 변화, 이 자리에 왔을 때)' : 'BB(시작 스택 기준, 이 자리에 왔을 때)';
+  const value = entry.mass > 0 && Number.isFinite(entry.value) ? `이 자리에서 ${cls}의 EV ${evLabel(entry.value)}${basis}` : `${cls}는 이 자리에 오지 않아 값이 없습니다.`;
   return { cls, rows, value };
 }
 
