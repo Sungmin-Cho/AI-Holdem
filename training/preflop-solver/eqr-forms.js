@@ -38,11 +38,11 @@ export function endOfHistory(history, seats) {
 /**
  * The shares a preflop solve would pay two seats of a flop end by a table, class by class, out of position first: { shares, floor }. `table`: { effects } of an
  * additive table, or { rows: [oop, ip] } of a proportional one (v1's, or a reference form's). `models`: the product's own arrays, `two` { W, E } of the joint
- * model and `more` { m, E } of the independent one: what a share is near the floor is decided on the numbers the kernel has.
+ * model and `more` { m, E } of the independent one: what a share is near the floor is decided on the numbers the kernel has. `real`: whether real cards are
+ * dealt (of two seats), or each seat for itself.
  */
-export function sharesBy(table, { potType, band, seats, history, ranges }, models) {
+export function sharesBy(table, { potType, band, seats, history, ranges }, models, { real: two = seats === 2 } = {}) {
   const C = ranges[0].length;
-  const two = seats === 2;
   const { W, E } = two ? models.two : { W: null, E: models.more.E };
   if (table.rows !== undefined) return { shares: predictedShares('proportional', { classes: C, W, E }, ranges, table.rows, two ? null : models.more.m), floor: 0 };
   const { side, lowerFirst } = endOfHistory(history, seats);
