@@ -317,20 +317,20 @@ test('depths are set side by side over the largest set every one of them has', a
 
 test('a depth that has lost a flop since they were counted: all of them are read over the set they still have', async (t) => {
   const svc = libraryService();
-  for (const id of [CONFIG, OTHER, 'btn-bb-srp-100-light']) svc.lib.fill(id, 49);
+  for (const id of [CONFIG, OTHER, 'btn-bb-srp-100-light']) svc.lib.fill(id, 95);
   await svc.lib.known();
   const page = await libraryTab(t, { svc });
   await svc.lib.known();
   await page.poll();
   page.pick('lib-config', CONFIG);
-  svc.lib.lose(OTHER, 30);
+  svc.lib.lose(OTHER, 60);
   page.$('lib-compare').click();
   await page.settled();
   const ids = [CONFIG, OTHER, 'btn-bb-srp-100-light'];
-  assert.deepEqual(svc.values(), [49, 25].flatMap((most) => ids.map((id) => `library-report?config=${id}&most=${most}`)));
-  assert.deepEqual(page.lib().compare.map(({ config, report }) => [config.id, report.set]), ids.map((id) => [id, 'fs1-25']));
-  assert.match(page.view(), /스택 깊이별 비교 · 플랍 25개/);
-  assert.match(page.view(), /보통 3\.2%p, 클 때 5\.4%p/);
+  assert.deepEqual(svc.values(), [95, 49].flatMap((most) => ids.map((id) => `library-report?config=${id}&most=${most}`)));
+  assert.deepEqual(page.lib().compare.map(({ config, report }) => [config.id, report.set]), ids.map((id) => [id, 'fs1-49']));
+  assert.match(page.view(), /스택 깊이별 비교 · 플랍 49개/);
+  assert.match(page.view(), /보통 1\.4%p, 클 때 3\.5%p/);
   assert.match(page.view(), /푼 정확도\(가장 큰 플랍 · 평균\)/);
 });
 
