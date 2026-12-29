@@ -1,0 +1,131 @@
+// The words of the precomputed library's tab (#577 PR-B): bundles and the batch, the report with what its numbers are of, one flop.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { libraryBundleRows, libraryClassView, libraryCompareView, libraryConfigLabel, libraryDepths, libraryError, libraryMeasures, libraryNodeView, libraryPlace, libraryReportView, libraryRunView,
+  libraryValueText, libraryWhole } from '../server/drill-public/lab-format.js';
+
+const CONFIG = { id: 'btn-bb-srp-20-light', name: 'BTN 대 BB 싱글레이즈 20BB light', depth: 20, tree: 'light', icm: false, positions: ['BB', 'BTN'], aggressor: 1, pot: 5.5, stack: 17.5 };
+const NODES = [
+  { path: [], player: 0, pot: 5.5, toCall: 0, commit: [0, 0], base: 0, actions: [{ kind: 'check', to: null }, { kind: 'bet', to: 2.75 }], from: -1, by: -1, reach: 1, overall: [0.995, 0.005], worth: { how: 'one', action: 0, value: 2.1 },
+    classes: [{ cls: 'AA', share: 0.02, value: null, freq: [1, 0], ev: [4.5, null] }] },
+  { path: [0], player: 1, pot: 5.5, toCall: 0, commit: [0, 0], base: 0, actions: [{ kind: 'check', to: null }, { kind: 'bet', to: 2.75 }], from: 0, by: 0, reach: 0.995, overall: [0.4, 0.6], worth: { how: 'mixed', value: 3.25 }, classes: [] },
+  { path: [0, 1], player: 0, pot: 8.25, toCall: 2.75, commit: [0, 2.75], base: 0, actions: [{ kind: 'fold', to: null }, { kind: 'call', to: 2.75 }, { kind: 'raise', to: 9.35 }], from: 1, by: 1, reach: 0.0004, overall: null, worth: null, classes: [] },
+];
+const rate = (value, reached = 1) => ({ rate: value, reached });
+const sums = (more = {}) => ({ first: { ...rate(0.012), sizes: [{ kind: 'bet', to: 2.75, rate: 1, reached: 0.012 }] },
+  checked: { ...rate(0.6134, 0.988), sizes: [{ kind: 'bet', to: 2.75, rate: 0.8, reached: 0.5 }, { kind: 'allin', to: 17.5, rate: 0.2, reached: 0.1 }] },
+  checkRaise: rate(0.105, 0.6), ev: [{ value: 2.256, mixed: 0.95, one: 0.05, none: 0 }, { value: 3.244, mixed: 0.9, one: 0.02, none: 0.08 }], ...more });
+const REPORT = { set: 'fs1-25', flops: 25, errors: { all: { usual: 3.2, worst: 5.4 }, groups: { usual: 2.8, worst: 10.1 } }, all: sums(),
+  groups: [{ by: 'suit', key: 'mono', flops: 2, few: true }, { by: 'high', key: 'JT', flops: 7, ...sums() }],
+  rows: [{ flop: 'Tc8d3c', share: 0.043, gapShare: 0.0029, iterations: 120, ...sums({ checkRaise: null, first: { ...rate(null, 0), sizes: [] } }) }], accuracy: { most: 0.0041, mean: 0.0028, unconverged: 1 } };
+const TOLD = { config: CONFIG, source: { kind: 'chart', id: 'local-preflop-baseline', version: '3.0.0', spotKeys: ['a'] }, report: REPORT };
+
+test('a bundle says how much of it there is, how long the whole takes, and what the button does', () => {
+  const rows = libraryBundleRows([{ id: 'base', name: '기본', after: null, hours: [5.61, 7.17], total: 735, have: 0 }, { id: 'icm-20', name: '토너먼트', after: null, hours: [1.52, 11.6], total: 49, have: 3 },
+    { id: 'base-95', name: '늘리기', after: 'base', hours: [0.2, 0.9], total: 1425, have: 1425 }, { id: 'more', name: '더', after: 'base', hours: [0.001, 0.5], total: 5, have: 1 }]);
+  assert.deepEqual(rows.map(({ id, action }) => [id, action]), [['base', '풀기'], ['icm-20', '이어서 풀기'], ['base-95', null], ['more', '이어서 풀기']]);
+  assert.equal(rows[0].text, '기본 — 735개 가운데 0개 있음 · 모두 푸는 데 약 5.6시간~7.2시간(참고 장비에서 잰 어림)');
+  assert.equal(rows[1].text, '토너먼트 — 49개 가운데 3개 있음 · 모두 푸는 데 약 1.5시간~12시간(참고 장비에서 잰 어림)');
+  assert.equal(rows[2].text, '늘리기 — 1425개 가운데 1425개 있음');
+  assert.match(rows[3].text, /약 1분~30분\(참고 장비에서 잰 어림, 앞 묶음은 뺀 시간\)$/);
+  const hours = (...both) => /약 (.*)\(참고/.exec(libraryBundleRows([{ id: 'one', name: '하나', after: null, hours: both, total: 5, have: 0 }])[0].text)[1];
+  assert.deepEqual([hours(0.995, 1), hours(0.7, 9.44), hours(10, 10.4), hours(0.9959, 9.96)], ['60분~1시간', '42분~9.4시간', '10시간~10시간', '60분~10시간']);
+});
+
+test('the batch: how it stands, why it waits, how it ended, and what it passed over', () => {
+  const names = { bundles: [{ id: 'base', name: '기본' }], configs: [{ id: 'one', name: '하나' }] };
+  const run = { bundle: 'base', state: 'running', code: null, waiting: null, done: 3, total: 735, skipped: [], failed: 0, leftMs: 2.5 * 3600_000, basis: 'reference' };
+  const line = (more) => libraryRunView({ ...run, ...more }, names).line;
+  assert.deepEqual(libraryRunView(null), { line: '', notes: [] });
+  assert.deepEqual(libraryRunView(run, names).notes, []);
+  assert.match(libraryRunView({ ...run, failed: 1 }, names).notes[0], /^1개는 풀지 못했습니다/);
+  assert.equal(line({}), '기본 — 735개 가운데 3개 있음 · 푸는 중 · 남은 시간 약 2.5시간(참고 장비에서 잰 어림)');
+  assert.match(line({ basis: 'measured' }), /약 2\.5시간\(이 장비에서 잰 속도로\)$/);
+  const waits = ['game', 'place', 'locked'].map((waiting) => line({ state: 'waiting', waiting }));
+  assert.equal(new Set(waits).size, 3);
+  assert.match(waits[0], /비정상으로 끝난 게임의 락/);
+  const ends = ['USER', 'CODE_CHANGED', 'SOLVER', 'STUCK', 'DISK', 'FULL'].map((code) => line({ state: code === 'USER' || code === 'CODE_CHANGED' ? 'stopped' : 'failed', code }));
+  assert.equal(new Set(ends).size, 6);
+  for (const text of ends) { assert.match(text, /푼 것은 남아 있고/); assert.doesNotMatch(text, /남은 시간|undefined/); }
+  assert.match(line({ state: 'done' }), /끝까지 풀었습니다\.$/);
+  assert.deepEqual(libraryRunView({ ...run, failed: 2, skipped: [{ config: 'one', items: 49, needGiB: 5.8, limitGiB: 3.2 }] }, names).notes,
+    ['하나: 메모리가 모자라 49개를 건너뛰었습니다(필요 5.8GiB, 이 장비의 한도 3.2GiB).', '2개는 풀지 못했습니다. 다시 누르면 없는 것부터 풉니다.']);
+});
+
+test('a configuration has a report of the largest set that is whole; depths of the same kind are put side by side', () => {
+  assert.deepEqual([{ 25: 24, 49: 24, 95: 24 }, { 25: 25, 49: 48, 95: 48 }, { 25: 25, 49: 49, 95: 60 }, { 25: 25, 49: 49, 95: 95 }].map(libraryWhole), [0, 25, 49, 95]);
+  assert.equal(libraryConfigLabel({ name: '하나', have: { 25: 12, 49: 12, 95: 12 } }), '하나 · 아직 없음(25개 가운데 12개)');
+  assert.equal(libraryConfigLabel({ name: '하나', have: { 25: 25, 49: 30, 95: 30 } }), '하나 · 플랍 25개');
+  const whole = { 25: 25, 49: 25, 95: 25 };
+  const configs = [['btn-bb-srp-100-light', 100, whole], ['btn-bb-srp-20-light', 20, whole], ['btn-bb-srp-40-light', 40, { 25: 3, 49: 3, 95: 3 }], ['btn-bb-srp-40-light-icm', 40, whole], ['btn-bb-srp-20-standard', 20, whole],
+    ['sb-bb-srp-20-light', 20, whole]].map(([id, depth, have]) => ({ id, depth, have }));
+  assert.deepEqual(libraryDepths(configs, 'btn-bb-srp-20-light').map(({ id }) => id), ['btn-bb-srp-20-light', 'btn-bb-srp-100-light']);
+  assert.deepEqual(libraryDepths(configs, 'btn-bb-srp-40-light-icm').map(({ id }) => id), ['btn-bb-srp-40-light-icm']);
+  assert.deepEqual(libraryDepths(configs, 'gone'), []);
+});
+
+test('who bets on and who leads is told by who raised last before the flop', () => {
+  const names = (positions, aggressor) => libraryMeasures({ positions, aggressor }).map(({ name }) => name);
+  assert.deepEqual(names(['BB', 'BTN'], 1), ['BB 돈크 벳(첫 행동)', 'BTN 컨티뉴에이션 벳(체크를 받은 뒤)', 'BB 체크레이즈(체크하고 벳을 받은 뒤)']);
+  assert.deepEqual(names(['SB', 'BB'], 0).slice(0, 2), ['SB 컨티뉴에이션 벳(첫 행동)', 'BB 벳(체크를 받은 뒤)']);
+});
+
+test('a report says what it is of, and every number with what it is a share of', () => {
+  const view = libraryReportView(TOLD);
+  assert.equal(view.title, 'BTN 대 BB 싱글레이즈 20BB light · 플랍 25개');
+  const text = view.lines.join('\n');
+  for (const said of [/플랍 25개가 1,755개를 대신/, /보통 3\.2%p, 클 때 5\.4%p/, /질감별로는 2\.8%p, 10\.1%p/, /이 구성의 오차는 재지 않았습니다/, /가장 큰 플랍 0\.41%, 평균 0\.28%/, /덜 풀린 플랍이 1개/,
+    /local-preflop-baseline@3\.0\.0/, /보정되지 않음/, /100BB 기준표 그대로/, /벳 50%/]) assert.match(text, said);
+  assert.doesNotMatch(text, /상금/);
+  assert.deepEqual(view.all.rows, [['BB 돈크 벳(첫 행동)', '1.2%', '100.0%', '벳 2.75BB(팟의 50%) 100%'], ['BTN 컨티뉴에이션 벳(체크를 받은 뒤)', '61.3%', '98.8%', '벳 2.75BB(팟의 50%) 80% · 올인 17.5BB 20%'],
+    ['BB 체크레이즈(체크하고 벳을 받은 뒤)', '10.5%', '60.0%', '—']]);
+  assert.deepEqual(view.values, ['BB의 값: 2.26BB(5%는 모든 패가 한 행동만 한다고 쳤을 때의 값)', 'BTN의 값: 3.24BB(플랍 무게의 92%로 냄, 2%는 모든 패가 한 행동만 한다고 쳤을 때의 값)']);
+  assert.deepEqual(view.groups.rows, [['한 무늬', '2개', '표본 적음', '—', '—'], ['J·T 하이', '7개', '1.2%', '61.3%', '10.5%']]);
+  assert.deepEqual(view.flops.rows, [{ flop: 'Tc8d3c', cells: ['4.3%', '거의 이르지 않음', '61.3%', '레이즈할 수 없음', '2.26*', '3.24*', '0.29%'] }]);
+  assert.equal(view.flops.starred, true);
+  // The star is of a value that is there and was read as if every hand took one action, in any row and of either player.
+  const stars = (...evs) => { const { flops } = libraryReportView({ ...TOLD, report: { ...REPORT, rows: evs.map((ev) => ({ ...REPORT.rows[0], ev })) } }); return [flops.starred, flops.rows.map(({ cells }) => cells.slice(-3, -1))]; };
+  const [plain, star, none] = [{ value: 1.5, one: 0 }, { value: 2, one: 1 }, { value: null, one: 1 }];
+  assert.deepEqual(stars([plain, plain], [plain, plain]), [false, [['1.50', '1.50'], ['1.50', '1.50']]]);
+  assert.deepEqual(stars([plain, plain], [plain, star]), [true, [['1.50', '1.50'], ['1.50', '2.00*']]]);
+  assert.deepEqual(stars([plain, none]), [false, [['1.50', '—']]]);
+  // A size is told by its share of the pot, to the nearest.
+  const sized = libraryReportView({ ...TOLD, report: { ...REPORT, all: sums({ first: { ...rate(0.5), sizes: [{ kind: 'bet', to: 3.66, rate: 1, reached: 0.5 }] } }) } });
+  assert.equal(sized.all.rows[0].at(-1), '벳 3.66BB(팟의 67%) 100%');
+  for (const table of [view.all, view.groups]) for (const row of table.rows) assert.equal(row.length, table.heads.length);
+  assert.equal(view.flops.rows[0].cells.length + 1, view.flops.heads.length);
+  const deep = libraryReportView({ ...TOLD, config: { ...CONFIG, depth: 100, icm: true }, report: { ...REPORT, accuracy: { most: 0.003, mean: 0.0028, unconverged: 0 } } });
+  assert.doesNotMatch(deep.lines.join('\n'), /그대로라|덜 풀린/);
+  assert.match(deep.lines.join('\n'), /상금 50·30·20%를 다투는 한 가지 경우만/);
+  assert.match(deep.values[0], /상금 등가 BB/);
+});
+
+test('a value that too few flops have is not said, only how many have one', () => {
+  assert.equal(libraryValueText({ value: null, mixed: 0.5, one: 0, none: 0.5 }, CONFIG), '내지 않음(값이 있는 플랍이 무게의 50%뿐입니다)');
+  assert.equal(libraryValueText({ value: 1, mixed: 1, one: 0, none: 0 }, CONFIG), '1.00BB');
+});
+
+test('depths side by side, each value by its own pot', () => {
+  const other = { ...TOLD, config: { ...CONFIG, depth: 40, pot: 11 }, report: { ...REPORT, all: sums({ checkRaise: null, ev: [{ value: null, none: 1 }, { value: 5.5, none: 0 }] }) } };
+  const { title, heads, rows } = libraryCompareView([TOLD, other]);
+  assert.equal(title, '스택 깊이별 비교 · 플랍 25개');
+  assert.deepEqual(heads, ['무엇', '20BB', '40BB']);
+  assert.deepEqual(rows.map((row) => row.slice(1)), [['1.2%', '1.2%'], ['61.3%', '61.3%'], ['10.5%', '레이즈할 수 없음'], ['41%', '—'], ['59%', '50%']]);
+});
+
+test('one flop: where a decision is, what the whole range does there, and one class of it', () => {
+  assert.deepEqual([0, 1, 2].map((at) => libraryPlace(NODES, at, CONFIG)), ['BB의 차례', 'BB 체크 → BTN의 차례', 'BB 체크 → BTN 벳 2.75 → BB의 차례']);
+  assert.deepEqual(libraryNodeView(NODES[0], CONFIG), { reached: '이 자리에 이르는 몫 100.0%', mix: [{ label: '체크', share: '99.5%' }, { label: '벳 2.75', share: '0.5%' }], value: '모두가 체크만 한다고 쳤을 때의 값 2.10BB' });
+  assert.equal(libraryNodeView(NODES[1], CONFIG).value, '이 자리의 값 3.25BB');
+  assert.equal(libraryNodeView({ ...NODES[1], worth: null }, CONFIG).value, '이 자리에서는 값을 내지 않습니다.');
+  assert.deepEqual(libraryNodeView(NODES[2], CONFIG), { reached: '이 자리에 이르는 몫 0.0% — 거의 이르지 않아 전략을 싣지 않았습니다.', mix: [], value: '' });
+  assert.deepEqual(libraryClassView(NODES[0], 'AA', CONFIG), { head: 'AA — 이 자리에 온 레인지의 2.0% · 패 전체의 값 없음', rows: [['체크', '100.0%', '4.50BB'], ['벳 2.75', '0.0%', '값 없음']] });
+  assert.equal(libraryClassView(NODES[0], 'KK', CONFIG), null);
+});
+
+test('a refusal in words: the library\'s own, how many flops are missing, and any other as the lab says it', () => {
+  assert.match(libraryError('LIBRARY_SET_MISSING', { missing: 7 }), /25개가 다 풀리지 않아.* 7개가 더 필요/);
+  assert.doesNotMatch(libraryError('LIBRARY_SET_MISSING'), /undefined|더 필요/);
+  const codes = ['LIBRARY_BUSY', 'LIBRARY_CODE_CHANGED', 'LIBRARY_ITEM_MISSING', 'LIBRARY_SET_MISSING', 'GRID_LOCKED', 'no such code'];
+  assert.equal(new Set(codes.map((code) => libraryError(code))).size, codes.length);
+});

@@ -2185,3 +2185,176 @@ export function analysisMergedView({ games, unread }) {
     games: games.map(({ gameId, state, savedAt }) => ({ gameId, text: [savedText(savedAt) ?? `게임 ${gameId.slice(0, 8)}`, MERGED_STATES[state]].filter(Boolean).join(' · ') })),
   };
 }
+
+// ---- the precomputed library (#577) -------------------------------------------------------------------------------
+// What the library's tab says: which bundles there are and how the one being solved stands, and the report over the solved flops of
+// a configuration. A rate is of the times its decision is reached; what a value was read of, how many flops stand for all and how far
+// that was off where it was measured are said with the numbers.
+
+export const LIBRARY_HONESTY_KO = '미리 푼 라이브러리는 추정 레인지와 정해 둔 벳 크기만 있는 단순화한 게임을 대표 플랍마다 푼 근사 균형입니다. GTO 정답·실제 수익·실력을 증명하지 않으며, 점수·목표·복습·학습 효과 평가·플레이 리포트에 들어가지 않습니다.';
+export const LIBRARY_SLEEP_KO = '컴퓨터가 잠들면 멈춥니다. 게임이 돌거나 연구실에서 다른 것을 풀면 비켰다가 이어서 풉니다. 이 화면을 닫아도 계속 풀고, 학습 서비스가 꺼지면 멈춥니다(푼 것은 남습니다).';
+export const LIBRARY_EXPOSURE_KO = '리포트와 플랍을 보면 그 레인지의 기준표를 본 것으로 기록됩니다.';
+export const LIBRARY_WEIGHT_KO = '플랍 하나의 "대표하는 몫"은 전체를 근사하도록 맞춘 무게이지 그 플랍이 깔릴 확률이 아닙니다.';
+export const LIBRARY_STALLED_KO = '라이브러리의 상태를 확인하지 못해 읽기를 멈췄습니다.';
+export const LIBRARY_STOP_SENT_KO = '중단을 요청했습니다. 상태는 연구실 내용을 다시 볼 수 있을 때 보입니다.';
+export const LIBRARY_REPLACE_KO = '연구실에 풀이가 열려 있습니다. 계속하면 그 풀이를 닫고 라이브러리를 풉니다.';
+
+const LIBRARY_ERRORS = {
+  LIBRARY_BUSY: '다른 묶음을 풀고 있습니다. 그것을 중단하거나 끝난 뒤에 시작해 주세요.',
+  LIBRARY_CODE_CHANGED: '학습 서비스가 뜬 뒤 프로그램 파일이 바뀌었습니다. 학습 서비스를 다시 시작한 뒤 풀어 주세요.',
+  LIBRARY_ITEM_MISSING: '이 플랍은 아직 풀지 않았거나 파일을 읽을 수 없습니다.',
+  LIBRARY_SET_MISSING: '이 구성은 플랍 25개가 다 풀리지 않아 리포트를 내지 않습니다.',
+  LAB_SPEC_INVALID: '이 학습 서비스가 아는 구성이나 묶음이 아닙니다. 화면을 새로 열어 주세요.',
+};
+/** A refusal of the library's; `answer` may say how many flops are missing. */
+export function libraryError(code, answer = null) {
+  if (code === 'LIBRARY_SET_MISSING' && Number.isSafeInteger(answer?.missing)) return `${LIBRARY_ERRORS[code]} 앞으로 ${answer.missing}개가 더 필요합니다.`;
+  return LIBRARY_ERRORS[code] ?? labError(code);
+}
+
+const aboutHours = (hours) => (hours < 1 ? `${Math.max(1, Math.round(hours * 60))}분` : `${hours < 10 ? Math.round(hours * 10) / 10 : Math.round(hours)}시간`);
+/** The bundles to choose from: { id, text, action } (`action` null when all of it is there). */
+export function libraryBundleRows(bundles) {
+  return bundles.map(({ id, name, after, hours, total, have }) => ({ id,
+    text: `${name} — ${total}개 가운데 ${have}개 있음${have === total ? '' : ` · 모두 푸는 데 약 ${aboutHours(hours[0])}~${aboutHours(hours[1])}(참고 장비에서 잰 어림${after === null ? '' : ', 앞 묶음은 뺀 시간'})`}`,
+    action: have === total ? null : have === 0 ? '풀기' : '이어서 풀기' }));
+}
+
+const LIBRARY_WAITS = {
+  game: '게임이 진행 중이거나, 비정상으로 끝난 게임의 락이 남아 있어 기다립니다. 게임이 끝나면 이어서 풉니다.',
+  place: '연구실의 다른 풀이나 계산이 자리를 쓰고 있어 기다립니다. 다 푼 풀이도 15분 동안 자리를 지킵니다.',
+  locked: '평가·재평가·일반화 연습이 진행 중이거나 그 상태를 확인할 수 없어 기다립니다.',
+};
+const LIBRARY_ENDS = {
+  USER: '중단했습니다.', CODE_CHANGED: '프로그램 파일이 바뀌어 멈췄습니다. 학습 서비스를 다시 시작한 뒤 이어서 풀어 주세요.', SOLVER: '이어서 세 번 풀지 못해 멈췄습니다.',
+  STUCK: '앞 풀이가 끝난 것을 확인하지 못해 멈췄습니다.', DISK: '파일을 쓰지 못해 멈췄습니다. 디스크의 빈 자리와 권한을 확인해 주세요.', FULL: '라이브러리 폴더의 용량 한도에 닿아 멈췄습니다.',
+};
+/** How the batch stands, or how it ended: { line, notes }. It names no flop and no value. */
+export function libraryRunView(run, { bundles = [], configs = [] } = {}) {
+  if (!run) return { line: '', notes: [] };
+  const nameOf = (list, id) => list.find((one) => one.id === id)?.name ?? id;
+  const far = `${nameOf(bundles, run.bundle)} — ${run.total}개 가운데 ${run.done}개 있음`;
+  const left = `남은 시간 약 ${aboutHours(run.leftMs / 3600_000)}(${run.basis === 'measured' ? '이 장비에서 잰 속도로' : '참고 장비에서 잰 어림'})`;
+  const line = run.state === 'running' ? `${far} · 푸는 중 · ${left}` : run.state === 'waiting' ? `${far} · ${LIBRARY_WAITS[run.waiting] ?? '기다립니다.'} ${left}`
+    : run.state === 'done' ? `${far} · 끝까지 풀었습니다.` : `${far} · ${LIBRARY_ENDS[run.code] ?? '멈췄습니다.'} 푼 것은 남아 있고, 이어서 풀 수 있습니다.`;
+  return { line, notes: [
+    ...run.skipped.map(({ config, items, needGiB, limitGiB }) => `${nameOf(configs, config)}: 메모리가 모자라 ${items}개를 건너뛰었습니다(필요 ${needGiB}GiB, 이 장비의 한도 ${limitGiB}GiB).`),
+    ...(run.failed > 0 ? [`${run.failed}개는 풀지 못했습니다. 다시 누르면 없는 것부터 풉니다.`] : []),
+  ] };
+}
+
+/** How many flops the report of a configuration can be of now (0: none yet), of `have` { [set size]: how many of it are there }. */
+export const libraryWhole = (have) => Math.max(0, ...Object.entries(have).map(([size, n]) => (n === Number(size) ? n : 0)));
+/** A configuration as one to choose. */
+export function libraryConfigLabel({ name, have }) {
+  const whole = libraryWhole(have);
+  const least = Math.min(...Object.keys(have).map(Number));
+  return `${name} · ${whole > 0 ? `플랍 ${whole}개` : `아직 없음(${least}개 가운데 ${have[least]}개)`}`;
+}
+/** The configurations of the same situation, tree and prizes at other depths, and itself, the shallowest first: those there is a report of. */
+export function libraryDepths(configs, id) {
+  const kind = (config) => config.id.replace(`-${config.depth}-`, '-*-');
+  const own = configs.find((config) => config.id === id);
+  return own ? configs.filter((config) => kind(config) === kind(own) && libraryWhole(config.have) > 0).sort((a, b) => a.depth - b.depth) : [];
+}
+
+const unitOf = (config) => (config.icm ? ' 상금 등가 BB' : 'BB');
+const rateText = (one) => (one.rate === null ? '거의 이르지 않음' : pct(one.rate, 1));
+/** What a report counts, as it is called of a configuration: whoever raised last before the flop bets "on", anyone else leads. */
+export function libraryMeasures({ positions, aggressor }) {
+  const betting = (player, where) => `${positions[player]} ${player === aggressor ? '컨티뉴에이션 벳' : player === 0 ? '돈크 벳' : '벳'}(${where})`;
+  return [{ key: 'first', name: betting(0, '첫 행동') }, { key: 'checked', name: betting(1, '체크를 받은 뒤') }, { key: 'checkRaise', name: `${positions[0]} 체크레이즈(체크하고 벳을 받은 뒤)` }];
+}
+const measured = (sums, key) => (sums[key] === null ? '레이즈할 수 없음' : rateText(sums[key]));
+/** "벳 2.75BB(팟의 50%) 80% · 올인 17.5BB 20%": the sizes of the bets that were made. */
+function sizesText({ sizes }, { pot }) {
+  return sizes.map(({ kind, to, rate }) => `${kind === 'allin' ? `올인 ${bb(to)}BB` : `벳 ${bb(to)}BB(팟의 ${Math.round(to / pot * 100)}%)`} ${rate === null ? '—' : pct(rate, 0)}`).join(' · ');
+}
+/** The value of the spot to a player over some flops, with what it was read of. */
+export function libraryValueText({ value, one, none }, config) {
+  const valued = pct(1 - none, 0);
+  if (value === null) return `내지 않음(값이 있는 플랍이 무게의 ${valued}뿐입니다)`;
+  const parts = [...(none > 0 ? [`플랍 무게의 ${valued}로 냄`] : []), ...(one > 0 ? [`${pct(one, 0)}는 모든 패가 한 행동만 한다고 쳤을 때의 값`] : [])];
+  return `${value.toFixed(2)}${unitOf(config)}${parts.length ? `(${parts.join(', ')})` : ''}`;
+}
+
+const GROUP_NAMES = {
+  suit: { rainbow: '세 무늬', two: '두 무늬', mono: '한 무늬' }, pair: { none: '페어 없음', paired: '페어 있음' },
+  high: { A: 'A 하이', K: 'K 하이', Q: 'Q 하이', JT: 'J·T 하이', low: '9 이하' }, straights: { none: '스트레이트 불가', some: '스트레이트 1~2가지', many: '스트레이트 3가지' },
+};
+const gapText = (share) => pct(share, 2);
+/** A flop's name ('Kc9d4h') as its three cards. */
+export const flopCards = (flop) => flop.match(/../g) ?? [];
+/** The report of a configuration as text: what it is of and what it is not (`lines`), and its three tables. */
+export function libraryReportView({ config, source, report }) {
+  const { all, groups, rows, accuracy, errors, flops } = report;
+  const measures = libraryMeasures(config);
+  const head = measures.map(({ name }) => name);
+  const cells = (sums) => measures.map(({ key }) => measured(sums, key));
+  return {
+    title: `${config.name} · 플랍 ${flops}개`,
+    lines: [
+      `플랍 ${flops}개가 1,755개를 대신합니다. 모두 풀어 본 작은 게임 둘에서 베팅 빈도의 차이는 보통 ${errors.all.usual}%p, 클 때 ${errors.all.worst}%p였습니다(질감별로는 ${errors.groups.usual}%p, ${errors.groups.worst}%p). 체크레이즈·크기·값의 오차와 이 구성의 오차는 재지 않았습니다.`,
+      `푼 정확도: 착취 가능성(시작 팟 대비) 가장 큰 플랍 ${gapText(accuracy.most)}, 평균 ${gapText(accuracy.mean)}.${accuracy.unconverged > 0 ? ` 덜 풀린 플랍이 ${accuracy.unconverged}개 있습니다.` : ''}`,
+      `레인지: 기준표 ${source.id}@${source.version}과 공개 행동으로 추정한 것입니다(보정되지 않음).${config.depth === 100 ? '' : ' 100BB 기준표 그대로라 얕은 스택의 실제 레인지와 다릅니다.'}`,
+      `벳 크기: ${treeLabel(config.tree)}. 시작 팟 ${bb(config.pot)}BB, 남은 스택 ${bb(config.stack)}BB.`,
+      ...(config.icm ? ['6인이 같은 스택으로 남아 상금 50·30·20%를 다투는 한 가지 경우만 풀었습니다. 값은 지금 접는 것에 견준 것입니다.'] : []),
+    ],
+    all: {
+      heads: ['무엇', '빈도', '이르는 몫', '크기'],
+      rows: measures.map(({ key, name }) => [name, measured(all, key), all[key] === null ? '—' : pct(all[key].reached, 1), all[key]?.sizes ? sizesText(all[key], config) : '—']),
+    },
+    values: config.positions.map((position, player) => `${position}의 값: ${libraryValueText(all.ev[player], config)}`),
+    groups: {
+      heads: ['질감', '플랍', ...head],
+      rows: groups.map(({ by, key, flops: n, few, ...sums }) => [GROUP_NAMES[by][key], `${n}개`, ...(few ? ['표본 적음', ...measures.slice(1).map(() => '—')] : cells(sums))]),
+    },
+    flops: {
+      heads: ['플랍', '대표하는 몫', ...head, ...config.positions.map((position) => `${position}의 값`), '착취 가능성'],
+      rows: rows.map(({ flop, share, gapShare, ...sums }) => ({ flop, cells: [pct(share, 1), ...cells(sums),
+        ...sums.ev.map(({ value, one }) => (value === null ? '—' : `${value.toFixed(2)}${one > 0 ? '*' : ''}`)), gapText(gapShare)] })),
+      starred: rows.some(({ ev }) => ev.some(({ value, one }) => value !== null && one > 0)),
+    },
+  };
+}
+export const LIBRARY_STAR_KO = '* 모든 패가 한 행동만 한다고 쳤을 때의 값입니다.';
+export const LIBRARY_COMPARE_KO = '모든 깊이를 같은 플랍 묶음으로 냈습니다. 값은 저마다의 시작 팟에 대한 비율입니다.';
+/** Reports of one situation at several depths, over the same set, side by side. */
+export function libraryCompareView(reports) {
+  const measures = libraryMeasures(reports[0].config);
+  return {
+    title: `스택 깊이별 비교 · 플랍 ${reports[0].report.flops}개`,
+    heads: ['무엇', ...reports.map(({ config }) => `${config.depth}BB`)],
+    rows: [...measures.map(({ key, name }) => [name, ...reports.map(({ report }) => measured(report.all, key))]),
+      ...reports[0].config.positions.map((position, player) => [`${position}의 값(팟 대비)`, ...reports.map(({ config, report }) => {
+        const { value } = report.all.ev[player];
+        return value === null ? '—' : pct(value / config.pot, 0);
+      })])],
+  };
+}
+
+/** Where a decision of a flop is: "BB 체크 → BTN 벳 2.75 → BB의 차례". */
+export function libraryPlace(nodes, at, { positions }) {
+  const words = [];
+  for (let node = nodes[at], i = at; i >= 0; i = node.from, node = nodes[i]) {
+    if (i === at) words.unshift(`${positions[node.player]}의 차례`);
+    if (node.from >= 0) { const before = nodes[node.from]; words.unshift(`${positions[before.player]} ${actionLabel(before.actions[node.by], before)}`); }
+  }
+  return words.join(' → ');
+}
+/** What a decision of a flop says of the whole range that makes it: { reached, mix: [{ label, share }], value }. */
+export function libraryNodeView(node, config) {
+  const own = `이 자리에 이르는 몫 ${pct(node.reach, 1)}`;
+  if (node.overall === null) return { reached: `${own} — 거의 이르지 않아 전략을 싣지 않았습니다.`, mix: [], value: '' };
+  const { worth } = node;
+  const value = worth === null ? '이 자리에서는 값을 내지 않습니다.'
+    : worth.how === 'mixed' ? `이 자리의 값 ${worth.value.toFixed(2)}${unitOf(config)}` : `모두가 ${actionLabel(node.actions[worth.action], node)}만 한다고 쳤을 때의 값 ${worth.value.toFixed(2)}${unitOf(config)}`;
+  return { reached: own, mix: node.overall.map((share, a) => ({ label: actionLabel(node.actions[a], node), share: pct(share, 1) })), value };
+}
+/** What a picked class does at a decision, action by action; null for one that is not there. */
+export function libraryClassView(node, cls, config) {
+  const row = node.classes.find((one) => one.cls === cls);
+  if (!row) return null;
+  const said = (value) => (value === null ? '값 없음' : `${value.toFixed(2)}${unitOf(config)}`);
+  return { head: `${cls} — 이 자리에 온 레인지의 ${pct(row.share, 1)} · ${row.value === null ? '패 전체의 값 없음' : `값 ${said(row.value)}`}`, rows: row.freq.map((share, a) => [actionLabel(node.actions[a], node), pct(share, 1), said(row.ev[a])]) };
+}

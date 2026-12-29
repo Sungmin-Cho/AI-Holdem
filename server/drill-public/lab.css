@@ -149,3 +149,6 @@
 .lab-an-loss { font-weight: 600; }
 .lab-an-row { white-space: normal; padding-block: var(--sp-2); overflow-wrap: anywhere; }
 .lab-an-decision { display: grid; gap: var(--sp-1); padding: var(--sp-3); }
+/* The precomputed library: its bundles, each with its button. */
+.lab-lib-bundles { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--sp-2); }
+.lab-lib-bundles li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-2); }
