@@ -2015,7 +2015,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // Another tab: what was being read for the one that is left is not shown, and a trainer question does not wait.
   function leaveTab(mode) {
     supersede();
-    for (const of of ['pf', 'pre', 'an']) dropTabRetry(of);
     revokeEditor();
     clearHistory();
     // What the tab showed comes off the screen now, not with the next paint (which may fail).
