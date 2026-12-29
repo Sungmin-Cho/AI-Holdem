@@ -282,9 +282,16 @@ test('the workers and the prize money are worth what was measured', () => {
   }
   const rows = [...measured.solves, ...measured.iterations];
   const ratios = rows.filter((row) => row.icm).map((row) => row.perIterationMs / rows.find((other) => !other.icm && ['trio', 'street', 'tree', 'depth', 'threads'].every((key) => other[key] === row[key])).perIterationMs);
-  // Twice, or the next half above the largest there was.
   assert.ok(ratios.length >= 6 && ratios.every((ratio) => ratio > 1), ratios.join(' '));
-  assert.equal(THREEWAY_ICM_FACTOR, Math.max(2, Math.ceil(2 * Math.max(...ratios)) / 2));
+  // Measured again when the sums changed (issue 548), one worker: a chip spot before, which is what the times of the sizes are of, and
+  // a tournament spot after. The next tenth above the largest of all these.
+  const since = measured.prizes.map((row) => row.prizesMs / row.chipsBeforeMs);
+  assert.equal(THREEWAY_ICM_FACTOR, Math.ceil(10 * Math.max(...ratios, ...since)) / 10, `${ratios.join(' ')}; ${since.join(' ')}`);
+  for (const row of measured.prizes) {
+    const said = threewayEstimate(measuredSpot({ ...row, icm: true }), { threads: 1 });
+    assert.equal(said.solveBound, 'about', label(row));
+    assert.ok(said.perIterationMs >= row.prizesMs, `${label(row)}: ${said.perIterationMs} for ${row.prizesMs}`);
+  }
   // The least that is said of a refused spot starts from the fastest end there was.
   for (const street of Object.keys(CARDS)) {
     const fastest = Math.min(...rows.filter((row) => row.street === street && !row.icm).map((row) => (row.perIterationMs * 1e6 / row.ends / row.hands) * (THREEWAY_SPEEDUP[street][row.threads - 1] ?? 1)));

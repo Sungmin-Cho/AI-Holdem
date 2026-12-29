@@ -582,7 +582,7 @@ test('in a large pot a hand that meets little more than the least is read right'
   // Two aces of the third player's just above the least share: a check behind wins the whole pot from kings.
   const pot = 800;
   const stack = 1600;
-  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot, stack, ranges: [{ AA: 0.9947, KK: 0.0065 }, { AA: 0.9947, KK: 0.0065 }, { AA: 1, 22: 0.2 }] });
+  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot, stack, ranges: [{ AA: 0.9947, KK: 0.0085 }, { AA: 0.9947, KK: 0.0085 }, { AA: 1, 22: 0.2 }] });
   const solution = createThreewaySolution({ spot, solver: solveOf(spot, 20).solver });
   const { valued, facing, reach, ev } = await solution.numbers([0, 0]);
   const aces = [...spot.hands[2].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[2].c2[i]) === 'Ad');

@@ -14,7 +14,7 @@ import { makeThreeway } from '../training/solver/threeway-spot.js';
 import { createLocalThreeway } from '../training/solver/threeway-split.js';
 import { THREEWAY_TREES, buildThreewayTemplates } from '../training/solver/threeway-tree.js';
 import { spec } from './helpers/solver-kernel-fixtures.mjs';
-import { EMPTY_SEAT, boardOn, decisionsOf, farthest, handsOf, ints, random, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { EMPTY_SEAT, boardOn, cellsOf, decisionsOf, farthest, handsOf, ints, random, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 
 // (Sizes at which no hand's price is one of the equities that a few hands can have: at a pot of 6 and stacks of 17 one is, and
 // rounding then decides the sign of a regret of 1e-15.)
@@ -100,13 +100,26 @@ for (const [street, stack, iterations, all, cards] of [['river', 17.23, 200, SEA
       sameAnswers({ three, two, seats, ours, theirs, cards });
       ours.solver.iterate();
       theirs.solver.iterate();
-      // One more iteration writes the same cells, to the rounding of 32 bits.
-      for (const kind of ['regrets', 'sums']) {
-        let worst = 0;
-        mine[kind].forEach((page, k) => { const other = reference[kind][k];
-          for (let x = 0; x < page.length; x += 1) worst = Math.max(worst, Math.abs(page[x] - other[x]) / (1e-9 + Math.max(Math.abs(page[x]), Math.abs(other[x])))); });
-        assert.ok(worst <= 2.5e-7, `${kind} ${worst}`);
+      // One more iteration writes the same cells, to the rounding of 32 bits: those of every hand that can be there. What the cells of a
+      // hand that holds a card dealt since the start say is never read, and the two solvers write other things into them.
+      const absent = [0, 1, 2].find((s) => !seats.includes(s));
+      const looked = { cells: 0, dealt: 0, all: 2 * mine.regrets.reduce((total, page) => total + page.length, 0) };
+      for (const [key, { address, player, actions }] of decisionsOf(three, { silent: (p) => p === absent })) {
+        const { page, at } = cellsOf(three, address);
+        const { c1, c2 } = three.hands[player];
+        const dealt = ints(key.split(' ').filter((step) => /^[2-9TJQKA][shdc]$/.test(step)));
+        for (const kind of ['regrets', 'sums']) for (let i = 0; i < c1.length; i += 1) {
+          if (dealt.includes(c1[i]) || dealt.includes(c2[i])) { looked.dealt += actions.length; continue; }
+          for (let x = at + i, a = 0; a < actions.length; a += 1, x += c1.length) {
+            const [one, other] = [mine[kind][page][x], reference[kind][page][x]];
+            const off = Math.abs(one - other) / (1e-9 + Math.max(Math.abs(one), Math.abs(other)));
+            if (!(off <= 2.5e-7)) assert.fail(`${kind} ${key} hand ${i} action ${a}: ${one} for ${other}`);
+          }
+          looked.cells += actions.length;
+        }
       }
+      assert.equal(looked.cells + looked.dealt, looked.all, 'every cell there is');
+      assert.ok(street === 'river' ? looked.dealt === 0 : looked.dealt > 0 && looked.dealt < looked.all / 10, `${looked.dealt} of ${looked.all}`);
     });
   }
 }
