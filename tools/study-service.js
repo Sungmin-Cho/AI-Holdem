@@ -479,10 +479,13 @@ function readPrivate(ctx, file, maxBytes, { privateMode = true, allowOversized =
     }
     const after = fstatExact(fd);
     const afterRefusal = !sameInode(opened, statOrNull(file)) ? 'replaced'
-      : after.size > maxBytes ? 'size' : unsafeFile(after, privateMode, file);
+      : !allowOversized && after.size > maxBytes ? 'size' : unsafeFile(after, privateMode, file);
     if (afterRefusal) return refuse('after', afterRefusal);
     if (readOn && length < bytes.length) return refuse('after', 'short');
     assertContext(ctx);
+    // #537: past the limit at this second look, so what was read is not used — the answer for a file too big when
+    // it was opened, which its writer replaces.
+    if (allowOversized && after.size > maxBytes) return { text: null, stat: opened };
     return { text: bytes.subarray(0, length).toString('utf8'), stat: opened };
   } catch (error) {
     if (error.code === 'STUDY_DESCRIPTOR_CORRUPT') {
