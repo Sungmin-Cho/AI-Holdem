@@ -8,12 +8,12 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
 import path from 'node:path';
 import { createLabService, LAB_LIMITS, LIMITS_VERSION } from '../tools/lab-service.js';
 import { createPushFoldLab, PUSHFOLD_LIMITS } from '../tools/pushfold-lab-service.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { labGate } from '../tools/drill-cli.js';
+import { createSelfCheck } from '../tools/study-self-check.js';
 import { CHILD_BYTES } from '../tools/lab-solver-job.js';
 import { solverMemory } from '../tools/solver-resources.js';
 import { FLOP_MAX_ACTIONS, flopBytes, perIterationMs } from '../training/solver/flop-limits.js';
@@ -21,6 +21,7 @@ import { estimateKernelBytes } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { flopWorkers, openRun } from './helpers/lab-flop-worker.mjs';
+import { pipelined } from './helpers/pipelined.mjs';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -958,7 +959,7 @@ test('a gate that fails at its own work is no answer: what went wrong is said in
 });
 
 test('what is decided before a spot or a solve is looked at stays what it is, and is the same for a flop as for a river', async (t) => {
-  // By name: LOCKED (the drill lock is not to be had), STUDY_BUSY (the drill's state cannot be read), a refused
+  // By name: LOCKED (the drill lock is not to be had, or the service cannot read its own files for a moment), STUDY_BUSY (the drill's state cannot be read), a refused
   // authorization, and a body that cannot be read.
   let held = false;
   const { store, port, service, spot, solved } = await served(t, { gate: (dir, hooks) => (held ? Promise.reject(Object.assign(new Error('held'), { code: 'LOCKED' })) : labGate(dir, hooks)),
@@ -1134,32 +1135,8 @@ test('whether a solve goes on is decided by the order in which it was asked to g
   await until(async () => (await json('GET', `solve?id=${solveId}`)).solve.iteration === 4);
 });
 
-/** Sends the requests in one write on one connection (HTTP/1.1 pipelining): their bodies end in the same turn of the event loop. Their answers, in order. */
-function pipelined(port, requests) {
-  const answers = (text) => {
-    const out = [];
-    for (let at = 0; ;) {
-      const head = text.indexOf('\r\n\r\n', at);
-      if (head < 0) return out;
-      const lines = text.slice(at, head).split('\r\n');
-      const length = Number(/content-length: *(\d+)/i.exec(lines.join('\n'))?.[1] ?? 0);
-      if (text.length < head + 4 + length) return out;
-      out.push({ status: Number(lines[0].split(' ')[1]), text: text.slice(head + 4, head + 4 + length) });
-      at = head + 4 + length;
-    }
-  };
-  return new Promise((resolve, reject) => {
-    const socket = net.connect(port, '127.0.0.1');
-    let text = '';
-    socket.setEncoding('utf8');
-    socket.on('data', (chunk) => { text += chunk; const got = answers(text); if (got.length === requests.length) { socket.destroy(); resolve(got); } });
-    socket.on('error', reject);
-    socket.write(requests.map(([method, route, body]) => {
-      const data = JSON.stringify(body);
-      return `${method} /api/lab/${route} HTTP/1.1\r\nhost: 127.0.0.1\r\nx-drill-token: ${TOKEN}\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(data)}\r\n\r\n${data}`;
-    }).join(''));
-  });
-}
+/** Lab requests (`[method, route, body]`) whose bodies end in the same turn of the event loop. Their answers, in order. */
+const inOneTurn = (port, requests) => pipelined(port, requests.map(([method, route, body]) => ({ method, path: `/api/lab/${route}`, headers: { 'x-drill-token': TOKEN }, body })));
 
 test('a stop and a request to go on whose bodies end in the same turn are taken in the order they came in', async (t) => {
   for (const order of [['stop', 'more'], ['more', 'stop']]) {
@@ -1174,7 +1151,7 @@ test('a stop and a request to go on whose bodies end in the same turn are taken 
     const requests = { stop: ['POST', 'stop', { solveId }], more: ['POST', 'solve', { spotId, iterations: 4 }] };
     let go;
     release = { wait: new Promise((resolve) => { go = resolve; }) };
-    const answers = pipelined(handle.port, order.map((name) => requests[name]));
+    const answers = inOneTurn(handle.port, order.map((name) => requests[name]));
     await until(() => came === 2, 'both have come in');
     release = null;
     go();
@@ -1183,6 +1160,34 @@ test('a stop and a request to go on whose bodies end in the same turn are taken 
     await until(async () => (await service.status(solveId)).state === 'done', 'it stands');
     // A stop that came first is over by the time the request to go on comes: it goes on. One that came later keeps it where it is.
     assert.deepEqual([(await service.status(solveId)).iteration, made[0].types().includes('more')], order[0] === 'stop' ? [4, true] : [3, false], order.join());
+  }
+});
+
+test('#586: of a stop and a request to go on that waited while the service could not read its files, the later one wins', async (t) => {
+  for (const order of [['stop', 'more'], ['more', 'stop']]) {
+    const { store, service, spot, solved } = lab(t);
+    let refusals = 0;
+    let looks = 0;
+    let over = false;
+    const look = () => { looks += 1; if (refusals > 0) { refusals -= 1; throw new Error('refused'); } };
+    const check = createSelfCheck({ look, checkpoint: look, momentary: () => true, failed: (who, error) => { over = true; throw error; }, confirm: () => {}, stopping: () => over, delay: () => 60_000 });
+    t.after(() => check.end());
+    const handle = await startDrillServer({ storeDir: store, token: TOKEN, labService: service, beforeRequest: () => check.admit() });
+    t.after(() => handle.close());
+    const spotId = await spot(SLOW);
+    const { solveId } = await solved(spotId, { iterations: 3 });
+    // (Far more than it can do before the stop behind it is heard, when it comes first.)
+    const requests = { stop: ['POST', 'stop', { solveId }], more: ['POST', 'solve', { spotId, iterations: order[0] === 'stop' ? 4 : 1000 }] };
+    refusals = 1;
+    looks = 0;
+    const statuses = (await inOneTurn(handle.port, order.map((name) => requests[name]))).map(({ status }) => status);
+    // The one refused look, and the checkpoint's for both.
+    assert.deepEqual([statuses, looks], [[200, 200], 2], order.join());
+    await sleep(20);
+    await until(async () => (await service.status(solveId)).state === 'done', 'it stands');
+    const { iteration } = await service.status(solveId);
+    if (order[0] === 'stop') assert.equal(iteration, 4, order.join());
+    else assert.ok(iteration < 1000, `${order.join()}: it went on to ${iteration}`);
   }
 });
 
@@ -1204,7 +1209,7 @@ test('a stop and a request to go on that come in while the solve is still starti
     const requests = { stop: ['POST', 'stop', { solveId }], more: ['POST', 'solve', { spotId, iterations: 4 }] };
     let go;
     release = { wait: new Promise((resolve) => { go = resolve; }) };
-    const answers = pipelined(handle.port, order.map((name) => requests[name]));
+    const answers = inOneTurn(handle.port, order.map((name) => requests[name]));
     await until(() => came === 2, 'both have come in');
     release = null;
     go();
@@ -2258,7 +2263,7 @@ test('a lab in which no flop solve has lived answers a trainer answer as a turn 
   assert.deepEqual(said, []);
 });
 
-test('an ownership proof that fails is what a flop request hears, every time it fails', async (t) => {
+test('an ownership proof that fails for good is what a flop request hears, every time it fails', async (t) => {
   let broken = false;
   const lost = () => Object.assign(new Error('the store is not ours'), { code: 'STUDY_NOT_OURS' });
   const { service, send, spot, solved } = lab(t, { proof: () => { if (broken) throw lost(); } });

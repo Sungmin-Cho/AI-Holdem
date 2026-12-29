@@ -10,14 +10,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
-import { createHash, randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import { studyBudget } from './helpers/platform.js';
-import { descriptorPath, lockPath, launch, service, until } from './helpers/study-service-fixtures.mjs';
+import { descriptorPath, lockPath, launch, serveChild, service, until } from './helpers/study-service-fixtures.mjs';
 import { acquireOwnedLock, releaseOwnedLock, readOwnedLock, removeDeletedLockDir, withNamedLock, DELETE_PENDING_WAIT_MS } from '../engine/state.js';
 import { platformTimeout, platformNow, withPlatformDeadline } from '../shared/platform-files.js';
-import { plainIdOf } from '../shared/exact-stat.js';
 import { hasLiveLockHolder, LOCK_NAME } from '../tools/coach-control.js';
 import { holdWithoutSharing, within } from './helpers/sharing-holder.mjs';
 import { untilPremiseHolds } from './helpers/premise-retry.mjs';
@@ -2038,7 +2036,8 @@ test('#384: a real child whose parent record is refused keeps it, then idles out
 // order (UNREAD, then READ); the two parents' lines may interleave either way, since a checkpoint that comes before B
 // holds the lock finds no lock to refuse and completes A's read then. A sharing violation (EBUSY) and a pending
 // deletion (EPERM). Checkpoints 1,000 ms apart, the hand-over made just after one. Not on Windows, where a parent that
-// lets its lock go meets the ACL proof's stated boundary (its pid file pending deletion); the lines are written by the
+// lets its lock go meets the ACL proof's stated boundary (its pid file pending deletion: the checkpoints refused for it are
+// made again every 100 ms for about four seconds, #586, not at the pace these tests count on); the lines are written by the
 // same code there.
 test('#384: a real child with the parent lines option notes each of two registrations, naming each one\'s parent', {
   timeout: 2 * STOP_BUDGET, skip: process.platform === 'win32' && 'a parent letting its lock go on Windows is the ACL proof\'s stated boundary',
@@ -3406,25 +3405,6 @@ test('#347 C: inspect, stop and attach refuse a dead reclaimer\'s name at once a
   }
   assert.deepEqual(removals, []);
 });
-
-// The service child started the way an ensure starts it (`--serve <root> <config> <store> <training>`),
-// with the two identities computed the way the client computes them (tools/study-service.js
-// `context`, `trainingIdentity`). Returns its exit code and stderr.
-function serveChild(t, storeDir, extra = {}, { execArgv = [], env = process.env } = {}) {
-  const root = fs.realpathSync(storeDir);
-  const training = path.join(root, '.training');
-  const identity = (file, stat) => createHash('sha256').update(JSON.stringify([file, plainIdOf(stat.dev), plainIdOf(stat.ino)])).digest('hex');
-  const store = identity(root, fs.lstatSync(path.resolve(storeDir), { bigint: true }));
-  const trainingId = identity(training, fs.lstatSync(training, { bigint: true }));
-  const self = new URL('../tools/study-service.js', import.meta.url);
-  const child = registerOwnedProcess(spawn(process.execPath, [...execArgv, fileURLToPath(self), '--serve', root,
-    JSON.stringify({ idleTimeoutMs: 600_000, checkpointMs: 1000, ...extra }), store, trainingId], { stdio: ['ignore', 'ignore', 'pipe'], env }), 'study service');
-  let err = '';
-  child.stderr.on('data', (chunk) => { err += chunk; });
-  const closed = new Promise((resolve) => child.on('close', (code) => resolve({ code, err })));
-  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM'); });
-  return { child, closed, stderr: () => err };
-}
 
 // The `clearHoldFile` seam: a service child about to clear dead reclaimers' names writes
 // `<gate>.<pid>.reached` and waits for `<gate>`. Released at the test's end in any case.
