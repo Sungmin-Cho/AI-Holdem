@@ -286,6 +286,8 @@ test('the workers and the prize money are worth what was measured', () => {
   // Measured again when the sums changed (issue 548), one worker: a chip spot before, which is what the times of the sizes are of, and
   // a tournament spot after. The next tenth above the largest of all these.
   const since = measured.prizes.map((row) => row.prizesMs / row.chipsBeforeMs);
+  assert.deepEqual(measured.prizes.map(({ trio, street, tree, depth }) => `${trio} ${street} ${tree} ${depth}`),
+    ['co turn small 20', 'btn turn small 20', 'co@AsAhAdKh turn small 20', 'co@AsAhAdKcQs river medium 20', 'all river medium 20', 'btn flop small 5']);
   assert.equal(THREEWAY_ICM_FACTOR, Math.ceil(10 * Math.max(...ratios, ...since)) / 10, `${ratios.join(' ')}; ${since.join(' ')}`);
   for (const row of measured.prizes) {
     const said = threewayEstimate(measuredSpot({ ...row, icm: true }), { threads: 1 });

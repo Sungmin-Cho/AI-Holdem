@@ -116,8 +116,13 @@ for (const [name, board, few, count] of CASES) {
             near(out, others, `all but the winners ${W} of ${alive}`);
             none(out, others, `all but the winners ${W} of ${alive}`);
             if (((alive >> pl) & 1) === 0 || alive === 1 << pl) continue;
-            terminals.outcomes(pl, alive, rest, rq, rr, left.fill(NaN), strengths, out, false);
-            none(out, others, `all but the winners ${W} of ${alive}, with the mass`);
+            for (const [worth, expected] of [[u, (i) => rows[i][W]], [rest, others]]) {
+              terminals.outcomes(pl, alive, worth, rq, rr, left.fill(NaN), strengths, out, false);
+              near(out, expected, `winners ${W} of ${alive} or the others, with the mass`);
+              none(out, expected, `winners ${W} of ${alive} or the others, with the mass`);
+              near(left, (i) => sum(everyone[i]), `mass that ${alive} leave`);
+              none(left, (i) => sum(everyone[i]), `mass that ${alive} leave`);
+            }
           }
           const u = Float64Array.from({ length: 8 }, () => 20 * rnd() - 10);
           terminals.outcomes(pl, alive, u, rq, rr, mass, strengths, out);
@@ -387,6 +392,13 @@ test('a mass of no pair is nothing also where the product of two reaches is hard
     }
   }
   assert.ok(left > 1000, `${left}`);
+  // Two pairs of which neither product is a number, and both together are the smallest there is.
+  const few = [handsOf(['AsAh']), handsOf(['QsQh', 'JsJd']), handsOf(['8s8h'])];
+  for (const looks of LOOKED) for (const maker of ['pairMass', 'exactMass']) {
+    const mass = new Float64Array(1);
+    createTerminals({ hands: few, board, general: true, looks })[maker](0, Float64Array.of(2e-162, 2e-162), Float64Array.of(1e-162), mass);
+    assert.equal(mass[0], Number.MIN_VALUE, `${maker}, ${looks} steps`);
+  }
 });
 
 test('what lies behind the hands of a vector of reaches is not looked at', () => {
