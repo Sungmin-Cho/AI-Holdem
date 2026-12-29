@@ -1721,8 +1721,9 @@ function icmSixCapsLine(digits) {
   return from === undefined ? '' : ` ICM 6인은 칩 EV 6인(단계마다 3명)과 달리 ${from}부터 두 좌석까지만 팟에 남깁니다. 세 좌석이 남는 끝은 ICM 계산이 무거워 풀이 시간을 맞추려고 줄였고, 이 상한이 ICM 값을 얼마나 바꾸는지는 재지 않았습니다.`;
 }
 
-// (#498 PR-C2: what was measured of table v1, tools/eqr-v2/result.json; a test reads the numbers there and in the reference chart)
-const EQR_V1_KO = '그래서 블라인드가 콜하는 레인지가 실제보다 크게 넓게 나올 수 있습니다. 잰 것은 둘입니다(모두 칩 EV): BB 앤티 100%인 판의 레이즈가 있던 헤즈업 플랍 33개 상황에서 이 연구실의 플랍 풀이와 견주면 이 표는 콜한 쪽의 팟 몫을 평균 5~7%p 크게 보았고, 6인·앤티 없는 판(20·40·60·100BB)을 이 표로 풀면 버튼 오픈 뒤 SB가 접었을 때 BB가 모든 손패의 84~88%를 콜했습니다(휴리스틱 기준표는 100BB에서 39%).';
+// (#498 PR-C2: one thing that was measured of table v1, tools/eqr-v2/result.json; what of and how is in docs/operations.ko.md. A test reads both numbers
+// where they come from.)
+const EQR_V1_KO = '블라인드가 콜하는 레인지가 실제보다 크게 넓게 나올 수 있습니다(6인 100BB 버튼 오픈에 BB 콜 84%, 기준표 39%).';
 
 /**
  * The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. `summary`, the
