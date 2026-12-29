@@ -40,7 +40,6 @@ const picture = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: 
   const stat = fs.lstatSync(file);
   return [path.relative(dir, file), entry.isDirectory() ? 'folder' : stat.isSymbolicLink() ? `link ${fs.readlinkSync(file)}` : stat.isFile() ? `${stat.mtimeMs} ${sha(fs.readFileSync(file)).toString('hex')}` : 'other'];
 }).sort(([a], [b]) => (a < b ? -1 : 1)) : null);
-const linked = (target, at, type = 'file') => { try { fs.symlinkSync(target, at, type); return true; } catch (error) { if (WINDOWS && error.code === 'EPERM') return false; throw error; } };
 
 test('an item is written under its address and read back; the same content is the same bytes', () => {
   const { dir } = fresh();
@@ -251,13 +250,15 @@ test('a file that grows while it is read is no item; one that cannot be closed i
   assert.deepEqual(createLibraryStore({ dir, fsApi: { ...fs, closeSync: (fd) => { fs.closeSync(fd); throw Object.assign(new Error('EIO'), { code: 'EIO' }); } } }).read(A.hash), content);
 });
 
-test('a file that is too large by the time it is open is not read, whatever its path said before and after', () => {
+test('a file that is too large by the time it is open is not read, whatever its path said before and after', (t) => {
   const { dir } = fresh();
   place(dir, A.hash, GOOD);
   const reads = [];
   const store = (size) => createLibraryStore({ dir, fsApi: { ...fs, fstatSync: (...args) => Object.assign(fs.fstatSync(...args), size === null ? {} : { size }), readSync: (...args) => { reads.push(args[3]); return fs.readSync(...args); } } });
+  const alloc = t.mock.method(Buffer, 'alloc');
   assert.equal(store(2n ** 21n).read(A.hash), null);
-  assert.deepEqual(reads, []);
+  assert.deepEqual([reads, alloc.mock.calls.filter(({ arguments: [size] }) => size >= 2 ** 21).length], [[], 0], 'nor is memory taken for it');
+  alloc.mock.restore();
   assert.deepEqual(store(null).read(A.hash), content);
   assert.ok(reads.length > 0);
 });
@@ -272,7 +273,7 @@ test('a folder of the library that is a link is neither read, written nor cleare
     fs.writeFileSync(path.join(outside, rest), GOOD);
     fs.utimesSync(path.join(outside, rest), 1000, 1000);
     fs.mkdirSync(path.dirname(levels[depth]), { recursive: true });
-    if (!linked(outside, levels[depth], WINDOWS ? 'junction' : 'dir')) return;
+    fs.symlinkSync(outside, levels[depth], WINDOWS ? 'junction' : 'dir'); // (a junction needs no right)
     const before = picture(outside);
     const store = createLibraryStore({ dir });
     assert.equal(store.read(A.hash), null, `level ${depth}`);
@@ -287,7 +288,7 @@ test('nor is anything made past it, when what it leads to is empty', () => {
     const { dir, outside } = fresh();
     const levels = [dir, path.join(dir, 'v1'), path.join(dir, 'v1', 'items'), path.join(dir, 'v1', 'items', A.hash.slice(0, 2))];
     fs.mkdirSync(path.dirname(levels[depth]), { recursive: true });
-    if (!linked(outside, levels[depth], WINDOWS ? 'junction' : 'dir')) return;
+    fs.symlinkSync(outside, levels[depth], WINDOWS ? 'junction' : 'dir'); // (a junction needs no right)
     const store = createLibraryStore({ dir });
     assert.deepEqual([store.write(A.hash, content), store.read(A.hash), fs.readdirSync(outside)], [false, null, []], `level ${depth}`);
   }
@@ -517,6 +518,16 @@ test('what is not named as an item is neither counted nor removed', () => {
   put('v1', 'items', '11', `${'1'.repeat(64)}.bak`);
   assert.equal(store.makeRoom({ keep: new Set(['1'.repeat(64)]), incoming: 0, maxBytes: 1000 }), true);
   assert.equal(store.makeRoom({ keep: new Set(['1'.repeat(64)]), incoming: 0, maxBytes: 999 }), false);
+});
+
+test('every folder an address can be in is counted, and cleared', () => {
+  const { dir } = fresh();
+  const hashes = Array.from({ length: 256 }, (_, first) => first.toString(16).padStart(2, '0') + '0'.repeat(62));
+  for (const hash of hashes) place(dir, hash, Buffer.alloc(1));
+  const store = createLibraryStore({ dir });
+  const room = (keep, maxBytes) => store.makeRoom({ keep: new Set(keep), hash: A.hash, incoming: 0, maxBytes });
+  assert.deepEqual([room(hashes, 256), room(hashes, 255), hashes.filter((hash) => !fs.existsSync(fileOf(dir, hash)))], [true, false, []]);
+  assert.deepEqual([room([], 0), hashes.filter((hash) => fs.existsSync(fileOf(dir, hash)))], [true, []]);
 });
 
 test('a library that is not there yet has room, and looking makes no folder', () => {
