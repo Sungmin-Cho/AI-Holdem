@@ -30,9 +30,9 @@ const ROWS = [
   ['btn-bb-srp', 20, 'light', true, 124.1, 2.0], ['btn-bb-srp', 40, 'light', true, 283, 3.6],
   ['btn-bb-srp', 20, 'standard', false, 130.1, 5.6], ['sb-bb-srp', 20, 'standard', false, 126.5, 5.8],
 ];
-/** Every configuration: { id, name (what a user reads), situation, seated, potType, opener, defender, depth, tree, icm (or null), reference: { seconds, gib } }. */
+/** Every configuration: { id, name (what a user reads), seated, potType, opener, defender, depth, tree, icm (or null), reference: { seconds, gib } }. */
 export const CONFIGS = frozen(ROWS.map(([situation, depth, tree, prizes, seconds, gib]) => ({
-  id: `${situation}-${depth}-${tree}${prizes ? '-icm' : ''}`, situation, seated: 6, ...SITUATIONS[situation], depth, tree,
+  id: `${situation}-${depth}-${tree}${prizes ? '-icm' : ''}`, seated: 6, ...SITUATIONS[situation], depth, tree,
   name: `${SITUATIONS[situation].name} ${depth}BB ${tree}${prizes ? ' 토너먼트(ICM)' : ''}`,
   // A tournament of six with the same stacks that pays three.
   icm: prizes ? { stacks: Array(6).fill(depth), payouts: [...PRIZES] } : null,

@@ -14,6 +14,7 @@ import { presetSpot } from '../training/solver/presets.js';
 import { allFlops, flopOf } from '../training/solver/library/flops.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
 import { BUNDLES, CONFIGS, bundleItems, bundleOf, bundleReference, configOf, configSpot } from '../training/solver/library/grid.js';
+import { itemHash, itemSpec } from '../training/solver/library/item.js';
 
 const DECK = [...'23456789TJQKA'].flatMap((rank) => [...'cdhs'].map((suit) => rank + suit));
 
@@ -63,6 +64,14 @@ test('the bundles: what each holds, and how long and how large it was on the ref
   assert.equal(bundleOf('base').configs.length, 15);
   assert.ok(bundleOf('base').configs.every((id) => configOf(id).icm === null && configOf(id).tree === 'light'));
   assert.deepEqual(configOf('btn-bb-srp-40-light-icm').icm, { stacks: [40, 40, 40, 40, 40, 40], payouts: [5000, 3000, 2000] });
+  // What a user reads.
+  assert.deepEqual(BUNDLES.map(({ name }) => name), ['기본', '토너먼트(ICM) 20BB', '토너먼트(ICM) 40BB', '큰 트리(standard) 20BB', '기본을 플랍 95개로 늘리기']);
+  const situations = { 'btn-bb-srp': 'BTN 대 BB 싱글레이즈', 'sb-bb-srp': 'SB 대 BB 싱글레이즈', 'btn-bb-3bp': 'BTN 대 BB 3벳', 'co-btn-3bp': 'CO 대 BTN 3벳' };
+  for (const { id, name } of CONFIGS) {
+    const [, situation, depth, tree, prizes] = /^(\w+-\w+-\w+)-(\d+)-(\w+?)(-icm)?$/.exec(id);
+    assert.equal(name, `${situations[situation]} ${depth}BB ${tree}${prizes ? ' 토너먼트(ICM)' : ''}`);
+  }
+  assert.deepEqual(Object.keys(CONFIGS[0]).sort(), ['defender', 'depth', 'icm', 'id', 'name', 'opener', 'potType', 'reference', 'seated', 'tree']);
   // What was measured on the reference machine: seconds and GiB of one flop.
   assert.deepEqual(CONFIGS.map(({ id, reference: { seconds, gib } }) => `${id} ${seconds} ${gib}`), [
     'btn-bb-srp-10-light 6.7 0.9', 'btn-bb-srp-20-light 36.3 2', 'btn-bb-srp-40-light 62.7 3.6', 'btn-bb-srp-100-light 68 4.7',
@@ -88,6 +97,9 @@ test('a bundle solves the first 25 flops of every configuration before the rest 
     assert.deepEqual(items.map(({ set, config, flop }) => `${set} ${config} ${flop}`), expected);
     assert.equal(new Set(items.map(({ hash }) => hash)).size, items.length);
     for (const { work, config } of items) assert.equal(work, configOf(config).reference.seconds);
+    // Each carries the spot its address was made from.
+    for (const { hash, spec } of items) assert.equal(itemHash(spec), hash);
+    for (const { spec, config, flop } of [items[0], items.at(-1)]) assert.deepEqual(spec, itemSpec(configSpot(configOf(config), flop, labChart)));
   }
   const base = bundleItems(bundleOf('base'), labChart).map(({ hash }) => hash);
   assert.equal(base.length, 735);

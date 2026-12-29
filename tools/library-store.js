@@ -6,8 +6,8 @@
 //   'P8L1', the hash (32 bytes), the SHA-256 of the content (32), the content's length (u32 LE), the content (item.js encodeItem)
 //
 // Nothing outside the folder is read, written or removed: a name is made of a hash alone, `library`, `v1`, `items` and the folder of two
-// characters are used only while each is a folder and not a link, and an item is a plain file with one name (a second name elsewhere
-// would have its time set by a read here). A read removes nothing: what is not whole is not there, and is replaced when it is written.
+// characters are used only while each is a folder and not a link, and an item is a plain file. A read writes nothing: what is not whole
+// is not there, and is replaced when it is written.
 // Several services may share the folder. A file appears by a rename, whole; one removed while it is read is whole or not there.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -16,14 +16,13 @@ import path from 'node:path';
 import { solverCacheDir } from './solver-cache-dir.js';
 import { LIBRARY_LIMITS, decodeItem, encodeItem } from '../training/solver/library/item.js';
 
-export const LIBRARY_STORE = Object.freeze({ maxBytes: 20e9, touchMs: 24 * 3600 * 1000 });
+export const LIBRARY_STORE = Object.freeze({ maxBytes: 20e9 });
 const MAGIC = 'P8L1';
 const HEADER = 72;
 const MOST = HEADER + LIBRARY_LIMITS.contentBytes;
 const HASH = /^[0-9a-f]{64}$/;
-// A FIFO is opened at once and a link not at all, where the system has these. (Windows sets a file's time only through a descriptor
-// that may write; the others through any the owner has.)
-const READ = process.platform === 'win32' ? fs.constants.O_RDWR : fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
+// A FIFO is opened at once and a link not at all, where the system has these.
+const READ = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0);
 
 /**
  * Where the library is: one place on each system, whatever the environment says. The study service runs with hardly any environment
@@ -53,22 +52,21 @@ function open(bytes, hash) {
 
 /**
  * The library in `dir`:
- *   read(hash)            the content (item.js), or null when there is none that is whole. Throws nothing, removes nothing. Its file
- *                         counts as used then (its time is set, at most once a day).
+ *   read(hash)            the content (item.js), or null when there is none that is whole. Throws nothing.
  *   write(hash, content)  whether a whole item stood at the address when this was done. One that is there already stays. Throws nothing.
- *   makeRoom({ keep, hash, incoming, maxBytes })  removes the items used longest ago, but none in the Set `keep`, until `incoming` bytes
+ *   makeRoom({ keep, hash, incoming, maxBytes })  removes the items written longest ago, but none in the Set `keep`, until `incoming` bytes
  *                         more are within `maxBytes`; false when they cannot be. What stands at `hash` is about to be replaced: it is
  *                         neither counted nor removed.
  */
-export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
+export function createLibraryStore({ dir, fsApi = fs } = {}) {
   const items = path.join(dir, 'v1', 'items');
   const levels = [dir, path.join(dir, 'v1'), items];
   const folderOf = (hash) => path.join(items, hash.slice(0, 2));
   const fileOf = (hash) => path.join(folderOf(hash), `${hash}.bin`);
-  const isHash = (hash) => typeof hash === 'string' && HASH.test(hash);
+  const isHash = (hash) => HASH.test(hash);
   const isFolder = (folder) => { try { return fsApi.lstatSync(folder).isDirectory(); } catch { return false; } };
 
-  /** The content of a file that is `hash`'s item, whole; throws otherwise. The file counts as used then. */
+  /** The content of a file that is `hash`'s item, whole; throws otherwise. */
   function readFile(file, hash) {
     const plain = (stat) => stat.isFile() && stat.size <= MOST;
     const before = fsApi.lstatSync(file, { bigint: true });
@@ -79,7 +77,7 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
       // Looked at again: where a link cannot be refused, one put there meanwhile was followed. (Not by its device: Windows may name
       // another for a path than for a descriptor.)
       const after = fsApi.lstatSync(file, { bigint: true });
-      if (!plain(after) || before.ino !== stat.ino || after.ino !== stat.ino || stat.nlink !== 1n) throw new Error('not a plain file of one name');
+      if (!plain(after) || before.ino !== stat.ino || after.ino !== stat.ino) throw new Error('not one plain file');
       const size = Number(stat.size);
       const bytes = Buffer.alloc(size + 1);
       let length = 0;
@@ -89,12 +87,7 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
         length += read;
       }
       if (length !== size) throw new Error('it changed while it was read');
-      const content = open(bytes.subarray(0, size), hash);
-      const at = now();
-      if (at - Number(stat.mtimeNs / 1_000_000n) > LIBRARY_STORE.touchMs) {
-        try { fsApi.futimesSync(fd, at / 1000, at / 1000); } catch { /* it is used all the same */ }
-      }
-      return content;
+      return open(bytes.subarray(0, size), hash);
     } finally { try { fsApi.closeSync(fd); } catch { /* nothing more to do */ } }
   }
 
@@ -102,7 +95,7 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
     try { return isHash(hash) && [...levels, folderOf(hash)].every(isFolder) ? readFile(fileOf(hash), hash) : null; } catch { return null; }
   }
 
-  /** Puts the bytes in place once; 'gone' when the file was taken away before it could be. */
+  /** Puts the bytes in place; false when the file was taken away before it could be. */
   function put(hash, bytes) {
     fsApi.mkdirSync(path.dirname(dir), { recursive: true });
     for (const folder of [...levels, folderOf(hash)]) {
@@ -116,9 +109,9 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
       // As a reader would find it, before it takes the place of anything.
       readFile(temporary, hash);
       fsApi.renameSync(temporary, fileOf(hash));
-      return 'done';
+      return true;
     } catch (error) {
-      try { fsApi.unlinkSync(temporary); } catch (left) { if (left?.code === 'ENOENT') return 'gone'; }
+      try { fsApi.unlinkSync(temporary); } catch (left) { if (left?.code === 'ENOENT') return false; }
       throw error;
     }
   }
@@ -129,7 +122,7 @@ export function createLibraryStore({ dir, fsApi = fs, now = Date.now } = {}) {
       if (!isHash(hash)) return false;
       const bytes = envelope(hash, encodeItem(content));
       // (Whoever empties the folder may take the file away before it is in place: written once more then.)
-      if (put(hash, bytes) === 'done' || put(hash, bytes) === 'done') return true;
+      if (put(hash, bytes) || put(hash, bytes)) return true;
     } catch { /* as below */ }
     // Refused, as when another service has the file open on Windows: well, if what is there is whole.
     return read(hash) !== null;

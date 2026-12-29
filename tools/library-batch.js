@@ -39,7 +39,6 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
   let state = 'running';
   let code = null;
   let waiting = null;
-  let next = 0; // the item it is at
   let done = 0;
   let failed = 0;
   let inRow = 0;
@@ -78,8 +77,8 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
       if (said === 'open' || unknown > 1 || playing()) giveWay(); else cancel = clock.after(limits.lookMs, look);
     };
     const solving = (async () => solve(worker, { spec: item.spec, admitted, signal: controller.signal, clock }))();
-    // Once more after the start is sent: a run that was opened before this is seen here, and one opened later at the next look.
-    if (measuring() !== 'clear') giveWay(); else cancel = clock.after(limits.lookMs, look);
+    // Once more after the start is sent: a run or a game that began before this is seen here, and one that begins later at the next look.
+    if (measuring() !== 'clear' || playing()) giveWay(); else cancel = clock.after(limits.lookMs, look);
     try { return await solving; } catch { return { failed: 'LIBRARY_SOLVE_FAILED' }; } finally {
       cancel();
       giveWay = null;
@@ -104,11 +103,11 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
       // (Nothing was waited for since the place was looked at: what is ended now is what had left it, and nothing of a request that came since.)
       let ticket;
       try { ticket = await place.settle(); } catch { throw over('failed', 'STUCK'); }
-      // From here to the start nothing is waited for: no request, game or run can come between.
+      // From here to the start nothing is waited for: no request can come between.
       goOn();
-      if (obstacle() !== null) continue;
-      // (A child is made of the code on the disk, whatever the service runs.)
+      // (A child is made of the code on the disk, whatever the service runs. It takes some milliseconds to read, so it comes before the look.)
       if (!codeSame()) throw over('stopped', 'CODE_CHANGED');
+      if (obstacle() !== null) continue;
       let held;
       try { held = place.take(ticket); } catch { fail(); return; }
       if (held === null) { await rest('place'); continue; }
@@ -131,9 +130,8 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
   }
   async function run() {
     if (!store.makeRoom({ keep, incoming: 0 })) throw over('failed', 'FULL');
-    while (next < items.length) {
-      await bring(items[next]);
-      next += 1;
+    for (const item of items) {
+      await bring(item);
       // (Hundreds may be there already: the service answers between them.)
       await new Promise((resolve) => { setImmediate(resolve); });
       goOn();
@@ -141,7 +139,9 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
   }
 
   function status() {
-    const work = items.slice(next).reduce((sum, item) => sum + item.work, 0);
+    // (They go in their order, and each that was gone through is one of these.)
+    const past = done + failed + [...skipped.values()].reduce((sum, { items: count }) => sum + count, 0);
+    const work = items.slice(past).reduce((sum, item) => sum + item.work, 0);
     const measured = spent.items >= limits.basisAfter;
     return { state, code, waiting, done, total: items.length, skipped: [...skipped.values()], failed,
       leftMs: Math.round(measured ? work * spent.ms / spent.work : work * 1000), basis: measured ? 'measured' : 'reference', solving: giveWay !== null };

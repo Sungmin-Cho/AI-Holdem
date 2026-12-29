@@ -139,4 +139,13 @@ test('the library\'s own watch covers the service and everything its flop solves
   // edited); either way it is a plain answer.
   assert.equal(typeof createCodeWatch().same(), 'boolean');
   assert.equal(createCodeWatch({ startedAt: Date.now() + HOUR }).same(), true);
+  // With no entries named it watches these, and what they load.
+  for (const name of [...LIBRARY_CODE_ENTRIES, 'training/solver/kernel.js']) {
+    let changed = false;
+    const fsApi = { ...fs, readFileSync: (file, ...rest) => (changed && file === path.join(REPO_ROOT, name) ? Buffer.from('changed') : fs.readFileSync(file, ...rest)) };
+    const code = createCodeWatch({ startedAt: Date.now() + HOUR, fsApi });
+    assert.equal(code.same(), true, name);
+    changed = true;
+    assert.equal(code.same(), false, name);
+  }
 });

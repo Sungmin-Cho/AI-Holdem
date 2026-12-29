@@ -17,7 +17,7 @@ after(() => clearInterval(holdLoop));
 const ITEM = presetItem({ tree: 'light', depth: 20 });
 const PRIZES = { stacks: Array(6).fill(5), payouts: [5000, 3000, 2000] };
 const TOURNAMENT = presetItem({ icm: PRIZES });
-const ADMITTED = { fits: true, workers: 2, maxBytes: 1e9, decisions: 1234, hands: [400, 500] };
+const ADMITTED = { fits: true, workers: 5, maxBytes: 1e9, decisions: 1234, hands: [400, 500] };
 const turn = () => new Promise((resolve) => { setImmediate(resolve); });
 const turns = async (count) => { for (let k = 0; k < count; k += 1) await turn(); };
 
@@ -67,7 +67,7 @@ test('one start of the very spot its address was made from, then every decision 
     assert.equal(worker.posted.length, 1, 'sent as it is called');
     const result = await solving;
     const { id, ...start } = worker.posted[0];
-    assert.deepEqual(start, { type: 'start', spec: item.spec.spot, target: 1000, goal: 0.003, deadlineMs: 30 * 60_000, workers: 2, active: 2, maxBytes: 1e9 });
+    assert.deepEqual(start, { type: 'start', spec: item.spec.spot, target: 1000, goal: 0.003, deadlineMs: 30 * 60_000, workers: 5, active: 5, maxBytes: 1e9 });
     assert.deepEqual(worker.posted.slice(1).map(({ id: _, ...rest }) => rest), flopLines(item.spec.spot).map(({ path }) => ({ type: 'node', path, extra: true, revision: 120 })));
     assert.equal(new Set(worker.posted.map((message) => message.id)).size, worker.posted.length);
     assert.deepEqual(result, { content: makeItem(item.spec, { iterations: 120, gapShare: 0.0028 }, madeUpAnswers(item)) });
@@ -89,19 +89,19 @@ test('a solve that ended just at the goal is one', async () => {
 test('an end that is not one of a finished solve is no item', async () => {
   const ends = {
     deadline: { stopped: 'deadline' }, stopped: { stopped: 'stopped' }, failed: { stopped: 'failed' }, running: { running: true }, ...Object.fromEntries(['stopped', 'deadline', 'failed', 'goal', null, undefined].map((stopped) => [`${stopped} at the last iteration`, { stopped, iteration: 1000, revision: 1000, measuredAt: 1000, exploitabilityShare: 0.0071 }])),
-    'another target': { target: 2000 }, 'another revision': { revision: 100 }, 'measured before': { measuredAt: 100 }, 'never measured': { measuredAt: null, exploitabilityShare: null },
+    'no word on whether it runs': { running: undefined }, 'another target': { target: 2000 }, 'another revision': { revision: 100 }, 'measured before': { measuredAt: 100 }, 'never measured': { measuredAt: null, exploitabilityShare: null },
     'the goal said, not reached': { exploitabilityShare: 0.0031 }, 'the goal, as rounded': { exploitabilityShare: 0.0030000001 }, 'the last iteration said at the first': { stopped: 'target', iteration: 20, revision: 20, measuredAt: 20, exploitabilityShare: 0.5 },
     'a gap that is none': { exploitabilityShare: NaN }, 'another tree': { decisions: 1235 }, 'other hands': { hands: [400, 501] }, 'one player': { hands: [400] }, 'prizes, of a spot in chips': { icm: { potValues: [1, 1] } }, 'an iteration no measurement falls on': { iteration: 130, revision: 130, measuredAt: 130 },
   };
   for (const [name, change] of Object.entries(ends)) {
     const worker = scripted(ITEM, { end: endOf(ITEM, change) });
     const result = await solve(worker);
-    assert.deepEqual(Object.keys(result), ['failed'], name);
-    if (name !== 'an iteration no measurement falls on') assert.equal(worker.posted.length, 1, `${name}: nothing is asked of it`);
+    if (name === 'an iteration no measurement falls on') assert.deepEqual(Object.keys(result), ['failed'], name);
+    else assert.deepEqual([result, worker.posted.length], [{ failed: 'LIBRARY_NOT_ENDED' }, 1], `${name}: nothing is asked of it`);
   }
   const { icm } = endOf(TOURNAMENT);
   for (const [name, change] of Object.entries({ 'chips, of a tournament spot': { icm: undefined }, 'another pot value': { icm: { ...icm, potValues: [icm.potValues[0], icm.potValues[1] + 1e-9] } }, 'one pot value': { icm: { ...icm, potValues: [icm.potValues[0]] } } })) {
-    assert.deepEqual(Object.keys(await solve(scripted(TOURNAMENT, { end: endOf(TOURNAMENT, change) }), TOURNAMENT)), ['failed'], name);
+    assert.deepEqual(await solve(scripted(TOURNAMENT, { end: endOf(TOURNAMENT, change) }), TOURNAMENT), { failed: 'LIBRARY_NOT_ENDED' }, name);
   }
 });
 
@@ -116,7 +116,7 @@ test('an answer of another state of the solve, of another decision, or none is n
     'no status': ({ node, extra }) => ({ node, extra }), 'no node': (result) => ({ ...result, node: null }), 'no values': ({ node, status: at }) => ({ node, status: at }), nothing: () => null,
     'another decision': (result) => ({ ...answers[lines.findIndex(({ path }) => path.join() === '1,2')], status: result.status }),
   };
-  for (const [name, change] of Object.entries(cases)) assert.deepEqual(Object.keys(await solve(scripted(ITEM, instead(last, change)))), ['failed'], name);
+  for (const [name, change] of Object.entries(cases)) assert.deepEqual(await solve(scripted(ITEM, instead(last, change))), { failed: 'LIBRARY_ANSWER_INVALID' }, name);
   assert.ok((await solve(scripted(ITEM, instead(last, (result) => result)))).content, 'as it is, it is one');
 });
 
@@ -124,14 +124,29 @@ test('a refusal, a failure, a death or a trouble of the child ends it at once', 
   const refuse = (type) => ({ on: (message, _, worker) => { if (message.type !== type) return false; worker.say({ id: message.id, ok: false, code: 'SOLVER_TOO_LARGE', notices: 0 }); return true; } });
   assert.deepEqual(await solve(scripted(ITEM, refuse('start'))), { failed: 'SOLVER_TOO_LARGE' });
   assert.deepEqual(await solve(scripted(ITEM, refuse('node'))), { failed: 'SOLVER_TOO_LARGE' });
-  for (const type of ['start', 'node']) for (const event of [['message', { event: 'failed', code: 'SOLVER_INTERNAL', status: {}, notices: 0 }], ['error', Object.assign(new Error('gone'), { code: 'LAB_CHILD_ENDED' })], ['exit', 1]]) {
+  for (const type of ['start', 'node']) for (const [failed, ...event] of [['SOLVER_INTERNAL', 'message', { event: 'failed', code: 'SOLVER_INTERNAL', status: {}, notices: 0 }], ['LIBRARY_CHILD_LOST', 'error', Object.assign(new Error('gone'), { code: 'LAB_CHILD_ENDED' })], ['LIBRARY_CHILD_LOST', 'exit', 1]]) {
     const worker = scripted(ITEM, { on: (message, _, at) => { if (message.type !== type) return false; at.emit(...event); return true; } });
-    assert.deepEqual(Object.keys(await solve(worker)), ['failed'], `${type} ${event[0]}`);
+    assert.deepEqual(await solve(worker), { failed }, `${type} ${event[0]}`);
     assert.doesNotThrow(() => worker.emit('error', new Error('and once more')), 'a trouble said later has a listener');
   }
   const unposted = scripted(ITEM);
   unposted.postMessage = () => { throw new Error('the port is closed'); };
-  assert.deepEqual(Object.keys(await solve(unposted)), ['failed']);
+  assert.deepEqual(await solve(unposted), { failed: 'LIBRARY_SOLVE_FAILED' });
+});
+
+test('what a child says besides is not taken for an answer, nor for the end of the solve', async () => {
+  const lines = flopLines(ITEM.spec.spot);
+  const answers = madeUpAnswers(ITEM);
+  const besides = (at, id) => { at.say({ event: 'heard', notices: 0 }); at.say({ event: 'progress', status: endOf(ITEM, { running: true, stopped: null }), notices: 0 }); at.say({ id: id - 1, ok: true, result: null, notices: 0 }); at.say({ id: id + 1, ok: false, code: 'SOLVER_INTERNAL', notices: 0 }); };
+  const worker = scripted(ITEM, { on: (message, reply, at) => {
+    besides(at, message.id);
+    if (message.type === 'node') { reply({ ...answers[lines.findIndex(({ path }) => path.join() === message.path.join())], status: endOf(ITEM) }); return true; }
+    reply({ bytes: 1, status: endOf(ITEM, { running: true }) });
+    besides(at, message.id);
+    setImmediate(() => { besides(at, message.id); at.say({ event: 'done', status: endOf(ITEM), notices: 0 }); });
+    return true;
+  } });
+  assert.deepEqual(await solve(worker), { content: makeItem(ITEM.spec, { iterations: 120, gapShare: 0.0028 }, answers) });
 });
 
 test('once it is over nothing listens to the child or the signal any more, but for a trouble told late', async () => {
@@ -166,7 +181,7 @@ test('a child that says nothing is given up: ten minutes for an answer, the dead
     assert.equal(result, null, `${which}: not yet`);
     clock.pass(1);
     await turns(3);
-    assert.deepEqual(Object.keys(result ?? {}), ['failed'], which);
+    assert.deepEqual(result, { failed: 'LIBRARY_CHILD_SILENT' }, which);
     assert.equal(clock.waiting.size, 0);
   }
 });
@@ -230,6 +245,14 @@ test('the clock of a service: what is asked for runs once, when it was asked for
   assert.deepEqual(ran, ['two', 'ten minutes']);
   const [before, said, after] = [performance.now(), systemClock.now(), performance.now()];
   assert.ok(before <= said && said <= after, 'milliseconds');
+});
+
+test('the clock of a service keeps no process going', () => {
+  const kept = () => process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length;
+  const before = kept();
+  const back = systemClock.after(60_000, () => {});
+  assert.equal(kept(), before);
+  back();
 });
 
 // ---- the child's own job ------------------------------------------------------------------------------------------

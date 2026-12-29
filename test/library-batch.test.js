@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { BATCH_LIMITS, startLibraryBatch } from '../tools/library-batch.js';
-import { createLibraryStore } from '../tools/library-store.js';
+import { createLibraryStore, fileBytes } from '../tools/library-store.js';
 import { admitFlop } from '../training/solver/flop-limits.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { flopWorkers } from './helpers/lab-flop-worker.mjs';
@@ -27,7 +27,7 @@ const itemsOf = (count) => Array.from({ length: count }, (_, k) => ({ hash: Stri
  * each with the number of the item. A solve waits until the test ends it: `solving().resolve(result)`.
  */
 function bench({ count = 3, items = itemsOf(count), have = [], look = {}, on = {}, auto = false } = {}) {
-  const world = { game: false, measuring: 'clear', free: true, code: true, room: true, disk: true, fits: () => true, ...look };
+  const world = { game: false, measuring: 'clear', free: true, code: true, room: true, disk: true, fits: () => true, needs: () => 4.5e9, ...look };
   const log = [];
   const files = new Map(have.map((k) => [items[k].hash, CONTENT]));
   let at = 0;
@@ -39,7 +39,7 @@ function bench({ count = 3, items = itemsOf(count), have = [], look = {}, on = {
   const number = (hash) => items.findIndex((item) => item.hash === hash);
   const note = (what, k) => { log.push(k === undefined ? what : `${what} ${k}`); on[what]?.(world, k, bench_); };
   const place = {
-    admit(spec) { note('admit', items.findIndex((item) => item.spec.spot === spec)); const fits = world.fits(items.findIndex((item) => item.spec.spot === spec)); return { fits, workers: 5, maxBytes: 1e9, needed: 4.5e9, limit: 3.2e9, decisions: 1, hands: [1, 1] }; },
+    admit(spec) { const k = items.findIndex((item) => item.spec.spot === spec); note('admit', k); return { fits: world.fits(k), workers: 5, maxBytes: 1e9, needed: world.needs(k), limit: 3.2e9, decisions: 1, hands: [1, 1] }; },
     free: () => world.free,
     async settle() { note('settle'); assert.equal(world.free, true, 'what it ends is nothing of the user\'s'); await world.settling?.promise; ticket += 1; return ticket; },
     take(given) {
@@ -59,14 +59,15 @@ function bench({ count = 3, items = itemsOf(count), have = [], look = {}, on = {
     children: () => children,
   };
   bench_.batch = startLibraryBatch({
-    items, place, clock, playing: () => world.game, codeSame: () => world.code,
+    items, place, clock, playing: () => world.game, codeSame: () => { note('code'); return world.code; },
     measuring: () => { note('measuring'); return world.measuring; },
     store: {
       read(hash) { note('read', number(hash)); return files.get(hash) ?? null; },
-      makeRoom({ keep, hash, incoming }) { assert.equal(keep.size, items.length); note('room', hash === undefined ? undefined : number(hash)); if (hash === undefined) assert.equal(incoming, 0); else assert.ok(incoming > 0); return world.room; },
+      makeRoom({ keep, hash, incoming }) { assert.deepEqual([...keep], items.map((item) => item.hash)); note('room', hash === undefined ? undefined : number(hash)); assert.equal(incoming, hash === undefined ? 0 : fileBytes(CONTENT)); return world.room; },
       write(hash, content) { note('write', number(hash)); if (world.disk) files.set(hash, content); return world.disk; },
     },
-    solve(worker, { spec, admitted, signal }) {
+    solve(worker, { spec, admitted, signal, clock: given }) {
+      assert.equal(given, clock);
       const k = items.findIndex((item) => item.spec === spec);
       assert.equal(admitted.workers, 5);
       const one = { k, worker, signal, ...deferred() };
@@ -118,13 +119,13 @@ test('an item that is there already is not solved; one that came meanwhile is no
 });
 
 test('an item that does not fit this machine is passed over with what it needs, however many there are', async () => {
-  const b = bench({ count: 7, look: { fits: (k) => k === 5 } });
+  const b = bench({ count: 7, look: { fits: (k) => k === 5, needs: (k) => [4.5e9, 3.5e9, 4.7e9, 3.6e9, 4.6e9][k] ?? 3.3e9 } });
   await turns(120);
   assert.deepEqual(b.did('start'), ['start 5']);
   b.solving().resolve({ content: CONTENT });
   await b.batch.ended;
   const { state, done, failed, skipped } = b.batch.status();
-  assert.deepEqual({ state, done, failed, skipped }, { state: 'done', done: 1, failed: 0, skipped: [{ config: 'even', items: 4, needed: 4.5e9, limit: 3.2e9 }, { config: 'odd', items: 2, needed: 4.5e9, limit: 3.2e9 }] });
+  assert.deepEqual({ state, done, failed, skipped }, { state: 'done', done: 1, failed: 0, skipped: [{ config: 'even', items: 4, needed: 4.7e9, limit: 3.2e9 }, { config: 'odd', items: 2, needed: 3.6e9, limit: 3.2e9 }] }, 'of each configuration, what its largest needs');
   assert.deepEqual(b.did('take').length, 1);
 });
 
@@ -220,12 +221,22 @@ test('a request that comes in the very step after the place was looked at finds 
   }
 });
 
-test('a measurement run is looked for once more in the step that starts the child', async () => {
-  for (const said of ['open', 'unknown']) {
-    const b = bench({ on: { start: (world) => { world.measuring = said; } } });
+test('a measurement run and a game are looked for once more in the step that starts the child', async () => {
+  for (const [change, waiting] of [[{ measuring: 'open' }, 'locked'], [{ measuring: 'unknown' }, 'locked'], [{ game: true }, 'game']]) {
+    const b = bench({ on: { start: (world) => { Object.assign(world, change); } } });
     await turns();
     assert.deepEqual(b.did('take', 'start', 'end', 'release', 'write'), ['take', 'start 0', 'end 0', 'release']);
-    assert.deepEqual(told(b), { ...RUNNING, state: 'waiting', waiting: 'locked' });
+    assert.deepEqual(told(b), { ...RUNNING, state: 'waiting', waiting });
+    await b.batch.stop();
+  }
+});
+
+test('what begins while the code on the disk is read keeps the child from being made', async () => {
+  for (const [change, waiting] of [[{ game: true }, 'game'], [{ measuring: 'open' }, 'locked'], [{ free: false }, 'place']]) {
+    const b = bench({ on: { code: (world) => { Object.assign(world, change); } } });
+    await turns();
+    assert.deepEqual(b.did('code', 'take', 'start'), ['code'], waiting);
+    assert.deepEqual(told(b), { ...RUNNING, state: 'waiting', waiting });
     await b.batch.stop();
   }
 });
@@ -285,7 +296,17 @@ test('a disk that does not take an item, and a limit the bundle alone is past, e
   assert.deepEqual(full.did('room', 'write'), ['room', 'room 0'], 'asked as it starts and before the write, which was not made');
   const atOnce = bench({ look: { room: false } });
   await atOnce.batch.ended;
-  assert.deepEqual([told(atOnce).code, atOnce.did('take')], ['FULL', []]);
+  assert.deepEqual([told(atOnce), atOnce.did('take')], [{ state: 'failed', code: 'FULL', waiting: null, done: 0, failed: 0 }, []]);
+});
+
+test('something that throws against its word ends the batch as a failure, and leaves no child', async () => {
+  for (const what of ['room', 'read', 'write']) {
+    const b = bench({ on: { [what]: () => { throw new TypeError('a defect'); } } });
+    await turns();
+    b.solving()?.resolve({ content: CONTENT });
+    await b.batch.ended;
+    assert.deepEqual([told(b), b.children()], [{ state: 'failed', code: 'SOLVER', waiting: null, done: 0, failed: 0 }, 0], what);
+  }
 });
 
 test('once the code on the disk was written anew nothing more is written: not a solved item, nor a failure counted', async () => {
@@ -421,6 +442,22 @@ test('how long is left: by the reference machine at first, by this one once thre
   assert.equal(left()[0], 0);
 });
 
+test('what was gone through is not left, from the very step it is counted in: there already, passed over, or failed', async () => {
+  const left = ({ batch }) => batch.status().leftMs;
+  const there = bench({ count: 4, have: [0] });
+  assert.deepEqual([there.batch.status().done, left(there)], [1, 30_000]);
+  const large = bench({ count: 4, look: { fits: (k) => k > 0 } });
+  assert.deepEqual([large.batch.status().skipped[0].items, left(large)], [1, 30_000]);
+  const both = bench({ count: 5, look: { fits: (k) => k > 2 } });
+  await turns();
+  assert.deepEqual([both.batch.status().skipped.map(({ items }) => items), left(both)], [[2, 1], 20_000], 'of every configuration');
+  const over = bench({ count: 9 });
+  for (const good of [false, true, false, false, false]) { await turns(); over.solving().resolve(good ? { content: CONTENT } : { failed: 'SOLVER_INTERNAL' }); }
+  await over.batch.ended;
+  assert.deepEqual([told(over).failed, told(over).done, left(over)], [4, 1, 40_000]);
+  for (const b of [there, large, both]) await b.batch.stop();
+});
+
 test('stopped between two items, nothing is left of the one before', async () => {
   const b = bench({ count: 2, have: [0, 1] });
   while (b.batch.status().done < 1) await Promise.resolve();
@@ -477,6 +514,24 @@ test('a bundle of two small spots: made, made again to the same bytes, and one t
   const last = started({ items, store: stores[1], place: again });
   await last.ended;
   assert.deepEqual([last.status().done, again.made.length], [2, 0]);
+});
+
+test('where there is no more room, what the bundle has already stays and what is not of it goes, however long ago each was used', async () => {
+  const items = [small(['Kc', 'Kd', '4h']), small(['Ac', 'Ad', '5c'])];
+  const files = createLibraryStore({ dir: path.join(root, 'four') });
+  const at = ({ hash }) => path.join(root, 'four', 'v1', 'items', hash.slice(0, 2), `${hash}.bin`);
+  await started({ items: [items[0]], store: files, place: onePlace() }).ended;
+  const other = presetItem();
+  assert.equal(files.write(other.hash, madeUpItem(other)), true);
+  fs.utimesSync(at(items[0]), new Date(1e12), new Date(1e12));
+  // (Exactly what the first of them, which is the oldest file, and the second take.)
+  let second = 0;
+  const store = { ...files, makeRoom: (given) => { second = given.incoming; return files.makeRoom({ ...given, maxBytes: given.hash === undefined ? 1e9 : fs.statSync(at(items[0])).size + given.incoming }); } };
+  const batch = started({ items, store, place: onePlace() });
+  await batch.ended;
+  assert.deepEqual([batch.status().state, batch.status().done], ['done', 2]);
+  assert.deepEqual([...items, other].map((item) => fs.existsSync(at(item))), [true, true, false]);
+  assert.equal(second, fs.statSync(at(items[1])).size);
 });
 
 test('a damaged file is solved again, and put right', async () => {
