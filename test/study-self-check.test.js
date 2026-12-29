@@ -306,6 +306,21 @@ test('#586: a process held between two readings of its clock is not given up at 
   assert.deepEqual([request.answer, it.stops], ['answered', []]);
 });
 
+test('#586: the wait is measured on a clock that a change of the date does not move', (t) => {
+  // (The check's own clock here, with timers of the test's own.)
+  const timers = [];
+  const stops = [];
+  const file = { state: refused('EPERM') };
+  const look = () => { if (file.state) throw file.state; };
+  const check = createSelfCheck({ look, checkpoint: look, momentary: (error) => isMomentaryRefusal(error, 'win32'), failed: (who) => stops.push(who),
+    confirm: () => {}, stopping: () => stops.length > 0, delay: () => PERIOD, setTimer: (run, ms) => { timers.push({ run, ms }); return timers.length; }, clearTimer: () => {} });
+  assert.throws(() => check.proveNow(), { code: 'LOCKED' });
+  const today = Date.now();
+  t.mock.method(Date, 'now', () => today + 86_400_000);
+  timers.at(-1).run();
+  assert.deepEqual([stops, timers.map(({ ms }) => ms)], [[], [SELF_CHECK_RETRY_MS, SELF_CHECK_RETRY_MS]]);
+});
+
 test('#586: an event loop held past the wait still gets one more look before the service is given up', async () => {
   const it = service();
   it.check.start();

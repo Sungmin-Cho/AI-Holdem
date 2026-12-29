@@ -2,7 +2,7 @@
 // lock's pid file or its descriptor are refused, as Windows refuses a name pending deletion (EPERM) or a file another
 // program holds without sharing (EBUSY). Unlike refuse-record-preload.mjs it tells the places apart. HOLDEM_TEST_OWN_FILES
 // is `{ training, flag, log }`: the store's `.training`, and two files of the test's own. While the flag file exists its
-// text is `<place> <code>`:
+// text is `<place> <code>`, or `<place> <code> once` for a refusal that removes the flag file as it is made:
 //   read:descriptor, read:lock  an open for reading of study-service.json, of study.lock.d/pid
 //   open:descriptor             an open of study-service.json for writing (the descriptor written anew)
 //   write:descriptor            the write to that descriptor, after it was cut to nothing
@@ -38,8 +38,9 @@ if (given) {
     } catch { return null; }
   };
   let stopped = false;
-  const asked = () => { if (stopped) return null; try { const [place, code] = fs.readFileSync(flag, 'utf8').trim().split(' '); return { place, code }; } catch { return null; } };
-  const refuse = ({ place, code }, syscall, file) => {
+  const asked = () => { if (stopped) return null; try { const [place, code, once] = fs.readFileSync(flag, 'utf8').trim().split(' '); return { place, code, once: once === 'once' }; } catch { return null; } };
+  const refuse = ({ place, code, once }, syscall, file) => {
+    if (once) fs.rmSync(flag, { force: true });
     fs.appendFileSync(log, `${place} ${Date.now()}\n`);
     throw Object.assign(new Error(`${code}: refused, ${syscall} '${file}'`), { code, syscall, path: String(file) });
   };

@@ -5,8 +5,9 @@ import net from 'node:net';
 /**
  * `requests`: `{ method, path, headers, body }`, the body an object sent as JSON. Resolves with their answers, in order, each
  * `{ status, text }`. Rejects when the connection ends before all of them are there, or when they are not there in `ms`.
+ * `onAnswers(n)` is told how many are there each time more of them has come.
  */
-export function pipelined(port, requests, { ms = 60_000 } = {}) {
+export function pipelined(port, requests, { ms = 60_000, onAnswers = () => {} } = {}) {
   const answers = (text) => {
     const out = [];
     for (let at = 0; ;) {
@@ -26,7 +27,7 @@ export function pipelined(port, requests, { ms = 60_000 } = {}) {
     const short = (why) => end(reject, new Error(`${why} with ${answers(text).length} of ${requests.length} answers`));
     const timer = setTimeout(() => short(`${ms} ms went by`), ms);
     socket.setEncoding('utf8');
-    socket.on('data', (chunk) => { text += chunk; const got = answers(text); if (got.length === requests.length) end(resolve, got); });
+    socket.on('data', (chunk) => { text += chunk; const got = answers(text); onAnswers(got.length); if (got.length === requests.length) end(resolve, got); });
     socket.on('error', (error) => end(reject, error));
     socket.on('close', () => short('the connection ended'));
     socket.write(requests.map(({ method = 'GET', path, headers = {}, body }) => {

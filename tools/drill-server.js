@@ -560,7 +560,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           nowhereElse(query);
           nowhereElse(fields.filter(([key, value]) => typeof value !== 'string' || !LAB_FLOP_FIELDS.has(key)));
           // The store's ownership was proved before the request was taken up and is proved again as content leaves (the lab's
-          // gate): nothing that is read or worked out between the two leaves without that second proof.
+          // gate): whatever is read or worked out between the two, nothing the gate guards leaves without that second proof.
           typedBody(body, ...(route === 'spot' && ofPlayers ? LAB_THREEWAY_SPOT : labFieldsOf(route, body)));
           // What a hand was played for, or that its ante is taken, is no part of asking for a spot with a preflop solve's ranges.
           if (route === 'hand-spot' && body.ranges !== undefined && (body.prizes !== undefined || body.ante !== undefined)) fail('USAGE');

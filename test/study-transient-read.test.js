@@ -25,7 +25,7 @@ const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street
 const absent = (file) => { try { fs.lstatSync(file); return false; } catch (error) { return error.code === 'ENOENT'; } };
 
 // A child serving a new store. `refuse(place, code)` begins refusals and `lift()` ends them; `count(place)` is how many
-// there were.
+// there were. `refuse(place, code, 'once')` is one refusal that is over by itself.
 async function serve(t, { settleReads = !WIN32, ...options } = {}) {
   const storeDir = createOwnedTempDir('holdem-study-moment');
   const training = path.join(storeDir, '.training');
@@ -55,7 +55,7 @@ async function serve(t, { settleReads = !WIN32, ...options } = {}) {
   // Waits for what only a service that goes on can do: one that stopped is told of at once, by its own words.
   const sees = (predicate) => until(() => { if (predicate()) return true; assert.equal(stopped(), null, child.stderr()); return false; });
   return { ...child, storeDir, training, first, written, ask, lines, stopped, sees,
-    refuse: (place, code) => fs.writeFileSync(flag, `${place} ${code}`),
+    refuse: (place, code, once = '') => fs.writeFileSync(flag, `${place} ${code} ${once}`),
     lift: () => fs.rmSync(flag, { force: true }),
     count: (place) => lines().filter(({ what }) => what === place).length,
     exposures: () => fs.existsSync(path.join(training, 'grid-exposures.json')) };
@@ -67,30 +67,32 @@ test('#586: a service whose own files are refused for a moment stays, and answer
     assert.equal(it.stopped(), null, where);
     assert.equal(it.written().instanceId, it.first.instanceId, where);
   };
+  // `place` is refused at two looks and `begin` done meanwhile, `still` holding at the second. On Windows one look is two
+  // PowerShell children and has no limit a test could count on: the second could come after the four seconds the service has,
+  // which would then rightly stop. There the refusal is made once and is over by itself, and `still` is left to the others.
+  const moment = async (place, code, begin, still) => {
+    const before = it.count(place);
+    it.refuse(place, code, WIN32 ? 'once' : '');
+    const begun = begin();
+    await it.sees(() => it.count(place) >= before + (WIN32 ? 1 : 2));
+    if (!WIN32) { still(begun); it.lift(); }
+    return begun;
+  };
   // What is asked while `place` is refused is not answered however often it is looked at again, and is once it is not.
   // (On Windows a look ends with a second ACL proof: refused there, everything it read is worth nothing yet.)
   for (const [place, code] of [['read:descriptor', 'EPERM'], ['read:lock', 'EBUSY'], ...(WIN32 ? [['after:descriptor', 'EPERM']] : [])]) {
-    it.refuse(place, code);
-    const waiting = it.ask('/api/health');
-    await it.sees(() => it.count(place) >= 2);
-    assert.equal(waiting.answer, null, `${place}: answered while its files could not be read`);
-    it.lift();
+    const waiting = await moment(place, code, () => it.ask('/api/health'),
+      ({ answer }) => assert.equal(answer, null, `${place}: answered while its files could not be read`));
     const { status, body } = await waiting.done;
     assert.deepEqual([status, body?.instanceId], [200, it.first.instanceId], `${place}: ${it.stderr()}`);
     same(place);
   }
   // The descriptor is gone, or damaged, and writing it anew is refused at its open, at either ACL proof of the new file
   // (before and after it is written; on Windows, the only system that makes them), or after it was cut to nothing.
-  // (The refused proofs are made of a new file alone: by the next look the file is there and proved with the others, so once
-  // is all each can be refused.)
   const lose = () => fs.unlinkSync(descriptorPath(it.storeDir));
   const damage = () => fs.writeFileSync(descriptorPath(it.storeDir), '{');
-  for (const [place, code, spoil, times] of [['open:descriptor', 'EPERM', lose, 2], ...(WIN32 ? [['proof:descriptor', 'EPERM', lose, 1], ['proved:descriptor', 'EPERM', lose, 1]] : []), ['write:descriptor', 'EBUSY', damage, 2]]) {
-    it.refuse(place, code);
-    spoil();
-    await it.sees(() => it.count(place) >= times);
-    if (times > 1) assert.equal(it.written(), null, place);
-    it.lift();
+  for (const [place, code, spoil] of [['open:descriptor', 'EPERM', lose], ...(WIN32 ? [['proof:descriptor', 'EPERM', lose], ['proved:descriptor', 'EPERM', lose]] : []), ['write:descriptor', 'EBUSY', damage]]) {
+    await moment(place, code, spoil, () => assert.equal(it.written(), null, place));
     await it.sees(() => it.written() !== null);
     assert.equal((await it.ask('/api/health').done).status, 200, `${place}: ${it.stderr()}`);
     same(place);
@@ -122,19 +124,15 @@ test('#586: a service whose own files are refused for a moment stays, and answer
   fs.unlinkSync(path.join(it.training, 'drill-session.json'));
   // Two that hold the drill lock across a wait, and a stop behind them, heard in one turn while the files are refused: neither
   // finds the lock held by the other (the synchronous wait for it is three seconds, and ends LOCKED), and the stop is heard.
-  // (Two looks are all this waits for: on Windows one can take a second, and the service gives up after four.)
-  const refusals = it.count('read:descriptor');
-  it.refuse('read:descriptor', 'EBUSY');
-  let answers = null;
+  // (On Windows it is the first one's own look that is refused, once: the other two are heard in that same turn.)
   const current = { path: '/api/current', headers: { 'x-drill-token': it.first.drillToken } };
-  const heard = pipelined(it.first.port, [current, current,
-    { method: 'POST', path: '/internal/shutdown', headers: { 'x-study-control': it.first.controlToken }, body: { expectedInstanceId: it.first.instanceId } }])
-    .then((got) => { answers = got; }, (error) => { answers = error; });
-  await it.sees(() => it.count('read:descriptor') >= refusals + 2);
-  assert.equal(answers, null);
-  it.lift();
-  await heard;
-  assert.ok(Array.isArray(answers), `${answers} ${it.stderr()}`);
+  let answered = 0;
+  const heard = await moment(WIN32 ? 'ask:descriptor' : 'read:descriptor', 'EBUSY', () => ({ done: pipelined(it.first.port, [current, current,
+    { method: 'POST', path: '/internal/shutdown', headers: { 'x-study-control': it.first.controlToken }, body: { expectedInstanceId: it.first.instanceId } }],
+  { onAnswers: (n) => { answered = n; } }).then((answers) => ({ answers }), (error) => ({ error })) }),
+  () => assert.equal(answered, 0, 'answered while its files could not be read'));
+  const { answers, error } = await heard.done;
+  assert.ok(answers, `${error} ${it.stderr()}`);
   const [one, two, stop] = answers;
   assert.deepEqual([two, stop.status], [one, 200], JSON.stringify(answers));
   assert.notEqual(JSON.parse(one.text).code, 'LOCKED');
