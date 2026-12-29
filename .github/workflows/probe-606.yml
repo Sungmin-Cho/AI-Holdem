@@ -22,4 +22,4 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: node scripts/probe-606.mjs
         env:
-          PROBE_SECONDS: "90"
+          PROBE_SECONDS: "100"

@@ -72,31 +72,33 @@ async function withWriter(pause, read) {
   return out;
 }
 
-// 1b: only the absent answers. How long the name stays unreadable, and what else says at that moment.
+// 1c: only lstat after an absent answer, so the time is the absence itself (plus at most one call).
 async function absent(pause) {
-  const events = [];
-  let count = 0;
+  const times = [];
   let looks = 0;
   const writer = await withWriter(pause, () => {
     for (const file of files) {
       looks += 1;
-      const exact = look(file);
-      if (exact === 'file/nlink=1' || exact === 'file/nlink=0') continue;
-      count += 1;
+      const first = look(file);
+      if (first !== 'ENOENT' && first !== 'EPERM') continue;
       const from = performance.now();
-      let listed;
-      try { listed = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith(path.basename(file))).map((name) => name.replace(/\.\d+\.tmp$/, '.tmp')); } catch (error) { listed = error.code; }
-      let opened;
-      try { fs.closeSync(fs.openSync(file, 'r')); opened = 'ok'; } catch (error) { opened = error.code; }
-      let plain;
-      try { plain = describe(fs.lstatSync(file)); } catch (error) { plain = error.code; }
+      let last = from;
+      let slowest = 0;
       let again = 0;
-      let next = look(file);
-      while (!next.startsWith('file/') && performance.now() - from < 5000) { next = look(file); again += 1; }
-      if (events.length < 20) events.push({ file: path.basename(file), first: exact, listed, opened, plain, ms: +(performance.now() - from).toFixed(2), again, then: next });
+      let next = first;
+      while (!next.startsWith('file/') && last - from < 5000) {
+        next = look(file);
+        const now = performance.now();
+        slowest = Math.max(slowest, now - last);
+        last = now;
+        again += 1;
+      }
+      times.push({ first, ms: +(last - from).toFixed(2), again, slowest: +slowest.toFixed(2), then: next });
     }
   });
-  return { phase: 'absent', pause, looks, count, events, writer };
+  const ms = times.map((t) => t.ms).sort((x, y) => x - y);
+  const q = (p) => ms[Math.min(ms.length - 1, Math.floor(p * ms.length))];
+  return { phase: 'gap', pause, looks, count: times.length, p50: q(0.5), p90: q(0.9), max: ms.at(-1), times: times.slice(0, 40), writer };
 }
 
 // 2: the product's reader, remembering what its last looks said when it answers anything but a full replay.
@@ -140,12 +142,12 @@ async function product(pause) {
 }
 
 console.log(`PROBE606 env ${JSON.stringify({ platform: process.platform, node: process.version, uv: process.versions.uv, cpus: os.cpus().length })}`);
-for (const busy of [true, false]) {
+for (const busy of [false, true]) {
   const burners = busy
     ? os.cpus().map(() => spawn(process.execPath, ['-e', `const stop = Date.now() + ${SECONDS * 4000 + 10000}; while (Date.now() < stop);`], { stdio: 'ignore' }))
     : [];
   try {
-    for (const pause of [1, 0, 1]) console.log(`PROBE606 ${JSON.stringify({ busy, ...await absent(pause) })}`);
+    for (const pause of [0, 1, 0, 1]) console.log(`PROBE606 ${JSON.stringify({ busy, ...await absent(pause) })}`);
   } finally { for (const burner of burners) burner.kill(); }
 }
 fs.rmSync(store, { recursive: true, force: true });
