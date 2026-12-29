@@ -29,16 +29,22 @@ function delay(ms,signal,schedule,cancel) {
   let timer;
   return abortable(new Promise(resolve=>{timer=schedule(resolve,ms);}),signal).finally(()=>cancel(timer));
 }
-export async function recoverFinalSnapshot({getSnapshot,signal=new AbortController().signal,schedule=setTimeout,cancel=clearTimeout}) {
+// The stream's wait before its next attempt, after `failures` in a row.
+function retryDelay(failures,random) {
+  return Math.min(15000,Math.min(15000,1500*2**Math.min(failures-1,4))*(.8+.4*random()));
+}
+// Up to five asks, eight seconds each; null when none gave the snapshot. The record page (`record`, #499) waits
+// between them as the stream does, asks no more after a refusal for good, and needs a view it can show.
+export async function recoverFinalSnapshot({getSnapshot,signal=new AbortController().signal,schedule=setTimeout,cancel=clearTimeout,random=Math.random,record=false}) {
   for(let attempt=0;attempt<5&&!signal.aborted;attempt++) {
     const current=new AbortController();
     const abort=()=>current.abort();signal.addEventListener('abort',abort,{once:true});
     const timer=schedule(abort,8000);
     try {
       const snapshot=await abortable(Promise.resolve().then(()=>getSnapshot({signal:current.signal})),current.signal);
-      if(snapshot && Object.hasOwn(snapshot,'view'))return snapshot;
-    } catch {} finally {cancel(timer);signal.removeEventListener('abort',abort);current.abort();}
-    if(attempt<4&&!signal.aborted)try{await delay(3000,signal,schedule,cancel);}catch{return null;}
+      if(snapshot && (record?snapshot.view:Object.hasOwn(snapshot,'view')))return snapshot;
+    } catch(error) {if(record && TERMINAL_CODES.has(error?.code))return null;} finally {cancel(timer);signal.removeEventListener('abort',abort);current.abort();}
+    if(attempt<4&&!signal.aborted)try{await delay(record?retryDelay(attempt+1,random):3000,signal,schedule,cancel);}catch{return null;}
   }
   return null;
 }
@@ -96,8 +102,7 @@ export function eventStream(endpoint,{request=appFetch,schedule=setTimeout,cance
       if(lifetime.signal.aborted)return;
       if(fatal){try{await stream.onfatal?.(fatal,{signal:lifetime.signal});}catch{}return;}
       failures+=1;stream.onerror?.();stream.onretry?.(failures);
-      const base=Math.min(15000,1500*2**Math.min(failures-1,4));
-      const wait=Math.max(status===429?5000:0,Math.min(15000,base*(.8+.4*random())));
+      const wait=Math.max(status===429?5000:0,retryDelay(failures,random));
       try{await delay(wait,lifetime.signal,schedule,cancel);}catch{return;}
     }
   })();

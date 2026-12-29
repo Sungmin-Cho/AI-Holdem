@@ -2490,9 +2490,19 @@ function applyMessage(m) {
   const contiguous = m.revision === revision + 1;
   revision = m.revision; render(m, contiguous);
 }
+// The record of an ended game. This document shows one game, the one its address names, and whoever
+// leaves that game takes the document away (lobby.js, join.js), so a late answer paints nothing else.
+async function openRecord() {
+  $('action-status').textContent='기록을 불러오는 중…';
+  try {
+    const snapshot=await recoverFinalSnapshot({getSnapshot,record:true});
+    if(!snapshot)throw new Error('AUTHORITY_UNAVAILABLE');
+    ui.sessionEnded=true;renderSnapshot(snapshot);paintEndedControls();setConn(false,'게임 종료');$('action-status').textContent='종료된 게임 기록입니다.';
+  } catch {showBootError('기록을 불러오지 못했습니다.');}
+}
 if (!token) showBootError('접속 토큰이 없습니다. 게임에서 제공한 접속 링크를 다시 열어 주세요.');
 else if (appGameId && new URLSearchParams(location.search).get('terminal') === '1') {
-  try { const snapshot=await getSnapshot();ui.sessionEnded=true;renderSnapshot(snapshot);paintEndedControls();setConn(false,'게임 종료');$('action-status').textContent='종료된 게임 기록입니다.'; } catch {showBootError('기록을 불러오지 못했습니다.');}
+  await openRecord();
 }
 else {
   const es = appGameId ? eventStream('events?after=0', { request: appFetch }) : new EventSource(`/api/events?${new URLSearchParams({ token, after: '0' })}`);

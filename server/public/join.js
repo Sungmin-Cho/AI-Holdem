@@ -155,8 +155,12 @@ async function poll() {
       ? '게임 준비 중'
       : '호스트가 시작하기를 기다리는 중';
     if (!$('waiting').hidden) paintWaiting(state);
-    const identity = inGame && state.game?.gameId && state.game?.gameEpoch
-      ? `${state.game.gameId}:${state.game.gameEpoch}:${state.me.viewerGeneration}` : null;
+    const identityOf = (gameEpoch) => inGame && state.game?.gameId && gameEpoch
+      ? `${state.game.gameId}:${gameEpoch}:${state.me.viewerGeneration}` : null;
+    // #499: a poll without an epoch could not read it just now, which says nothing against the table that is
+    // shown (the lobby's rule, #486). Another game, viewer or seat still takes that table away.
+    const kept = !state.game?.gameEpoch && tableIdentity !== null && identityOf(tableGame?.gameEpoch) === tableIdentity;
+    const identity = kept ? tableIdentity : identityOf(state.game?.gameEpoch);
     if (identity !== tableIdentity) {
       // Remove the old document and its SSE/card/receipt state before any new game.
       const table = document.createElement('iframe');table.id='table';table.title='홀덤 테이블';

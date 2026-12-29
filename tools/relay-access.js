@@ -42,14 +42,31 @@ const LOCK_MAX_BYTES = 64 * 1024;
 // lstat/fstat identity match is the fallback. `maxBytes` bounds the allocation. Bytes plus
 // dev/ino and bytes detect ordinary replacements; no descriptor is retained across the
 // request, so recycled inodes or an in-place change-and-restore do not prove continuity.
+//
+// #499: the engine and the relay replace these files whole, so one read can meet a replacement
+// between its own steps. Only that shape is read again, from a new lstat and through every check
+// (readPrivateJson's rule, tools/app-files.js): a regular file of an allowed size that lost its
+// link, or that is not the one lstat named. This is one observation taken again, not a second
+// chance for the request: `same` still compares it with what the capture pinned.
+const READ_ATTEMPTS = 5;
+const READ_BUDGET_MS = 1_000;
 function readPinned(file, missing, bad, maxBytes = Infinity) {
+  const started = performance.now();
+  for (let attempt = 1; ; attempt += 1) {
+    const read = readPinnedOnce(file, missing, bad, maxBytes);
+    if (read) return read;
+    if (attempt === READ_ATTEMPTS || performance.now() - started >= READ_BUDGET_MS) throw deny(bad);
+  }
+}
+// The file, or null when it was replaced while it was being read.
+function readPinnedOnce(file, missing, bad, maxBytes) {
   let before;
   try {
     before = fs.lstatSync(file, { bigint: true });
   } catch (error) {
     throw deny(error.code === 'ENOENT' ? missing : bad);
   }
-  if (!before.isFile() || before.nlink !== 1n || before.size > maxBytes) throw deny(bad);
+  if (!before.isFile() || before.nlink > 1n || before.size > maxBytes) throw deny(bad);
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW | NONBLOCK);
@@ -58,8 +75,8 @@ function readPinned(file, missing, bad, maxBytes = Infinity) {
   }
   try {
     const stat = fs.fstatSync(fd, { bigint: true });
-    if (!stat.isFile() || stat.nlink !== 1n || stat.size > maxBytes
-      || stat.dev !== before.dev || stat.ino !== before.ino) throw deny(bad);
+    if (!stat.isFile() || stat.nlink > 1n || stat.size > maxBytes) throw deny(bad);
+    if (stat.nlink !== 1n || stat.dev !== before.dev || stat.ino !== before.ino) return null;
     const size = Number(stat.size);
     const buf = Buffer.alloc(size);
     let offset = 0;

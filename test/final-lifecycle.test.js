@@ -63,6 +63,27 @@ test('a pause click locks the table until the pause settles, and closing the men
 
 // #486: a poll can carry a null epoch (the app could not read the state file at that moment). A frame attached with it
 // is refused for good, and the lobby does not attach the same game twice.
+// #499 A and D: the table page's document belongs to one game (its address names it), and leaving the
+// game takes the document away, so an answer it still waits for has no screen to paint. A poll that
+// cannot read the epoch says nothing about the game, so it does not take the document away.
+test('#499 the participant page keeps its table while the epoch is unread, and replaces it for anything that did change',async()=>{
+ const dom=elements(),source=fs.readFileSync(new URL('../server/public/join.js',import.meta.url),'utf8');let state;
+ const context={...dom,sessionStorage:{getItem:()=> 'fixture'},fetch:async()=>({ok:true,json:async()=>state}),polling:false,fails:0,latest:null,tableIdentity:null,summaryIdentity:null,finalSummary:null,finalPanelKey:null,tableGame:null,binds:0,paintFinal(){},loadSummary(){},paintProvider(){},paintWaiting(){},bindBridge(){context.binds+=1;},repaintContext(){}};
+ vm.createContext(context);vm.runInContext(source.slice(source.indexOf('async function poll()'),source.indexOf("$('join-form').onsubmit")),context);
+ const poll=async({gameId='one',gameEpoch='epoch',viewerGeneration=1,playerId='h1',status='ended'}={})=>{state={me:{roomRole:'seated',playerId,viewerGeneration},room:{status:'locked'},game:{state:status,gameId,gameEpoch,final:null}};await context.poll();assert.equal(context.fails,0);return dom.$('table');};
+ assert.equal((await poll({gameEpoch:null})).getAttribute('src'),null,'no table before the first epoch');
+ const table=await poll(),src=table.src;assert.match(src,/appGame=one&epoch=epoch&terminal=1/);
+ const binds=context.binds;
+ assert.equal(await poll({gameEpoch:null}),table);assert.equal(table.src,src);assert.equal(await poll(),table);assert.equal(context.binds,binds);
+ assert.deepEqual({...context.tableGame},{gameId:'one',gameEpoch:'epoch'});
+ for(const [label,change] of [['another game',{gameId:'two'}],['another viewer generation',{viewerGeneration:2}],['no seat',{playerId:null}],['the lobby',{status:'lobby'}]]) {
+  const kept=await poll();assert.match(kept.src,/appGame=one/);
+  const next=await poll({...change,gameEpoch:null});
+  assert.notEqual(next,kept,label);assert.equal(next.getAttribute('src'),null,label);assert.equal(context.tableGame,null,label);
+ }
+ const before=await poll();const after=await poll({gameId:'two',gameEpoch:'next'});
+ assert.notEqual(after,before,'another game never gets the old document');assert.match(after.src,/appGame=two&epoch=next/);
+});
 test('#486 the lobby attaches the table once the game epoch is known, and keeps it when a later poll has none',()=>{
  for(const [state,terminal] of [['playing',''],['paused',''],['completed','&terminal=1']]){
   const dom=elements(),source=fs.readFileSync(new URL('../server/public/lobby.js',import.meta.url),'utf8');const loads=[];
