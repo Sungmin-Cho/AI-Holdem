@@ -92,15 +92,15 @@ test('unless it is told, a service started when its process did: not when the wa
 });
 
 test('each record of a file is looked at, and its text when every record is the same', () => {
-  for (const field of ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']) {
+  for (const field of ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']) for (const by of [-1n, 1n]) {
     const { watch } = program();
     let moved = false;
-    // (A clock set back: written later, with an earlier time.)
-    const fsApi = { ...fs, statSync: (file, options) => { const stat = fs.statSync(file, options); if (moved && path.basename(file) === 'shared.js') stat[field] -= 1n; return stat; } };
+    // (A clock set back: written later, with an earlier time, or a later one that is still before the start.)
+    const fsApi = { ...fs, statSync: (file, options) => { const stat = fs.statSync(file, options); if (moved && path.basename(file) === 'shared.js') stat[field] += by; return stat; } };
     const code = watch({ fsApi });
     assert.equal(code.same(), true, field);
     moved = true;
-    assert.equal(code.same(), false, field);
+    assert.equal(code.same(), false, `${field} ${by}`);
   }
   const { watch } = program();
   let copied = false;

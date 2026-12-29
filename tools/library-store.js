@@ -77,7 +77,7 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
       // Looked at again: where a link cannot be refused, one put there meanwhile was followed. (Not by its device: Windows may name
       // another for a path than for a descriptor.)
       const after = fsApi.lstatSync(file, { bigint: true });
-      if (!plain(after) || before.ino !== stat.ino || after.ino !== stat.ino) throw new Error('not one plain file');
+      if (!plain(stat) || !plain(after) || before.ino !== stat.ino || after.ino !== stat.ino) throw new Error('not one plain file');
       const size = Number(stat.size);
       const bytes = Buffer.alloc(size + 1);
       let length = 0;
@@ -133,7 +133,7 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
     const out = [];
     if (!levels.every(isFolder)) return out;
     for (const folder of fsApi.readdirSync(items)) {
-      if (!isFolder(path.join(items, folder))) continue;
+      if (!/^[0-9a-f]{2}$/.test(folder) || !isFolder(path.join(items, folder))) continue;
       for (const name of fsApi.readdirSync(path.join(items, folder))) {
         const hash = name.slice(0, -4);
         if (!isHash(hash) || path.join(items, folder, name) !== fileOf(hash)) continue;

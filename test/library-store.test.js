@@ -203,20 +203,18 @@ test('a file that became a link between the look and the open is no item, whatev
   const file = place(dir, A.hash, GOOD);
   const real = path.join(outside, 'real.bin');
   fs.writeFileSync(real, GOOD);
-  let looks = 0;
-  const reads = [];
+  const did = [];
   // Opening gives the other file, as it does where a link cannot be refused, with the first one's inode (another volume may have
-  // the same number); only the second look at the path sees a link.
+  // the same number); the path is a link from the moment it is opened.
   const inode = fs.lstatSync(file, { bigint: true }).ino;
   const as = (stat, change) => Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, change);
   const fsApi = { ...fs,
-    lstatSync: (at, options) => { const stat = fs.lstatSync(at, options); if (at !== file) return stat; looks += 1; return looks % 2 === 1 ? stat : Object.assign(as(stat), { isFile: () => false, isSymbolicLink: () => true }); },
-    openSync: (at, ...rest) => fs.openSync(at === file ? real : at, ...rest),
+    lstatSync: (at, options) => { const stat = fs.lstatSync(at, options); if (at !== file) return stat; const link = did.includes('open'); did.push('look'); return link ? Object.assign(as(stat), { isFile: () => false, isSymbolicLink: () => true }) : stat; },
+    openSync: (at, ...rest) => { did.push('open'); return fs.openSync(at === file ? real : at, ...rest); },
     fstatSync: (fd, options) => as(fs.fstatSync(fd, options), { ino: inode }),
-    readSync: (...args) => { reads.push(args.length); return fs.readSync(...args); } };
+    readSync: (...args) => { did.push('read'); return fs.readSync(...args); } };
   assert.equal(createLibraryStore({ dir, fsApi }).read(A.hash), null);
-  assert.equal(looks, 2);
-  assert.deepEqual(reads, [], 'nothing of it was read');
+  assert.deepEqual(did, ['look', 'open', 'look'], 'nothing of it was read');
 });
 
 test('a file whose path and whose descriptor give another device is an item (Windows may say so); another inode is not', () => {
@@ -226,12 +224,12 @@ test('a file whose path and whose descriptor give another device is an item (Win
   const store = (change) => createLibraryStore({ dir, fsApi: { ...fs, fstatSync: (fd, options) => { const stat = fs.fstatSync(fd, options); return as(stat, change(stat)); } } });
   assert.deepEqual(store((stat) => ({ dev: stat.dev + 1n })).read(A.hash), content);
   assert.equal(store((stat) => ({ ino: stat.ino + 1n })).read(A.hash), null);
-  // Replaced before it was opened, or after.
-  for (const which of [1, 2]) {
-    let looks = 0;
-    const fsApi = { ...fs, lstatSync: (at, options) => { const stat = fs.lstatSync(at, options); if (at !== fileOf(dir, A.hash)) return stat; looks += 1; return looks === which ? as(stat, { ino: stat.ino + 1n }) : stat; } };
-    assert.equal(createLibraryStore({ dir, fsApi }).read(A.hash), null, `look ${which}`);
-    assert.equal(looks, 2);
+  // Replaced before it was opened, or after: whichever of the three has the larger number.
+  for (const [before, opened, after] of [[7n, 8n, 8n], [8n, 7n, 7n], [8n, 8n, 7n], [7n, 7n, 8n], [7n, 8n, 7n], [8n, 7n, 8n], [7n, 7n, 7n]]) {
+    const inodes = [before, after];
+    const fsApi = { ...fs, lstatSync: (at, options) => { const stat = fs.lstatSync(at, options); return at === fileOf(dir, A.hash) ? as(stat, { ino: inodes.shift() }) : stat; }, fstatSync: (fd, options) => as(fs.fstatSync(fd, options), { ino: opened }) };
+    assert.deepEqual(createLibraryStore({ dir, fsApi }).read(A.hash), before === opened && opened === after ? content : null, `${before} ${opened} ${after}`);
+    assert.equal(inodes.length, 0);
   }
 });
 
@@ -253,6 +251,17 @@ test('a file that grows while it is read is no item; one that cannot be closed i
   assert.deepEqual(createLibraryStore({ dir, fsApi: { ...fs, closeSync: (fd) => { fs.closeSync(fd); throw Object.assign(new Error('EIO'), { code: 'EIO' }); } } }).read(A.hash), content);
 });
 
+test('a file that is too large by the time it is open is not read, whatever its path said before and after', () => {
+  const { dir } = fresh();
+  place(dir, A.hash, GOOD);
+  const reads = [];
+  const store = (size) => createLibraryStore({ dir, fsApi: { ...fs, fstatSync: (...args) => Object.assign(fs.fstatSync(...args), size === null ? {} : { size }), readSync: (...args) => { reads.push(args[3]); return fs.readSync(...args); } } });
+  assert.equal(store(2n ** 21n).read(A.hash), null);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(store(null).read(A.hash), content);
+  assert.ok(reads.length > 0);
+});
+
 test('a folder of the library that is a link is neither read, written nor cleared', () => {
   for (const depth of [0, 1, 2, 3]) {
     const { dir, outside } = fresh();
@@ -270,6 +279,17 @@ test('a folder of the library that is a link is neither read, written nor cleare
     assert.equal(store.write(A.hash, content), false, `level ${depth}`);
     assert.equal(store.makeRoom({ keep: new Set(), hash: B.hash, incoming: 10, maxBytes: 10 }), true, `level ${depth}`);
     assert.deepEqual(picture(outside), before, `level ${depth}`);
+  }
+});
+
+test('nor is anything made past it, when what it leads to is empty', () => {
+  for (const depth of [0, 1, 2, 3]) {
+    const { dir, outside } = fresh();
+    const levels = [dir, path.join(dir, 'v1'), path.join(dir, 'v1', 'items'), path.join(dir, 'v1', 'items', A.hash.slice(0, 2))];
+    fs.mkdirSync(path.dirname(levels[depth]), { recursive: true });
+    if (!linked(outside, levels[depth], WINDOWS ? 'junction' : 'dir')) return;
+    const store = createLibraryStore({ dir });
+    assert.deepEqual([store.write(A.hash, content), store.read(A.hash), fs.readdirSync(outside)], [false, null, []], `level ${depth}`);
   }
 });
 
@@ -455,6 +475,17 @@ test('past the limit the ones written longest ago go, whichever were read since,
   assert.equal(LIBRARY_STORE.maxBytes, 20e9);
 });
 
+test('files of different sizes go by age alone, each making the room it took', () => {
+  const [size, age] = [[300, 50, 200, 10], [2, 1, 4, 3]];
+  for (const [incoming, maxBytes, stay] of [[0, 560, '1234'], [20, 540, '134'], [0, 260, '34'], [0, 205, '3'], [0, 199, '']]) {
+    const { dir } = fresh();
+    const hashes = ['1', '2', '3', '4'].map((digit) => digit.repeat(64));
+    hashes.forEach((hash, k) => { const file = place(dir, hash, Buffer.alloc(size[k])); const at = new Date(1e12 + age[k] * 1000); fs.utimesSync(file, at, at); });
+    assert.equal(createLibraryStore({ dir }).makeRoom({ keep: new Set(), hash: A.hash, incoming, maxBytes }), true);
+    assert.equal(hashes.filter((hash) => fs.existsSync(fileOf(dir, hash))).map((hash) => hash[0]).join(''), stay, `${incoming} into ${maxBytes}`);
+  }
+});
+
 test('the limit is twenty gigabytes when none is named', () => {
   const { dir } = fresh();
   const file = place(dir, A.hash, GOOD);
@@ -483,6 +514,7 @@ test('what is not named as an item is neither counted nor removed', () => {
   // Beside the item itself the others are still not it: it is counted once.
   put('v1', 'items', '11', `${'1'.repeat(64)}.bin`);
   put('v1', 'items', '11', `${'1'.repeat(64)}.txt`);
+  put('v1', 'items', '11', `${'1'.repeat(64)}.bak`);
   assert.equal(store.makeRoom({ keep: new Set(['1'.repeat(64)]), incoming: 0, maxBytes: 1000 }), true);
   assert.equal(store.makeRoom({ keep: new Set(['1'.repeat(64)]), incoming: 0, maxBytes: 999 }), false);
 });
@@ -509,6 +541,12 @@ test('a file that cannot be removed still counts; one that is gone already does 
   assert.equal(createLibraryStore({ dir, fsApi: gone }).makeRoom({ keep: new Set(), hash: A.hash, incoming: 101, maxBytes: 200 }), true);
   const unread = { ...fs, readdirSync: () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); } };
   assert.equal(createLibraryStore({ dir, fsApi: unread }).makeRoom({ keep: new Set(), hash: A.hash, incoming: 0, maxBytes: 200 }), false, 'what cannot be counted is not within a limit');
+  // One folder that cannot be listed: it matters when items may be in it.
+  for (const [name, roomy] of [['backup', true], ['1', true], ['111', true], ['AB', true], ['11', false], ['ff', false]]) {
+    fs.mkdirSync(path.join(dir, 'v1', 'items', name), { recursive: true });
+    const closed = { ...fs, readdirSync: (at) => { if (path.basename(at) === name) throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); return fs.readdirSync(at); } };
+    assert.equal(createLibraryStore({ dir, fsApi: closed }).makeRoom({ keep: new Set(), hash: A.hash, incoming: 0, maxBytes: 200 }), roomy, name);
+  }
 });
 
 test('two processes that write the same item at once leave one whole file', async () => {

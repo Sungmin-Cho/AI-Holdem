@@ -107,6 +107,7 @@ test('a content is read back as it was written, in whole numbers, without a -0',
     assert.deepEqual(classes.map(([cls]) => cls), [0, 1, classes[2][0]]);
     assert.deepEqual(classes[0].slice(1, 3), [333_333, Math.round(answers[1].extra.classes[0].value * 1e3)]);
     assert.deepEqual(classes[0][4], answers[1].node.classes[0].ev.map((x) => Math.round(x * 1e3)));
+    assert.deepEqual(classes.map((row) => row[3]), answers[1].node.classes.map(({ freq }) => freq.map((x) => Math.round(x * 1e4))));
     const bytes = encodeItem(content);
     assert.deepEqual(decodeItem(bytes, item.hash), content);
     assert.deepEqual(Buffer.from(encodeItem(decodeItem(bytes, item.hash))), Buffer.from(bytes));
@@ -145,6 +146,7 @@ test('an answer that is not of the decision it was asked about is refused', () =
   refused((a) => { a[1].node.board = ['Kc', '9d', '4s']; });
   refused((a) => { a[1].node.street = 'turn'; });
   refused((a) => { a[1].node.kind = 'terminal'; });
+  refused((a) => { a[1].node.kind = 'chance'; });
   refused((a) => { a[1].node.player = 1 - a[1].node.player; });
   refused((a) => { a[1].node.pot += 0.5; });
   refused((a) => { a[1].node.toCall += 0.5; });
@@ -159,6 +161,23 @@ test('an answer that is not of the decision it was asked about is refused', () =
   refused((a) => { a[1].extra.classes.push(a[1].extra.classes[0]); });
   refused((a) => { a[1].extra.classes.reverse(); });
   refused((a) => { a[1].node.classes[0].cls = 'XX'; });
+  for (const cls of HAND_CLASSES) if (cls !== 'AKs') refused((a) => { a[1].extra.classes[1].cls = cls; });
+  // Every number of every decision, more and less than it is.
+  for (let at = 0; at < lines.length; at += 1) {
+    refused((a) => { a[at].node.player = 1 - a[at].node.player; });
+    for (const by of [0.25, -0.25]) {
+      for (const name of ['pot', 'toCall', 'base']) refused((a) => { a[at].node[name] += by; });
+      for (const side of [0, 1]) refused((a) => { a[at].node.commit[side] += by; });
+      refused((a) => { a[at].node.actions.at(-1).to += by; });
+    }
+  }
+  // The decision after a check asks the other player the very same.
+  const checked = lines.findIndex(({ path }) => path.join() === '0');
+  const [{ player: first, path: _root, from: _none, by: _way, ...asked }, { player: second, path: _checked, from: _above, by: _check, ...again }] = [lines[0], lines[checked]];
+  assert.deepEqual([asked, first === second], [again, false]);
+  const checks = { mix: (line) => line.actions.map((_, action) => (action === 0 ? 1 : 0)) };
+  assert.ok(makeItem(LIGHT.spec, end, madeUpAnswers(LIGHT, checks)));
+  refused((a) => { a[0] = a[checked]; }, LIGHT, checks);
   refused((a) => { a[1].node.classes[0].freq.pop(); });
   refused((a) => { a[1].node.classes[0].ev[0] = NaN; });
   refused((a) => { a[1].node.classes[0].ev[0] = undefined; });
@@ -170,7 +189,7 @@ test('an answer that is not of the decision it was asked about is refused', () =
   const rare = madeUpAnswers(ITEM, seldom).findLastIndex(({ node }) => node.overall === null);
   assert.ok(makeItem(ITEM.spec, end, madeUpAnswers(ITEM, seldom)));
   assert.deepEqual(makeItem(ITEM.spec, end, madeUpAnswers(ITEM, seldom).map((answer, at) => (at === rare ? { node: answer.node } : answer))), makeItem(ITEM.spec, end, madeUpAnswers(ITEM, seldom)));
-  refused((a) => { a[rare].node.reached = true; }, ITEM, seldom);
+  for (const reached of [true, undefined, null]) refused((a) => { a[rare].node.reached = reached; }, ITEM, seldom);
   refused((a) => { a[rare].node.classes = a[0].node.classes; }, ITEM, seldom);
 });
 
@@ -249,6 +268,7 @@ test('a decision that comes up in less than a thousandth shows no mix, one that 
   assert.deepEqual(rare.nodes[1].slice(1), [null, []]);
   assert.deepEqual(decodeItem(encodeItem(rare), ITEM.hash), rare);
   for (const none of ['', { length: 0 }, null, {}, 0]) refusedOf(ITEM, (content) => { Object.assign(content, structuredClone(rare)); content.nodes[1][2] = none; }, JSON.stringify(none));
+  refusedOf(ITEM, (content) => { Object.assign(content, structuredClone(rare)); content.nodes[1][2] = [[0, 1_000_000, 1, [5000, 5000], [1, 1]]]; }, 'classes of a decision that shows none');
   const shown = structuredClone(rare);
   shown.nodes[1] = [shown.nodes[1][0], [5000, 5000], [[0, 1_000_000, 1, [5000, 5000], [1, 1]]]];
   assert.throws(() => decodeItem(bytesOf(shown), ITEM.hash), INVALID);
@@ -257,6 +277,12 @@ test('a decision that comes up in less than a thousandth shows no mix, one that 
   const last = lone.nodes.length - 1;
   assert.ok(flopLines(ITEM.spec.spot)[last].from === 0);
   assert.deepEqual(lone.nodes[last], [500, null, []]);
+  // What it shows does not matter to how often it has to come up.
+  for (const [reach, whole] of [[500, true], [450, true], [448, false], [400, false], [0, false]]) {
+    const content = structuredClone(lone);
+    content.nodes[last][0] = reach;
+    if (whole) decodeItem(bytesOf(content), ITEM.hash); else assert.throws(() => decodeItem(bytesOf(content), ITEM.hash), INVALID, String(reach));
+  }
   lone.nodes[last] = [500, [5000, 5000], [[0, 1_000_000, 1, [5000, 5000], [1, 1]]]];
   assert.throws(() => decodeItem(bytesOf(lone), ITEM.hash), INVALID);
   const often = structuredClone(seldom(0.01));
@@ -295,6 +321,7 @@ test('what is at an address is that item: another spot, another spelling, or a s
   const content = madeUpItem(ITEM);
   const bytes = encodeItem(content);
   assert.throws(() => decodeItem(bytes, LIGHT.hash), INVALID);
+  assert.throws(() => decodeItem(encodeItem(madeUpItem(LIGHT)), ITEM.hash), INVALID, 'whichever of the two addresses is the larger');
   assert.throws(() => decodeItem(bytes, ITEM.hash.toUpperCase()), INVALID);
   assert.throws(() => decodeItem(new TextEncoder().encode(JSON.stringify(content, null, 1)), ITEM.hash), INVALID, 'the same content written otherwise');
   assert.throws(() => decodeItem(new TextEncoder().encode(`\uFEFF${canonicalJson(content)}`), ITEM.hash), INVALID);
