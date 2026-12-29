@@ -311,6 +311,13 @@ test('Windows: a directory of a batch has the owner, group and DACL createPrivat
     // (SDDL writes a well-known SID, such as the built-in administrator, by its short name.)
     assert.match(expected, /^O:[A-Z]{2}|^O:S-1-/);
     assert.match(expected, /D:P/, 'the reference is protected from inheritance');
+    // The comparison must tell a directory that inherits the temp root's DACL from the reference.
+    const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'holdem-plain-'));
+    try {
+      assert.notEqual(sddl(plain), expected);
+    } finally {
+      fs.rmdirSync(plain);
+    }
     const batch = fixtures.createPrivateBatch(os.tmpdir(), 3);
     try {
       for (const entry of batch) assert.equal(sddl(entry.dir), expected);

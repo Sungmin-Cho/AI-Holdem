@@ -111,6 +111,7 @@ function batchScript(dirs) {
     '$me=[System.Security.Principal.WindowsIdentity]::GetCurrent().User',
     '$acl=New-Object System.Security.AccessControl.DirectorySecurity',
     '$acl.SetOwner($me)',
+    // Windows PowerShell 5.1 made a protected DACL without this line too (#520, run 52424673764); it keeps that from being assumed.
     '$acl.SetAccessRuleProtection($true,$false)',
     "$acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($me,'FullControl','ContainerInherit,ObjectInherit','None','Allow')))",
     `foreach($p in @(${paths})) { if ([System.IO.Directory]::Exists($p)) { exit 2 }; [void][System.IO.Directory]::CreateDirectory($p,$acl) }`,
