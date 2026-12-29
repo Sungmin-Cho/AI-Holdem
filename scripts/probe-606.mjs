@@ -72,25 +72,31 @@ async function withWriter(pause, read) {
   return out;
 }
 
-// 1: the raw look. For every answer that is not "one regular file with one link", look again at once and count how
-// many more looks it takes to see the plain file again.
-async function raw(pause) {
-  const seen = {};
-  const recovery = {};
+// 1b: only the absent answers. How long the name stays unreadable, and what else says at that moment.
+async function absent(pause) {
+  const events = [];
+  let count = 0;
   let looks = 0;
   const writer = await withWriter(pause, () => {
     for (const file of files) {
       looks += 1;
-      const first = look(file);
-      if (first === 'file/nlink=1') continue;
-      bump(seen, `${path.basename(file)} ${first}`);
+      const exact = look(file);
+      if (exact === 'file/nlink=1' || exact === 'file/nlink=0') continue;
+      count += 1;
+      const from = performance.now();
+      let listed;
+      try { listed = fs.readdirSync(path.dirname(file)).filter((name) => name.startsWith(path.basename(file))).map((name) => name.replace(/\.\d+\.tmp$/, '.tmp')); } catch (error) { listed = error.code; }
+      let opened;
+      try { fs.closeSync(fs.openSync(file, 'r')); opened = 'ok'; } catch (error) { opened = error.code; }
+      let plain;
+      try { plain = describe(fs.lstatSync(file)); } catch (error) { plain = error.code; }
       let again = 0;
-      let next = first;
-      while (next !== 'file/nlink=1' && again < 1000) { next = look(file); again += 1; }
-      bump(recovery, next === 'file/nlink=1' ? (again <= 3 ? String(again) : again <= 30 ? '4-30' : '31+') : `never:${next}`);
+      let next = look(file);
+      while (!next.startsWith('file/') && performance.now() - from < 5000) { next = look(file); again += 1; }
+      if (events.length < 20) events.push({ file: path.basename(file), first: exact, listed, opened, plain, ms: +(performance.now() - from).toFixed(2), again, then: next });
     }
   });
-  return { phase: 'raw', pause, looks, seen, recovery, writer };
+  return { phase: 'absent', pause, looks, count, events, writer };
 }
 
 // 2: the product's reader, remembering what its last looks said when it answers anything but a full replay.
@@ -134,12 +140,12 @@ async function product(pause) {
 }
 
 console.log(`PROBE606 env ${JSON.stringify({ platform: process.platform, node: process.version, uv: process.versions.uv, cpus: os.cpus().length })}`);
-for (const busy of [false, true]) {
+for (const busy of [true, false]) {
   const burners = busy
     ? os.cpus().map(() => spawn(process.execPath, ['-e', `const stop = Date.now() + ${SECONDS * 4000 + 10000}; while (Date.now() < stop);`], { stdio: 'ignore' }))
     : [];
   try {
-    for (const run of [raw, product]) for (const pause of [0, 1]) console.log(`PROBE606 ${JSON.stringify({ busy, ...await run(pause) })}`);
+    for (const pause of [1, 0, 1]) console.log(`PROBE606 ${JSON.stringify({ busy, ...await absent(pause) })}`);
   } finally { for (const burner of burners) burner.kill(); }
 }
 fs.rmSync(store, { recursive: true, force: true });
