@@ -24,7 +24,7 @@ import { CONVERGED_SHARE, DISPLAY_BANDS, nodeAt, SOLUTION_LIMITS } from '../trai
 import { pairMass } from '../training/solver/cfr.js';
 import { checkBlocking, FILL_SUM, LOCK_LIMITS, lockDigest } from '../training/solver/locks.js';
 import { checkPolicyCalls, EXPLOIT_POLICY_IDS, exploitRequestHash, policyCalls, replayOf, seedPlan } from '../training/solver/exploit.js';
-import { admitThreeway, THREEWAY_DEADLINES, threewayMostEnds } from '../training/solver/threeway-limits.js';
+import { admitThreeway, THREEWAY_DEADLINES, THREEWAY_TAKES, threewayMostEnds } from '../training/solver/threeway-limits.js';
 import { editedThreewayContext, threewayPresetOptions, threewayPresetSpot } from '../training/solver/threeway-presets.js';
 import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
@@ -143,8 +143,9 @@ export const LAB_LIMITS = Object.freeze({
   ledgerEveryMs: 60 * 60_000,
   // The "last seen" time the seven-day window reads is refreshed this often while content keeps being shown.
   recentEveryMs: 60_000,
-  // The drill lock is tried, never waited for; a release that finds it busy tries again this often, this many times
-  // (three seconds in all, what the drill's own operations wait).
+  // The drill lock is tried, never waited for; a release that finds it busy (or the service unable to read its own files
+  // for a moment, #586) tries again this often, this many times
+  // (three seconds of pauses in all, what the drill's own operations wait).
   lockRetryMs: 100,
   lockRetries: 30,
   // A running solve that reports nothing for this long past its own deadline is taken for dead.
@@ -481,8 +482,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   function release(spotKeys, send, still = () => {}) {
     return patient(() => pass(spotKeys, send, still));
   }
-  // Somebody holds the drill lock right now. The gate does not wait for it (that would stall this listener): the
-  // request waits here instead, on a timer, and tries again.
+  // Somebody holds the drill lock right now, or the service cannot read its own files for a moment (its proof says LOCKED too,
+  // #586). The gate does not wait for either (that would stall this listener): the request waits here instead, on a timer,
+  // and tries again.
   async function patient(run) {
     for (let attempt = 0; ; attempt += 1) {
       try { return await run(); } catch (error) {
@@ -586,7 +588,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // the difference between one refusal and another. So there is one way out for all of it. It is decided where it is
   // written: inside the drill lock, right after the gate was seen open, from the solve as it stands then.
   // Four answers are not of this kind, for they are decided before any spot or solve is looked at, and are the same whatever
-  // a request names: LOCKED (the drill lock was not to be had, so whether a run is open is not known), STUDY_BUSY (the
+  // a request names: LOCKED (the drill lock was not to be had, so whether a run is open is not known; or the service
+  // cannot read its own files for a moment, #586, which is found once no run is open), STUDY_BUSY (the
   // drill's state cannot be read, or the gate cannot be passed at all: `say`), a refused authorization (with it the
   // service's own: the proof that the store is still its), and a body that cannot be read.
   // Whether a request is about a flop, its id says (`namesFlop`): of the spot or solve it is about, or of the solve whose place
@@ -840,7 +843,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // The order in which flop solves were asked to go on and to stop: a request to go on that waited while a later one stopped
   // the solve does not set it going again.
   let turns = 0;
-  /** A request about a flop takes its place among those to go on and to stop as it is told apart, before anything waits (`enter`, `stop`). */
+  /** A request about a flop takes its place among those to go on and to stop as it is told apart, before anything of the lab's waits (`enter`, `stop`). */
   const arrive = (send) => { send.turn ??= (turns += 1); };
   // A running solve must keep reporting: one that goes quiet past its own deadline is stopped from here.
   function watch(entry) {
@@ -1634,7 +1637,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     lastRun = runRecord({ ...mine, state, code, current: null });
   }
   /**
-   * Does `act` inside the gate, once, and only while `mine` is the run. Somebody else's drill lock is waited for. A lock that
+   * Does `act` inside the gate, once, and only while `mine` is the run. Somebody else's drill lock is waited for, and so is a
+   * moment in which the service cannot read its own files (#586). A lock that
    * could not be let go is told after `act` was done: whatever is tried again then (here, or by the gate's own retry), `act` is not.
    */
   async function inGate(mine, act) {
@@ -2126,7 +2130,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         // The bots a turn or river solve may be asked against (#487): personas of the catalog, by name.
         exploit: { policies: [...EXPLOIT_POLICY_IDS] },
         // Spots of three players (#521): what one may be made of, and how long its solve may last. A service without it makes none.
-        threeway: { ...threewayPresetOptions(), deadlineMs: { ...THREEWAY_DEADLINES } },
+        threeway: { ...threewayPresetOptions(), deadlineMs: { ...THREEWAY_DEADLINES }, takes: THREEWAY_TAKES },
         // The preflop tab (#498 PR-B1): what a request may name and how long a solve may take. A service without it has no tab.
         preflop: { seats: { min: 2, max: 9 }, stacksBb: { min: LAB_STACK_BB.min, max: LAB_STACK_BB.max }, ante: { min: LAB_ANTE_PERCENT.min, max: LAB_ANTE_PERCENT.max },
           deadlines: { headsUp: preLimits.deadlineMs.headsUp, more: preLimits.deadlineMs.more, graceMs: preLimits.graceMs },
@@ -2241,7 +2245,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     answersFlop: () => lastWasFlop,
     /**
      * Asks the gate before anything is done for a request that names a flop. What keeps it out is said there (`send.refuse`),
-     * and thrown. Its place among the requests to go on and to stop is where it came in (`send.turn`), however long it waits here.
+     * and thrown. Its place among the requests to go on and to stop is where it was told apart (`send.turn`), however long it waits here.
      */
     async enter(send) { open(); arrive(send); await passes(send, () => {}); },
     arrive,

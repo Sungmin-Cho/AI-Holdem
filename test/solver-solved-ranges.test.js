@@ -329,6 +329,10 @@ test('S6: the stacks go to the solve as they were dealt, by seat; the larger one
   assert.deepEqual(made.context.ranges.projection, ['stack']);
   const big = limp.replay.startStacks[seatOfBig] / 100;
   assert.deepEqual([made.spec.pot, made.spec.stack, made.context.ranges.played.pot, made.context.ranges.played.behind.solved], [3, Math.min(99, big === 102 ? 100 : 98), { chips: 300, solved: 3 }, 98]);
+  // (each seat's own chips are said of it)
+  const small = Object.keys(limp.replay.startStacks).find((pid) => pid !== seatOfBig);
+  assert.deepEqual(made.context.ranges.played.stacks, [[small, 'SB'], [seatOfBig, 'BB']].map(([pid, position]) => ({ position, chips: limp.replay.startStacks[pid], solved: 100 })));
+  assert.notEqual(limp.replay.startStacks[small], limp.replay.startStacks[seatOfBig]);
   // out of the range a solve takes
   for (const stacks of [[1499, 4000], [10001, 10002]]) {
     const hand = play({ stacks, act: passive }).replay;

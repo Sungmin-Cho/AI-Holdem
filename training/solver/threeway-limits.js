@@ -82,6 +82,20 @@ export function threewayHands({ street, tree, ends }, classes = THREEWAY_CLASSES
 }
 
 /**
+ * At which of the starting stacks the lab offers (threeway-presets.js) its chip spots are of a size that is solved, by street and
+ * tree: `all`, at every one (whoever is in, whatever the line and the ante); `some`, at some; at any other, none. It says what
+ * can be picked. What decides is the tree of the very spot (threewayHands), and then the ranges, the threads and the memory.
+ * test/solver-threeway-presets.test.js counts it again from the trees, of tournaments too.
+ */
+const takes = (all, some = []) => Object.freeze({ all: Object.freeze(all), some: Object.freeze(some) });
+const EVERY_DEPTH = [5, 10, 20, 40, 60, 100, 150, 200];
+export const THREEWAY_TAKES = Object.freeze({
+  flop: Object.freeze({ small: takes([5], [10]), medium: takes([5], [10]), large: takes([]) }),
+  turn: Object.freeze({ small: takes([...EVERY_DEPTH]), medium: takes([...EVERY_DEPTH]), large: takes([5, 10, 20], [40, 60]) }),
+  river: Object.freeze({ small: takes([...EVERY_DEPTH]), medium: takes([...EVERY_DEPTH]), large: takes([...EVERY_DEPTH]) }),
+});
+
+/**
  * What a spot (threeway-spot.js threewaySpotOf) takes on `threads` workers: { decisions, ends, hands, cells, bytes, perIterationMs,
  * solveMs, solveBound }. `solveBound` says what `solveMs` is:
  *   'about'      the size was solved to the target: its time, somewhat rounded up
