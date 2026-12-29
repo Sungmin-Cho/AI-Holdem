@@ -126,6 +126,7 @@ test('every simplification label has its own sentence, and one the page does not
   const calls = blinds.v1.call.map(Math.round);
   assert.ok(abstractionLine('eqr-v1-uncalibrated').includes(`BB 앤티 100%인 판의 레이즈가 있던 헤즈업 플랍 ${raised.length}개 상황에서 이 연구실의 플랍 풀이와 견주면 이 표는 콜한 쪽의 팟 몫을 평균 ${Math.min(...more)}~${Math.max(...more)}%p 크게 보았고`), `${raised.length} ${more}`);
   assert.ok(abstractionLine('eqr-v1-uncalibrated').includes(`6인·앤티 없는 판(${blinds.stacksBb[0]}~${blinds.stacksBb.at(-1)}BB)을 이 표로 풀면 버튼 오픈에 BB가 ${Math.min(...calls)}~${Math.max(...calls)}%를 콜했습니다(휴리스틱 기준표는 100BB에서 ${Math.round(chartCalls)}%)`), `${calls} ${chartCalls}`);
+  assert.match(abstractionLine('eqr-v1-uncalibrated'), /블라인드가 콜하는 레인지가 실제보다 크게 넓게 나올 수 있습니다\./);
   assert.doesNotMatch(abstractionLine('eqr-v2-calibrated'), /콜한 쪽/, 'what was measured of v1 is said of v1 alone');
   assert.doesNotMatch(abstractionLine('eqr-v2-calibrated'), /보정 전/, 'a calibrated table is not said to be uncalibrated');
   assert.match(abstractionLine('eqr-three-additive'), /덧셈 정규화/);

@@ -6,7 +6,8 @@ import { EQR_DEFINITION_V1, PRODUCT_EQR, buildEqrTable, offsetDefinition } from 
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { buildTree } from '../training/preflop-solver/tree.js';
 import { endState } from '../training/preflop-solver/endstate.js';
-import { prepareShared } from '../training/preflop-solver/kernel.js';
+import { createPart, prepareShared } from '../training/preflop-solver/kernel.js';
+import { partBytes, sharedBytes } from '../training/preflop-solver/footprint.js';
 import { evaluateProfile } from '../training/preflop-solver/profile.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
 import { answerBounds, createCore, planSplit, runSync, sameThreadTransport } from '../training/preflop-solver/split.js';
@@ -25,6 +26,8 @@ const MIDS = [0.3, 0.75, 1.5, 3, 5.5, 9.5, 17];
 /** A table of random corrections up to `size` thousandths. Three seats are paid by their showdown equity alone (no position, no playability), so that whatever it does is done at the ends of two. */
 const tableOf = (C, size, names = NAMES) => buildEqrTable({ id: `offset-${C}-${size}-${Math.floor(rnd() * 1e9)}`, status: 'test', rule: 'offset', classes: C, position: 0, playByClass: new Array(C).fill(0),
   effects: names.map((name) => ({ name, ...Object.fromEntries(['oop', 'ip'].map((who) => [who, Array.from({ length: C }, () => Math.round((rnd() - 0.45) * size))])) })) });
+/** The same with v1's rule, of no position and no playability. */
+const PLAIN = (C) => buildEqrTable({ id: `plain-${C}`, status: 'test', rule: 'eqr1', classes: C, position: 0, playByClass: new Array(C).fill(0) });
 const specOf = (table, extra) => resolveSpec({ schema: 1, eqr: table === null ? 'none' : { id: table.id, hash: table.hash }, gainTarget: 1e-9, maxIterations: 50, ...extra }, table === null ? {} : { eqrTable: table });
 /** A strategy with every action somewhere between seldom and often, some classes never taking some. */
 const anyProfile = (tree, C) => {
@@ -191,6 +194,25 @@ test('F8: a solve whose flop ends have classes that give up is the same bytes on
   assert.ok(flooredMass > 0 && flooredMass < flopMass && flopMass < 1, `${one.floor}`);
   assert.deepEqual(three.floor, one.floor);
   assert.ok(one.result.abstraction.includes(`eqr-${table.id}-test`));
+});
+
+test('what a part and a thread hold for such a table is counted in their estimates, to the byte; the floor figures are of one pass', () => {
+  for (const [what, make] of Object.entries(MODELS)) {
+    const { C, model, seats } = make();
+    for (const table of [tableOf(C, 400), PLAIN(C)]) {
+      const { spec, tables } = specOf(table, { seats, stacks: new Array(seats).fill(3000), ante: 100 });
+      const tree = buildTree(spec, tables);
+      const shared = prepareShared({ tree, tables, model, exact: true, factors: null });
+      const root = createPart(shared, -1);
+      const parts = [root, ...tree.units.map((_, u) => createPart(shared, u))];
+      const pass = () => parts.map((part, k) => { part.refreshAverage(); part.forward(part.average, k === 0 ? null : root.inputsFor(k - 1)); part.leaves(); return part.floorStats === null ? null : [...part.floorStats]; });
+      const once = pass();
+      assert.deepEqual(pass(), once, `${what}: the second pass`);
+      assert.equal(once.some((figures) => figures !== null && figures[0] > 0), table.effects !== undefined, what);
+      for (const part of parts) assert.equal(partBytes(part.footprint(), C, 0), part.bytes(), `${what}: a part`);
+      assert.equal(sharedBytes(shared.footprint(), C), shared.bytes(), `${what}: the thread's`);
+    }
+  }
 });
 
 test('F9: in prize money every deal\'s share is cut to nothing and all of the pot, nobody gives up, and what the seats have adds up as it did', () => {
