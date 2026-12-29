@@ -2426,19 +2426,15 @@ process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`,
 // that changed, and the proof is made again.
 function takeLockAnew(storeDir, held, away) {
   for (const file of [...away, held.dir]) setAside(file, path.join(storeDir, `aside-${randomUUID()}`));
-  // The new lock is installed by a rename too: refused so, it is told as LOCKED over a name that is not there.
-  return made(() => acquireOwnedLock(storeDir, 'loop.lock.d'), (error) => error.code === 'LOCKED' && absent(held.dir));
+  return acquireOwnedLock(storeDir, 'loop.lock.d');
 }
 
 // A program that holds a name may refuse its rename for a moment (Windows): made again until it goes, within a bound.
 function setAside(file, aside) {
-  if (!absent(file)) made(() => fs.renameSync(file, aside), (error) => ['EPERM', 'EACCES', 'EBUSY'].includes(error.code));
-}
-function made(step, momentary) {
   const pause = new Int32Array(new SharedArrayBuffer(4));
-  for (const started = performance.now(); ;) {
-    try { return step(); } catch (error) {
-      if (!momentary(error) || performance.now() - started > 5_000) throw error;
+  for (const started = performance.now(); !absent(file);) {
+    try { fs.renameSync(file, aside); return; } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || performance.now() - started > 5_000) throw error;
       Atomics.wait(pause, 0, 0, 20);
     }
   }
@@ -2492,7 +2488,9 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
       if (replacement) {
         await replacement.stop();
         replacement = null;
-        // Setting the parent's place aside must not hide a release that left the lock.
+        // Setting the parent's place aside must not hide a release that left the lock. (Its name may stay a moment after
+        // the removal while another program holds it: EPERM, neither there nor gone.)
+        await until(() => failureCode(() => fs.lstatSync(parent.dir)) !== 'EPERM');
         assert.ok(absent(parent.dir), 'the process in the parent\'s place let its lock go');
       }
       putBack();
