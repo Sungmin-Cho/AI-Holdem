@@ -52,11 +52,14 @@ function overlaps(one, other) {
 }
 /**
  * The library a service of `storeDir` has, { store, codeSame() }, or null: none when one of the two folders is in the other, or when that
- * cannot be told (what the library removes to make room would be the store's, and what a store writes would be in the library).
+ * cannot be told (what the library removes to make room would be the store's, and what a store writes would be in the library). Without
+ * `dir` it is where this account keeps it, and none when the system does not say where that is.
  */
-export function serviceLibrary({ storeDir, dir = libraryDir() }) {
-  try { if (overlaps(storeDir, dir)) return null; } catch { return null; }
-  return { store: createLibraryStore({ dir }), codeSame: createCodeWatch().same };
+export function serviceLibrary({ storeDir, dir: given = null }) {
+  try {
+    const dir = given ?? libraryDir();
+    return overlaps(storeDir, dir) ? null : { store: createLibraryStore({ dir }), codeSame: createCodeWatch().same };
+  } catch { return null; }
 }
 
 /**
@@ -90,8 +93,10 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
 
   /** The content of an item, or null; what its file was found to be is kept. */
   function read(hash) {
+    // (Looked at before it is read: of one that is replaced meanwhile nothing is known then, and it is read again.)
+    const stamp = store.stamp(hash);
     const content = store.read(hash);
-    known.set(hash, { stamp: store.stamp(hash), whole: content !== null });
+    known.set(hash, { stamp, whole: content !== null });
     return content;
   }
   // Whether an item is there: null while its file has not been read as it is now.

@@ -103,6 +103,30 @@ test('a file that changed is read again, and one that is broken is not there', a
   }
 });
 
+test('a file another service replaces just as it was read is read again, whatever was found', async (t) => {
+  for (const [first, then] of [[null, madeUpItem(ICM[0])], [madeUpItem(ICM[0]), null]]) {
+    const file = { stamp: 'as it was', content: first };
+    const files = createLibraryStore({ dir: path.join(createOwnedTempDir('library-lab-replaced'), 'library') });
+    const read = () => { const { content } = file; Object.assign(file, { stamp: 'replaced', content: then }); return content; };
+    const mine = (hash) => hash === ICM[0].hash;
+    const { lab: one } = lab(t, { store: { ...files, read: (hash) => (mine(hash) ? read() : null), stamp: (hash) => (mine(hash) ? file.stamp : null) } });
+    assert.equal(of(await settled(one), 'bundles', 'icm-20').have, then === null ? 0 : 1);
+  }
+});
+
+test('nothing is asked of the system below a folder of the library that is no folder', () => {
+  const dir = path.join(createOwnedTempDir('library-stamp-link'), 'library');
+  const [{ hash }] = ICM;
+  assert.ok(createLibraryStore({ dir }).write(hash, madeUpItem(ICM[0])));
+  const levels = [dir, path.join(dir, 'v1'), path.join(dir, 'v1', 'items'), path.join(dir, 'v1', 'items', hash.slice(0, 2))];
+  for (const link of levels) {
+    const asked = [];
+    const fsApi = { ...fs, lstatSync: (file, ...more) => { asked.push(file); return file === link ? { isDirectory: () => false, isSymbolicLink: () => true } : fs.lstatSync(file, ...more); } };
+    assert.equal(createLibraryStore({ dir, fsApi }).stamp(hash), null, link);
+    assert.deepEqual([asked.includes(link), asked.filter((file) => file.startsWith(link + path.sep))], [true, []]);
+  }
+});
+
 test('a file is another by any one record of it, and there is none of what is no address', () => {
   const dir = path.join(createOwnedTempDir('library-stamp'), 'library');
   const files = createLibraryStore({ dir });

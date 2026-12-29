@@ -220,10 +220,25 @@ test('flops that look alike are counted by the same rule among themselves, and t
   assert.ok(few.every((group) => Object.keys(group).sort().join() === 'by,few,flops,key'));
 });
 
+test('a decision reached in just a thousandth of the deals has a rate, and one a millionth below has none', () => {
+  const at1000 = (reach) => libraryReport('fs1-25', contentsOf('btn-bb-srp-20-light', (i, line) => (line.path.length === 0 ? [reach, 1 - reach] : at('0')(line) ? [0.6, 0.4] : null)));
+  const [enough, less] = [at1000(0.001), at1000(0.000999)];
+  for (const { checked } of [enough.all, ...enough.rows]) near(checked.rate, 0.4, 1e-9);
+  assert.deepEqual([less.all, ...less.rows].filter(({ checked }) => checked.rate !== null), []);
+  // Of the bets that were made so seldom, which size it was.
+  const sizes = libraryReport('fs1-25', contentsOf('btn-bb-srp-20-light', (i, line) => (line.path.length === 0 ? [0.999, 0.001] : null)));
+  for (const { first } of [sizes.all, ...sizes.rows]) near(first.sizes[0].rate, 1, 1e-9);
+});
+
 test('what a report says of its own error is what was measured, and where it says nothing', () => {
   // Points of a hundred, the middle and the largest: all flops together, then those that look alike.
   assert.deepEqual(Object.entries(SET_ERRORS).map(([id, { all, groups }]) => [id, all.usual, all.worst, groups.usual, groups.worst]),
     [['fs1-25', 3.2, 5.4, 2.8, 10.1], ['fs1-49', 1.4, 3.5, 1.8, 6.3], ['fs1-95', 0.7, 1.6, 1.3, 7]]);
+  const contents = contentsOf('btn-bb-3bp-20-light', () => null, 'fs1-95');
+  for (const [set, usual] of [['fs1-25', 3.2], ['fs1-49', 1.4], ['fs1-95', 0.7]]) {
+    const { errors, flops } = libraryReport(set, contents);
+    assert.deepEqual([errors, errors.all.usual, flops], [SET_ERRORS[set], usual, FLOP_SETS[set].length], `the errors of a report of ${set}`);
+  }
   assert.deepEqual(REPORT_LIMITS, { reached: 0.001, valued: 0.9, group: 3 });
 });
 

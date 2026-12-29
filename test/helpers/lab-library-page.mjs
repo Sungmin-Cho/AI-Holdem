@@ -69,6 +69,8 @@ export function libraryService({ presets = PRESETS, capabilities = { labLibrary:
   svc.lib = Object.assign(at, { lab,
     // Until every file was read.
     async known() { while (lab.overview().checking) await new Promise((resolve) => { setImmediate(resolve); }); },
+    // A flop of a configuration whose file is gone.
+    lose: (id, at) => { kept.delete(itemsOf(id, at + 1)[at][0]); },
     fill: (id, count) => { for (const [hash, content] of itemsOf(id, count)) kept.set(hash, content); }, to: (more) => { at.status = { ...at.status, ...more }; } });
   // Every request of the library, as "route" or "route?query".
   svc.asked = () => svc.requests.filter(({ route }) => route.startsWith('/api/lab/library')).map(({ route, search }) => route.slice('/api/lab/'.length) + (search ? `?${search}` : ''));

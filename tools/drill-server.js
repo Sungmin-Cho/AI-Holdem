@@ -369,6 +369,8 @@ const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street', 'ques
 const LAB_ANALYSIS_ROUTES = new Set(['analyses', 'analysis', 'analysis-run', 'analysis-start', 'analysis-stop']);
 // So are those of the precomputed library, on a service that has one; on any other there are no such routes.
 const LAB_LIBRARY_ROUTES = new Set(['library', 'library-report', 'library-flop', 'library-start', 'library-stop']);
+// What wants the lab's place for a solve, or the machine: from when it has been read the library's batch makes no solver.
+const LAB_COMPUTING_ROUTES = new Set(['solve', 'pushfold-solve', 'preflop-solve', 'analysis-start', 'field-icm', 'fgs']);
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
   sessionId: string(128), questionId: string(256),
@@ -498,6 +500,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           service.arrive(send);
           if (route !== 'stop' && route !== 'analysis-stop' && route !== 'library-stop') await service.enter(send);
         };
+        let settled = null;
         try {
           if (req.method === 'GET') {
             await enter();
@@ -577,6 +580,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // said of it, before it is looked at. (Another route's `players` are not those of a spot.)
           const ofPlayers = (route === 'spot' || route === 'spot-edit') && fields.some(([key]) => key === 'players');
           if (ofPlayers) send.flop = true;
+          if (LAB_COMPUTING_ROUTES.has(route)) settled = lab?.expect?.() ?? null;
           await enter();
           const body = objectBody(read);
           nowhereElse(query);
@@ -627,7 +631,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // (A listener that is closing has no lab, so no gate: whether a run is open cannot be known.)
           if (disposed) fail('STUDY_BUSY');
           await labOf().refuse(error, send);
-        }
+        } finally { settled?.(); }
         return;
       }
       if (url.pathname === '/api/replays' || url.pathname.startsWith('/api/replays/')) {

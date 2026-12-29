@@ -17,8 +17,8 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_K
   LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_UNREAD_KO, LAB_HAND_READING_KO, LAB_HAND_MISSED_KO, LAB_HAND_UNREAD_KO, LAB_READ_AGAIN_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel,
   ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
   ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisAxes, analysisBounds, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
-  LIBRARY_COMPARE_KO, LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STAR_KO, LIBRARY_STOP_SENT_KO, LIBRARY_WEIGHT_KO, flopCards, libraryBundleRows,
-  libraryClassView, libraryCompareView, libraryConfigLabel, libraryDepths, libraryError, libraryNodeView, libraryPlace, libraryReportView, libraryRunView, libraryWhole,
+  LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STAR_KO, LIBRARY_STOP_SENT_KO, LIBRARY_WEIGHT_KO, flopCards, libraryBundleRows,
+  libraryClassView, libraryCompareView, libraryConfigLabel, libraryDepths, libraryError, libraryFlopEnd, libraryNodeView, libraryPlace, libraryReportView, libraryRunView, libraryWhole,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
   LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows,
@@ -103,12 +103,12 @@ function newAn() {
 // What the tab of the precomputed library holds (#577). `there` (which items there are, and the batch), a `report`, the reports set
 // side by side (`compare`), one `flop`, `occupied` (whose solve keeps a batch from starting) and an `error` said inside the gate are
 // content. The page goes on with the configuration picked and with whether there is a batch to stop (`live`; `stopSent`: it was told
-// to end, and how it did could not be shown). `at` and `picked` are the decision of the flop, and the class, that are looked at.
+// to end, and how it did could not be shown; `live` is null until the service has said). `at` and `picked` are the decision of the flop, and the class, that are looked at.
 const LIB_POLL_MS = 5000;
 const LIB_READ = Object.freeze({ report: null, compare: null, flop: null, at: 0, picked: null, reading: false });
 const LIB_EMPTY = Object.freeze({ there: null, ...LIB_READ, occupied: null, error: null, errorAnswer: null, stalled: false });
 // (`chosen`: the configuration is the user's pick, or one that was read.)
-function newLib() { return { offered: false, config: null, chosen: false, live: false, stopSent: false, starting: false, stopping: false, ...LIB_EMPTY }; }
+function newLib() { return { offered: false, config: null, chosen: false, live: null, stopSent: false, starting: false, stopping: false, ...LIB_EMPTY }; }
 // The items of the help that are about postflop solves (their values count a fold as 0, their distance is a share of the pot): not
 // shown on the preflop tab.
 const POSTFLOP_HELP = ['help-post-solve', 'help-post-edit', 'help-post-flop', 'help-post-distance', 'help-post-value', 'help-post-gap', 'help-post-novalue', 'help-post-mine'];
@@ -3287,9 +3287,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       } finally { state.lib.starting = false; }
     });
   }
+  // Whether there is a batch to stop; or there may be one, on a page that was opened while the gate keeps that from being said.
+  const libMayStop = () => state.lib.live ?? state.locked;
   /** Ends the batch. It works through a cover and a lock; what comes of it is told once it may be. */
   function libStop() {
-    if (!state.lib.live || state.lib.stopping || disposed || authLost()) return Promise.resolve();
+    if (!libMayStop() || state.lib.stopping || disposed || authLost()) return Promise.resolve();
     state.lib.stopping = true;
     emit();
     return enqueue(async () => {
@@ -3347,16 +3349,21 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const { config, there } = state.lib;
     const depths = there ? libraryDepths(there.configs, config) : [];
     if (depths.length < 2) return Promise.resolve();
-    const most = Math.min(...depths.map(({ have }) => libraryWhole(have)));
+    let most = Math.min(...depths.map(({ have }) => libraryWhole(have)));
     return libReading({ compare: null }, async (still) => {
-      const reports = [];
-      for (const { id } of depths) {
-        const answer = await libAsk(`library-report?config=${encodeURIComponent(id)}&most=${most}`);
-        if (!answer.ok) return { answer };
-        if (!still()) break;
-        reports.push(answer);
+      for (;;) {
+        const reports = [];
+        for (const { id } of depths) {
+          const answer = await libAsk(`library-report?config=${encodeURIComponent(id)}&most=${most}`);
+          if (!answer.ok) return { answer };
+          if (!still()) return {};
+          reports.push(answer);
+        }
+        // (A flop may have gone since they were counted: one of them is of a smaller set then, and all are read of that.)
+        const least = Math.min(...reports.map(({ report }) => report.flops));
+        if (reports.every(({ report }) => report.flops === least)) return { put: { compare: reports } };
+        most = least;
       }
-      return { put: { compare: reports } };
     });
   }
   /** One flop of the report on screen (`null`: back to the report). */
@@ -3478,7 +3485,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     preStart, preStop, preDescend, preBack, prePick, preRecheck, preAgain,
     solvedOn, relistSolved, pickSolved, linkSolve, startLinked, linkedSolve, linkReady, returnLinked, takeSource, clearSource,
     anChoose, anMoreGames, anRead, anReadAll, anView, anStart, anStop, anRecheck,
-    libChoose, libStart, libStop, libRead, libCompare, libFlop, libView, libSpot, libRecheck,
+    libChoose, libStart, libStop, libMayStop, libRead, libCompare, libFlop, libView, libSpot, libRecheck,
     // The large-field lane: one computation at a time, on a lane of its own (FIELD_ROUTE, FGS_ROUTE).
     icmRun, FIELD_ROUTE, FGS_ROUTE,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
@@ -5522,7 +5529,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const view = libraryRunView(run, { bundles, configs });
     writeLine(libBoxes.line, lib.stalled ? LIBRARY_STALLED_KO : lib.starting ? '시작하고 있습니다.' : lib.stopSent ? LIBRARY_STOP_SENT_KO : view.line !== '' ? view.line : checking ? '푼 파일을 확인하고 있습니다.' : '');
     writeLine(libBoxes.notes, view.notes.join(' '));
-    libBoxes.stop.hidden = !lib.live;
+    libBoxes.stop.hidden = !controller.libMayStop();
     libBoxes.stop.disabled = !asking || lib.stopping;
     $('lib-recheck').hidden = !lib.stalled || !usable;
     const entries = configs.map((config) => [config.id, libraryConfigLabel(config)]);
@@ -5546,7 +5553,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (lib.flop) { paintLibFlop(lab, asking); return; }
     if (lib.compare) {
       const view = libraryCompareView(lib.compare);
-      lab.append(card(view.title, wide(fiTable(view.heads, view.rows)), el('p', LIBRARY_COMPARE_KO, 'ui-caption')));
+      lab.append(card(view.title, wide(fiTable(view.heads, view.rows)), ...(view.starred ? [el('p', LIBRARY_STAR_KO, 'ui-caption')] : []), listOf(view.lines)));
     }
     if (lib.report) paintLibReport(lab, asking);
     else if (lib.reading) lab.append(el('p', '리포트를 읽고 있습니다.', 'ui-muted'));
@@ -5568,7 +5575,7 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   function paintLibFlop(lab, asking) {
     const { flop, at, picked } = state.lib;
-    const { config, nodes, board, end } = flop;
+    const { config, nodes, board } = flop;
     const open = button('이 플랍을 스팟 풀이에서 열기', () => controller.libSpot(), 'ui-btn ui-btn--secondary');
     open.disabled = !asking;
     const head = el('div', null, 'lab-pre-where');
@@ -5582,7 +5589,7 @@ export function mountLab({ doc = document, location = window.location, history =
       b.dataset.labCell = `lib:at:${i}`;
       places.append(b);
     });
-    lab.append(card(config.name, head, el('p', `착취 가능성(시작 팟 대비) ${pct(end.gapShare, 2)} · 반복 ${end.iterations}번`, 'ui-caption')), places);
+    lab.append(card(config.name, head, el('p', libraryFlopEnd(flop), 'ui-caption')), places);
     const node = nodes[at];
     const view = libraryNodeView(node, config);
     lab.append(card(libraryPlace(nodes, at, config), el('p', view.reached), ...(view.mix.length ? [listOf(view.mix.map(({ label, share }) => `${label} ${share}`), 'lab-pre-freq')] : []), ...(view.value ? [el('p', view.value)] : [])));

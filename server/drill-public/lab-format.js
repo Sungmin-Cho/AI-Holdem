@@ -2222,7 +2222,7 @@ export function libraryBundleRows(bundles) {
 
 const LIBRARY_WAITS = {
   game: '게임이 진행 중이거나, 비정상으로 끝난 게임의 락이 남아 있어 기다립니다. 게임이 끝나면 이어서 풉니다.',
-  place: '연구실의 다른 풀이나 계산이 자리를 쓰고 있어 기다립니다. 다 푼 풀이도 15분 동안 자리를 지킵니다.',
+  place: '연구실의 다른 풀이나 계산이 자리를 쓰고 있어 기다립니다. 다 풀었거나 실패한 풀이도 15분 동안 자리를 지킵니다.',
   locked: '평가·재평가·일반화 연습이 진행 중이거나 그 상태를 확인할 수 없어 기다립니다.',
 };
 const LIBRARY_ENDS = {
@@ -2263,13 +2263,15 @@ const rateText = (one) => (one.rate === null ? '거의 이르지 않음' : pct(o
 /** What a report counts, as it is called of a configuration: whoever raised last before the flop bets "on", anyone else leads. */
 export function libraryMeasures({ positions, aggressor }) {
   const betting = (player, where) => `${positions[player]} ${player === aggressor ? '컨티뉴에이션 벳' : player === 0 ? '돈크 벳' : '벳'}(${where})`;
-  return [{ key: 'first', name: betting(0, '첫 행동') }, { key: 'checked', name: betting(1, '체크를 받은 뒤') }, { key: 'checkRaise', name: `${positions[0]} 체크레이즈(체크하고 벳을 받은 뒤)` }];
+  return [{ key: 'first', name: betting(0, '첫 행동') }, { key: 'checked', name: betting(1, '체크를 받은 뒤') }, { key: 'checkRaise', name: `${positions[0]} 체크레이즈(체크하고 레이즈할 수 있는 벳을 받은 뒤)` }];
 }
 const measured = (sums, key) => (sums[key] === null ? '레이즈할 수 없음' : rateText(sums[key]));
 /** "벳 2.75BB(팟의 50%) 80% · 올인 17.5BB 20%": the sizes of the bets that were made. */
 function sizesText({ sizes }, { pot }) {
   return sizes.map(({ kind, to, rate }) => `${kind === 'allin' ? `올인 ${bb(to)}BB` : `벳 ${bb(to)}BB(팟의 ${Math.round(to / pot * 100)}%)`} ${rate === null ? '—' : pct(rate, 0)}`).join(' · ');
 }
+/** The same in a cell, of the pot alone: "33% 80 · 올인 20", in parts of a hundred of the bets. */
+const sizesCell = ({ sizes }, { pot }) => sizes.map(({ kind, to, rate }) => `${kind === 'allin' ? '올인' : `${Math.round(to / pot * 100)}%`} ${rate === null ? '—' : Math.round(rate * 100)}`).join(' · ') || '—';
 /** The value of the spot to a player over some flops, with what it was read of. */
 export function libraryValueText({ value, one, none }, config) {
   const valued = pct(1 - none, 0);
@@ -2283,22 +2285,32 @@ const GROUP_NAMES = {
   high: { A: 'A 하이', K: 'K 하이', Q: 'Q 하이', JT: 'J·T 하이', low: '9 이하' }, straights: { none: '스트레이트 불가', some: '스트레이트 1~2가지', many: '스트레이트 3가지' },
 };
 const gapText = (share) => pct(share, 2);
+/** What says how well a flop was solved: in a tournament it is no share of the pot. */
+const gapName = (config) => (config.icm ? '균형까지의 거리(두 사람의 이득을 저마다 시작 팟의 자기 상금 가치로 나눈 것의 평균)' : '착취 가능성(시작 팟 대비)');
+/** How well one flop was solved. */
+export const libraryFlopEnd = ({ config, end }) => `${gapName(config)} ${gapText(end.gapShare)} · 반복 ${end.iterations}번`;
+// What is said of a report wherever its numbers are: how far so few flops may be from all of them, and where the ranges come from.
+const flopsLine = ({ flops, errors }, more) => `플랍 ${flops}개가 1,755개를 대신합니다. 모두 풀어 본 작은 게임 둘에서 베팅 빈도의 차이는 보통 ${errors.all.usual}%p, 클 때 ${errors.all.worst}%p였습니다${more}`;
+const rangesLine = (source, depths) => `레인지: 기준표 ${source.id}@${source.version}과 공개 행동으로 추정한 것입니다(보정되지 않음).${depths.every((depth) => depth === 100) ? '' : ' 100BB 기준표 그대로라 얕은 스택의 실제 레인지와 다릅니다.'}`;
+const PRIZES_LINE = '6인이 같은 스택으로 남아 상금 50·30·20%를 다투는 한 가지 경우만 풀었습니다. 값은 지금 접는 것에 견준 것입니다.';
 /** A flop's name ('Kc9d4h') as its three cards. */
 export const flopCards = (flop) => flop.match(/../g) ?? [];
 /** The report of a configuration as text: what it is of and what it is not (`lines`), and its three tables. */
 export function libraryReportView({ config, source, report }) {
   const { all, groups, rows, accuracy, errors, flops } = report;
   const measures = libraryMeasures(config);
-  const head = measures.map(({ name }) => name);
-  const cells = (sums) => measures.map(({ key }) => measured(sums, key));
+  // (Where there is more than one size to bet, which were chosen has a column of its own beside how often a bet was made.)
+  const sized = (key) => all[key]?.sizes?.length > 1;
+  const head = measures.flatMap(({ key, name }) => [name, ...(sized(key) ? ['그 크기(팟의 %와 고른 몫)'] : [])]);
+  const cells = (sums) => measures.flatMap(({ key }) => [measured(sums, key), ...(sized(key) ? [sizesCell(sums[key], config)] : [])]);
   return {
     title: `${config.name} · 플랍 ${flops}개`,
     lines: [
-      `플랍 ${flops}개가 1,755개를 대신합니다. 모두 풀어 본 작은 게임 둘에서 베팅 빈도의 차이는 보통 ${errors.all.usual}%p, 클 때 ${errors.all.worst}%p였습니다(질감별로는 ${errors.groups.usual}%p, ${errors.groups.worst}%p). 체크레이즈·크기·값의 오차와 이 구성의 오차는 재지 않았습니다.`,
-      `푼 정확도: 착취 가능성(시작 팟 대비) 가장 큰 플랍 ${gapText(accuracy.most)}, 평균 ${gapText(accuracy.mean)}.${accuracy.unconverged > 0 ? ` 덜 풀린 플랍이 ${accuracy.unconverged}개 있습니다.` : ''}`,
-      `레인지: 기준표 ${source.id}@${source.version}과 공개 행동으로 추정한 것입니다(보정되지 않음).${config.depth === 100 ? '' : ' 100BB 기준표 그대로라 얕은 스택의 실제 레인지와 다릅니다.'}`,
+      flopsLine(report, `(질감별로는 ${errors.groups.usual}%p, ${errors.groups.worst}%p). 체크레이즈·크기·값의 오차와 이 구성의 오차는 재지 않았습니다.`),
+      `푼 정확도: ${gapName(config)} 가장 큰 플랍 ${gapText(accuracy.most)}, 평균 ${gapText(accuracy.mean)}.${accuracy.unconverged > 0 ? ` 덜 풀린 플랍이 ${accuracy.unconverged}개 있습니다.` : ''}`,
+      rangesLine(source, [config.depth]),
       `벳 크기: ${treeLabel(config.tree)}. 시작 팟 ${bb(config.pot)}BB, 남은 스택 ${bb(config.stack)}BB.`,
-      ...(config.icm ? ['6인이 같은 스택으로 남아 상금 50·30·20%를 다투는 한 가지 경우만 풀었습니다. 값은 지금 접는 것에 견준 것입니다.'] : []),
+      ...(config.icm ? [PRIZES_LINE] : []),
     ],
     all: {
       heads: ['무엇', '빈도', '이르는 몫', '크기'],
@@ -2307,10 +2319,10 @@ export function libraryReportView({ config, source, report }) {
     values: config.positions.map((position, player) => `${position}의 값: ${libraryValueText(all.ev[player], config)}`),
     groups: {
       heads: ['질감', '플랍', ...head],
-      rows: groups.map(({ by, key, flops: n, few, ...sums }) => [GROUP_NAMES[by][key], `${n}개`, ...(few ? ['표본 적음', ...measures.slice(1).map(() => '—')] : cells(sums))]),
+      rows: groups.map(({ by, key, flops: n, few, ...sums }) => [GROUP_NAMES[by][key], `${n}개`, ...(few ? ['표본 적음', ...head.slice(1).map(() => '—')] : cells(sums))]),
     },
     flops: {
-      heads: ['플랍', '대표하는 몫', ...head, ...config.positions.map((position) => `${position}의 값`), '착취 가능성'],
+      heads: ['플랍', '대표하는 몫', ...head, ...config.positions.map((position) => `${position}의 값`), config.icm ? '균형까지의 거리' : '착취 가능성'],
       rows: rows.map(({ flop, share, gapShare, ...sums }) => ({ flop, cells: [pct(share, 1), ...cells(sums),
         ...sums.ev.map(({ value, one }) => (value === null ? '—' : `${value.toFixed(2)}${one > 0 ? '*' : ''}`)), gapText(gapShare)] })),
       starred: rows.some(({ ev }) => ev.some(({ value, one }) => value !== null && one > 0)),
@@ -2318,18 +2330,33 @@ export function libraryReportView({ config, source, report }) {
   };
 }
 export const LIBRARY_STAR_KO = '* 모든 패가 한 행동만 한다고 쳤을 때의 값입니다.';
-export const LIBRARY_COMPARE_KO = '모든 깊이를 같은 플랍 묶음으로 냈습니다. 값은 저마다의 시작 팟에 대한 비율입니다.';
-/** Reports of one situation at several depths, over the same set, side by side. */
+/**
+ * Reports of one situation at several depths, over the same set, side by side: { title, lines, heads, rows, starred }. What a report says
+ * of its own numbers is said here too, of these: they may be of fewer flops than the one that is read below them.
+ */
 export function libraryCompareView(reports) {
-  const measures = libraryMeasures(reports[0].config);
+  const [{ config: first, source, report: { flops } }] = reports;
+  const measures = libraryMeasures(first);
+  const row = (name, of) => [name, ...reports.map(of)];
+  // A value with what it was read of: the star as in a report, and the weight of the flops that have one.
+  const valueOf = ({ value, one, none }, { pot }) => (value === null ? '—' : `${pct(value / pot, 0)}${one > 0 ? '*' : ''}${none > 0 ? `(무게의 ${pct(1 - none, 0)})` : ''}`);
   return {
-    title: `스택 깊이별 비교 · 플랍 ${reports[0].report.flops}개`,
-    heads: ['무엇', ...reports.map(({ config }) => `${config.depth}BB`)],
-    rows: [...measures.map(({ key, name }) => [name, ...reports.map(({ report }) => measured(report.all, key))]),
-      ...reports[0].config.positions.map((position, player) => [`${position}의 값(팟 대비)`, ...reports.map(({ config, report }) => {
-        const { value } = report.all.ev[player];
-        return value === null ? '—' : pct(value / config.pot, 0);
-      })])],
+    title: `스택 깊이별 비교 · 플랍 ${flops}개`,
+    lines: [
+      `모든 깊이를 같은 플랍 묶음으로 냈습니다. ${flopsLine(reports[0].report, '. 깊이 사이의 차이와 체크레이즈·값의 오차, 이 구성들의 오차는 재지 않았습니다.')}`,
+      first.icm ? '값은 상금 등가 BB를 저마다의 시작 팟(칩, BB)으로 나눈 것입니다.' : '값은 저마다의 시작 팟에 대한 비율입니다.',
+      rangesLine(source, reports.map(({ config }) => config.depth)),
+      `벳 크기: ${treeLabel(first.tree)}.`,
+      ...(first.icm ? [PRIZES_LINE] : []),
+      `푼 정확도는 ${gapName(first)}입니다.`,
+    ],
+    heads: row('무엇', ({ config }) => `${config.depth}BB`),
+    rows: [...measures.map(({ key, name }) => row(name, ({ report }) => measured(report.all, key))),
+      ...first.positions.map((position, player) => row(`${position}의 값(팟 대비)`, ({ config, report }) => valueOf(report.all.ev[player], config))),
+      row('시작 팟 · 남은 스택', ({ config }) => `${bb(config.pot)} · ${bb(config.stack)}BB`),
+      row('푼 정확도(가장 큰 플랍 · 평균)', ({ report: { accuracy } }) => `${gapText(accuracy.most)} · ${gapText(accuracy.mean)}`),
+      ...(reports.some(({ report }) => report.accuracy.unconverged > 0) ? [row('덜 풀린 플랍', ({ report }) => `${report.accuracy.unconverged}개`)] : [])],
+    starred: reports.some(({ report }) => report.all.ev.some(({ value, one }) => value !== null && one > 0)),
   };
 }
 

@@ -5,6 +5,7 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { labChart } from '../tools/drill-cli.js';
@@ -284,6 +285,71 @@ test('while a request of the user\'s is on its way the batch takes no place, wha
   assert.equal((await service.status(second, () => {})).state, 'failed', 'it is told of as before');
 });
 
+test('a solve that failed is told of as before when a batch is started, and the batch waits until it has left', async (t) => {
+  const { service, made, begin, solving, waiting } = lab(t);
+  const { spotId } = await service.spot(RIVER, () => {});
+  const { solveId } = await service.solve({ spotId, iterations: 5 });
+  made[0].break();
+  await until(() => service.status(solveId).state === 'failed', 'it failed');
+  const before = service.status(solveId);
+  await begin();
+  await waiting('place');
+  await sleep(LOOK * 4);
+  assert.deepEqual([service.status(solveId), made.length, made[0].ended], [before, 1, false]);
+  assert.ok((await service.spotRanges({ spotId }, () => {})).ranges);
+  made[0].emit('exit', 1);
+  await solving(2);
+  assert.deepEqual(service.status(solveId), before);
+  // A flop solve's child was told to go as it failed: its end is waited for, and the solve is told of all the same.
+  const flop = lab(t);
+  const { spotId: board } = await flop.service.spot(FLOP, () => {});
+  const { solveId: failed } = await flop.service.solve({ spotId: board }, () => {});
+  let gone;
+  flop.made[0].ending = new Promise((resolve) => { gone = resolve; });
+  flop.made[0].break();
+  await until(() => flop.log.includes('child 0 told to go'), 'the failed child is let go of');
+  const begun = flop.begin();
+  await sleep(LOOK * 2);
+  assert.equal(flop.made.length, 1, 'its end was not seen');
+  gone();
+  await begun;
+  await flop.solving(2);
+  assert.equal((await flop.service.status(failed, () => {})).state, 'failed');
+});
+
+test('a request that names a flop and waits at the gate: the batch takes no place from when it has come', async (t) => {
+  const { service, at, ask, made, begin, waiting, solving } = await served(t);
+  const { spotId } = await service.spot(RIVER, () => {});
+  const { enter } = service;
+  for (const [route, body, status] of [['solve', { spotId, iterations: 5, replace: `flop-${'a'.repeat(24)}` }, 200], ['solve', { spotId: `flop-${'e'.repeat(24)}` }, 404], ['solve', { spotId, x: `flop-${'a'.repeat(24)}` }, 400]]) {
+    at.playing = true;
+    await begin();
+    await waiting('game');
+    const there = made.length;
+    let come;
+    let pass;
+    const arrived = new Promise((resolve) => { come = resolve; });
+    const passed = new Promise((resolve) => { pass = resolve; });
+    service.enter = async (send) => { come(); await passed; return enter(send); };
+    const answer = ask(`lab/${route}`, body);
+    await arrived;
+    at.playing = false;
+    await sleep(LOOK * 6);
+    assert.equal(made.length, there, `${status}: none while it waits`);
+    pass();
+    assert.equal((await answer).status, status);
+    if (status === 200) {
+      assert.deepEqual([made.length, made[there].posted[0].spec.board], [there + 1, RIVER.board], 'the first there is is the user\'s');
+      made[there].emit('exit', 1);
+      service.enter = enter;
+    }
+    // Settled, answered or refused: the batch goes on.
+    await solving(made.length === there ? there + 1 : made.length);
+    await until(() => made[made.length - 1].posted[0].spec.board.length === 3, 'an item of the batch is solved');
+    await service.libraryStop(() => {});
+  }
+});
+
 test('a computation beside the place: the child of the batch has gone before it begins, and none comes for a while', async (t) => {
   const log = [];
   let answer;
@@ -432,6 +498,15 @@ test('over HTTP: what is there, a report, a flop, a start and a stop', async (t)
   assert.equal((await json('lab/library-stop', {})).run.state, 'stopped');
 });
 
+test('over HTTP: a report of no more flops than are asked for, with the errors of that set', async (t) => {
+  const { json, fill } = await served(t);
+  fill(49);
+  for (const [more, set, flops, usual] of [['', 'fs1-49', 49, 1.4], ['&most=95', 'fs1-49', 49, 1.4], ['&most=48', 'fs1-25', 25, 3.2], ['&most=25', 'fs1-25', 25, 3.2]]) {
+    const { report } = await json(`lab/library-report?config=${CONFIG}${more}`);
+    assert.deepEqual([report.set, report.flops, report.rows.length, report.errors.all.usual], [set, flops, flops, usual], more);
+  }
+});
+
 test('what is no value says none: not of an item that is there, not of the one being solved', async (t) => {
   const it = await served(t);
   const marks = [0.002765, 0.4321, 119];
@@ -516,7 +591,7 @@ test('the routes there were answer as they did, whether a batch solves or there 
     const said = [];
     const ask = async (route, body) => {
       const { status, text } = await it.ask(route, body);
-      const named = (words) => words.replace(/(?:flop-)?[0-9a-f]{24}/g, (id) => { if (!names.has(id)) names.set(id, `ID${names.size}`); return names.get(id); });
+      const named = (words) => words.replace(/(?:flop-)?(?<![0-9a-f])[0-9a-f]{24}(?![0-9a-f])/g, (id) => { if (!names.has(id)) names.set(id, `ID${names.size}`); return names.get(id); });
       said.push([named(route), status, named(text)]);
       return JSON.parse(text);
     };
@@ -545,7 +620,7 @@ test('the routes there were answer as they did, whether a batch solves or there 
   assert.ok(answered[0][0].every(([, status]) => status < 500));
 });
 
-test('a service has a library unless one of the two folders is in the other', () => {
+test('a service has a library unless one of the two folders is in the other', (t) => {
   const home = fresh('home');
   const at = (...names) => path.join(home, ...names);
   const has = (storeDir, dir) => serviceLibrary({ storeDir, dir }) !== null;
@@ -555,8 +630,11 @@ test('a service has a library unless one of the two folders is in the other', ()
   assert.deepEqual([has(at('store'), at('store/a/b/library')), fs.existsSync(at('store/a'))], [false, false], 'a folder that is not there yet is where the one above it is, and is not made');
   assert.equal(has(at('store'), at('cache/none/library')), true);
   assert.equal(has(at('cache/other'), at('cache/none/library')), true, 'beside where it will be, in a folder that is there');
-  // Where it is when nobody says. (It is looked for there, and nothing is made.)
+  // Where it is when nobody says. (It is looked for there, and nothing is made.) An account the system knows nothing of has none.
   assert.notEqual(serviceLibrary({ storeDir: at('store') }), null);
+  const unknown = t.mock.method(os, 'userInfo', () => { throw Object.assign(new Error('no such user'), { code: 'ERR_SYSTEM_ERROR' }); });
+  assert.deepEqual([serviceLibrary({ storeDir: at('store') }), unknown.mock.callCount()], [null, 1]);
+  unknown.mock.restore();
   if (process.platform !== 'win32') {
     fs.symlinkSync(at('cache'), at('way'));
     assert.deepEqual([has(at('way/library/v1'), at('cache/library')), has(at('cache'), at('way/library'))], [false, false], 'by what it is, not by how it is spelled');

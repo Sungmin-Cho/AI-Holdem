@@ -18,10 +18,11 @@ const stuck = () => Object.assign(new Error('a solver could not be stopped'), { 
  *   computing()   whether a large-field or game-simulation child is there
  *   admit(spot)   what a flop's solve gets of this machine: { fits, threads, bytes, limit, decisions, hands }
  *   createWorker  makes a child (tools/lab-solver-process.js startLabSolver)
- * Returns { place, during, beside }:
+ * Returns { place, expect, during, beside }:
  *   place         what the batch is given
- *   during(run)   runs a request of the user's for the place: from now until it is settled the place is not free, and a ticket given
- *                 before is worth nothing
+ *   expect()      a request of the user's for the place has come: until what this returns is called, the place is not free, and a ticket
+ *                 given before is worth nothing
+ *   during(run)   the same while `run` runs
  *   beside(tell, run)  the same for a computation that is not in the place but wants the machine: `tell()` tells the batch to go, and
  *                 its child is seen to have ended before `run` (LAB_STUCK when it is not)
  */
@@ -37,12 +38,18 @@ export function createLibraryPlace({ owned, retire, held, slots, computing, admi
     await retire(entry, 'library');
     if (owned.has(entry)) throw stuck();
   }
-  async function during(run) {
+  function expect() {
+    let waiting = true;
     asking += 1;
     turn += 1;
-    try { return await run(); } finally { asking -= 1; }
+    return () => { if (waiting) asking -= 1; waiting = false; };
+  }
+  async function during(run) {
+    const settled = expect();
+    try { return await run(); } finally { settled(); }
   }
   return {
+    expect,
     during,
     beside: (tell, run) => during(async () => {
       tell();

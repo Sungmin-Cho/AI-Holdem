@@ -100,8 +100,9 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
 
   function stamp(hash) {
     try {
-      const stat = isHash(hash) ? fsApi.lstatSync(fileOf(hash), { bigint: true }) : null;
-      return stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join();
+      if (!isHash(hash) || ![...levels, folderOf(hash)].every(isFolder)) return null;
+      const stat = fsApi.lstatSync(fileOf(hash), { bigint: true });
+      return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join();
     } catch { return null; }
   }
 

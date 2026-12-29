@@ -3031,7 +3031,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         open();
         if (shelf.ready(bundle) === null) {
           await passes(send, free);
-          await vacate();
+          // What is live was named, and makes room. A solve that failed is no solve in the way, and is told of as before: the batch
+          // waits until it has left. (Of what was told to go, the end is seen before anything is begun: LAB_STUCK when it is not.)
+          if (occupied() === null) await guest.place.settle(); else await vacate();
         }
         // Begun inside the gate: none while a measurement run is open. (Asked twice when the lock stayed: it is the same run then.)
         return say([], send, () => ({ run: shelf.ready(bundle) ?? shelf.begin(bundle) }));
@@ -3055,6 +3057,12 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       const told = theShelf().flop(config, board);
       return say(told.source.spotKeys, send, () => told);
     },
+
+    /**
+     * A request that wants the place, or the machine, has come: until what this returns is called the library's batch makes no child. (Its
+     * own method says so from when it is called; one that names a flop waits at the gate before that.)
+     */
+    expect: () => guest?.expect() ?? (() => {}),
 
     /** Whether the service is needed for the library's sake, though nobody asks it anything. */
     libraryNeeded: () => shelf?.needed() ?? false,

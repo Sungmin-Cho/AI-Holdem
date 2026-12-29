@@ -22,7 +22,7 @@ function lab({ stubborn = false } = {}) {
 const held = () => { let open; const until = new Promise((resolve) => { open = resolve; }); return { until, open }; };
 
 test('the place is free while nothing of the user\'s is in it or was asked for', async () => {
-  const { at, place, during } = lab();
+  const { at, place, expect, during } = lab();
   assert.equal(place.free(), true);
   at.held = true;
   assert.equal(place.free(), false);
@@ -41,6 +41,15 @@ test('the place is free while nothing of the user\'s is in it or was asked for',
   request.open('answer');
   assert.equal(await answered, 'answer');
   assert.equal(place.free(), true);
+  // One that is only on its way: from when it is heard of until it is settled, which is told once.
+  const ticket = await place.settle();
+  const [settled, other] = [expect(), expect()];
+  assert.deepEqual([place.free(), place.take(ticket)], [false, null]);
+  settled();
+  settled();
+  assert.equal(place.free(), false, 'the other is not settled');
+  other();
+  assert.deepEqual([place.free(), place.take(ticket)], [true, null], 'what was given before is worth nothing');
 });
 
 test('a large-field computation has the place, and for a minute after it', () => {

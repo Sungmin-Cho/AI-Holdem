@@ -315,6 +315,25 @@ test('depths are set side by side over the largest set every one of them has', a
   assert.equal(svc.values().length, 6);
 });
 
+test('a depth that has lost a flop since they were counted: all of them are read over the set they still have', async (t) => {
+  const svc = libraryService();
+  for (const id of [CONFIG, OTHER, 'btn-bb-srp-100-light']) svc.lib.fill(id, 49);
+  await svc.lib.known();
+  const page = await libraryTab(t, { svc });
+  await svc.lib.known();
+  await page.poll();
+  page.pick('lib-config', CONFIG);
+  svc.lib.lose(OTHER, 30);
+  page.$('lib-compare').click();
+  await page.settled();
+  const ids = [CONFIG, OTHER, 'btn-bb-srp-100-light'];
+  assert.deepEqual(svc.values(), [49, 25].flatMap((most) => ids.map((id) => `library-report?config=${id}&most=${most}`)));
+  assert.deepEqual(page.lib().compare.map(({ config, report }) => [config.id, report.set]), ids.map((id) => [id, 'fs1-25']));
+  assert.match(page.view(), /스택 깊이별 비교 · 플랍 25개/);
+  assert.match(page.view(), /보통 3\.2%p, 클 때 5\.4%p/);
+  assert.match(page.view(), /푼 정확도\(가장 큰 플랍 · 평균\)/);
+});
+
 test('one flop: its decisions, a class of one, and back to the report; nothing more is asked for', async (t) => {
   const page = await reported(t);
   const { flop } = page.lib().report.report.rows[1];
@@ -442,6 +461,22 @@ test('a batch is stopped while a measurement run keeps everything from being sai
   page.svc.locked = null;
   page.checkGate();
   await page.settled();
+  assert.match(page.runLine(), /중단했습니다/);
+});
+
+test('a page opened while a measurement run keeps everything from being said can stop a batch it knows nothing of', async (t) => {
+  const svc = libraryService();
+  svc.lib.lab.begin('base');
+  svc.locked = 'GRID_LOCKED';
+  const page = await libraryTab(t, { svc });
+  assert.deepEqual([page.lib().live, page.$('lib-stop').hidden, page.$('lib-stop').disabled, page.runLine()], [null, false, false, '']);
+  page.$('lib-stop').click();
+  await page.settled();
+  assert.deepEqual([svc.lib.status.code, page.runLine(), page.$('lib-stop').hidden, svc.sent('/api/lab/library-stop').length], ['USER', LIBRARY_STOP_SENT_KO, true, 1]);
+  svc.locked = null;
+  page.checkGate();
+  await page.settled();
+  assert.deepEqual([page.lib().live, page.$('lib-stop').hidden], [false, true]);
   assert.match(page.runLine(), /중단했습니다/);
 });
 
