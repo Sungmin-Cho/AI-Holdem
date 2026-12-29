@@ -2488,9 +2488,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
       if (replacement) {
         await replacement.stop();
         replacement = null;
-        // Setting the parent's place aside must not hide a release that left the lock. (Its name may stay a moment after
-        // the removal while another program holds it: EPERM, neither there nor gone.)
-        await until(() => failureCode(() => fs.lstatSync(parent.dir)) !== 'EPERM');
+        // Setting the parent's place aside must not hide a release that left the lock: gone at once, as a rename back over
+        // that place always required (a name still pending would refuse it too).
         assert.ok(absent(parent.dir), 'the process in the parent\'s place let its lock go');
       }
       putBack();
