@@ -11,7 +11,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as fixtures from './helpers/owned-fixtures.mjs';
-import { createPrivateDirectory, isPrivatePath, windowsPowerShellEnvironment } from '../shared/platform-files.js';
+import { aclProofScript, createPrivateDirectory, isPrivatePath, windowsPowerShellEnvironment } from '../shared/platform-files.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HELPER = pathToFileURL(path.join(HERE, 'helpers', 'owned-fixtures.mjs')).href;
@@ -280,6 +280,8 @@ test('a proved batch is returned with the identity of each directory', () => {
     assert.deepEqual(args.slice(0, -1), ['-NoProfile', '-NonInteractive', '-Command']);
     assert.deepEqual(options, { env: windowsPowerShellEnvironment(), encoding: 'utf8', timeout: 60_000, maxBuffer: 1024 * 1024, windowsHide: true });
     dirs = pathsOf(args.at(-1));
+    // Every directory is proved, each by its own path: as many rows for fewer paths would look the same.
+    assert.ok(args.at(-1).endsWith(`; ${aclProofScript(dirs)}`), 'the script proves the paths it creates');
     dirs.forEach((dir) => fs.mkdirSync(dir));
     return { status: 0, stdout: `﻿${JSON.stringify([proof(), proof(), proof()])}`, stderr: '' };
   };
