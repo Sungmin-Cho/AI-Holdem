@@ -396,6 +396,46 @@ test('#388 (3a′): a descriptor that comes back short is read once and judged c
     assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
     assert.equal(seen.transfers, 0, 'no transfer of a descriptor opened oversized');
   });
+  await t.test('a descriptor of the limit that grows past it while it is read is judged oversized, and what was read is not used', async (t) => {
+    // #537: a whole, valid descriptor is transferred and the file is one byte past the limit at the second look. The
+    // answer is the one for a file already too big (the service writes it anew): not a refusal of the read, which stops
+    // the service, and not the bytes read, which here would say its dead owner left a stopped service.
+    const file = descriptorPath(storeDir);
+    const text = fs.readFileSync(file, 'utf8').trimEnd();
+    fs.writeFileSync(file, text.padEnd(4096, ' '));
+    t.after(() => fs.writeFileSync(file, text));
+    let grown = false;
+    const seen = fileReads(t, isDescriptor, ({ read, length }) => {
+      const got = read(length);
+      if (!grown) { grown = true; fs.appendFileSync(file, ' '); }
+      return got;
+    });
+    const error = await failureOf(api.inspectStudyService(storeDir));
+    assert.ok(grown, 'the descriptor grew while it was read');
+    assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
+    assert.doesNotMatch(error.message, /read:/);
+    assert.equal(seen.transfers, 1, 'only the read it grew under transferred anything');
+  });
+  await t.test('a descriptor replaced by one past the limit while it is read is still refused', async (t) => {
+    // The control for #537: the size allowance covers the file that was opened, not another one put at its name.
+    const file = descriptorPath(storeDir);
+    const text = fs.readFileSync(file, 'utf8').trimEnd();
+    const aside = `${file}.aside`;
+    t.after(() => { fs.rmSync(aside, { force: true }); fs.writeFileSync(file, text); });
+    let replaced = false;
+    fileReads(t, isDescriptor, ({ read, length }) => {
+      const got = read(length);
+      if (!replaced) {
+        replaced = true;
+        fs.renameSync(file, aside);
+        fs.writeFileSync(file, text.padEnd(4097, ' '), { mode: 0o600 });
+      }
+      return got;
+    });
+    const error = await failureOf(api.inspectStudyService(storeDir));
+    assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
+    assert.match(error.message, /read:after:replaced/);
+  });
   await t.test('one byte per transfer', async (t) => {
     // Room for a whole descriptor read byte by byte, so a read on would end in a parsed descriptor, not this bound.
     const seen = fileReads(t, isDescriptor, ({ read }) => read(1), { limit: 4 * fs.statSync(descriptorPath(storeDir)).size });
