@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { timingSafeEqual } from "node:crypto";
 import os from "node:os";
 import { loadUiState, publicSnapshot } from "../server/server.js";
+import { endedGameState } from "../server/viewer-projection.js";
 import { ensureStudyService, inspectStudyService, stopStudyService } from "./study-service.js";
 import { studyVersionState } from "./study-code-version.js";
 import { createRoomManager } from "./room-manager.js";
@@ -756,7 +757,7 @@ export async function startAppServer({
           res,
           200,
           publicSnapshot(
-            loadUiState(current.sessionDir, engine.sessionToken),
+            endedGameState(loadUiState(current.sessionDir, engine.sessionToken), engine),
             seat === HOST_ID ? null : null,
             seat,
           ),

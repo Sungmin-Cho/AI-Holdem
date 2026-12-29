@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { viewFor, spectatorView } from '../engine/views.js';
-import { gameEpochOf, humanIdsOf } from '../publish-contract.js';
+import { gameEpochOf, humanIdsOf, validatePrivateEngineState, validateViewsAgainstEngine } from '../publish-contract.js';
 import { endedInsideAHand, shownStackOf } from '../shared/final-stacks.js';
 
 export function prepareViewerProjection(engine, view, {publishId, revision} = {}) {
@@ -43,5 +43,24 @@ export function currentTerminalView(engine, view) {
     return isDeepStrictEqual(current, viewFor(engine, 'user')) ? current : view;
   } catch {
     return view;
+  }
+}
+
+/** #451: a relay that is gone when its game ends leaves a snapshot of a hand still in play. For the
+ * app's read of that ended game, the restored UI state with the terminal view the engine's own state
+ * makes: the views a publication would carry, held to the check a publication passes, and nothing of
+ * the turn that will not come. In memory only, and only for the read of a game without a relay: a
+ * relay that starts from such a state would settle its receipts on it. A game that is not over, a
+ * snapshot that is already terminal and views that do not pass are given as they were restored. */
+export function endedGameState(state, engine) {
+  if (engine?.gameOver !== true || state.view?.gameOver === true) return state;
+  try {
+    validatePrivateEngineState(engine);
+    const views = Object.fromEntries(humanIdsOf(engine.seats).map((id) => [id, viewFor(engine, id)]));
+    validateViewsAgainstEngine(views, { players: engine.seats, engineState: engine, view: views.user });
+    return { ...state, view: views.user, views, spectatorView: spectatorView(engine),
+      hint: null, decision: null, turnDeadline: null, resultHold: null, levelClock: null };
+  } catch {
+    return state;
   }
 }
