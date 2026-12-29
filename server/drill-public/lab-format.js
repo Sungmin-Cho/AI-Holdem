@@ -302,6 +302,7 @@ export const pct = (share, digits = 0) => (Number.isFinite(share) ? `${(share * 
  * inside. One that came here rounded to the very bound is said to be under it, or over it.
  */
 const outsideOf = (value, low, high) => {
+  if (!Number.isFinite(value)) return `${bb(value)}BB`;
   if (value === low) return `${bb(value)}BB 미만`;
   if (value === high) return `${bb(value)}BB 초과`;
   let places = 2;

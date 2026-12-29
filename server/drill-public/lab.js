@@ -394,16 +394,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     return [about, progressOf, body?.solveId].includes(solve.solveId) || (typeof body?.spotId === 'string' && body.spotId === solve.spotId);
   }
 
-  const NO_CONTENT = { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false, retryContent: null,
+  const NO_CONTENT = { node: null, path: [], steps: [], detail: null, question: null, feedback: null, feedbackDetail: null, feedbackRows: null, mine: null, grading: false,
     questionClosed: null, recorded: null, botSummary: null, lockBases: null, more: null, feedbackMore: null, mineRefused: null, equityRefused: null, accuracy: null };
   // Whatever was being read for the screen as it was is no longer wanted: a read still waiting is skipped, and the
   // retry and the notice of one that failed go with it (so a retry that is on offer is always one that still applies).
+  // (The retry of a read of the push/fold, the preflop or the analysis tab is not of that screen: its tab lets go of it, `dropTabRetry`.)
+  const tabsOwn = () => (state.retryContent?.of ? state.retryContent : null);
   function supersede() {
     turn += 1;
     detailing += 1;
     gradingFor = null;
     state.grading = false;
-    state.retryContent = null;
+    state.retryContent = tabsOwn();
     if (!state.stalled) state.readError = null;
   }
   function clearContent() {
@@ -707,7 +709,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     unseeFlop();
     flopWanted = null;
     flopSettings = null;
-    Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, stopping: null, occupied: null, retry: null, retryContent: null, editor: null,
+    Object.assign(state, { spot: null, solve: null, starting: false, stalled: false, stopping: null, occupied: null, retry: null, editor: null,
       notice: '', error: notice, refused: null, readError: null, progressError: null });
     offScreen('lost');
   }
@@ -1255,7 +1257,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!id || authLost()) return Promise.resolve();
     unwatch();
     staleRuns = 0;
-    Object.assign(state, { stalled: false, readError: null, progressError: null, retryContent: null });
+    Object.assign(state, { stalled: false, readError: null, progressError: null, retryContent: tabsOwn() });
     emit();
     return enqueue(() => progress(id, 0));
   }
@@ -1598,7 +1600,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const detail = state.view !== 'opponent' ? state.detail : null;
     const key = refusalKey(path, detail);
     const equity = state.view === 'equity' && state.equityRefused?.at !== key && refused?.at !== key;
-    const here = () => JSON.stringify(state.path) === JSON.stringify(path) && state.detail === detail;
+    const here = () => JSON.stringify(state.path) === JSON.stringify(path) && (state.detail === detail || (detail === null && state.view === 'opponent'));
     let costly = null;
     let put = false;
     readOut(key);
@@ -2009,6 +2011,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // Another tab: what was being read for the one that is left is not shown, and a trainer question does not wait.
   function leaveTab(mode) {
     supersede();
+    for (const of of ['pf', 'pre', 'an']) dropTabRetry(of);
     revokeEditor();
     clearHistory();
     // What the tab showed comes off the screen now, not with the next paint (which may fail).
@@ -3186,10 +3189,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (answer.code === 'DISPOSED') return;
         if (answer.ok) {
           // It holds the place now: whatever solve this page held is over. It is this page's to stop however late this answer is.
-          // (But a preflop solve that was over holds no place: its result is there to be read, as in `anCame`.)
+          // (But a preflop solve this start was not asked to replace was over, or the place would not have been free: its result is
+          // there to be read, also when the page has not heard yet that it is over — its own look says it, as in `anCame`.)
           placeTaken();
-          if (state.pre.solve && !PRE_LIVE.has(state.pre.solve.state)) preHeld = null;
-          else if (preHeld !== null || state.pre.solve) preReplaced();
+          if (replace !== null && replace === state.pre.solve?.solveId) preReplaced();
+          else preHeld = null;
           anFound(answer.run.id, answer.run.gameId);
           if (gen === anGen) anHear(answer.run);
           return;
@@ -3452,6 +3456,8 @@ export function mountLab({ doc = document, location = window.location, history =
       () => hideNode(flopBoxes.panel),
       () => emptyBox(flopBoxes.estimate),
       () => emptyBox(anBoxes.line),
+      // (A retry that went with what comes off, or that a cover holds back: its button would do nothing.)
+      () => { if (!state.retryContent || state.veiled) hideNode(controlBoxes.retry); },
     ];
     if (rank >= SCRUB_RANK.said) steps.push(() => emptyBox(controlBoxes.status));
     if (rank >= SCRUB_RANK.flop) steps.push(() => emptyBox(solveBoxes.line), () => emptyBox(solveBoxes.note));

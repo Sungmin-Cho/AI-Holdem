@@ -447,3 +447,67 @@ test('a reading of the record that failed can be made again with the page\'s own
   await page.settled();
   assert.deepEqual([page.controller.state.retryContent, retry.hidden], [null, true]);
 });
+
+test('the button of a tab\'s own read that failed stays through what is heard of the turn or river solve meanwhile (#596)', async (t) => {
+  const failed = async (page) => {
+    page.svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LOCKED' };
+    await page.read();
+    assert.deepEqual([page.an().error, page.$('lab-retry').hidden], ['LOCKED', false]);
+  };
+  const still = async (page, said) => {
+    assert.deepEqual([page.an().error, page.$('lab-retry').hidden], ['LOCKED', false], said);
+    page.$('lab-retry').click();
+    await page.settled();
+    assert.deepEqual([page.an().error, page.$('lab-retry').hidden, Boolean(page.an().record)], [null, true, true], said);
+  };
+  const solving = async () => {
+    const page = await analysisTab(t, { tab: false });
+    page.$('spot-form').dispatch('submit');
+    await page.settled();
+    page.svc.at(10, 'running');
+    page.$('tab-analysis').click();
+    await page.settled();
+    return page;
+  };
+  // It goes on, and is over.
+  const turn = await solving();
+  await failed(turn);
+  turn.svc.at(20, 'done');
+  await turn.poll();
+  assert.equal(turn.controller.state.solve.revision, 20);
+  await still(turn, 'a solve that went on');
+  // Its progress could not be read, and is asked for again.
+  const stalled = await solving();
+  // (The page gives up after some looks in a row that failed.)
+  for (let looks = 0; !stalled.controller.state.stalled && looks < 20; looks += 1) {
+    stalled.svc.refusals['/api/lab/solve'] = { ok: false, code: 'CONNECTION' };
+    await stalled.poll();
+  }
+  assert.equal(stalled.controller.state.stalled, true);
+  await failed(stalled);
+  await stalled.controller.recheck();
+  await stalled.settled();
+  await still(stalled, 'a solve looked at again');
+  // It is gone.
+  const gone = await solving();
+  await failed(gone);
+  gone.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_NOT_FOUND' };
+  await gone.poll();
+  assert.equal(gone.controller.state.solve, null);
+  await still(gone, 'a solve that is gone');
+});
+
+test('the button of a tab\'s own read that failed goes with a cover and with its tab also when the paint after it fails (#596)', async (t) => {
+  for (const [what, leave] of [['a cover', (page) => page.hide()], ['another tab', (page) => page.controller.setMode('spot')]]) {
+    const page = await analysisTab(t);
+    page.svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LOCKED' };
+    await page.read();
+    const retry = page.$('lab-retry'); // (read off the element itself: the page is kept from finding it)
+    assert.equal(retry.hidden, false);
+    const mend = page.breakPaint('lab-retry');
+    await leave(page);
+    await page.settled();
+    assert.equal(retry.hidden, true, what);
+    mend();
+  }
+});

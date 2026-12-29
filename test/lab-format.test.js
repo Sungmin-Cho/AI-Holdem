@@ -4291,6 +4291,8 @@ test('a size that a sentence says is outside the chart\'s is never written as on
     [third(12.004), '3벳 12.004BB는 기준표 크기(6~12BB)'], [third(5.9999), '3벳 5.9999BB는'],
     // One that the service rounded to the very bound: on which side of it is what is known.
     [depth(80), '스택 깊이 80BB 미만은'], [depth(150), '스택 깊이 150BB 초과는'], [open(3), '오픈 3BB 초과는'], [open(2), '오픈 2BB 미만은'], [third(12), '3벳 12BB 초과는'], [third(6), '3벳 6BB 미만은']]) assert.ok(text.includes(words), `${words}: ${text}`);
+  // (A service that does not say the size: as before.)
+  for (const none of [undefined, null]) assert.ok(open(none).includes('오픈 —BB는 기준표 크기(2~3BB)'), open(none));
   const row = (depthBb) => decisionRow({ decisionId: 'd', street: 'turn', action: 'check', amount: 0, eligible: false, reason: 'no-preflop-range', depthBb }, 100).reason;
   for (const [value, words] of [[24.9975, '24.998BB인데'], [25, '25BB 미만인데'], [250, '250BB 초과인데'], [250.004, '250.004BB인데'], [10, '10BB인데'], [300.5, '300.5BB인데']]) assert.ok(row(value).includes(` ${words}`), row(value));
 });

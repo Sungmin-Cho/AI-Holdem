@@ -1465,26 +1465,30 @@ test('a stop whose answer could not say what came of it: a run the page had give
   assert.match(page.runLine(), /중단했습니다/);
 });
 
-test('an analysis started here takes no preflop result off that is there to be read; one that was not over goes, as before (#596)', async (t) => {
-  for (const [over, kept] of [[true, true], [false, false]]) {
+test('an analysis started here takes no preflop result off that is there to be read, whether the page has heard that it is over or not; one it replaces goes (#596)', async (t) => {
+  const { solveId } = PRE_META('done');
+  for (const how of ['over', 'over since the last look', 'replaced']) {
     const it = { saved: false, over: false };
     const page = await preflopTab(t, it);
     const { state } = page.controller;
-    it.over = over;
-    if (over) { await page.poll(); assert.ok(state.pre.summary); }
+    it.over = how !== 'replaced';
+    if (how === 'over') { await page.poll(); assert.ok(state.pre.summary); }
     await page.controller.setMode('analysis');
     await page.settled();
+    if (how === 'replaced') page.svc.an.holder = { solveId, kind: 'preflop' };
     page.$('an-start').click();
     await page.settled();
-    assert.equal(state.an.run?.id, page.svc.an.run.id);
-    assert.equal(state.pre.solve?.solveId ?? null, kept ? PRE_META('done').solveId : null, `over: ${over}`);
-    if (!kept) continue;
+    if (how === 'replaced') { assert.equal(state.an.occupied?.id, solveId); await page.controller.anStart(state.an.gameId, solveId); await page.settled(); }
+    assert.equal(state.an.run?.id, page.svc.an.run.id, how);
+    assert.equal(state.pre.solve?.solveId ?? null, how === 'replaced' ? null : solveId, how);
+    if (how === 'replaced') continue;
+    await tick(page);
     await page.controller.setMode('preflop');
     await page.settled();
-    assert.deepEqual([state.pre.summary?.converged, state.pre.node?.index], [true, 0]);
+    assert.deepEqual([state.pre.solve?.state, state.pre.summary?.converged, state.pre.node?.index, state.pre.solveError], ['done', true, 0, null], how);
     // It holds no place: what is started next does not name it.
     page.$('pre-form').dispatch('submit');
     await page.settled();
-    assert.equal(page.svc.sent('/api/lab/preflop-solve', 'POST').at(-1).body.replace, undefined);
+    assert.equal(page.svc.sent('/api/lab/preflop-solve', 'POST').at(-1).body.replace, undefined, how);
   }
 });

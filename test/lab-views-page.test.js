@@ -1890,10 +1890,29 @@ test('the spot tab, a class open, whose views went with a failure: the opponent\
   assert.deepEqual(reads().slice(before), [{ solveId: 'solve-1', revision: 40, path: [], extra: true }]);
   assert.equal(state.more, null);
   before = reads().length;
-  await page.controller.readViews();
+  page.$('lab-retry').click();
   await page.settled();
   assert.deepEqual(reads().slice(before), [{ solveId: 'solve-1', revision: 40, path: [], extra: true }]);
   assert.ok(state.more?.extra, 'its values are on the page again');
+});
+
+test('a played decision\'s comparison, a class open, whose views went with a failure: the opponent\'s view reads them without the class, and puts them on the page (#574)', async (t) => {
+  const page = await comparedPlayed(t, 'turn');
+  const { state } = page.controller;
+  await page.controller.select('AA');
+  await page.settled();
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+  page.press('에퀴티');
+  await page.settled();
+  assert.deepEqual([state.more, state.detail], [null, 'AA']);
+  page.press('상대 레인지');
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/node').at(-1).body.detail, undefined);
+  assert.ok(state.more?.extra, 'what was read is on the page');
+  // The class is still the one open: another view has its combos.
+  page.press('EV');
+  await page.settled();
+  assert.deepEqual([state.detail, page.svc.sent('/api/lab/node').at(-1).body.detail, Boolean(state.more?.extra?.detail)], ['AA', 'AA', true]);
 });
 
 test('a played flop decision that is not compared, its node on screen without its views: the view\'s own "read again" reads the node (#574)', async (t) => {
