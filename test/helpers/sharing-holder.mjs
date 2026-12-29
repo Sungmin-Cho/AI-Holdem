@@ -7,6 +7,7 @@
 // `Date.now()` reads, so a test can say when the holder let go (`times()`): a test that reads the file while it is held is
 // bounded, and the holder is a process of its own that a loaded machine may run late. (The stamps are the holder's own
 // account; PowerShell can itself be descheduled between letting go and stamping it.)
+// `lingerMs` keeps it from ending for that long after it has let go and said so, as a program that is slow to exit would.
 // `goFile` must be outside the directory under test (it is how the test tells the holder to start counting).
 // With `directory: true` it holds a directory instead, opened for listing without sharing anything (as a backup tool
 // might): Node's listing of it then fails EBUSY, while its metadata and its ACL still read. .NET Framework has no way to
@@ -27,7 +28,7 @@ const DIRECTORY_OPEN = "Add-Type -TypeDefinition 'using System; using System.Run
   + 'public static class HeldDirectory { [DllImport(\"kernel32.dll\", CharSet = CharSet.Unicode, SetLastError = true)] '
   + "public static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); }'; ";
 
-export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_000, directory = false }) {
+export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_000, directory = false, lingerMs = 0 }) {
   if (process.platform !== 'win32') throw new Error('holdWithoutSharing needs Windows');
   if (!goFile) throw new TypeError('goFile is required');
   const quoted = (name) => name.replace(/'/g, "''");
@@ -39,7 +40,8 @@ export function holdWithoutSharing(file, { goFile, holdMs = 2000, gateMs = 60_00
     + `$gate = [System.Diagnostics.Stopwatch]::StartNew(); [Console]::Out.WriteLine('held'); [Console]::Out.Flush(); `
     + `while (-not (Test-Path -LiteralPath '${quoted(goFile)}')) { if ($gate.ElapsedMilliseconds -ge ${gateMs}) { $f.Close(); exit 3 }; Start-Sleep -Milliseconds 20 }; `
     + `[Console]::Out.WriteLine('go ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); [Console]::Out.Flush(); `
-    + `Start-Sleep -Milliseconds ${holdMs}; $f.Close(); [Console]::Out.WriteLine('closed ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); [Console]::Out.Flush()`;
+    + `Start-Sleep -Milliseconds ${holdMs}; $f.Close(); [Console]::Out.WriteLine('closed ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); [Console]::Out.Flush()`
+    + (lingerMs > 0 ? `; Start-Sleep -Milliseconds ${lingerMs}` : '');
   const holder = spawn(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   // Listen before anything can fail: a launch that fails reports `error` (and no pid).
