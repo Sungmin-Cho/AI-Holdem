@@ -1,0 +1,210 @@
+// What the solver lab does with the precomputed library (#577): which items there are, the one batch, and what is made of the items.
+//
+// Everything here is only computed: what is said of it, and that no measurement run is open as it is, is the lab's (tools/lab-service.js).
+// Refusals carry the lab's own codes.
+import fs from 'node:fs';
+import path from 'node:path';
+import { startLibraryBatch } from './library-batch.js';
+import { createCodeWatch } from './library-code.js';
+import { createLibraryStore, libraryDir } from './library-store.js';
+import { flopOf } from '../training/solver/library/flops.js';
+import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
+import { BUNDLES, CONFIGS, bundleItems, bundleOf, bundleReference, configOf, configSpot } from '../training/solver/library/grid.js';
+import { UNITS, flopLines, itemHash, itemSpec } from '../training/solver/library/item.js';
+import { libraryReport, nodeValue, wholeSet } from '../training/solver/library/report.js';
+import { HAND_CLASSES } from '../shared/poker-eval.js';
+
+/** How long a batch that waits for a game to end counts as something the service is needed for, from when it last solved. */
+export const LIBRARY_LAB_LIMITS = Object.freeze({ gameMs: 4 * 3600_000 });
+const GIB = 1024 ** 3;
+const SIZES = Object.entries(FLOP_SETS).map(([id, set]) => [id, set.length]);
+const LARGEST = FLOP_SETS[SIZES[SIZES.length - 1][0]].map(([flop]) => flop);
+const coded = (code, message, more = {}) => Object.assign(new Error(message), { code }, more);
+const gib = (bytes) => Math.round(bytes / GIB * 10) / 10;
+
+const over = (value, unit) => (value === null ? null : value / unit);
+/** A decision of an item as the lab says one: { ...line, reach, overall, classes: [{ cls, share, value, freq, ev }], worth }, in shares and big blinds. */
+function decisionOf(line, node) {
+  const [reach, overall, classes] = node;
+  const worth = nodeValue(node);
+  return { ...line, reach: reach / UNITS.share, overall: overall === null ? null : overall.map((x) => x / UNITS.freq), worth: worth && { ...worth, value: worth.value / UNITS.value },
+    classes: classes.map(([cls, share, value, freq, ev]) => ({ cls: HAND_CLASSES[cls], share: share / UNITS.share, value: over(value, UNITS.value), freq: freq.map((x) => x / UNITS.freq), ev: ev.map((x) => over(x, UNITS.value)) })) };
+}
+
+/** Whether one of two folders is the other or in it, by what they are and not by how they are spelled. One that is not there yet is
+ *  where the folders above it are. */
+function overlaps(one, other) {
+  const chain = (folder) => {
+    let at = path.resolve(folder);
+    let there = true;
+    for (;;) {
+      try { at = fs.realpathSync(at); break; } catch (error) { if (error?.code !== 'ENOENT') throw error; there = false; at = path.dirname(at); }
+    }
+    const ids = [];
+    for (let up = at; ; up = path.dirname(up)) {
+      const { dev, ino } = fs.statSync(up, { bigint: true });
+      ids.push(`${dev}:${ino}`);
+      if (path.dirname(up) === up) return { ids, itself: there ? ids[0] : null };
+    }
+  };
+  const [a, b] = [chain(one), chain(other)];
+  return a.ids.includes(b.itself) || b.ids.includes(a.itself);
+}
+/**
+ * The library a service of `storeDir` has, { store, codeSame() }, or null: none when one of the two folders is in the other, or when that
+ * cannot be told (what the library removes to make room would be the store's, and what a store writes would be in the library).
+ */
+export function serviceLibrary({ storeDir, dir = libraryDir() }) {
+  try { if (overlaps(storeDir, dir)) return null; } catch { return null; }
+  return { store: createLibraryStore({ dir }), codeSame: createCodeWatch().same };
+}
+
+/**
+ *   store                tools/library-store.js
+ *   place, playing, measuring, codeSame   as the batch is given them (tools/library-batch.js)
+ *   chartOf              the reference table the ranges come from (tools/drill-cli.js labChart)
+ *   yieldTurn()          lets the service answer others: files are read one at a time
+ */
+export function createLibraryLab({ store, place, playing, measuring, codeSame, chartOf, start = startLibraryBatch,
+  yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), now = () => performance.now(), limits = LIBRARY_LAB_LIMITS }) {
+  let batch = null; // { bundle, run }: the last one, over or not
+  let neededAt = 0; // when it was last seen to solve, or was started
+  let closed = false;
+  let checking = null;
+  const known = new Map(); // hash -> { stamp, whole }: what a file was found to be, while it is that file
+  const made = new Map();
+  const once = (key, make) => { if (!made.has(key)) made.set(key, make()); return made.get(key); };
+  const itemsOf = (bundle) => once(`bundle ${bundle.id}`, () => bundleItems(bundle, chartOf));
+  /** The addresses of a configuration's items, by flop. */
+  const addresses = (config) => once(`config ${config.id}`, () => new Map(LARGEST.map((flop) => {
+    const { spec, source } = configSpot(config, flop, chartOf);
+    return [flop, itemHash(itemSpec({ spec, source }))];
+  })));
+
+  const formOf = ({ seated, potType, opener, defender, tree, depth, icm }) => ({ seated, potType, opener, defender, street: 'flop', tree, depth, ...(icm === null ? {} : { icm }) });
+  /** What a configuration is, to whom reads of it: who acts first, who raised last before the flop, and what is in the pot. */
+  const about = (config) => once(`about ${config.id}`, () => {
+    const { spec, context } = configSpot(config, LARGEST[0], chartOf);
+    return { id: config.id, name: config.name, depth: config.depth, tree: config.tree, icm: config.icm !== null, positions: context.positions, aggressor: context.aggressor, pot: spec.pot, stack: spec.stack };
+  });
+
+  /** The content of an item, or null; what its file was found to be is kept. */
+  function read(hash) {
+    const content = store.read(hash);
+    known.set(hash, { stamp: store.stamp(hash), whole: content !== null });
+    return content;
+  }
+  // Whether an item is there: null while its file has not been read as it is now.
+  function isThere(hash) {
+    const stamp = store.stamp(hash);
+    if (stamp === null) return false;
+    const found = known.get(hash);
+    return found?.stamp === stamp ? found.whole : null;
+  }
+  /** Reads what has not been read, one file after another. */
+  function check(hashes) {
+    checking ??= (async () => {
+      for (const hash of hashes) {
+        if (closed) return;
+        read(hash);
+        await yieldTurn();
+      }
+    })().finally(() => { checking = null; });
+  }
+
+  const live = () => (batch !== null && ['running', 'waiting'].includes(batch.run.status().state) ? batch : null);
+  function runOf() {
+    if (batch === null) return null;
+    const { state, code, waiting, done, total, skipped, failed, leftMs, basis } = batch.run.status();
+    return { bundle: batch.bundle.id, state, code, waiting, done, total, failed, leftMs, basis,
+      skipped: skipped.map(({ config, items, needed, limit }) => ({ config, items, needGiB: gib(needed), limitGiB: gib(limit) })) };
+  }
+  const configFor = (id) => configOf(id) ?? (() => { throw coded('LAB_SPEC_INVALID', 'no such configuration'); })();
+  /** What three cards ('Kd9s4s') are called as a flop, or null when they are none. */
+  function flopFor(board) {
+    try { return flopOf(/^(..)(..)(..)$/.exec(board).slice(1)).id; } catch { return null; }
+  }
+
+  return {
+    /** Counts every address once, with a turn for others in between: together that takes a service half a second. */
+    async prepare() {
+      for (const config of CONFIGS) { addresses(config); await yieldTurn(); }
+      for (const bundle of BUNDLES) { itemsOf(bundle); await yieldTurn(); }
+    },
+    /** What there is: no value, and no flop. */
+    overview() {
+      const said = new Map();
+      const has = (hash) => { if (!said.has(hash)) said.set(hash, isThere(hash)); return said.get(hash); };
+      const count = (hashes) => hashes.filter((hash) => has(hash) === true).length;
+      const out = {
+        bundles: BUNDLES.map((bundle) => ({ id: bundle.id, name: bundle.name, after: bundle.after, hours: bundleReference(bundle).hours,
+          total: itemsOf(bundle).length, have: count(itemsOf(bundle).map(({ hash }) => hash)) })),
+        // (`form`: what the lab's own preset spot of it is asked for with, but for the board.)
+        configs: CONFIGS.map((config) => ({ id: config.id, name: config.name, depth: config.depth, form: formOf(config),
+          have: Object.fromEntries(SIZES.map(([, size]) => [size, count(LARGEST.slice(0, size).map((flop) => addresses(config).get(flop)))])) })),
+        run: runOf(),
+      };
+      const unread = [...said].filter(([, there]) => there === null).map(([hash]) => hash);
+      if (unread.length > 0) check(unread);
+      return { ...out, checking: unread.length > 0 };
+    },
+
+    /** Whether a bundle may be started now: throws what keeps it from that, or says the run it is already. */
+    ready(id) {
+      const bundle = bundleOf(id);
+      if (bundle === null) throw coded('LAB_SPEC_INVALID', 'no such bundle');
+      const one = live();
+      if (one !== null && one.bundle !== bundle) throw coded('LIBRARY_BUSY', 'another bundle is being solved');
+      if (one === null && !codeSame()) throw coded('LIBRARY_CODE_CHANGED', 'the code on the disk is not the code of this service');
+      return one === null ? null : runOf();
+    },
+    /** Starts one (`ready` first, in the same step). */
+    begin(id) {
+      const bundle = bundleOf(id);
+      batch = { bundle, run: start({ items: itemsOf(bundle), store, place, playing, measuring, codeSame }) };
+      neededAt = now();
+      return runOf();
+    },
+    run: runOf,
+    /** Ends the batch: its child is told to go now. Resolves once it has ended. */
+    async stop() { await batch?.run.stop(); },
+    /** Something of the user's needs the place, and ends every child there is next. */
+    wanted() { batch?.run.wanted(); },
+    /** Whether the service is needed for it, asked again and again: while it solves, and for some hours of a game it waits for. */
+    needed() {
+      if (live() === null) return false;
+      const { solving, waiting } = batch.run.status();
+      if (solving) neededAt = now();
+      return solving || (waiting === 'game' && now() - neededAt < limits.gameMs);
+    },
+
+    /** The report of a configuration over the largest set that is whole, or over `most` flops at the most: { config, source, report }. */
+    async report(id, { most = Infinity } = {}) {
+      const config = configFor(id);
+      const contents = new Map();
+      for (const [flop, hash] of addresses(config)) {
+        const content = read(hash);
+        if (content !== null) contents.set(flop, content);
+        await yieldTurn();
+        if (closed) throw coded('LAB_NOT_FOUND', 'the lab is closed');
+      }
+      const { set, missing } = wholeSet((flop) => contents.has(flop), most);
+      if (set === null) throw coded('LIBRARY_SET_MISSING', 'not all flops of the smallest set are solved', { reason: 'flops', missing });
+      return { config: about(config), source: contents.values().next().value.spec.source, report: libraryReport(set, contents) };
+    },
+
+    /** One solved flop of a configuration: its decisions with what they are asked, and how it ended. */
+    flop(id, board) {
+      const config = configFor(id);
+      const hash = addresses(config).get(flopFor(board));
+      const content = hash === undefined ? null : read(hash);
+      if (content === null) throw coded('LIBRARY_ITEM_MISSING', 'the flop is not solved');
+      const { spec, end, nodes } = content;
+      return { config: about(config), source: spec.source, board: spec.spot.board, end: { iterations: end.iterations, gapShare: end.gapShare / UNITS.share },
+        nodes: flopLines(spec.spot).map((line, at) => decisionOf(line, nodes[at])) };
+    },
+
+    /** No file is read and no item written from now on. The children are the lab's to end. */
+    close() { closed = true; void batch?.run.stop(); },
+  };
+}

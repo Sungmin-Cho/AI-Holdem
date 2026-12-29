@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes, randomInt } from 'node:crypto';
 import { isDeepStrictEqual, types } from 'node:util';
-import { labChart, labGate } from './drill-cli.js';
+import { judgeDrillSession, labChart, labGate } from './drill-cli.js';
 import { normalizeSpec, prepareSpot, SOLVED_STREETS, specDigest, SPOT_LIMITS } from '../training/solver/spot.js';
 import { FLOP_TREE_PRESETS, presetOptions, presetSpot, solvedPresetSpot, TREE_PRESETS } from '../training/solver/presets.js';
 import { FLOP_STREETS, REPLAY_STREETS, replayDecisionRows, replaySpot } from '../training/solver/from-replay.js';
@@ -57,6 +57,8 @@ import { readCachedResult, writeCachedResult } from './preflop-cache.js';
 import { ANALYSIS_LIMITS, ANALYSIS_RULES, counts, leaksOf, mergeRows, postflopAnswer, postflopCause, pushFoldAnswer, totalsOf, unanswered } from '../training/solver/analysis-record.js';
 import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from './lab-analysis-store.js';
 import { analysisHands, planRows, runAnalysis, startAnalysisWorker, toSolve } from './lab-analysis.js';
+import { createLibraryPlace } from './library-place.js';
+import { createLibraryLab } from './library-lab.js';
 
 
 // The id of a flop spot, and of its solve, says that it is one: which way a request about it goes is known from the request
@@ -422,6 +424,7 @@ function sameRange(a, b) {
  * `monotonic()` the clock a preflop solve's deadline is counted on and `preflopTableStatus(options)` what a preflop start reads of
  * the all-in tables before it reckons what it is let have (tools/pushfold-tables.js pushFoldTablesStatus). `current()` is the
  * store's current game, as engine/session-catalog.js resolveCurrentSession says it.
+ * `library` is the precomputed library (#577), when there is one: { store (tools/library-store.js), codeSame() (tools/library-code.js) }.
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
  * measurement-run check and the chart-view record. Nothing is returned before that call.
@@ -436,7 +439,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot, digestOf = specDigest,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS,
   gainTarget = DEFAULT_GAIN_TARGET, preflopCacheDir = undefined, monotonic = () => performance.now(), preflopTableStatus = pushFoldTablesStatus,
-  makeAnalysisThread = startAnalysisWorker, current = () => resolveCurrentSession(storeDir) } = {}) {
+  makeAnalysisThread = startAnalysisWorker, current = () => resolveCurrentSession(storeDir), library = null } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -558,8 +561,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // What was computed from a push/fold solve leaves only while that solve is the live one.
   const pushingStill = (entry) => () => { if (pf.live() !== entry || entry.retired) throw coded('LAB_NOT_FOUND', 'the solve was replaced'); };
   // The hand-over the gate calls, keeping the caller's "is anybody still there" test.
-  // One large-field computation, and the way out of its answer (or of a refusal that carries counts, gated the same).
-  async function computed(kind, request, send, name) {
+  // One large-field computation, and the way out of its answer (or of a refusal that carries counts, gated the same). The
+  // library's batch leaves it the machine: its child is seen to have ended first.
+  const computed = (...given) => (guest ? guest.beside(() => shelf.wanted(), () => compute(...given)) : compute(...given));
+  async function compute(kind, request, send, name) {
     let done;
     try { done = await icmWork.run(kind, request, { gone: send?.gone }); } catch (error) {
       // What the simulation says of the input itself (a stack outside the model, a history not reached) is derived from the
@@ -809,6 +814,20 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     await Promise.all([...owned].map((entry) => retire(entry, reason)));
     if (owned.size) throw coded('LAB_STUCK', 'a solver could not be stopped');
   }
+  // ---- the precomputed library (#577) ---------------------------------------------------------------------------
+  // Its batch is the lowest guest of the place for a solve: it is there only while nothing of the user's is, asked for or
+  // standing, and is told to go before anything of the user's ends what is in it. Without a library nothing here is made or asked.
+  const guest = library && createLibraryPlace({ owned, retire, createWorker, computing: () => icmWork.busy(),
+    held: () => pf.live() !== null || pre !== null || run !== null,
+    slots: () => [pf, ...(analysisPf ? [analysisPf] : [])],
+    admit(spot) {
+      const kernelSpot = kernelSpotOf(spot);
+      return { ...admit(spot, kernelSpot, settingsOf(true, {})), decisions: kernelSpot.layout.decisionInstances, hands: kernelSpot.hands.map((hand) => hand.c1.length) };
+    } });
+  const shelf = library && createLibraryLab({ ...library, place: guest.place, playing, chartOf, yieldTurn,
+    // As every gate judges it, but without the drill lock: the file of a session is only ever replaced whole.
+    measuring() { try { judgeDrillSession(storeDir); return 'clear'; } catch (error) { return error?.code === 'GRID_LOCKED' ? 'open' : 'unknown'; } } });
+  const theShelf = () => { open(); if (!shelf) throw coded('NOT_FOUND', 'no library'); return shelf; };
   // `over` lets a request in past the places for questions (a stop, one at a time: askToStop).
   function ask(entry, type, body = {}, { over = false } = {}) {
     if (entry.retired) return Promise.reject(coded('LAB_NOT_FOUND', 'the solve is gone'));
@@ -1046,6 +1065,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   }
   // No worker is spawned while another one, whatever became of its solve, has not been confirmed gone.
   async function vacate() {
+    // (First, or the batch would take the end of its child for a failure.)
+    shelf?.wanted();
     // A live preflop solve is ended as replaced: it leaves no record. Its child is one of those waited for below.
     if (pre) void endPreflop(pre, 'replaced');
     // (An analysis is over in this very step: nothing of it is written, and no solver of its is made, from here on.)
@@ -2093,7 +2114,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   }
 
   // ---- the surface ------------------------------------------------------------------------------------------
-  return {
+  const service = {
     /**
      * What the page needs to offer choices and to word its notices; no chart content. `solvedRanges`: the page asks whether a spot's ranges may come from
      * a finished preflop solve (#498 PR-C3): said only to who asks.
@@ -2987,6 +3008,57 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       return computed(kind, request, send, 'fgs');
     },
 
+    // ---- The precomputed library (#577) ---------------------------------------------------------------------
+    // Everything said of it is said inside the gate, and a stop is done whatever the gate says. What says a value (a report, a flop)
+    // records the views of the charts its ranges come from; the rest names no value and no flop.
+
+    /** Which items there are, and the batch. */
+    async library(send) {
+      await theShelf().prepare();
+      const told = theShelf().overview();
+      return say([], send, () => ({ ...told, run: shelf.run() }));
+    },
+
+    /** Solves what a bundle has not got: `{ bundle, replace }`. The place is asked for as any solve asks for it. */
+    async libraryStart({ bundle, replace = null }, send) {
+      theShelf();
+      // (Of what is in the way, which it is and no more.)
+      const free = () => {
+        const held = occupied(replace);
+        if (held) throw Object.assign(held, { solve: { solveId: held.solve.solveId, ...(held.solve.kind ? { kind: held.solve.kind } : {}) } });
+      };
+      return turnOf(true, send, async () => {
+        open();
+        if (shelf.ready(bundle) === null) {
+          await passes(send, free);
+          await vacate();
+        }
+        // Begun inside the gate: none while a measurement run is open. (Asked twice when the lock stayed: it is the same run then.)
+        return say([], send, () => ({ run: shelf.ready(bundle) ?? shelf.begin(bundle) }));
+      });
+    },
+
+    /** Ends the batch. What was solved stays. */
+    async libraryStop(send) {
+      await theShelf().stop();
+      return say([], send, () => ({ run: shelf.run() }));
+    },
+
+    /** The report of a configuration over the largest set of flops that is whole, of `most` at the most. */
+    async libraryReport({ config, most }, send) {
+      const told = await theShelf().report(config, { most });
+      return say(told.source.spotKeys, send, () => told);
+    },
+
+    /** One solved flop of a configuration, every decision of it. */
+    async libraryFlop({ config, board }, send) {
+      const told = theShelf().flop(config, board);
+      return say(told.source.spotKeys, send, () => told);
+    },
+
+    /** Whether the service is needed for the library's sake, though nobody asks it anything. */
+    libraryNeeded: () => shelf?.needed() ?? false,
+
     /** Stops everything: no new request is taken, waiting ones fail, the worker is terminated. */
     dispose() {
       // Every caller waits for the same closing. One that could not confirm a worker gone is not kept: the next call
@@ -2994,6 +3066,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       if (closing) return closing;
       const attempt = (async () => {
         closed = true;
+        shelf?.close();
         // The large-field slot is closed in this step (a computation that waits for a stuck child must not start one after it) and
         // ends beside the retirement of the solves, whatever that takes; its failure is read with the others below.
         const icmEnded = Promise.allSettled([icmWork.dispose()]);
@@ -3024,4 +3097,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       return attempt;
     },
   };
+  // From when one of these is asked for until it is answered the batch takes no place: a solve has not got its child yet for part of it.
+  if (guest) for (const name of ['solve', 'pushfoldSolve', 'preflopSolve', 'analysisStart']) { const ask = service[name]; service[name] = (...given) => guest.during(() => ask(...given)); }
+  return service;
 }

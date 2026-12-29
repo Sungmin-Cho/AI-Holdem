@@ -53,6 +53,9 @@ function open(bytes, hash) {
 /**
  * The library in `dir`:
  *   read(hash)            the content (item.js), or null when there is none that is whole. Throws nothing.
+ *   stamp(hash)           what tells the file at the address from any other, and from itself once it was written to; null when there is none.
+ *                         Reads no content, and throws nothing.
+ *   used()                how many files are named as items here, and their bytes: { items, bytes }. They are not opened. Throws nothing.
  *   write(hash, content)  whether a whole item stood at the address when this was done. One that is there already stays. Throws nothing.
  *   makeRoom({ keep, hash, incoming, maxBytes })  removes the items written longest ago, but none in the Set `keep`, until `incoming` bytes
  *                         more are within `maxBytes`; false when they cannot be. What stands at `hash` is about to be replaced: it is
@@ -93,6 +96,13 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
 
   function read(hash) {
     try { return isHash(hash) && [...levels, folderOf(hash)].every(isFolder) ? readFile(fileOf(hash), hash) : null; } catch { return null; }
+  }
+
+  function stamp(hash) {
+    try {
+      const stat = isHash(hash) ? fsApi.lstatSync(fileOf(hash), { bigint: true }) : null;
+      return stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join();
+    } catch { return null; }
   }
 
   /** Puts the bytes in place; false when the file was taken away before it could be. */
@@ -143,6 +153,10 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
     return out;
   }
 
+  function used() {
+    try { const found = files(); return { items: found.length, bytes: found.reduce((sum, { size }) => sum + size, 0) }; } catch { return { items: 0, bytes: 0 }; }
+  }
+
   function makeRoom({ keep, hash, incoming, maxBytes = LIBRARY_STORE.maxBytes }) {
     try {
       const found = files().filter((item) => item.hash !== hash);
@@ -156,5 +170,5 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
       return bytes <= maxBytes;
     } catch { return false; }
   }
-  return { read, write, makeRoom };
+  return { read, stamp, used, write, makeRoom };
 }

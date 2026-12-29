@@ -1,0 +1,65 @@
+// The precomputed library inside a real study service child (#577 PR-B): a batch solved by its solver child and written to the folder, the
+// service stopped in the middle of one, and what keeps a service that nobody asks anything from ending.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { labChart } from '../tools/drill-cli.js';
+import { createLibraryStore } from '../tools/library-store.js';
+import { bundleItems, bundleOf } from '../training/solver/library/grid.js';
+import { SOLVE, UNITS } from '../training/solver/library/item.js';
+import { madeUpItem } from './helpers/library-item.mjs';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { studyBudget } from './helpers/platform.js';
+import { descriptorPath, launch, lockPath, request, until, wait } from './helpers/study-service-fixtures.mjs';
+
+const ITEMS = bundleItems(bundleOf('base'), labChart);
+const missing = ['co-btn-3bp-20-light', 'co-btn-3bp-60-light'].map((id) => ITEMS.find(({ config }) => config === id)); // a short one, and one that takes a while
+const SOLVE_MS = 240_000;
+const absent = (file) => !fs.existsSync(file);
+const gone = (pid) => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
+const asked = ({ handle, token }) => async (route, body) => {
+  const { status, body: said } = await request(Number(new URL(handle.studyUrl).port), token, `/api/${route}`, { body, headers: body ? { 'content-type': 'application/json' } : {} });
+  assert.equal(status, 200, JSON.stringify(said));
+  return said;
+};
+
+test('a batch is solved by the service’s own solver child, item after item; a service stopped in the middle of one leaves nothing half made', { timeout: studyBudget({ coldStarts: 2, warmCalls: 40, extraMs: SOLVE_MS + 60_000 }) }, async (t) => {
+  const libraryDir = path.join(createOwnedTempDir('library-study'), 'library');
+  const files = createLibraryStore({ dir: libraryDir });
+  for (const item of ITEMS) if (!missing.includes(item)) assert.ok(files.write(item.hash, madeUpItem(item)));
+  const service = await launch(t, { testOptions: { libraryDir } });
+  const call = asked(service);
+  assert.equal((await call('health')).capabilities.labLibrary, 1);
+  const { run } = await call('lab/library-start', { bundle: 'base' });
+  assert.deepEqual([run.bundle, run.state, run.total], ['base', 'running', 735]);
+  await until(async () => { const { run: now } = await call('lab/library'); assert.deepEqual([now.state, now.failed, now.skipped], ['running', 0, []]); return now.done === ITEMS.indexOf(missing[1]); }, SOLVE_MS); // (those before the one it is at)
+  const { end } = files.read(missing[0].hash);
+  assert.ok(end.gapShare <= SOLVE.goal * UNITS.share && end.iterations > 0, JSON.stringify(end));
+  // (The solve it is at now takes far longer than the stop.)
+  assert.deepEqual(await service.api.stopStudyService(service.storeDir, { expectedInstanceId: service.handle.instanceId }), { stopped: true, alreadyStopped: false });
+  assert.deepEqual([absent(descriptorPath(service.storeDir)), absent(lockPath(service.storeDir))], [true, true]);
+  await until(() => gone(service.handle.pid), 20_000);
+  assert.equal(files.read(missing[1].hash), null);
+  assert.deepEqual(fs.readdirSync(libraryDir, { recursive: true }).filter((name) => /\.tmp$/.test(name)), []);
+  // The next one of the store knows nothing of it: a batch goes on when the user says so.
+  const next = asked(await launch(t, { testOptions: { libraryDir } }, service.storeDir));
+  assert.equal((await next('lab/library')).run, null);
+});
+
+test('a service nobody asks anything stays while its batch waits for a game, and ends by itself once there is no batch; looking makes no folder', { timeout: studyBudget({ coldStarts: 1, warmCalls: 20, extraMs: 60_000 }) }, async (t) => {
+  const libraryDir = path.join(createOwnedTempDir('library-study-idle'), 'library');
+  const idleTimeoutMs = 3000;
+  const service = await launch(t, { testOptions: { libraryDir, idleTimeoutMs, checkpointMs: 100 } });
+  const call = asked(service);
+  const lock = path.join(service.storeDir, 'loop.lock.d');
+  fs.mkdirSync(lock);
+  assert.ok((await call('lab/library')).bundles.every(({ have }) => have === 0));
+  await call('lab/library-start', { bundle: 'base' });
+  await until(async () => (await call('lab/library')).run.waiting === 'game');
+  await wait(3 * idleTimeoutMs);
+  assert.equal(gone(service.handle.pid), false, 'it is needed for the batch');
+  assert.equal((await call('lab/library-stop', {})).run.code, 'USER');
+  await until(() => gone(service.handle.pid) && absent(descriptorPath(service.storeDir)), 30_000 + idleTimeoutMs);
+  assert.equal(absent(libraryDir), true);
+});

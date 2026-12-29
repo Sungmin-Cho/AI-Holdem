@@ -1,0 +1,292 @@
+// What the solver lab does with the precomputed library (#577): what it says there is, the one batch, and what it reads for a report.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { labChart } from '../tools/drill-cli.js';
+import { createLibraryLab } from '../tools/library-lab.js';
+import { createLibraryStore } from '../tools/library-store.js';
+import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
+import { BUNDLES, CONFIGS, bundleItems, bundleOf, bundleReference, configOf, configSpot } from '../training/solver/library/grid.js';
+import { flopLines } from '../training/solver/library/item.js';
+import { nodeValue } from '../training/solver/library/report.js';
+import { presetSpot } from '../training/solver/presets.js';
+import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
+import { madeUpItem } from './helpers/library-item.mjs';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+
+const ICM = bundleItems(bundleOf('icm-20'), labChart); // 49 items of one configuration
+const CONFIG = 'btn-bb-srp-20-light-icm';
+const RUNNING = { state: 'running', code: null, waiting: null, done: 0, total: 9, skipped: [], failed: 0, leftMs: 5, basis: 'reference', solving: true };
+
+/** A lab on a folder of its own, with a batch that does what the test says. */
+function lab(t, options = {}) {
+  const dir = path.join(createOwnedTempDir('library-lab'), 'library');
+  const store = { ...createLibraryStore({ dir }), blind: null }; // `blind`: an item whose content cannot be read any more
+  const at = { now: 0, same: true, begun: [], reads: 0, status: { ...RUNNING }, told: [] };
+  const counted = { ...store, read: (hash) => { at.reads += 1; return hash === store.blind ? null : store.read(hash); } };
+  const made = createLibraryLab({ store: counted, place: 'the place', playing: 'playing', measuring: 'measuring', codeSame: () => at.same, chartOf: labChart, now: () => at.now,
+    start: (given) => { at.begun.push(given); return { status: () => at.status, wanted: () => at.told.push('wanted'), stop: async () => { at.told.push('stop'); } }; }, ...options });
+  t.after(() => made.close());
+  return { at, store, lab: made, fileOf: (hash) => path.join(dir, 'v1', 'items', hash.slice(0, 2), `${hash}.bin`), put: (items) => { for (const item of items) assert.ok(store.write(item.hash, madeUpItem(item))); } };
+}
+const settled = async (one) => { for (let i = 0; i < 5000; i += 1) { const said = one.overview(); if (!said.checking) return said; await new Promise(setImmediate); } throw new Error('it never settles'); };
+const of = (said, list, id) => said[list].find((one) => one.id === id);
+
+test('what there is: the items that were read and are whole, by bundle and by set', async (t) => {
+  const { lab: one, put, at } = lab(t);
+  assert.deepEqual([of(one.overview(), 'bundles', 'icm-20').have, one.overview().checking, at.reads], [0, false, 0], 'nothing there, nothing to read');
+  put(ICM.slice(0, 26));
+  const first = one.overview();
+  assert.equal(first.checking, true, 'said to be there only once it was read');
+  assert.equal(of(first, 'bundles', 'icm-20').have, 0);
+  const said = await settled(one);
+  assert.deepEqual([of(said, 'bundles', 'icm-20').have, of(said, 'bundles', 'icm-20').total, of(said, 'bundles', 'base').have], [26, 49, 0]);
+  assert.deepEqual(of(said, 'configs', CONFIG).have, { 25: 25, 49: 26, 95: 26 });
+  assert.deepEqual(said.bundles.map(({ id }) => id), BUNDLES.map(({ id }) => id));
+  assert.equal(said.run, null);
+  const reads = at.reads;
+  one.overview();
+  await new Promise(setImmediate);
+  assert.equal(at.reads, reads, 'a file is read once');
+});
+
+test('each bundle and each configuration goes by its own name, there and where something of it is read', (t) => {
+  const { lab: one, put } = lab(t);
+  const { bundles, configs } = one.overview();
+  assert.deepEqual(bundles.map(({ name, after, hours, total }) => ({ name, after, hours, total })), BUNDLES.map((bundle) => ({ name: bundle.name, after: bundle.after, hours: bundleReference(bundle).hours, total: bundleItems(bundle, labChart).length })));
+  assert.deepEqual(configs.map(({ id, name, depth }) => ({ id, name, depth })), CONFIGS.map(({ id, name, depth }) => ({ id, name, depth })));
+  const items = [ICM[0], ...bundleItems(bundleOf('base'), labChart).filter(({ config }, at, all) => all.findIndex((other) => other.config === config) === at).slice(0, 3)];
+  put(items);
+  for (const item of items) {
+    const { config } = one.flop(item.config, item.flop);
+    const { id, name, depth, tree, icm } = configOf(item.config);
+    assert.deepEqual([config.id, config.name, config.depth, config.tree, config.icm, config.pot], [id, name, depth, tree, icm !== null, item.spec.spot.pot]);
+  }
+});
+
+test('every address is counted before anything is said, with a turn for others after each configuration and each bundle', async (t) => {
+  let asked = 0;
+  const steps = [];
+  const { lab: one } = lab(t, { chartOf: (...given) => { asked += 1; return labChart(...given); }, yieldTurn: async () => { steps.push(asked); asked = 0; } });
+  await one.prepare();
+  assert.equal(steps.length, CONFIGS.length + BUNDLES.length);
+  assert.ok(Math.max(...steps) < steps.reduce((sum, count) => sum + count, 0) / 2, steps.join());
+  one.overview();
+  assert.equal(asked, 0, 'nothing is counted twice');
+});
+
+test('a file that changed is read again, and one that is broken is not there', async (t) => {
+  const { lab: one, put, fileOf } = lab(t);
+  put(ICM.slice(0, 3));
+  assert.equal(of(await settled(one), 'bundles', 'icm-20').have, 3);
+  const [broken, linked] = ICM.map(({ hash }) => fileOf(hash));
+  const bytes = fs.readFileSync(broken);
+  bytes[bytes.length - 1] ^= 1;
+  fs.writeFileSync(broken, bytes);
+  assert.equal(one.overview().checking, true);
+  assert.equal(of(await settled(one), 'bundles', 'icm-20').have, 2);
+  // A second name for it, elsewhere, as a backup may make one: it is what it was.
+  fs.linkSync(linked, path.join(path.dirname(path.dirname(path.dirname(path.dirname(linked)))), 'other.bin'));
+  assert.equal(of(await settled(one), 'bundles', 'icm-20').have, 2);
+  fs.unlinkSync(fileOf(ICM[2].hash));
+  assert.deepEqual([of(one.overview(), 'bundles', 'icm-20').have, one.overview().checking], [1, false], 'one that is gone is not looked for');
+  // (Whatever its records say now: a file that was put back may be older.)
+  for (const [was, is] of [['b', 'a'], ['a', 'b']]) {
+    const file = { stamp: was, content: madeUpItem(ICM[0]) };
+    const mine = (hash) => hash === ICM[0].hash;
+    const files = createLibraryStore({ dir: path.join(createOwnedTempDir('library-lab-stamp'), 'library') });
+    const { lab: two } = lab(t, { store: { ...files, read: (hash) => (mine(hash) ? file.content : null), stamp: (hash) => (mine(hash) ? file.stamp : null) } });
+    assert.equal(of(await settled(two), 'bundles', 'icm-20').have, 1);
+    Object.assign(file, { stamp: is, content: null });
+    assert.deepEqual([two.overview().checking, of(await settled(two), 'bundles', 'icm-20').have], [true, 0], `${was} then ${is}`);
+  }
+});
+
+test('a file is another by any one record of it, and there is none of what is no address', () => {
+  const dir = path.join(createOwnedTempDir('library-stamp'), 'library');
+  const files = createLibraryStore({ dir });
+  const [{ hash }] = ICM;
+  assert.equal(files.stamp(hash), null);
+  assert.ok(files.write(hash, madeUpItem(ICM[0])));
+  const now = files.stamp(hash);
+  assert.equal(typeof now, 'string');
+  assert.equal(files.stamp(hash), now);
+  for (const field of ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']) {
+    const fsApi = { ...fs, lstatSync: (...args) => { const stat = fs.lstatSync(...args); stat[field] += 1n; return stat; } };
+    assert.notEqual(createLibraryStore({ dir, fsApi }).stamp(hash), now, field);
+  }
+  for (const bad of [null, undefined, '', hash.toUpperCase(), `${hash}0`, `../${hash}`]) assert.equal(files.stamp(bad), null, String(bad));
+});
+
+test('what a report found broken is not said to be there, though the file looks as it did', async (t) => {
+  const { lab: one, put, store } = lab(t);
+  put(ICM);
+  assert.equal(of(await settled(one), 'configs', CONFIG).have[49], 49);
+  store.blind = ICM[30].hash;
+  assert.equal((await one.report(CONFIG)).report.set, 'fs1-25');
+  assert.equal(of(await settled(one), 'configs', CONFIG).have[49], 48);
+});
+
+test('the batch: one at a time, of the code the service started with, by what the lab gives it', async (t) => {
+  const { lab: one, at } = lab(t);
+  assert.throws(() => one.ready('nothing'), { code: 'LAB_SPEC_INVALID' });
+  assert.equal(one.ready('icm-20'), null);
+  const run = one.begin('icm-20');
+  assert.deepEqual(run, { bundle: 'icm-20', state: 'running', code: null, waiting: null, done: 0, total: 9, failed: 0, leftMs: 5, basis: 'reference', skipped: [] });
+  const [given] = at.begun;
+  assert.deepEqual([given.items.map(({ hash }) => hash), given.place, given.playing, given.measuring], [ICM.map(({ hash }) => hash), 'the place', 'playing', 'measuring']);
+  assert.deepEqual(one.ready('icm-20'), run, 'the same one again is that run');
+  assert.throws(() => one.ready('base'), { code: 'LIBRARY_BUSY' });
+  at.status = { ...RUNNING, state: 'waiting', waiting: 'game', solving: false };
+  assert.throws(() => one.ready('base'), { code: 'LIBRARY_BUSY' });
+  at.same = false;
+  assert.equal(one.ready('icm-20').state, 'waiting', 'a run looks at the code by itself');
+  for (const state of ['done', 'stopped', 'failed']) {
+    at.status = { ...RUNNING, state, solving: false };
+    assert.throws(() => one.ready('base'), { code: 'LIBRARY_CODE_CHANGED' });
+  }
+  at.same = true;
+  assert.equal(one.ready('base'), null);
+  one.wanted(); one.stop();
+  assert.deepEqual(at.told, ['wanted', 'stop']);
+  one.close();
+  assert.deepEqual(at.told, ['wanted', 'stop', 'stop'], 'a lab that is closed ends it');
+  // Stopped once it has ended, not when it was told.
+  let end;
+  const { lab: two } = lab(t, { start: () => ({ status: () => ({ ...RUNNING }), wanted() {}, stop: () => new Promise((resolve) => { end = resolve; }) }) });
+  two.begin('icm-20');
+  let over = false;
+  const stopping = two.stop().then(() => { over = true; });
+  await new Promise(setImmediate);
+  assert.equal(over, false);
+  end();
+  await stopping;
+});
+
+test('what was passed over is told in gibibytes', (t) => {
+  const { lab: one, at } = lab(t);
+  one.begin('icm-20');
+  at.status = { ...RUNNING, skipped: [{ config: CONFIG, items: 3, needed: 3.66 * 1024 ** 3, limit: 3.2 * 1024 ** 3 }, { config: 'another', items: 1, needed: 80 * 1024 ** 3, limit: 64 * 1024 ** 3 }] };
+  assert.deepEqual(one.run().skipped, [{ config: CONFIG, items: 3, needGiB: 3.7, limitGiB: 3.2 }, { config: 'another', items: 1, needGiB: 80, limitGiB: 64 }]);
+});
+
+test('the service is needed while it solves, and for four hours of a game since then', (t) => {
+  const { lab: one, at } = lab(t);
+  const hour = 3600_000;
+  at.now = 10 * hour;
+  assert.equal(one.needed(), false);
+  one.begin('icm-20');
+  at.status = { ...RUNNING, state: 'waiting', waiting: 'game', solving: false };
+  at.now += 4 * hour - 1;
+  assert.equal(one.needed(), true, 'from the start, when it never solved');
+  at.now += 1;
+  assert.equal(one.needed(), false);
+  at.status = { ...RUNNING };
+  assert.equal(one.needed(), true);
+  at.now += hour;
+  for (const waiting of ['place', 'locked']) { at.status = { ...RUNNING, state: 'waiting', waiting, solving: false }; assert.equal(one.needed(), false, waiting); }
+  at.status = { ...RUNNING, state: 'waiting', waiting: 'game', solving: false };
+  at.now += 3 * hour - 1;
+  assert.equal(one.needed(), true);
+  at.now += 1;
+  assert.equal(one.needed(), false, 'another reason in between does not begin it anew');
+  at.now += hour;
+  assert.equal(one.needed(), false, 'nor any later');
+  at.status = { ...RUNNING, solving: false };
+  assert.equal(one.needed(), false, 'running is not solving');
+  at.status = { ...RUNNING, state: 'done', solving: false };
+  assert.equal(one.needed(), false);
+});
+
+test('a report is of the largest set that is whole, and says how many flops are missing when none is', async (t) => {
+  const { lab: one, put } = lab(t);
+  await assert.rejects(one.report('nothing'), { code: 'LAB_SPEC_INVALID' });
+  put(ICM.slice(0, 24));
+  await assert.rejects(one.report(CONFIG), { code: 'LIBRARY_SET_MISSING', reason: 'flops', missing: 1 });
+  put(ICM.slice(24));
+  const { config, source, report } = await one.report(CONFIG);
+  assert.deepEqual([config, source, report.set], [{ id: CONFIG, name: 'BTN 대 BB 싱글레이즈 20BB light 토너먼트(ICM)', depth: 20, tree: 'light', icm: true, positions: ['BB', 'BTN'], aggressor: 1,
+    pot: ICM[0].spec.spot.pot, stack: ICM[0].spec.spot.stack }, ICM[0].spec.source, 'fs1-49']);
+  assert.equal((await one.report(CONFIG, { most: 25 })).report.set, 'fs1-25');
+});
+
+test('a flop of the library, by its cards in any order and suits, or why there is none', (t) => {
+  const { lab: one, put, store } = lab(t);
+  put(ICM.slice(0, 1));
+  const [{ flop, spec }] = ICM;
+  const cards = flop.match(/../g);
+  const renamed = [cards[2], cards[0], cards[1]].map((card) => card[0] + { c: 'd', d: 'h', h: 's', s: 'c' }[card[1]]).join('');
+  const said = one.flop(CONFIG, renamed);
+  assert.deepEqual([said.config.id, said.board, said.source, said.nodes.length], [CONFIG, cards, spec.source, flopLines(spec.spot).length]);
+  // Every decision in shares and big blinds, with the names of its classes.
+  const { nodes, end } = madeUpItem(ICM[0]);
+  assert.deepEqual(said.end, { iterations: end.iterations, gapShare: end.gapShare / 1e6 });
+  said.nodes.forEach((node, at) => {
+    const [reach, overall, classes] = nodes[at];
+    assert.deepEqual([node.path, node.actions, node.reach, node.overall], [flopLines(spec.spot)[at].path, flopLines(spec.spot)[at].actions, reach / 1e6, overall === null ? null : overall.map((x) => x / 1e4)]);
+    assert.deepEqual(node.classes.map(({ cls, share, value, freq, ev }) => [HAND_CLASS_INDEX[cls], share, value, freq, ev]),
+      classes.map(([cls, share, value, freq, ev]) => [cls, share / 1e6, value === null ? null : value / 1e3, freq.map((x) => x / 1e4), ev.map((x) => (x === null ? null : x / 1e3))]));
+  });
+  const worths = nodes.map((node) => { const worth = nodeValue(node); return worth && { ...worth, value: worth.value / 1e3 }; });
+  assert.deepEqual(said.nodes.map(({ worth }) => worth), worths);
+  assert.ok(worths[0] !== null && worths[0].value !== 0);
+  // What an item has no number for is said to be none, and not nothing: a decision nobody comes to, and values that are missing.
+  const seldom = structuredClone(madeUpItem(ICM[2], { mix: (line, at) => (at === 0 ? line.actions.map((_, action) => (action === 0 ? 1 : 0)) : null) }));
+  const [first] = seldom.nodes[0][2];
+  first[2] = null;
+  first[4][1] = null;
+  assert.ok(store.write(ICM[2].hash, seldom));
+  const { nodes: shown } = one.flop(CONFIG, ICM[2].flop);
+  assert.deepEqual([shown[0].classes[0].value, shown[0].classes[0].ev[1], shown[0].worth], [null, null, null]);
+  const { overall, classes: nobody, worth } = shown.find(({ reach }) => reach === 0);
+  assert.deepEqual([overall, nobody, worth], [null, [], null]);
+  assert.throws(() => one.flop(CONFIG, FLOP_SETS['fs1-25'][1][0]), { code: 'LIBRARY_ITEM_MISSING' });
+  for (const bad of ['AsAsKd', 'As', 'AsKd2c3', 'AsKdXx', '', null]) assert.throws(() => one.flop(CONFIG, bad), { code: 'LIBRARY_ITEM_MISSING' });
+});
+
+test('what a configuration is asked for with makes the spot of its items, on the lab\'s own form', (t) => {
+  const { lab: one } = lab(t);
+  const [flop] = FLOP_SETS['fs1-25'][0];
+  const { configs } = one.overview();
+  assert.equal(configs.length, CONFIGS.length);
+  for (const [at, { id, form }] of configs.entries()) {
+    assert.deepEqual([id, Object.hasOwn(form, 'icm'), form.icm ?? null], [CONFIGS[at].id, CONFIGS[at].icm !== null, CONFIGS[at].icm]);
+    assert.deepEqual(presetSpot({ ...form, board: flop.match(/../g) }, labChart).spec, configSpot(CONFIGS[at], flop, labChart).spec, id);
+  }
+});
+
+test('the largest set is of ninety-five flops', async (t) => {
+  const { lab: one, put } = lab(t);
+  const id = 'btn-bb-3bp-20-light';
+  const items = bundleItems(bundleOf('base-95'), labChart).filter(({ config }) => config === id);
+  assert.equal(items.length, 95);
+  put(items.slice(1));
+  assert.deepEqual(of(await settled(one), 'configs', id).have, { 25: 24, 49: 48, 95: 94 });
+  await assert.rejects(one.report(id), { code: 'LIBRARY_SET_MISSING', missing: 1 });
+  put(items.slice(0, 1));
+  assert.equal((await one.report(id)).report.set, 'fs1-95');
+  assert.deepEqual(of(await settled(one), 'configs', id).have, { 25: 25, 49: 49, 95: 95 });
+});
+
+test('files are read one at a time with the service answering in between, and none once the lab is closed', async (t) => {
+  let turns = 0;
+  let held = null;
+  const { lab: one, put, at } = lab(t, { yieldTurn: () => { turns += 1; return held?.promise ?? Promise.resolve(); } });
+  put(ICM);
+  await one.report(CONFIG);
+  assert.deepEqual([at.reads, turns], [95, 95], 'every flop of the largest set is looked for');
+  const wait = () => { let go; held = { promise: new Promise((resolve) => { go = resolve; }) }; held.go = () => { held = null; go(); }; return held; };
+  // A look at what is there, and a report, each stopped after a file.
+  const { lab: two, put: fill, at: seen } = lab(t, { yieldTurn: () => held?.promise ?? Promise.resolve() });
+  fill(ICM);
+  const looking = wait();
+  two.overview();
+  const reading = two.report(CONFIG);
+  assert.equal(seen.reads, 2);
+  two.close();
+  looking.go();
+  await assert.rejects(reading, { code: 'LAB_NOT_FOUND' });
+  await new Promise(setImmediate);
+  assert.equal(seen.reads, 2);
+});
