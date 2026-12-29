@@ -16,6 +16,8 @@ import {
   lockPath,
   service,
   launch,
+  launchWithDiagnostics,
+  askingService,
   until,
   readDescriptor,
   request,
@@ -269,13 +271,19 @@ test('S7 repair: inspect and stop refuse unknown ownership immediately without c
 });
 
 test('S7 repair: waiting stop cannot target a replacement service instance',async(t)=>{
-  const first=await launch(t);const descriptor=readDescriptor(first.storeDir);
+  const first=await launchWithDiagnostics(t);const descriptor=readDescriptor(first.storeDir);
   fs.unlinkSync(descriptorPath(first.storeDir));
   const pending=first.api.stopStudyService(first.storeDir,{expectedInstanceId:first.handle.instanceId}).then(
     value=>({value}),error=>({error}));
-  await request(first.handle.port,null,'/internal/shutdown',{body:{expectedInstanceId:first.handle.instanceId},
-    headers:{'x-study-control':descriptor.controlToken}});
+  await askingService(first,'the shutdown of the first service',async()=>{
+    const answer=await request(first.handle.port,null,'/internal/shutdown',{body:{expectedInstanceId:first.handle.instanceId},
+      headers:{'x-study-control':descriptor.controlToken}});
+    assert.equal(answer.status,200,JSON.stringify(answer.body));
+  });
   await until(()=>first.children[0].exitCode!==null||first.children[0].signalCode!==null);
+  // #586: a question to a service that has stopped names what it stopped for, not a refused connection alone.
+  await assert.rejects(askingService(first,'a question to the stopped service',()=>fetch(`http://127.0.0.1:${first.handle.port}/api/health`,{signal:AbortSignal.timeout(REQUEST_MS)})),
+    /a question to the stopped service: .*STUDY_CHILD_STOPPED shutdown requested /s);
   const second=await launch(t,{},first.storeDir);
   const result=await pending;
   assert.ok(['STUDY_DESCRIPTOR_CORRUPT','STUDY_IDENTITY_MISMATCH'].includes(result.error?.code));
