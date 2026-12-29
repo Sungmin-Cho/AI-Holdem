@@ -1,0 +1,23 @@
+# Temporary diagnostic for #606; this branch is not for merge.
+name: Probe 606
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: probe (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [20.x, 22.x]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --no-audit --no-fund
+      - run: node scripts/probe-606.mjs
