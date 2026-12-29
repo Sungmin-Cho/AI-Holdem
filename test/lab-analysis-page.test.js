@@ -387,11 +387,19 @@ test('a hand come to from its analysis is solved with the bet sizes the analysis
     return page.svc.sent('/api/lab/hand-spot').at(-1).body.tree;
   };
   const page = await come();
-  // (The form is at the turn, at its light setting as it opens: the analysis's is taken there too.)
+  // (The form is at the turn, at its light setting as it opens.)
   assert.equal(await asked(page, 'hand-panel'), 'standard', 'the turn, as the record says');
-  assert.equal(page.$('f-tree').value, 'standard');
   assert.equal(await asked(page, 'flop-hand-panel'), 'minimal', 'the flop, though the form is at the turn');
   assert.equal(await asked(page, 'hand-panel', 1), 'light', 'the river, as well');
+  // A spot of the form's own is made with what the user has on it.
+  page.$('tab-spot').click();
+  await page.settled();
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.deepEqual([page.$('f-tree').value, page.svc.sent('/api/lab/spot').at(-1).body.tree], ['light', 'light']);
+  page.$('tab-mine').click();
+  await page.settled();
+  assert.equal(await asked(page, 'hand-panel'), 'standard', 'the hand is still the one come to');
   // A setting picked on the form since is the one.
   page.pick('f-tree', 'light');
   assert.equal(await asked(page, 'hand-panel'), 'light');
@@ -510,4 +518,16 @@ test('the button of a tab\'s own read that failed goes with a cover and with its
     assert.equal(retry.hidden, true, what);
     mend();
   }
+});
+
+test('a reading on its way as an analysis is started says nothing of its failure beside the analysis (#596)', async (t) => {
+  const page = await analysisTab(t);
+  page.svc.refusals['/api/lab/analysis'] = { ok: false, code: 'LOCKED' };
+  const held = page.svc.hold('/api/lab/analysis');
+  page.$('an-read').click();
+  await held.reached;
+  page.$('an-start').click();
+  held.go();
+  await page.settled();
+  assert.deepEqual([page.an().run?.id, page.an().error, page.controller.state.retryContent, page.$('lab-retry').hidden], ['flop-run-1', null, null, true]);
 });

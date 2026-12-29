@@ -2563,7 +2563,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   /** What the tab shows once the solve is over: its result, and the grid of a node. Read again after a cover. */
   async function pfShow(known = null) {
-    if (state.mode !== 'pushfold') return;
+    // (A read that failed and waits for the user is not made again behind their back, as in `show`.)
+    if (state.mode !== 'pushfold' || state.retryContent) return;
     const solve = state.pf.solve;
     if (!solve || solve.phase === 'running' || !pfUsable()) return;
     const gen = pfGen;
@@ -2855,7 +2856,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   /** What the tab shows of a finished solve: its summary and the node on screen. Read again after a cover, a lock or a tab change. */
   async function preShow(known = null) {
-    if (state.mode !== 'preflop') return;
+    // (As pfShow.)
+    if (state.mode !== 'preflop' || state.retryContent) return;
     const solve = state.pre.solve;
     if (!solve || !preUsable()) return;
     // (A live solve that is not polled — a lock stopped its poll — is polled again.)
@@ -3052,6 +3054,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (mine !== anReads) return;
       state.an.reading = false;
       if (!answer.ok) {
+        // (A start asked for since is what the tab tells of: it waits its turn behind this read.)
+        if (state.an.starting) return;
         anFail(answer.code);
         tabRetry('an', () => anReading(gameId), () => mine === anReads && anOpen());
         return;
@@ -5345,10 +5349,8 @@ export function mountLab({ doc = document, location = window.location, history =
   function handOver(gameId, handNo) {
     const trees = {};
     for (const { hand, street, kind, measured } of state.an.record?.analysis?.decisions ?? []) if (hand === handNo && kind === 'postflop' && typeof measured?.tree === 'string') trees[street] = measured.tree;
+    // (The form keeps what the user has on it: it is of the spots made there.)
     handedOver = { gameId, handNo, trees };
-    // (The form says it too, where it is at that street: a pick of another setting is then a change.)
-    const shown = trees[form.street.value];
-    if (shown !== undefined && [...form.tree.children].some((choice) => choice.value === shown)) { form.tree.value = shown; syncTree(); }
   }
   for (const select of [form.tree, form.street]) select.addEventListener('change', () => { handedOver = null; });
   // What solving the flop spot on screen takes, the settings it is solved with, and the way to start.

@@ -521,3 +521,25 @@ test('a missed hand whose node could not be read is asked again once it can (#59
   await page.controller.settled();
   assert.deepEqual([state.pf.question?.key, state.pf.question?.cls, state.pf.error], [miss.key, miss.cls, null]);
 });
+
+test('a read of the finished solve that failed waits for the user, however often its tab was opened meanwhile (#596)', async (t) => {
+  let refused = 0;
+  const page = await open(t, { script: {
+    '/api/lab/pushfold-solve': (path, init) => (init.method === 'POST' ? { ok: true, pushfold: { id: 'abc', phase: 'running', iterations: 1, maxIterations: 100, converged: false, done: false } }
+      : { ok: true, pushfold: { phase: 'done', iterations: 25, maxIterations: 100, converged: true, done: true }, result: result() }),
+    '/api/lab/pushfold-node': (path, init) => (refused > 0 ? ((refused -= 1), { ok: false, code: 'LOCKED' }) : { ok: true, grid: grid(JSON.parse(init.body).key) }),
+  } });
+  const { state } = page.controller;
+  const nodes = () => page.posts('/api/lab/pushfold-node').length;
+  page.$('tab-pushfold').click();
+  page.$('pf-form').dispatch('submit');
+  await until(() => page.cells().length === 169, 'the grid');
+  const before = nodes();
+  refused = 1;
+  for (const tab of ['spot', 'pushfold', 'spot', 'pushfold']) page.$(`tab-${tab}`).click();
+  await page.controller.settled();
+  assert.deepEqual([nodes(), state.pf.grid, state.pf.error, page.$('lab-retry').hidden], [before + 1, null, 'LOCKED', false]);
+  page.$('lab-retry').click();
+  await until(() => page.cells().length === 169, 'the grid again');
+  assert.deepEqual([nodes(), state.pf.error, page.$('lab-retry').hidden], [before + 2, null, true]);
+});

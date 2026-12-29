@@ -620,3 +620,22 @@ test('a read of a finished solve that failed, its summary or a node, is made aga
   page.endMinute();
   assert.deepEqual([state.retryContent, state.pre.error, retry.hidden], [null, null, true]);
 });
+
+test('a read of a finished solve that failed waits for the user, however often its tab was opened meanwhile (#596)', async (t) => {
+  let refused = 0;
+  const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => ({ ok: true, preflop: META('done'), ...(init.method === 'POST' ? {} : { summary: SUMMARY() }) }),
+    '/api/lab/preflop-node': (path, init) => (refused > 0 ? ((refused -= 1), { ok: false, code: 'LOCKED' }) : nodeAnswer(path, init)) } });
+  const { state } = page.controller;
+  const nodes = () => page.posts('/api/lab/preflop-node').length;
+  page.$('tab-preflop').click();
+  page.$('pre-form').dispatch('submit');
+  await until(() => page.cells().length === 169, 'the grid');
+  const before = nodes();
+  refused = 1;
+  for (const tab of ['spot', 'preflop', 'spot', 'preflop']) page.$(`tab-${tab}`).click();
+  await page.controller.settled();
+  assert.deepEqual([nodes(), state.pre.node, state.pre.error, page.$('lab-retry').hidden], [before + 1, null, 'LOCKED', false]);
+  page.$('lab-retry').click();
+  await until(() => page.cells().length === 169, 'the grid again');
+  assert.deepEqual([nodes(), state.pre.error, page.$('lab-retry').hidden], [before + 2, null, true]);
+});
