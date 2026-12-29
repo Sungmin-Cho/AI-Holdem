@@ -31,7 +31,7 @@ test('the errors and the biases of a pass are those of its situations, for v1 an
   });
 });
 
-test('table v1 pays the caller of a raise too much, and the big blind calls the more for it; the measured tables do neither', () => {
+test('table v1 pays the caller of a raise too much, the measured tables do not; and in games solved apart from that the big blind calls most hands on v1, not on the fourth table', () => {
   const raised = record.situations.filter(({ cell }) => !cell.startsWith('limped'));
   const caller = (which, k) => raised.map((one) => one.caller[which][k]);
   // (the caller's own; where the caller acts first it is the bias that is told of the situation)
