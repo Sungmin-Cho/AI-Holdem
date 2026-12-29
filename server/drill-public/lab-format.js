@@ -1722,7 +1722,7 @@ function icmSixCapsLine(digits) {
 }
 
 // (#498 PR-C2: what was measured of table v1, tools/eqr-v2/result.json; a test reads the numbers there and in the reference chart)
-const EQR_V1_KO = '이 표는 레이즈를 콜한 쪽의 팟 몫을 크게 보아(이 연구실의 플랍 풀이와 견주어 평균 5~7%p) 블라인드가 콜하는 레인지가 실제보다 크게 넓게 나올 수 있습니다: 6인·앤티 없는 판(20~100BB)에서 버튼 오픈에 BB가 84~88%를 콜했습니다(휴리스틱 기준표는 100BB에서 39%).';
+const EQR_V1_KO = '그래서 블라인드가 콜하는 레인지가 실제보다 크게 넓게 나올 수 있습니다. 잰 것은 둘입니다(모두 칩 EV): 레이즈가 있던 헤즈업 플랍 33개 상황에서 이 연구실의 플랍 풀이와 견주면 이 표는 콜한 쪽의 팟 몫을 평균 5~7%p 크게 보았고, 6인·앤티 없는 판(20~100BB)을 이 표로 풀면 버튼 오픈에 BB가 84~88%를 콜했습니다(휴리스틱 기준표는 100BB에서 39%).';
 
 /**
  * The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. `summary`, the

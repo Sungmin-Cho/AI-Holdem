@@ -303,6 +303,12 @@ test('no request, no start message and no stored result brings the calibration\'
     assert.equal(await codeOf(it.service.preflopSolve({ ...HU, [key]: value }, it.send)), 'LAB_SPEC_INVALID', `the service: ${key}`);
     assert.throws(() => preflopLabRequest({ ...HU, [key]: value }), { code: 'PREFLOP_SPEC_INVALID' }, `the request: ${key}`);
   }
+  // the two routes that take their ranges from a finished preflop solve have no such field either
+  const asked = [['spot', { street: 'turn', board: ['Ks', '9d', '4c', '7h'], flopLine: 'xx', tree: 'light', preflop: { id: `preflop-${'a'.repeat(24)}`, history: '0r300 1c' } }], ['hand-spot', { gameId: 'game', handNo: 1, decisionId: 'd', tree: 'light', ranges: 'preflop' }]];
+  for (const [route, body] of asked) {
+    assert.notEqual((await it.json('POST', route, body)).code, 'USAGE', route);
+    for (const [key, value] of Object.entries(words)) if (!Object.hasOwn(body, key)) assert.equal((await it.json('POST', route, { ...body, [key]: value })).code, 'USAGE', `${route}: ${key}`);
+  }
   assert.equal(it.made.length, 0);
   // a request as read, with more put on it, makes the spec it made; a spec that names the table is none without the table itself, which only its caller can hand over
   const read = preflopLabRequest(HU);
@@ -335,6 +341,10 @@ test('no request, no start message and no stored result brings the calibration\'
   job.handle({ ...start, eqrTable: table, eqr: 'v2', request: { ...start.request, ...words }, tables: { ...start.tables, eqr: table } });
   const answer = await until(() => answers.find((message) => message.id === start.id), 'the child answers');
   assert.deepEqual([answer.ok, start.specHash], [true, hashOf(HU)], JSON.stringify(answer));
+  await until(() => answers.some(({ event }) => event === 'done' || event === 'failed'), 'its solve is over');
+  job.handle({ id: 'asked', type: 'result' });
+  const { result } = answers.find((message) => message.id === 'asked');
+  assert.ok(Buffer.from(result.bytes).equals(Buffer.from(resultBytes(HU))), 'the bytes of the solve on v1');
 });
 
 test('B2a: a heads-up solve of two stacks: told to the child seat by seat, over with the summary of its stacks, cached under its own spec', async (t) => {

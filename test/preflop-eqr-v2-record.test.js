@@ -15,7 +15,7 @@ const mean = (list) => list.reduce((sum, x) => sum + x, 0) / list.length;
 
 test('the record is of the plan and the form that are kept, of every situation of the calibration, and its table is no product table', () => {
   assert.deepEqual([record.adopted, record.plan, record.form], [false, loadPlan().sha, createHash('sha256').update(read('form.json')).digest('hex')]);
-  assert.deepEqual(record.situations.map(({ name, cell, group }) => [name, cell, group]), loadPlan().calibration.map((one) => [situationName(one), one.cell, one.group]));
+  assert.deepEqual(record.situations.map(({ name, cell, group, flops }) => [name, cell, group, flops]), loadPlan().calibration.map((one) => [situationName(one), one.cell, one.group, one.boards]));
   assert.equal(Object.hasOwn(PRODUCT_EQR, record.table), false);
 });
 
