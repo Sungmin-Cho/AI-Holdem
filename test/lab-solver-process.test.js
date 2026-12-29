@@ -1477,19 +1477,19 @@ test('a child that ended without being asked died: the solver says so as a worke
 // the difference of the two stamps is only logged.
 test('from a solver\'s own end to the lab service hearing it, the child\'s against main\'s worker: logged', async (t) => {
   const ROUNDS = 20;
-  const stamp = path.join(folder, `died-${process.pid}.txt`);
   const stats = (values) => { const v = [...values].sort((a, b) => a - b); return `min ${v[0].toFixed(2)} median ${v[Math.floor(v.length / 2)].toFixed(2)} max ${v.at(-1).toFixed(2)} ms`; };
   const file = childFile(`
     const { writeFileSync } = await import('node:fs');
     process.on('message', (message) => {
       if (!message?.die) return;
-      writeFileSync(${JSON.stringify(stamp)}, String(performance.timeOrigin + performance.now()));
+      writeFileSync(message.stamp, String(performance.timeOrigin + performance.now()));
       process.kill(process.pid, 'SIGKILL');
     });
     serve();`);
   const child = [];
   for (let k = 0; k < ROUNDS; k += 1) {
-    fs.rmSync(stamp, { force: true });
+    // A name of its own each round: nothing of the round before is removed or written over.
+    const stamp = path.join(folder, `died-${process.pid}-${k}.txt`);
     const relay = relayed();
     const solver = startLabSolver({ file, relay: RELAY_ENTRY, spawnModule: relay.spawnModule });
     t.after(async () => { await within(solver.terminate()); relay.close(); });
@@ -1500,7 +1500,7 @@ test('from a solver\'s own end to the lab service hearing it, the child\'s again
     const exited = new Promise((resolve) => { solver.once('exit', resolve); });
     assert.equal(typeof await solver.childPid, 'number');
     assert.deepEqual(told, [], `round ${k}: nothing is said of it before it is told to die`);
-    solver.postMessage({ die: true });
+    solver.postMessage({ die: true, stamp });
     assert.equal(await within(exited), true);
     const diedAt = Number(fs.readFileSync(stamp, 'utf8'));
     assert.deepEqual(told, ['LAB_CHILD_ENDED'], `round ${k}`);

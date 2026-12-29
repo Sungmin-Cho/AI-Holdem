@@ -1393,13 +1393,14 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
 // What one run of it says, from the reader's answer and the holder's account. A holder that has not ended within its bound
 // is late, not wrong: a right answer of such a run is not taken (the run is made again), while an answer that is wrong
 // although the holder let go in time is judged at once — no lateness of the holder's end explains it (#585). And an answer
-// no holder could explain, whatever it did or said: without a served read, anything but "held".
-function judgeHeldRead({ codes, held, letGoAfter, gap, exit }) {
+// no holder could explain, whatever it did or said: without a served read, anything but "held" after the whole bound
+// (`elapsed`, on the clock the reader bounds itself by).
+function judgeHeldRead({ codes, held, elapsed, letGoAfter, gap, exit }) {
   const ok = codes.at(-1) === 'read' && held === false;
   // A read that was served shows the holder had let go before the reader's last look: whatever the reader did after that is
   // its own (a wrong answer after a served read is judged at once, however long the reader waited before it).
   const letGoInTime = codes.at(-1) === 'read' || (letGoAfter !== null && letGoAfter + gap <= DELETE_PENDING_WAIT_MS);
-  const neverRight = !ok && held !== true;
+  const neverRight = !ok && !(held === true && elapsed >= DELETE_PENDING_WAIT_MS);
   return { ok, premise: neverRight || (letGoInTime && !(ok && exit === 'late')) };
 }
 
@@ -1442,7 +1443,7 @@ async function readPidFileWhileHeldWithoutSharing(t, { goAfterCall = false, ling
     const gap = marks.reduce((most, at, index) => (index === 0 ? most : Math.max(most, at - marks[index - 1])), 0);
     // The one thing that does not depend on the load: the reader's first read was refused by the sharing violation.
     assert.equal(codes[0], 'EBUSY', `the first read was not refused by the sharing violation: ${codes.join(',') || 'none'}`);
-    const { ok, premise } = judgeHeldRead({ codes, held, letGoAfter, gap, exit });
+    const { ok, premise } = judgeHeldRead({ codes, held, elapsed, letGoAfter, gap, exit });
     const detail = `node ${process.versions.node}: ${held} after ${Math.round(elapsed)} ms, ${codes.length} reads (${codes.at(-1)}), longest gap between reads ${gap} ms; `
       + `holder: go sent ${goAt === null ? '?' : goAt - startedAt} ms, seen ${goSeenAt === null ? '?' : goSeenAt - startedAt} ms, let go ${letGoAfter ?? '?'} ms after the read began `
       + `(the premise: a served read, or that plus the longest gap, ${DELETE_PENDING_WAIT_MS} ms at most; a right answer also needs `
@@ -1487,18 +1488,20 @@ test('#585 Windows: a holder that has not ended in time is a premise that did no
 
 // #585: the judgement of a run, on any platform.
 test('#585 a late holder makes a right answer a premise that did not hold, and leaves a wrong one judged', () => {
-  const run = (over) => judgeHeldRead({ codes: ['EBUSY', 'read'], held: false, letGoAfter: 400, gap: 20, exit: 0, ...over });
+  const run = (over) => judgeHeldRead({ codes: ['EBUSY', 'read'], held: false, elapsed: 400, letGoAfter: 400, gap: 20, exit: 0, ...over });
   const refused = ['EBUSY', 'EBUSY'];
+  const bound = DELETE_PENDING_WAIT_MS;
   assert.deepEqual([
     run({}),
     run({ exit: 'late' }),
     run({ exit: 'late', letGoAfter: null }),
     run({ exit: 'late', held: true }),
-    run({ exit: 'late', codes: refused, held: true }),
-    run({ exit: 'late', codes: refused, held: true, letGoAfter: null }),
-    run({ codes: refused, held: true, letGoAfter: DELETE_PENDING_WAIT_MS }),
+    run({ exit: 'late', codes: refused, held: true, elapsed: bound }),
+    run({ exit: 'late', codes: refused, held: true, elapsed: bound, letGoAfter: null }),
+    run({ codes: refused, held: true, elapsed: bound, letGoAfter: bound }),
     run({ exit: 'late', codes: ['EBUSY'], held: false, letGoAfter: null }),
     run({ exit: 'late', codes: refused, held: 'threw EBUSY', letGoAfter: null }),
+    run({ exit: 'late', codes: refused, held: true, elapsed: bound - 1, letGoAfter: null }),
   ], [
     { ok: true, premise: true },
     { ok: true, premise: false },
@@ -1507,6 +1510,7 @@ test('#585 a late holder makes a right answer a premise that did not hold, and l
     { ok: false, premise: true },
     { ok: false, premise: false },
     { ok: false, premise: false },
+    { ok: false, premise: true },
     { ok: false, premise: true },
     { ok: false, premise: true },
   ]);
@@ -2422,15 +2426,19 @@ process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`,
 // that changed, and the proof is made again.
 function takeLockAnew(storeDir, held, away) {
   for (const file of [...away, held.dir]) setAside(file, path.join(storeDir, `aside-${randomUUID()}`));
-  return acquireOwnedLock(storeDir, 'loop.lock.d');
+  // The new lock is installed by a rename too: refused so, it is told as LOCKED over a name that is not there.
+  return made(() => acquireOwnedLock(storeDir, 'loop.lock.d'), (error) => error.code === 'LOCKED' && absent(held.dir));
 }
 
 // A program that holds a name may refuse its rename for a moment (Windows): made again until it goes, within a bound.
 function setAside(file, aside) {
+  if (!absent(file)) made(() => fs.renameSync(file, aside), (error) => ['EPERM', 'EACCES', 'EBUSY'].includes(error.code));
+}
+function made(step, momentary) {
   const pause = new Int32Array(new SharedArrayBuffer(4));
-  for (const started = performance.now(); !absent(file);) {
-    try { fs.renameSync(file, aside); return; } catch (error) {
-      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || performance.now() - started > 5_000) throw error;
+  for (const started = performance.now(); ;) {
+    try { return step(); } catch (error) {
+      if (!momentary(error) || performance.now() - started > 5_000) throw error;
       Atomics.wait(pause, 0, 0, 20);
     }
   }
@@ -2481,7 +2489,12 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
           detail.every((pattern) => pattern.test(String(error.message))), watch.posts, watch.afterPost(), watch.atPost > 0]);
     } finally {
       watch.restore();
-      if (replacement) { await replacement.stop(); replacement = null; }
+      if (replacement) {
+        await replacement.stop();
+        replacement = null;
+        // Setting the parent's place aside must not hide a release that left the lock.
+        assert.ok(absent(parent.dir), 'the process in the parent\'s place let its lock go');
+      }
       putBack();
     }
   };
