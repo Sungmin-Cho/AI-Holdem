@@ -233,6 +233,7 @@ test('a report is of the largest set that is whole, and says how many flops are 
   assert.deepEqual([config, source, report.set], [{ id: CONFIG, name: 'BTN 대 BB 싱글레이즈 20BB light 토너먼트(ICM)', depth: 20, tree: 'light', icm: true, positions: ['BB', 'BTN'], aggressor: 1,
     pot: ICM[0].spec.spot.pot, stack: ICM[0].spec.spot.stack }, ICM[0].spec.source, 'fs1-49']);
   assert.equal((await one.report(CONFIG, { most: 25 })).report.set, 'fs1-25');
+  await assert.rejects(one.report(CONFIG, { most: 24 }), { code: 'LAB_SPEC_INVALID' }, 'no set is so small, and no flop is missing');
 });
 
 test('a flop of the library, by its cards in any order and suits, or why there is none', (t) => {

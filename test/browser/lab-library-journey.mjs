@@ -131,7 +131,7 @@ export async function runLabLibraryJourney(outDir) {
     for (const [width, height] of [[1280, 900], [390, 844]]) {
       await browser(['set', 'viewport', String(width), String(height)]);
       const layout = JSON.parse(await evaluate(LAYOUT_EXPRESSION));
-      assert.deepEqual(layout, { width, page: width, tabs: 8, rows: 49, overColumn: [], overButton: [] });
+      assert.deepEqual(layout, { width, page: width, tabs: 9, rows: 49, overColumn: [], overButton: [] });
       await browser(['screenshot', path.join(outDir, `report-${width}.png`)]);
     }
     await browser(['set', 'viewport', '1280', '900']);

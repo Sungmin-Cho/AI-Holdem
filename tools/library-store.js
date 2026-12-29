@@ -26,9 +26,13 @@ const READ = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.consta
 
 /**
  * Where the library is: one place on each system, whatever the environment says. The study service runs with hardly any environment
- * and the command line with the user's: a place that depended on it would be two.
+ * and the command line with the user's: a place that depended on it would be two. An account whose home is no whole path has none: from
+ * there it would be where each of them happens to run.
  */
-export const libraryDir = ({ platform = process.platform, home = os.userInfo().homedir } = {}) => path.join(solverCacheDir({ platform, env: {}, home }), 'library');
+export function libraryDir({ platform = process.platform, home = os.userInfo().homedir } = {}) {
+  if (!path.isAbsolute(home)) throw new Error('the home folder of this account is not known');
+  return path.join(solverCacheDir({ platform, env: {}, home }), 'library');
+}
 
 const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest();
 /** How large the file of a content is. */

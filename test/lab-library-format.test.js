@@ -15,7 +15,7 @@ const rate = (value, reached = 1) => ({ rate: value, reached });
 const sums = (more = {}) => ({ first: { ...rate(0.012), sizes: [{ kind: 'bet', to: 2.75, rate: 1, reached: 0.012 }] },
   checked: { ...rate(0.6134, 0.988), sizes: [{ kind: 'bet', to: 2.75, rate: 0.8, reached: 0.5 }, { kind: 'allin', to: 17.5, rate: 0.2, reached: 0.1 }] },
   checkRaise: rate(0.105, 0.6), ev: [{ value: 2.256, mixed: 0.95, one: 0.05, none: 0 }, { value: 3.244, mixed: 0.9, one: 0.02, none: 0.08 }], ...more });
-const REPORT = { set: 'fs1-25', flops: 25, errors: { all: { usual: 3.2, worst: 5.4 }, groups: { usual: 2.8, worst: 10.1 } }, all: sums(),
+const REPORT = { set: 'fs1-25', flops: 25, errors: { all: { usual: 3.2, worst: 5.4 }, groups: { usual: 2.8, worst: 10.1 }, value: 0.28 }, all: sums(),
   groups: [{ by: 'suit', key: 'mono', flops: 2, few: true }, { by: 'high', key: 'JT', flops: 7, ...sums() }],
   rows: [{ flop: 'Tc8d3c', share: 0.043, gapShare: 0.0029, iterations: 120, ...sums({ checkRaise: null, first: { ...rate(null, 0), sizes: [] } }) }], accuracy: { most: 0.0041, mean: 0.0028, unconverged: 1 } };
 const TOLD = { config: CONFIG, source: { kind: 'chart', id: 'local-preflop-baseline', version: '3.0.0', spotKeys: ['a'] }, report: REPORT };
@@ -74,12 +74,13 @@ test('a report says what it is of, and every number with what it is a share of',
   const view = libraryReportView(TOLD);
   assert.equal(view.title, 'BTN 대 BB 싱글레이즈 20BB light · 플랍 25개');
   const text = view.lines.join('\n');
-  for (const said of [/플랍 25개가 1,755개를 대신/, /보통 3\.2%p, 클 때 5\.4%p/, /질감별로는 2\.8%p, 10\.1%p/, /이 구성의 오차는 재지 않았습니다/, /가장 큰 플랍 0\.41%, 평균 0\.28%/, /덜 풀린 플랍이 1개/,
+  for (const said of [/플랍 25개가 1,755개를 대신/, /보통 3\.2%p, 클 때 5\.4%p/, /작은 게임 둘\(BTN 대 BB 싱글레이즈 5BB, 3벳 20BB\)에서만 재었습니다/, /다시 고르기를 열여섯 번/, /질감별 베팅 빈도의 차이는 이 묶음으로 보통 2\.8%p, 클 때 10\.1%p/, /BB의 값은 팟의 0\.28% 안에서/, /체크레이즈와 크기의 차이는 재지 않았습니다/, /스택이 얕으면 올인이 더해지거나/, /가장 큰 플랍 0\.41%, 평균 0\.28%/, /덜 풀린 플랍이 1개/,
     /local-preflop-baseline@3\.0\.0/, /보정되지 않음/, /100BB 기준표 그대로/, /벳 50%/]) assert.match(text, said);
   assert.doesNotMatch(text, /상금/);
   assert.deepEqual(view.all.rows, [['BB 돈크 벳(첫 행동)', '1.2%', '100.0%', '벳 2.75BB(팟의 50%) 100%'], ['BTN 컨티뉴에이션 벳(체크를 받은 뒤)', '61.3%', '98.8%', '벳 2.75BB(팟의 50%) 80% · 올인 17.5BB 20%'],
     ['BB 체크레이즈(체크하고 레이즈할 수 있는 벳을 받은 뒤)', '10.5%', '60.0%', '—']]);
-  assert.deepEqual(view.values, ['BB의 값: 2.26BB(5%는 모든 패가 한 행동만 한다고 쳤을 때의 값)', 'BTN의 값: 3.24BB(플랍 무게의 92%로 냄, 2%는 모든 패가 한 행동만 한다고 쳤을 때의 값)']);
+  assert.deepEqual(view.values, ['BB의 값: 2.26BB — 플랍 무게의 95.0%는 섞은 전략의 값, 5.0%는 모든 패가 한 행동만 한다고 친 값, 0.0%는 값 없음',
+    'BTN의 값: 3.24BB — 플랍 무게의 90.0%는 섞은 전략의 값, 2.0%는 모든 패가 한 행동만 한다고 친 값, 8.0%는 값 없음']);
   // (The first to act has one size here, which the table above says; the other has two, and which was chosen is said of each.)
   assert.deepEqual(view.groups.heads, ['질감', '플랍', 'BB 돈크 벳(첫 행동)', 'BTN 컨티뉴에이션 벳(체크를 받은 뒤)', '그 크기(팟의 %와 고른 몫)', 'BB 체크레이즈(체크하고 레이즈할 수 있는 벳을 받은 뒤)']);
   assert.deepEqual(view.groups.rows, [['한 무늬', '2개', '표본 적음', '—', '—', '—'], ['J·T 하이', '7개', '1.2%', '61.3%', '50% 80 · 올인 20', '10.5%']]);
@@ -112,31 +113,36 @@ test('a report says what it is of, and every number with what it is a share of',
   assert.deepEqual([false, true].map((icm) => libraryFlopEnd({ config: { ...CONFIG, icm }, end })), ['착취 가능성(시작 팟 대비) 0.28% · 반복 140번', `${own} 0.28% · 반복 140번`]);
 });
 
-test('a value that too few flops have is not said, only how many have one', () => {
-  assert.equal(libraryValueText({ value: null, mixed: 0.5, one: 0, none: 0.5 }, CONFIG), '내지 않음(값이 있는 플랍이 무게의 50%뿐입니다)');
-  assert.equal(libraryValueText({ value: 1, mixed: 1, one: 0, none: 0 }, CONFIG), '1.00BB');
+test('a value goes with what it was read of, and that is said of one that too few flops have too', () => {
+  assert.equal(libraryValueText({ value: null, mixed: 0.31, one: 0.19, none: 0.5 }, CONFIG), '내지 않음 — 플랍 무게의 31.0%는 섞은 전략의 값, 19.0%는 모든 패가 한 행동만 한다고 친 값, 50.0%는 값 없음');
+  assert.match(libraryValueText({ value: 1, mixed: 1, one: 0, none: 0 }, { ...CONFIG, icm: true }), /^1\.00 상금 등가 BB — 플랍 무게의 100\.0%는 섞은 전략의 값, 0\.0%/);
 });
 
 test('depths side by side, each value by its own pot', () => {
-  const other = { ...TOLD, config: { ...CONFIG, depth: 40, pot: 11 }, report: { ...REPORT, all: sums({ checkRaise: null, ev: [{ value: null, none: 1 }, { value: 5.5, none: 0 }] }) } };
-  const { title, lines, heads, rows, starred } = libraryCompareView([TOLD, other]);
+  const first = { ...rate(0.2), sizes: [{ kind: 'allin', to: 17.5, rate: 1, reached: 0.2 }] };
+  const other = { ...TOLD, config: { ...CONFIG, depth: 40, pot: 11 }, report: { ...REPORT, accuracy: { most: 0.0039, mean: 0.0021, unconverged: 2 },
+    all: sums({ first, checkRaise: null, ev: [{ value: null, mixed: 0.3, one: 0.4, none: 0.3 }, { value: 5.5, mixed: 0.1, one: 0.9, none: 0 }] }) } };
+  const { title, lines, heads, rows } = libraryCompareView([TOLD, other]);
   assert.equal(title, '스택 깊이별 비교 · 플랍 25개');
   assert.deepEqual(heads, ['무엇', '20BB', '40BB']);
-  assert.deepEqual(rows.map((row) => row.slice(1)), [['1.2%', '1.2%'], ['61.3%', '61.3%'], ['10.5%', '레이즈할 수 없음'], ['41%*', '—'], ['59%*(무게의 92%)', '50%'],
-    ['5.5 · 17.5BB', '11 · 17.5BB'], ['0.41% · 0.28%', '0.41% · 0.28%'], ['1개', '1개']]);
-  assert.equal(starred, true);
+  // Of each depth its own: the sizes there were, what each value was read of whether it is said or not, and how well it was solved.
+  assert.deepEqual(rows.map((row) => row.slice(1)), [['1.2%', '20.0%'], ['50% 100', '올인 100'], ['61.3%', '61.3%'], ['50% 80 · 올인 20', '25% 80 · 올인 20'], ['10.5%', '레이즈할 수 없음'],
+    ['41%', '내지 않음'], ['95.0% · 5.0% · 0.0%', '30.0% · 40.0% · 30.0%'], ['59%', '50%'], ['90.0% · 2.0% · 8.0%', '10.0% · 90.0% · 0.0%'],
+    ['5.5 · 17.5BB', '11 · 17.5BB'], ['0.41% · 0.28%', '0.39% · 0.21%'], ['1개', '2개']]);
+  assert.deepEqual([rows[0], rows[1], rows[3], rows[6], rows[8]].map(([name]) => name), ['BB 돈크 벳(첫 행동)', 'BB 돈크 벳(첫 행동)의 크기(팟의 %와 고른 몫)', 'BTN 컨티뉴에이션 벳(체크를 받은 뒤)의 크기(팟의 %와 고른 몫)',
+    ...['BB', 'BTN'].map((who) => `${who}의 값을 낸 플랍의 무게(섞은 전략의 값 · 모든 패가 한 행동만 한다고 친 값 · 값 없음)`)]);
   // What the numbers are of is said here, of these reports: the one below them may be of more flops.
   const text = lines.join('\n');
-  for (const said of [/플랍 25개가 1,755개를 대신/, /보통 3\.2%p, 클 때 5\.4%p/, /깊이 사이의 차이와 체크레이즈·값의 오차, 이 구성들의 오차는 재지 않았습니다/, /저마다의 시작 팟에 대한 비율/, /local-preflop-baseline@3\.0\.0/, /보정되지 않음/, /100BB 기준표 그대로/, /벳 50%/,
+  for (const said of [/플랍 25개가 1,755개를 대신/, /보통 3\.2%p, 클 때 5\.4%p/, /작은 게임 둘\(BTN 대 BB 싱글레이즈 5BB, 3벳 20BB\)에서만/, /BB의 값은 팟의 0\.28% 안에서/, /체크레이즈와 크기의 차이, 깊이를 견준 차이가 얼마나 맞는지는 재지 않았습니다/, /90%보다 적으면 내지 않습니다/, /스택이 얕으면 올인이 더해지거나/, /저마다의 시작 팟에 대한 비율/, /local-preflop-baseline@3\.0\.0/, /보정되지 않음/, /100BB 기준표 그대로/, /벳 50%/,
     /푼 정확도는 착취 가능성\(시작 팟 대비\)/]) assert.match(text, said);
   assert.doesNotMatch(text, /상금|질감별/);
-  const exact = { ...REPORT, set: 'fs1-49', flops: 49, errors: { all: { usual: 1.4, worst: 3.5 }, groups: { usual: 1.8, worst: 6.3 } }, accuracy: { most: 0.003, mean: 0.0021, unconverged: 0 }, all: sums({ ev: [{ value: 1.1, one: 0, none: 0 }, { value: 2.2, one: 0, none: 0 }] }) };
+  const exact = { ...REPORT, set: 'fs1-49', flops: 49, errors: { all: { usual: 1.4, worst: 3.5 }, groups: { usual: 1.8, worst: 6.3 }, value: 0.23 }, accuracy: { most: 0.003, mean: 0.0021, unconverged: 0 } };
   const prizes = libraryCompareView([20, 40].map((depth) => ({ ...TOLD, config: { ...CONFIG, depth, icm: true }, report: exact })));
-  assert.deepEqual([prizes.title, prizes.starred, prizes.rows.length], ['스택 깊이별 비교 · 플랍 49개', false, 7]);
+  assert.deepEqual([prizes.title, prizes.rows.length], ['스택 깊이별 비교 · 플랍 49개', 11]);
   for (const said of [/보통 1\.4%p, 클 때 3\.5%p/, /상금 등가 BB를 저마다의 시작 팟\(칩, BB\)으로 나눈 것/, /한 가지 경우만/, /푼 정확도는 균형까지의 거리/]) assert.match(prizes.lines.join('\n'), said);
-  // One is starred when any of them is, and the flops that were not solved well are counted as soon as one depth has some.
+  // The flops that were not solved well are counted as soon as one depth has some.
   const mixed = libraryCompareView([{ ...TOLD, config: { ...CONFIG, depth: 100 }, report: exact }, { ...TOLD, config: { ...CONFIG, depth: 100 } }]);
-  assert.deepEqual([mixed.starred, mixed.rows.at(-1), /얕은 스택/.test(mixed.lines.join())], [true, ['덜 풀린 플랍', '0개', '1개'], false]);
+  assert.deepEqual([mixed.rows.at(-1), /얕은 스택/.test(mixed.lines.join())], [['덜 풀린 플랍', '0개', '1개'], false]);
 });
 
 test('one flop: where a decision is, what the whole range does there, and one class of it', () => {

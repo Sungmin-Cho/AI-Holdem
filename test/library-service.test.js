@@ -19,8 +19,8 @@ import { BUNDLES, CONFIGS, bundleItems, bundleOf } from '../training/solver/libr
 import { flopLines } from '../training/solver/library/item.js';
 import { icmModel } from '../training/solver/icm-table.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { SRP, scripted } from './helpers/lab-analysis-game.mjs';
-import { SNG, lab as analysed, stub } from './helpers/lab-analysis-service.mjs';
+import { FOLD, SRP, pushed, scripted } from './helpers/lab-analysis-game.mjs';
+import { SNG, lab as analysed, stub, thread } from './helpers/lab-analysis-service.mjs';
 import { openRun } from './helpers/lab-flop-worker.mjs';
 import { madeUpAnswers, madeUpItem } from './helpers/library-item.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -37,6 +37,7 @@ const FLOP = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street:
 const PUSH_FOLD = { seats: 2, stacksBb: [10, 10], ante: false, payouts: null };
 const PREFLOP = { seats: 2, stacksBb: [15, 15], anteBbPercent: 0, payouts: null };
 const FIELD = { players: 100, totalChips: 10000, table: { stacks: [300, 150, 80, 120, 60, 90], hero: 0 }, prizes: [3000, 2000, 1200, 800, 500, 300, 200, 100] };
+const FGS = { stacks: [1000, 1000, 1000], prizes: [50, 30, 20], blinds: [{ sb: 50, bb: 100, ante: 0 }], button: 0, depth: 1, samples: 100, seed: 1 };
 const LOOK = 15; // how often the batch looks around here, ms
 
 const stores = createOwnedTempDir('library-service');
@@ -253,6 +254,24 @@ test('an analysis has the place from its first solve to its last, and until its 
   assert.equal(other.whose()[2], 'batch');
 });
 
+test('the thread of an analysis\' push/fold solve is seen to go before the batch makes a child, though nobody has the place', async (t) => {
+  const threads = [];
+  const { service, workers, start } = await analysed(t, { hands: [pushed(FOLD)], makeAnalysisThread: () => { threads.push(thread({ hangs: true })); return threads.at(-1); },
+    library: { store: createLibraryStore({ dir: path.join(fresh('cache'), 'library') }), codeSame: () => true, start: (given) => startLibraryBatch({ ...given, limits: { ...BATCH_LIMITS, lookMs: LOOK } }) } });
+  const run = await start();
+  await until(() => threads[0]?.asked.includes('start'), 'its thread solves');
+  let gone;
+  const ending = new Promise((resolve) => { gone = resolve; });
+  threads[0].terminate = () => ending;
+  assert.equal((await service.analysisStop(run.id, () => {})).run.state, 'stopped');
+  const begun = service.libraryStart({ bundle: BUNDLE }, () => {});
+  await sleep(LOOK * 6);
+  assert.equal(workers.length, 0, 'its end was not seen');
+  gone();
+  await begun;
+  await until(() => workers.length === 1, 'the batch solves');
+});
+
 test('while a request of the user\'s is on its way the batch takes no place, whatever became of the one before', async (t) => {
   const { service, made, begin, solving, log } = lab(t);
   await begin();
@@ -350,7 +369,42 @@ test('a request that names a flop and waits at the gate: the batch takes no plac
   }
 });
 
-test('a computation beside the place: the child of the batch has gone before it begins, and none comes for a while', async (t) => {
+test('the first request a service has: it keeps the place while it waits at the gate, as any other does', async (t) => {
+  const store = fresh('store');
+  const free = [];
+  let come;
+  const arrived = new Promise((resolve) => { come = resolve; });
+  // The gate is not to be had once, by the user's request: it asks again a little later, and the batch is asked for between.
+  let proofs = 0;
+  const proof = () => { proofs += 1; if (proofs === 1) { come(); throw Object.assign(new Error('not just now'), { code: 'LOCKED' }); } };
+  const last = { state: 'running', code: null, waiting: null, done: 0, total: 49, skipped: [], failed: 0, leftMs: 1, basis: 'reference', solving: false };
+  const start = ({ place }) => { free.push(place.free()); return { status: () => last, ended: Promise.resolve(last), stop: async () => last, wanted() {} }; };
+  const handle = await startDrillServer({ storeDir: store, token: TOKEN, proof, labLibrary: { store: createLibraryStore({ dir: path.join(fresh('cache'), 'library') }), codeSame: () => true, start } });
+  t.after(() => handle.close());
+  const ask = (route, body) => fetch(`http://127.0.0.1:${handle.port}/api/lab/${route}`, { method: 'POST', headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((response) => response.json());
+  const asked = ask('pushfold-solve', { ...PUSH_FOLD, replace: `flop-${'a'.repeat(24)}` });
+  await arrived;
+  const begun = await ask('library-start', { bundle: BUNDLE });
+  // (Where the machine was too slow for that the user's solve is there first, and has the place by itself.)
+  if (begun.ok) assert.deepEqual(free, [false]); else assert.equal(begun.code, 'LAB_OCCUPIED');
+  assert.equal((await asked).ok, true);
+});
+
+test('the folder is looked through, and the addresses are counted, once the gate has been left', async (t) => {
+  const store = fresh('store');
+  const locked = () => fs.existsSync(file(store, 'drill.lock.d'));
+  const counting = [];
+  const looking = [];
+  const { files, begin, solving } = lab(t, { store, yieldTurn: () => { counting.push(locked()); return new Promise(setImmediate); } });
+  const { makeRoom } = files;
+  files.makeRoom = (given) => { looking.push(locked()); return makeRoom(given); };
+  await begin();
+  await solving(1);
+  assert.ok(counting.length >= CONFIGS.length + BUNDLES.length, String(counting.length));
+  assert.deepEqual([counting.filter(Boolean).length, looking], [0, [false]]);
+});
+
+for (const [name, request] of [['fieldIcm', FIELD], ['fgs', FGS]]) test(`a computation beside the place (${name}): the child of the batch has gone before it begins, and none comes for a while`, async (t) => {
   const log = [];
   let answer;
   let busy = false;
@@ -360,7 +414,7 @@ test('a computation beside the place: the child of the batch has gone before it 
   await it.begin();
   await it.solving(1);
   const said = [];
-  const computed = it.service.fieldIcm(FIELD, (payload) => said.push(payload));
+  const computed = it.service[name](request, (payload) => said.push(payload));
   await until(() => log.length > 0, 'it computes');
   assert.equal(it.made[0].ended, true);
   await it.waiting('place');
@@ -635,6 +689,11 @@ test('a service has a library unless one of the two folders is in the other', (t
   const unknown = t.mock.method(os, 'userInfo', () => { throw Object.assign(new Error('no such user'), { code: 'ERR_SYSTEM_ERROR' }); });
   assert.deepEqual([serviceLibrary({ storeDir: at('store') }), unknown.mock.callCount()], [null, 1]);
   unknown.mock.restore();
+  for (const homedir of ['', '.']) {
+    const nowhere = t.mock.method(os, 'userInfo', () => ({ homedir }));
+    assert.equal(serviceLibrary({ storeDir: at('store') }), null, JSON.stringify(homedir));
+    nowhere.mock.restore();
+  }
   if (process.platform !== 'win32') {
     fs.symlinkSync(at('cache'), at('way'));
     assert.deepEqual([has(at('way/library/v1'), at('cache/library')), has(at('cache'), at('way/library'))], [false, false], 'by what it is, not by how it is spelled');

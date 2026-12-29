@@ -194,6 +194,7 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
         if (closed) throw coded('LAB_NOT_FOUND', 'the lab is closed');
       }
       const { set, missing } = wholeSet((flop) => contents.has(flop), most);
+      if (set === null && missing === 0) throw coded('LAB_SPEC_INVALID', 'no set is of so few flops');
       if (set === null) throw coded('LIBRARY_SET_MISSING', 'not all flops of the smallest set are solved', { reason: 'flops', missing });
       return { config: about(config), source: contents.values().next().value.spec.source, report: libraryReport(set, contents) };
     },

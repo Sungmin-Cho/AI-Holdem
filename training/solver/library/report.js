@@ -27,12 +27,13 @@ export const REPORT_LIMITS = Object.freeze({
 /**
  * How far the betting rate of a set was from that of all 1,755 flops, in the two small games in which all were solved (points of a
  * hundred; `usual` the middle one, `worst` the largest): over all flops, picking anew sixteen times from a part of them, and over
- * the flops that look alike. No other number of a report was measured so.
+ * the flops that look alike, of the set itself. `value`: how far the value to the first player was with the set itself, the larger of
+ * the two games, in parts of a hundred of the pot. No other number of a report was measured so.
  */
 export const SET_ERRORS = Object.freeze({
-  'fs1-25': Object.freeze({ all: Object.freeze({ usual: 3.2, worst: 5.4 }), groups: Object.freeze({ usual: 2.8, worst: 10.1 }) }),
-  'fs1-49': Object.freeze({ all: Object.freeze({ usual: 1.4, worst: 3.5 }), groups: Object.freeze({ usual: 1.8, worst: 6.3 }) }),
-  'fs1-95': Object.freeze({ all: Object.freeze({ usual: 0.7, worst: 1.6 }), groups: Object.freeze({ usual: 1.3, worst: 7.0 }) }),
+  'fs1-25': Object.freeze({ all: Object.freeze({ usual: 3.2, worst: 5.4 }), groups: Object.freeze({ usual: 2.8, worst: 10.1 }), value: 0.28 }),
+  'fs1-49': Object.freeze({ all: Object.freeze({ usual: 1.4, worst: 3.5 }), groups: Object.freeze({ usual: 1.8, worst: 6.3 }), value: 0.23 }),
+  'fs1-95': Object.freeze({ all: Object.freeze({ usual: 0.7, worst: 1.6 }), groups: Object.freeze({ usual: 1.3, worst: 7.0 }), value: 0.18 }),
 });
 
 const SETS = Object.keys(FLOP_SETS); // from small to large, each one the beginning of the next

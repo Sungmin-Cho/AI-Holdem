@@ -232,8 +232,9 @@ test('a decision reached in just a thousandth of the deals has a rate, and one a
 
 test('what a report says of its own error is what was measured, and where it says nothing', () => {
   // Points of a hundred, the middle and the largest: all flops together, then those that look alike.
-  assert.deepEqual(Object.entries(SET_ERRORS).map(([id, { all, groups }]) => [id, all.usual, all.worst, groups.usual, groups.worst]),
-    [['fs1-25', 3.2, 5.4, 2.8, 10.1], ['fs1-49', 1.4, 3.5, 1.8, 6.3], ['fs1-95', 0.7, 1.6, 1.3, 7]]);
+  // The value to the first player, in parts of a hundred of the pot: the larger of the two games.
+  assert.deepEqual(Object.entries(SET_ERRORS).map(([id, { all, groups, value }]) => [id, all.usual, all.worst, groups.usual, groups.worst, value]),
+    [['fs1-25', 3.2, 5.4, 2.8, 10.1, 0.28], ['fs1-49', 1.4, 3.5, 1.8, 6.3, 0.23], ['fs1-95', 0.7, 1.6, 1.3, 7, 0.18]]);
   const contents = contentsOf('btn-bb-3bp-20-light', () => null, 'fs1-95');
   for (const [set, usual] of [['fs1-25', 3.2], ['fs1-49', 1.4], ['fs1-95', 0.7]]) {
     const { errors, flops } = libraryReport(set, contents);

@@ -3284,11 +3284,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (gen !== libGen) { if (serviceLost(answer.code)) lose(answer.code); return; }
         if (holder) { state.lib.occupied = { id: holder.solveId, kind: holder.kind ?? null, bundle }; opened(); return; }
         libFail(answer.code, answer);
+        // (Another page has begun one since this page looked.)
+        if (answer.code === 'LIBRARY_BUSY') libWatch();
       } finally { state.lib.starting = false; }
     });
   }
-  // Whether there is a batch to stop; or there may be one, on a page that was opened while the gate keeps that from being said.
-  const libMayStop = () => state.lib.live ?? state.locked;
+  // Whether there is a batch to stop; or there may be one, while the gate keeps that from being said: another page may have begun it
+  // since this one heard of none. (Once it was told to go there is none: none is begun behind the gate.)
+  const libMayStop = () => state.lib.live === true || (state.locked && !state.lib.stopSent);
   /** Ends the batch. It works through a cover and a lock; what comes of it is told once it may be. */
   function libStop() {
     if (!libMayStop() || state.lib.stopping || disposed || authLost()) return Promise.resolve();
@@ -5553,7 +5556,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (lib.flop) { paintLibFlop(lab, asking); return; }
     if (lib.compare) {
       const view = libraryCompareView(lib.compare);
-      lab.append(card(view.title, wide(fiTable(view.heads, view.rows)), ...(view.starred ? [el('p', LIBRARY_STAR_KO, 'ui-caption')] : []), listOf(view.lines)));
+      lab.append(card(view.title, wide(fiTable(view.heads, view.rows)), listOf(view.lines)));
     }
     if (lib.report) paintLibReport(lab, asking);
     else if (lib.reading) lab.append(el('p', '리포트를 읽고 있습니다.', 'ui-muted'));

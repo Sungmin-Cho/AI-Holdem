@@ -479,6 +479,29 @@ test('a page opened while a measurement run keeps everything from being said can
   assert.match(page.runLine(), /중단했습니다/);
 });
 
+test('a batch another page began since this one heard of none: it can be stopped behind the gate, and is looked for when a start is refused for it', async (t) => {
+  const svc = libraryService();
+  const page = await libraryTab(t, { svc });
+  assert.deepEqual([page.lib().live, page.$('lib-stop').hidden, page.live().length], [false, true, 0]);
+  svc.lib.lab.begin('icm-20');
+  page.svc.refusals['/api/lab/library-start'] = { ok: false, code: 'LIBRARY_BUSY' };
+  await page.begin('base');
+  assert.deepEqual([page.lib().live, page.live().length], [false, 1], 'refused for another: it looks again');
+  await page.poll();
+  assert.deepEqual([page.lib().live, page.$('lib-stop').hidden, page.bundle('base').disabled], [true, false, true]);
+  svc.lib.to({ state: 'done', leftMs: 0 });
+  await page.poll();
+  assert.deepEqual([page.lib().live, page.$('lib-stop').hidden, page.live().length], [false, true, 0]);
+  svc.lib.lab.begin('icm-20');
+  svc.locked = 'GRID_LOCKED';
+  page.checkGate();
+  await page.settled();
+  assert.deepEqual([page.lib().live, page.$('lib-stop').hidden, page.$('lib-stop').disabled], [false, false, false]);
+  page.$('lib-stop').click();
+  await page.settled();
+  assert.deepEqual([svc.lib.status.code, page.runLine(), page.$('lib-stop').hidden, svc.sent('/api/lab/library-stop').length], ['USER', LIBRARY_STOP_SENT_KO, true, 1]);
+});
+
 test('a connection that is gone: it stops looking and says so, and looks again when asked', async (t) => {
   const page = await libraryTab(t);
   await page.begin('base');

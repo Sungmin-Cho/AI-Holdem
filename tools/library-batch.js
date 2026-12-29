@@ -129,6 +129,8 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
     }
   }
   async function run() {
+    // (It is begun inside the lab's gate, which waits for nothing: the folder is looked through once that has been left.)
+    await new Promise((resolve) => { setImmediate(resolve); });
     if (!store.makeRoom({ keep, incoming: 0 })) throw over('failed', 'FULL');
     for (const item of items) {
       await bring(item);

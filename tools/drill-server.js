@@ -580,7 +580,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // said of it, before it is looked at. (Another route's `players` are not those of a spot.)
           const ofPlayers = (route === 'spot' || route === 'spot-edit') && fields.some(([key]) => key === 'players');
           if (ofPlayers) send.flop = true;
-          if (LAB_COMPUTING_ROUTES.has(route)) settled = lab?.expect?.() ?? null;
+          // (Of a service with a library the first request makes the lab here: it may wait at the gate, and a batch be started meanwhile.)
+          if (LAB_COMPUTING_ROUTES.has(route)) settled = (labLibrary ? labOf() : lab)?.expect?.() ?? null;
           await enter();
           const body = objectBody(read);
           nowhereElse(query);
