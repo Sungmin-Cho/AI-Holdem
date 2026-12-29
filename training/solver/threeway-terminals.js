@@ -75,7 +75,7 @@ export const atLeast = (share, least) => share >= least * (1 - SHARE_ROUNDING);
 
 /** Fixed bytes of the arrays createTerminals makes for hands of at most `maxN` a player (`general`: with `orders`). */
 export const terminalBytes = (maxN, general) => 8 * (6 * D + 4 * D * D + (4 + 4) * maxN) + 2 * (D + D * ROW) + 3 * (6 * maxN + 2)
-  + (general ? 8 * (7 * D + 6 * D * D + (3 + 6) * maxN) : 0);
+  + (general ? 8 * (7 * D + 6 * D * D + (3 + 6) * maxN) + D : 0);
 
 /**
  * The arithmetic of the ends for the hands of a spot. `rq` and `rr` are always the reaches of pl + 1 and pl + 2, vectors
@@ -519,6 +519,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
   const [G1, lowG1, K, lowK, X1, lowX1, ties] = make(7, D);
   const [G2, GA, GB, GM, GZ, X2] = make(6, D * D);
   const [lastR, lastX, lastG] = make(3, maxN);
+  const tied = new Uint8Array(general ? D : 0);
   let [G, lowG, X, lowX, addedPairs] = [0, 0, 0, 0, 0];
   function resetOrders() {
     for (const sums of [G1, lowG1, K, lowK, X1, lowX1, G2, GA, GB, GM, GZ, X2, lastR, lastX, lastG]) sums.fill(0);
@@ -559,17 +560,20 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
   // {x, y} of B with the hands of A as strong, `from` to `to` of A's order: summed by card first.
   function equalB(x, y, w, reach, { order, c1, c2 }, from, to) {
     let total = 0;
+    let count = 0;
     for (let k = from; k < to; k += 1) {
       const t = reach[order[k]];
       const u = c1[k];
       const v = c2[k];
       if (t === 0 || u === x || u === y || v === x || v === y) continue;
+      if (ties[u] === 0) { tied[count] = u; count += 1; }
+      if (ties[v] === 0) { tied[count] = v; count += 1; }
       ties[u] += t; ties[v] += t;
       const f = t * w;
       X2[u * D + v] += f; X2[v * D + u] += f;
     }
-    for (let c = 0; c < 52; c += 1) {
-      if (ties[c] === 0) continue;
+    for (let k = 0; k < count; k += 1) {
+      const c = tied[k];
       total += ties[c];
       const f = ties[c] * w;
       ties[c] = 0;
@@ -647,6 +651,14 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
       if (m === 0) return 0;
       return settle(meetInOrder(c1[g], c2[g], X, X.before[low], X.before[high], Y, under, over), id, g, value * m);
     };
+    // The same of all the pairs that hand g beats, whichever of the two is the stronger.
+    const beaten = (value, m, g, lowQ, highQ, lowR, highR) => {
+      if (value === 0) return 0;
+      if (counting) return waits(1, g) ? release(1, g, m) : 0;
+      if (m > nothing) return value * m;
+      if (m === 0) return 0;
+      return settle(meet(c1[g], c2[g], Q, Q.before[lowQ], Q.before[highQ], R, R.before[lowR], R.before[highR]), 1, g, value * m);
+    };
     const [weakerOfR, weakerOfQ, upToOfR] = [tableQ.below[r], tableR.below[q], tableQ.above[r]];
     // Reads every mass for hand g and gives those it has grown by since the last time their values: r stronger, equal, q stronger.
     const readParts = (id, g, valueR, valueX, valueG, lowQ, highQ, lowR, highR) => {
@@ -654,8 +666,10 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
       const d = c2[g];
       const equal = readEqual(c, d);
       const stronger = readStronger(c, d);
-      const rest = read(c, d) - equal - stronger;
-      out[order[g]] += part(id, valueR, rest - lastR[g], g, R, Q, lowR, highR, weakerOfQ, null)
+      const all = read(c, d);
+      const rest = all - equal - stronger;
+      if (id === 1 && valueR === valueX && valueX === valueG) out[order[g]] += beaten(valueR, all, g, lowQ, highQ, lowR, highR);
+      else out[order[g]] += part(id, valueR, rest - lastR[g], g, R, Q, lowR, highR, weakerOfQ, null)
         + part(id + 1, valueX, equal - lastX[g], g, Q, R, lowQ, highQ, weakerOfR, upToOfR)
         + part(id + 2, valueG, stronger - lastG[g], g, Q, R, lowQ, highQ, weakerOfR, null);
       lastR[g] = rest; lastX[g] = equal; lastG[g] = stronger;
