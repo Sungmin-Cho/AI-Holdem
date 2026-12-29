@@ -354,6 +354,33 @@ test('a mass of no pair is nothing also when it has to be counted, whoever makes
   }
 });
 
+test('a mass of no pair is nothing also where the product of two reaches is hardly a number any more', () => {
+  // Both the others hold the queens but for one hand, which leaves the jacks nobody and the eights one pair. What rounding leaves here
+  // is no share of the product, but some 5e-324s.
+  const board = ints(['Ks', '9d', '4c', '7h', '2s']);
+  const hands = [handsOf(['JsJh', '8s8d']), handsOf(['QsQh', 'JsTc']), handsOf(['QsQh'])];
+  const u = Float64Array.of(0, 5, 3, 2, 7, 1, 4, 6);
+  let left = 0;
+  for (const looks of LOOKED) for (let k = 0; k < 400; k += 1) {
+    // Products from 1e-300 down to 1e-323.
+    const [a, b] = [(1 + (k % 13) / 7) * 10 ** -(150 + (k % 7)), (1 + (k % 11) / 3) * 10 ** -(150 + (k % 17))];
+    const [rq, rr] = [Float64Array.of(a, a * (0.3 + (k % 5) / 9)), Float64Array.of(b)];
+    const terminals = createTerminals({ hands, board, general: true, looks });
+    const table = terminals.tableFor([]);
+    const makers = { pairMass: (mass) => terminals.pairMass(0, rq, rr, mass), exactMass: (mass) => terminals.exactMass(0, rq, rr, mass), share2: (mass, out) => terminals.share2(0, 1, rq, rr, table, mass, false, out),
+      share3: (mass, out) => terminals.share3(0, rq, rr, table, mass, false, out), orders: (mass, out) => terminals.outcomes(0, 7, u, rq, rr, mass, table, out, false) };
+    for (const [maker, make] of Object.entries(makers)) {
+      const [mass, out] = [new Float64Array(2), new Float64Array(2)];
+      make(mass, out);
+      assert.deepEqual([mass[0], out[0]], [0, 0], `${maker}, ${looks} steps, ${a} x ${b}`);
+      // (The eights: both pairs of hands can be dealt but the queens with the queens.)
+      const deal = rq[1] * rr[0];
+      if (deal > 1e-310) { left += 1; assert.ok(Math.abs(mass[1] / deal - 1) < 1e-9, `${maker}: ${mass[1]} for ${deal}`); }
+    }
+  }
+  assert.ok(left > 1000, `${left}`);
+});
+
 test('what lies behind the hands of a vector of reaches is not looked at', () => {
   const rnd = random(31);
   const board = ints(['Ks', '9d', '4c', '7h', '2s']);
@@ -433,7 +460,7 @@ test('small masses among large ones have their digits', () => {
 test('a mass is right to what its additions are counted to allow, wherever it stops being summed again', () => {
   // One of the others holds 72 hands of weight 1 that are all blocked, and 720 of the same small weight each, so that the rounding of
   // the sums goes one way. Aces of the hand itself block them, or aces of the third player: then it is the rest for one hand of q
-  // that is left of a subtraction. Of the counted 5.6e-10 of a mass (EXACT_BELOW) some 3e-11 is seen.
+  // that is left of a subtraction. Of the counted 5.7e-10 of a mass (EXACT_BELOW) some 3e-11 is seen.
   const board = ints(['Ac', 'Ad', 'Ks', 'Kc', '2d']);
   const free = without(board).filter((card) => !cardStr(card).startsWith('A') && !cardStr(card).startsWith('K') && !cardStr(card).startsWith('2'));
   const heavy = ['As', 'Ah'].flatMap((ace) => free.filter((card) => !cardStr(card).startsWith('3')).map((card) => [cardStr(card), ace]));
@@ -449,7 +476,7 @@ test('a mass is right to what its additions are counted to allow, wherever it st
       const weight = 10 ** (-8 + (k * 7) / 200);
       const [rq, rr] = hands.slice(1).map((of) => (of === many ? Float64Array.from({ length: 792 }, (_, j) => (j < 72 ? 1 : weight)) : Float64Array.of(1)));
       terminals.exactMass(0, rq, rr, mass);
-      assert.ok(Math.abs(mass[0] / (720 * weight) - 1) <= 5.6e-10, `${who}, ${weight}: ${mass[0]} for ${720 * weight}`);
+      assert.ok(Math.abs(mass[0] / (720 * weight) - 1) <= 5.7e-10, `${who}, ${weight}: ${mass[0]} for ${720 * weight}`);
       if (720 * weight < 1e-3 * 72) small += 1;
       // More than a thousandth of its product is not summed again, which is what takes time: it is the difference, to the bit.
       if (720 * weight < 1.001e-3 * (72 + 720 * weight)) continue;

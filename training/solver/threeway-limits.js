@@ -48,9 +48,10 @@ export const THREEWAY_CLASSES = Object.freeze({
 /** How many times faster two to five workers are than one; more count as five. A river is solved by one. */
 export const THREEWAY_SPEEDUP = Object.freeze({ flop: Object.freeze([1, 1.78, 2.58, 3.16, 3.75]), turn: Object.freeze([1, 1.84, 2.72, 3.53, 3.97]), river: Object.freeze([1]) });
 /**
- * How much longer an iteration is in a tournament spot than the chip times above say, at the most: what is below a fold counts too, and
+ * How much longer an iteration is in a tournament spot than the chip times above say, on the boards measured: what is below a fold counts too, and
  * who wins it. Those times are of the sums before issue 548. Since then chip spots take less on most boards; a tournament spot on a
- * board with three aces takes up to 2.18 times what the chip spot took before.
+ * board with three aces takes up to 2.18 times what the chip spot took before. A river that everybody ties on takes 3 times that; such a
+ * solve is one of seconds, and the deadline holds for it as for all.
  */
 export const THREEWAY_ICM_FACTOR = 2.2;
 /** The gains are looked at every twentieth iteration: six traversals, and one iteration's work again. */

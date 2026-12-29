@@ -101,7 +101,8 @@ for (const [street, stack, iterations, all, cards] of [['river', 17.23, 200, SEA
       ours.solver.iterate();
       theirs.solver.iterate();
       // One more iteration writes the same cells, to the rounding of 32 bits: those of every hand that can be there. What the cells of a
-      // hand that holds a card dealt since the start say is never read, and the two solvers write other things into them.
+      // hand that holds a card dealt since the start say changes nothing (the test after this one), and the two solvers write other things
+      // into them.
       const absent = [0, 1, 2].find((s) => !seats.includes(s));
       const looked = { cells: 0, dealt: 0, all: 2 * mine.regrets.reduce((total, page) => total + page.length, 0) };
       for (const [key, { address, player, actions }] of decisionsOf(three, { silent: (p) => p === absent })) {
@@ -123,6 +124,26 @@ for (const [street, stack, iterations, all, cards] of [['river', 17.23, 200, SEA
     });
   }
 }
+
+test('what stands in the cells of a hand that holds a dealt card changes nothing', () => {
+  const board = boardOn('turn');
+  const three = makeThreeway({ street: 'turn', board: ints(board), pot: POT, stack: 9.11, hands: [0, 1, 1].map((p) => rangeOn(RANGES[p], board)), sizes: TREE });
+  const [clean, other] = [0, 1].map(() => createLocalThreeway({ spot: three }));
+  for (let it = 0; it < 3; it += 1) { clean.solver.iterate(); other.solver.iterate(); }
+  const [mine, theirs] = [clean.pages(), other.pages()];
+  const cells = { there: [], dealt: [] };
+  for (const [key, { address, player, actions }] of decisionsOf(three)) {
+    const { page, at } = cellsOf(three, address);
+    const { c1, c2 } = three.hands[player];
+    const dealt = ints(key.split(' ').filter((step) => /^[2-9TJQKA][shdc]$/.test(step)));
+    for (let i = 0; i < c1.length; i += 1) for (let a = 0; a < actions.length; a += 1) cells[dealt.includes(c1[i]) || dealt.includes(c2[i]) ? 'dealt' : 'there'].push([page, at + a * c1.length + i]);
+  }
+  assert.ok(cells.dealt.length > 1000 && cells.there.length > cells.dealt.length);
+  cells.dealt.forEach(([page, x], k) => { theirs.regrets[page][x] = 1 + (k % 7); theirs.sums[page][x] = 1 + (k % 5); });
+  for (let it = 0; it < 2; it += 1) { clean.solver.iterate(); other.solver.iterate(); }
+  for (const kind of ['regrets', 'sums']) for (const [page, x] of cells.there) if (!Object.is(mine[kind][page][x], theirs[kind][page][x])) assert.fail(`${kind} ${page} ${x}: ${mine[kind][page][x]} ${theirs[kind][page][x]}`);
+  assert.deepEqual(other.solver.gains(), clean.solver.gains());
+});
 
 // The third player checks, and folds to a bet. Its hand (3h3d on K 9 4 7 2) loses to every hand of the other two and its
 // cards are in neither range: it takes nothing from the pot and blocks nothing. A value is counted from an equal share of

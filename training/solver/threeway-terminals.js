@@ -5,7 +5,8 @@
 // walked: the sum is taken over all of them and those that share a card are taken out by sums per card and per two cards
 // (inclusion and exclusion). The sums are kept up as hands are added, so that reading one for a hand takes the same few
 // steps whatever is in: an end costs the pairs of hands that share a card, once. A showdown adds the opponents' hands in
-// order of strength and reads on the way.
+// order of strength and reads on the way; what ties is walked pair by pair, so it costs the pairs of equal strength too, which are
+// all of them on a board that everybody plays.
 //
 // Taking out leaves a rounding error that goes with the product of the two reaches, however little is left (how much: EXACT_BELOW,
 // NOTHING). The traversal lives with it where something is left: its values are divided by the weight of all deals, which a spot has
@@ -37,7 +38,7 @@ export const TABLE_BYTES = 18;
  *   the two products of what holds c and what holds d                  2 x 103
  *   a b, and the twelve last steps between numbers below 7 P           1 + 84
  * Together 3 n + 1,518, for the most hands 5,046 u = 5.7e-13. So a mass that is not summed again, more than 1e-3 of P, is off by at
- * most 5.6e-10 of itself. One that is summed again is off by less: its rests, (n + 102) u of what they are taken from, are held to
+ * most 5.7e-10 of itself. One that is summed again is off by less: its rests, (n + 102) u of what they are taken from, are held to
  * the same share: 1.5e-10.
  */
 const EXACT_BELOW = 1e-3;
@@ -54,6 +55,12 @@ const EXACT_BELOW = 1e-3;
  * A showdown takes one or two of these from another; with those subtractions that is up to 11,733. The largest, 22,325, is 2.5e-12.
  */
 const NOTHING = 4e-12;
+/**
+ * Two reaches can be so small that their product is not held in full (below 1e-308), and then what rounding leaves is no share of it:
+ * at most half of 5e-324 a step. A mass that is not above this either is not told from nothing by its size. (It changes no bit of a
+ * limit that is above 1e-284.)
+ */
+const TINIEST = 1e-300;
 /** Hands that are added to the lower level of a long sum before it goes into the upper one. */
 const LEVEL = 128;
 /** Steps a showdown looks for pairs before it has them counted instead. It decides what is faster, not what comes out. */
@@ -61,7 +68,7 @@ const LOOKS = 16384;
 /**
  * Whether a share worked out from these masses is at least `least`. One that is exactly the least counts, on whichever side of
  * it rounding leaves it. A share is one sum of such masses over another, or over a product of reaches: it is off by at most
- * 2 x 5.6e-10 = 1.2e-9 of itself (EXACT_BELOW), and 1e-8 is allowed.
+ * 2 x 5.7e-10 = 1.2e-9 of itself (EXACT_BELOW), and 1e-8 is allowed.
  */
 const SHARE_ROUNDING = 1e-8;
 export const atLeast = (share, least) => share >= least * (1 - SHARE_ROUNDING);
@@ -218,6 +225,8 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
   // What those do not settle waits: its part of the result stays out, and the same sums are taken again over reaches of 1. They are
   // whole numbers below 2^53, so the same subtractions give the number of pairs to the unit, and what has any goes in after all.
   // What was read stays as it was read whatever comes of it: other masses are taken from it. Only the result has the 0.
+  // It is the nothing that is made exact, not the little: a mass of some pair goes in as it was read, and one that is below what rounding
+  // leaves may have been read as 0 or with the wrong sign. Whoever divides by it asks for exactMass.
   const hold = [0, 1, 2].map(() => ({ count: 0, c1: new Uint8Array(maxN), c2: new Uint8Array(maxN), at: new Uint16Array(maxN), before: new Uint16Array(maxN + 1) }));
   const PARTS = general ? 10 : 4;
   const MASS = 0;
@@ -306,7 +315,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
   // The mass of every hand once both are in.
   function readMass(pl, q, r, out) {
     const { c1, c2 } = hands[pl];
-    const nothing = NOTHING * (TA + lowTA) * (TB + lowTB);
+    const nothing = TINIEST + NOTHING * (TA + lowTA) * (TB + lowTB);
     for (let i = 0; i < size[pl]; i += 1) {
       const m = read(c1[i], c2[i]);
       if (counting) { if (waits(MASS, i) && release(MASS, i, m) === 0) out[i] = 0; continue; }
@@ -364,7 +373,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
     const [q, r] = [(pl + 1) % 3, (pl + 2) % 3];
     const listOf = (p, reach) => { const list = []; for (let j = 0; j < size[p]; j += 1) if (reach[j] !== 0) list.push(j); return list; };
     const [listQ, listR] = [listOf(q, rq), listOf(r, rr)];
-    const limit = EXACT_BELOW * listQ.reduce((sum, j) => sum + rq[j], 0) * listR.reduce((sum, k) => sum + rr[k], 0);
+    const limit = TINIEST + EXACT_BELOW * listQ.reduce((sum, j) => sum + rq[j], 0) * listR.reduce((sum, k) => sum + rr[k], 0);
     const { c1: q1, c2: q2 } = hands[q];
     const { c1: r1, c2: r2 } = hands[r];
     const held = new Float64Array(D * D);
@@ -428,7 +437,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
     const [orderQ, orderR] = [table[q].order, table[r].order];
     const [weakerQ, weakerR, notStrongerQ, notStrongerR] = [weaker[q], weaker[r], notStronger[q], notStronger[r]];
     const [liveQ, liveR] = [rival !== r, rival !== q];
-    const nothing = NOTHING * product(q, r, rq, rr);
+    const nothing = TINIEST + NOTHING * product(q, r, rq, rr);
     let [j, k] = [0, 0];
     reset();
     // One whose hand does not count is in from the start.
@@ -601,7 +610,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
     const { order, c1, c2, strength, first, below: weaker, above: notStronger } = table[pl];
     const [tableQ, tableR] = [table[q], table[r]];
     const [Q, R] = [hold[q], hold[r]];
-    const nothing = NOTHING * product(q, r, rq, rr);
+    const nothing = TINIEST + NOTHING * product(q, r, rq, rr);
     reset();
     resetOrders();
     let [j, k] = [tableQ.first, tableR.first];
