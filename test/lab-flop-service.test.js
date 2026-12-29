@@ -709,7 +709,7 @@ test('while the lab closes, a request that names a flop hears only that the stat
   const agent = new http.Agent({ maxSockets: Infinity });
   t.after(() => agent.destroy());
   let arrived = 0;
-  const heard = asked.map(([route, body]) => {
+  const begin = ([route, body]) => {
     const text = JSON.stringify(body);
     let finish;
     const answer = new Promise((resolve, reject) => {
@@ -724,8 +724,13 @@ test('while the lab closes, a request that names a flop hears only that the stat
       finish = () => req.end(text);
     });
     return { answer, finish };
-  });
-  await until(() => arrived === asked.length, 'every request is there');
+  };
+  // So many connections at a time: of those that a server has not taken yet macOS keeps 128, and may end one that is more.
+  const heard = [];
+  for (const one of asked) {
+    heard.push(begin(one));
+    if (heard.length % 64 === 0 || heard.length === asked.length) await until(() => arrived === heard.length, 'every request is there');
+  }
   let ended;
   it.made[0].slowEnd = new Promise((resolve) => { ended = resolve; });
   const closing = it.service.dispose.call(it.service);
