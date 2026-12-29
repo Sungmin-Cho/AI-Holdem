@@ -442,6 +442,17 @@ test('how long is left: by the reference machine at first, by this one once thre
   assert.equal(left()[0], 0);
 });
 
+test('how long is left counts what each item is by the reference machine, not how many there are', async () => {
+  const items = itemsOf(6).map((item, k) => ({ ...item, work: [7, 7, 36, 36, 90, 14][k] }));
+  const b = bench({ items, have: [0] });
+  await turns();
+  const left = () => { const { leftMs, basis } = b.batch.status(); return [leftMs, basis]; };
+  assert.deepEqual(left(), [183_000, 'reference']);
+  for (const ms of [5000, 20_000, 25_000]) { await b.pass(ms); b.solving().resolve({ content: CONTENT }); await turns(); }
+  assert.deepEqual(left(), [Math.round(104 * 50_000 / 79), 'measured'], 'what took the reference machine 79 seconds took 50 here, and 104 of its seconds are left');
+  await b.batch.stop();
+});
+
 test('what was gone through is not left, from the very step it is counted in: there already, passed over, or failed', async () => {
   const left = ({ batch }) => batch.status().leftMs;
   const there = bench({ count: 4, have: [0] });

@@ -177,8 +177,8 @@ test('an answer that is not of the decision it was asked about is refused', () =
 test('a solve that had not ended is no item: it ends at the goal, or at the last iteration there may be', () => {
   const at = (iterations, gapShare) => changed(ITEM, (content) => { content.end = { iterations, gapShare }; });
   const taken = (content) => { try { decodeItem(bytesOf(content), ITEM.hash); return true; } catch { return false; } };
-  for (const [iterations, gap] of [[20, 0], [20, 3000], [120, 2800], [1000, 3000], [1000, 3001], [1000, 5001], [1000, 900_000]]) assert.equal(taken(at(iterations, gap)), true, `${iterations} ${gap}`);
-  for (const [iterations, gap] of [[40, 3001], [980, 3001], [0, 0], [10, 0], [130, 100], [1020, 100], [2000, 3001], [-20, 100], [120, -1], [120, 0.5], [120, null], [null, 100], ['120', 100], [1e300, 1]]) {
+  for (const [iterations, gap] of [[20, 0], [20, 3000], [120, 2800], [1000, 3000], [1000, 3001], [1000, 5001], [1000, 900_000], [1000, 1e12]]) assert.equal(taken(at(iterations, gap)), true, `${iterations} ${gap}`);
+  for (const [iterations, gap] of [[40, 3001], [980, 3001], [0, 0], [10, 0], [130, 100], [1020, 100], [2000, 3001], [-20, 100], [120, -1], [120, 0.5], [120, null], [null, 100], ['120', 100], [1e300, 1], [1000, 1e12 + 1], [1000, 2 ** 53], [1000, 1e300]]) {
     assert.equal(taken(at(iterations, gap)), false, `${iterations} ${gap}`);
   }
   // Measured every twenty iterations, so ended at no other.
@@ -216,6 +216,23 @@ test('how often each decision comes up follows from the one above it, within wha
     content.nodes[deep][0] += off;
     assert.equal(taken(content), whole, String(off));
   }
+  // And so do two of them together: below half of the time by no more than one of each.
+  const two = flopLines(LIGHT.spec.spot);
+  const up = two.findIndex((line, k) => line.from === 0 && two.filter(({ from }) => from === k).length > 1);
+  const [one, other] = two.flatMap((line, k) => (line.from === up ? [k] : []));
+  const pair = (a, b) => {
+    const content = structuredClone(madeUpItem(LIGHT, { mix: (line, k) => {
+      if (k === 0) return line.actions.map((_, action) => (action === two[up].by ? 0.5 : 0.5 / (line.actions.length - 1)));
+      if (k === up) return line.actions.map((_, action) => ([two[one].by, two[other].by].includes(action) ? 0.5 : 0));
+      return k === one || k === other ? line.actions.map((_, action) => (action === 0 ? 1 : 0)) : null;
+    } }));
+    assert.deepEqual([up, one, other].map((k) => content.nodes[k][0]), [500_000, 250_000, 250_000]);
+    const move = (k, reach) => { content.nodes[k][0] = reach; if (reach > 0) two.forEach((line, below) => { if (line.from === k) move(below, Math.round(reach * content.nodes[k][1][line.by] / 1e4)); }); };
+    move(one, a); move(other, b);
+    try { decodeItem(bytesOf(content), LIGHT.hash); return true; } catch { return false; }
+  };
+  for (const reaches of [[250_001, 250_001], [250_026, 249_976], [250_002, 250_000]]) assert.equal(pair(...reaches), true, String(reaches));
+  for (const reaches of [[250_002, 250_001], [250_001, 250_002], [250_026, 249_977]]) assert.equal(pair(...reaches), false, String(reaches));
   // Even by the least there is: a decision always led to comes up exactly as often as the one above it.
   const at = lines.findIndex(({ from }) => from > 0);
   const always = madeUpItem(ITEM, { mix: (line, k) => (k === 0 ? [0.5, 0.5] : k === lines[at].from ? lines[k].actions.map((_, action) => (action === lines[at].by ? 1 : 0)) : null) });

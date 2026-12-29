@@ -89,9 +89,9 @@ test('a solve that ended just at the goal is one', async () => {
 test('an end that is not one of a finished solve is no item', async () => {
   const ends = {
     deadline: { stopped: 'deadline' }, stopped: { stopped: 'stopped' }, failed: { stopped: 'failed' }, running: { running: true }, ...Object.fromEntries(['stopped', 'deadline', 'failed', 'goal', null, undefined].map((stopped) => [`${stopped} at the last iteration`, { stopped, iteration: 1000, revision: 1000, measuredAt: 1000, exploitabilityShare: 0.0071 }])),
-    'no word on whether it runs': { running: undefined }, 'another target': { target: 2000 }, 'another revision': { revision: 100 }, 'measured before': { measuredAt: 100 }, 'never measured': { measuredAt: null, exploitabilityShare: null },
+    'no word on whether it runs': { running: undefined }, 'a larger target': { target: 2000 }, 'a smaller target': { target: 500 }, 'a revision before': { revision: 100 }, 'a revision after': { revision: 140 }, 'measured before': { measuredAt: 100 }, 'measured after': { measuredAt: 140 }, 'never measured': { measuredAt: null, exploitabilityShare: null },
     'the goal said, not reached': { exploitabilityShare: 0.0031 }, 'the goal, as rounded': { exploitabilityShare: 0.0030000001 }, 'the last iteration said at the first': { stopped: 'target', iteration: 20, revision: 20, measuredAt: 20, exploitabilityShare: 0.5 },
-    'a gap that is none': { exploitabilityShare: NaN }, 'another tree': { decisions: 1235 }, 'other hands': { hands: [400, 501] }, 'one player': { hands: [400] }, 'prizes, of a spot in chips': { icm: { potValues: [1, 1] } }, 'an iteration no measurement falls on': { iteration: 130, revision: 130, measuredAt: 130 },
+    'a gap that is none': { exploitabilityShare: NaN }, 'a larger tree': { decisions: 1235 }, 'a smaller tree': { decisions: 1233 }, 'more hands': { hands: [400, 501] }, 'fewer hands': { hands: [400, 499] }, 'one player': { hands: [400] }, 'prizes, of a spot in chips': { icm: { potValues: [1, 1] } }, 'an iteration no measurement falls on': { iteration: 130, revision: 130, measuredAt: 130 },
   };
   for (const [name, change] of Object.entries(ends)) {
     const worker = scripted(ITEM, { end: endOf(ITEM, change) });
@@ -100,7 +100,7 @@ test('an end that is not one of a finished solve is no item', async () => {
     else assert.deepEqual([result, worker.posted.length], [{ failed: 'LIBRARY_NOT_ENDED' }, 1], `${name}: nothing is asked of it`);
   }
   const { icm } = endOf(TOURNAMENT);
-  for (const [name, change] of Object.entries({ 'chips, of a tournament spot': { icm: undefined }, 'another pot value': { icm: { ...icm, potValues: [icm.potValues[0], icm.potValues[1] + 1e-9] } }, 'one pot value': { icm: { ...icm, potValues: [icm.potValues[0]] } } })) {
+  for (const [name, change] of Object.entries({ 'chips, of a tournament spot': { icm: undefined }, 'a larger pot value': { icm: { ...icm, potValues: [icm.potValues[0], icm.potValues[1] + 1e-9] } }, 'a smaller pot value': { icm: { ...icm, potValues: [icm.potValues[0] - 1e-9, icm.potValues[1]] } }, 'one pot value': { icm: { ...icm, potValues: [icm.potValues[0]] } } })) {
     assert.deepEqual(await solve(scripted(TOURNAMENT, { end: endOf(TOURNAMENT, change) }), TOURNAMENT), { failed: 'LIBRARY_NOT_ENDED' }, name);
   }
 });

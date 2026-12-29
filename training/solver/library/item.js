@@ -144,7 +144,7 @@ function checkEnd(end) {
   if (!keysAre(end, ['iterations', 'gapShare'])) throw invalid('its end');
   const { iterations, gapShare } = end;
   if (!within(iterations, SOLVE.maxIterations) || iterations < SOLVE.every || iterations % SOLVE.every !== 0) throw invalid('its iterations');
-  if (!Number.isSafeInteger(gapShare) || gapShare < 0) throw invalid('its gap');
+  if (!within(gapShare, UNITS.share * UNITS.share)) throw invalid('its gap'); // (the most gapUnits says)
   if (gapShare > GOAL && iterations !== SOLVE.maxIterations) throw invalid('a solve that had not ended');
 }
 
