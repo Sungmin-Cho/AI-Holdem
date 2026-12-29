@@ -49,11 +49,12 @@ export const NAMED = {
   // owned-release-delete-pending alone is 19.5 / 20.8 min on Windows (median / max over four runs, #489). policy-v3-gates and
   // game-loop-identity-changed (3.0 and 3.5 min, #470 pinned them here from rest) left it for loop-b and loop at #489:
   // study-b ran 36.4 / 37.3 min on Node 20, over the 35 minute line.
-  // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
-  // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). #489 pinned it here, the Windows
-  // shard with the lowest max after the move (study-c would reach 35.0 on Node 22 with it); on Linux study-b is in mixed, which has room.
-  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js', 'study-lock-permission.test.js'],
-  'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js'],
+  'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js'],
+  'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js',
+    // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
+    // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). #489 pinned it in study-b and
+    // #520 moved it here from there (the table at the top of test.yml); on Linux both are in mixed.
+    'study-lock-permission.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
   'learning-b': ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js'],
   // #397 records the real relay: 11.4-12.6 / 8.6-8.9 min on Windows and 9.6 / 6.2 on Linux in the first two
@@ -79,8 +80,17 @@ export const NAMED = {
   // Node versions: 32.3 / 39.3 min (median / max) on Node 20 and 31.2 / 38.0 on Node 22 with them, against 26.1 / 33.2 and
   // 25.2 / 32.0 without. That filled loop-b (36.1 / 39.2 on Node 20 over the #514 runs), so #514 moved participant-api to
   // loop-c. lab-page (2.2 / 2.7, hashed) and server-security-gates (1.8 / 2.5, from recovery) came here into the room left.
+  // study-restart (#446: a study service restarted for its code, with real service processes): 2.5 / 2.4 min on Windows Node 20 / 22 and
+  // 0.35 on Linux in its PR's run 52236330995, where the hash had it in learning-b and that shard took 36.2 on Node 20. Its other heavy
+  // file, study-version-service (1.7 / 2.0; 0.1 on Linux), was in rest, which has the highest median of all. Over the first attempts of
+  // the sixteen runs from 52098761977 to 52236330995 (without those of #521 PR-B), moved to this layout, restart in loop-c and version-service in study-c leave the fewest
+  // job minutes over the 35 minute line of all the pairs of shards. Job minutes with them, Windows Node 20 | 22, median/max:
+  // loop-c 33.5/37.0 | 28.2/36.1, study-c 29.5/36.1 | 32.7/34.6. recovery, with the three-player files, would be at 33.5/40.4 |
+  // 34.9/38.5 with both. On Linux loop-c is in services (27.8/32.4 | 26.4/30.8 with the three-player files) and study-c in loops
+  // (22.2/24.3 | 19.6/23.1).
+  // #520 moved study-restart from loop-c, which was still at 35.2 with the pooled directories, to loop-b.
   'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'policy-v3-gates.test.js',
-    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js'],
+    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js', 'study-restart.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
@@ -94,16 +104,7 @@ export const NAMED = {
     // and 1.3 / 1.0 on Linux in its PR's first run (51247111091, in study-c). With lab-solver-policy in study-a, loop-c has the
     // lowest max of the table over #514's runs, main's 51448573045 and #498's 51468517806 (29.7 / 29.9 with the preflop
     // solver's files): 31.2 / 31.4 with it. On Linux it is in services with lab-solver-policy: 32.9 / 33.6 with both files.
-    'lab-solver-match.test.js',
-    // study-restart (#446: a study service restarted for its code, with real service processes): 2.5 / 2.4 min on Windows Node 20 / 22 and
-    // 0.35 on Linux in its PR's run 52236330995, where the hash had it in learning-b and that shard took 36.2 on Node 20. Its other heavy
-    // file, study-version-service (1.7 / 2.0; 0.1 on Linux), was in rest, which has the highest median of all. Over the first attempts of
-    // the sixteen runs from 52098761977 to 52236330995 (without those of #521 PR-B), moved to this layout, restart here and version-service in study-c leave the fewest
-    // job minutes over the 35 minute line of all the pairs of shards. Job minutes with them, Windows Node 20 | 22, median/max:
-    // loop-c 33.5/37.0 | 28.2/36.1, study-c 29.5/36.1 | 32.7/34.6. recovery, with the three-player files, would be at 33.5/40.4 |
-    // 34.9/38.5 with both. On Linux loop-c is in services (27.8/32.4 | 26.4/30.8 with the three-player files) and study-c in loops
-    // (22.2/24.3 | 19.6/23.1).
-    'study-restart.test.js'],
+    'lab-solver-match.test.js'],
   // study-lock-followups (#388, #393): several study service starts.
   // fold-resume-sweep-depth (#396): 0.75 / 0.72 min on Windows Node 20 / 22 (first CI run of its PR); unnamed, its hash sends it to study-b. Pinned in the same shard for the same reason.
   // solver-kernel-workers (#412): split solves on up to four worker threads. Pinned in the same shard for the same
