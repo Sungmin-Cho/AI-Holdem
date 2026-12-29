@@ -781,6 +781,8 @@ test('a look that is told of a run that is open does not keep the solve either: 
   const { service, spot, solved, ask, made } = await served(t, { limits, gate: (dir, hooks) => (closed ? Promise.reject(Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' })) : labGate(dir, hooks)) });
   const { solveId } = await solved(await spot(), { iterations: 2 });
   limits.idleMs = 300;
+  // The short time is in force from here: a look sets the timer anew.
+  await service.status(solveId);
   const looks = async (ms) => { for (const from = performance.now(); performance.now() - from < ms;) { await ask('GET', `solve?id=${solveId}`); await sleep(20); } };
   // Looks that are answered keep it, for longer than it would last without them.
   await looks(900);

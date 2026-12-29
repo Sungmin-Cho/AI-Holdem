@@ -1392,13 +1392,15 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
 // answer than "read, not held": that is the product.
 // What one run of it says, from the reader's answer and the holder's account. A holder that has not ended within its bound
 // is late, not wrong: a right answer of such a run is not taken (the run is made again), while an answer that is wrong
-// although the holder let go in time is judged at once — no lateness of the holder's end explains it (#585).
+// although the holder let go in time is judged at once — no lateness of the holder's end explains it (#585). And an answer
+// no holder could explain, whatever it did or said: without a served read, anything but "held".
 function judgeHeldRead({ codes, held, letGoAfter, gap, exit }) {
   const ok = codes.at(-1) === 'read' && held === false;
   // A read that was served shows the holder had let go before the reader's last look: whatever the reader did after that is
   // its own (a wrong answer after a served read is judged at once, however long the reader waited before it).
   const letGoInTime = codes.at(-1) === 'read' || (letGoAfter !== null && letGoAfter + gap <= DELETE_PENDING_WAIT_MS);
-  return { ok, premise: letGoInTime && !(ok && exit === 'late') };
+  const neverRight = !ok && held !== true;
+  return { ok, premise: neverRight || (letGoInTime && !(ok && exit === 'late')) };
 }
 
 async function readPidFileWhileHeldWithoutSharing(t, { goAfterCall = false, lingerMs = 0, closeMs = 10_000 } = {}) {
@@ -1495,6 +1497,8 @@ test('#585 a late holder makes a right answer a premise that did not hold, and l
     run({ exit: 'late', codes: refused, held: true }),
     run({ exit: 'late', codes: refused, held: true, letGoAfter: null }),
     run({ codes: refused, held: true, letGoAfter: DELETE_PENDING_WAIT_MS }),
+    run({ exit: 'late', codes: ['EBUSY'], held: false, letGoAfter: null }),
+    run({ exit: 'late', codes: refused, held: 'threw EBUSY', letGoAfter: null }),
   ], [
     { ok: true, premise: true },
     { ok: true, premise: false },
@@ -1503,6 +1507,8 @@ test('#585 a late holder makes a right answer a premise that did not hold, and l
     { ok: false, premise: true },
     { ok: false, premise: false },
     { ok: false, premise: false },
+    { ok: false, premise: true },
+    { ok: false, premise: true },
   ]);
 });
 
@@ -2378,13 +2384,14 @@ test('#533 a lock moved away and put back inside a proof: the same names come ba
       return false;
     };
     try {
-      return [aclTransaction({ root, training: path.join(root, '.training') }, () => 'proved', { platform: 'win32', prove }), proofs > 1];
-    } catch (error) { return [error.code, proofs > 1]; } finally { releaseOwnedLock(parent); }
+      // The proofs made by the time the body runs: a changed listing is proved again before anything is done.
+      return ['proved', aclTransaction({ root, training: path.join(root, '.training') }, () => proofs, { platform: 'win32', prove })];
+    } catch (error) { return [error.code, proofs]; } finally { releaseOwnedLock(parent); }
   };
   assert.deepEqual([
     proofAround((root, held, movedLock) => { fs.renameSync(movedLock, held.dir); return held; }),
     proofAround((root, held, movedLock) => takeLockAnew(root, held, [movedLock])),
-  ], [['STUDY_DESCRIPTOR_CORRUPT', false], ['proved', true]]);
+  ], [['STUDY_DESCRIPTOR_CORRUPT', 1], ['proved', 2]]);
 });
 
 // A lock held by a live process other than this one, until `stop()`: the child takes it, says so, and lets it go when
@@ -2414,8 +2421,19 @@ process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`,
 // held still with a name it could not prove, which is final and stops the service (#533). Names that are new are a listing
 // that changed, and the proof is made again.
 function takeLockAnew(storeDir, held, away) {
-  for (const file of [...away, held.dir]) if (fs.existsSync(file)) fs.renameSync(file, path.join(storeDir, `aside-${randomUUID()}`));
+  for (const file of [...away, held.dir]) setAside(file, path.join(storeDir, `aside-${randomUUID()}`));
   return acquireOwnedLock(storeDir, 'loop.lock.d');
+}
+
+// A program that holds a name may refuse its rename for a moment (Windows): made again until it goes, within a bound.
+function setAside(file, aside) {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (const started = performance.now(); !absent(file);) {
+    try { fs.renameSync(file, aside); return; } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || performance.now() - started > 5_000) throw error;
+      Atomics.wait(pause, 0, 0, 20);
+    }
+  }
 }
 
 // #384: the same reading with a real service, on every platform: the client's request to attach its parent is

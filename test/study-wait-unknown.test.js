@@ -280,6 +280,7 @@ test('#437: a lock replaced between the two reads is read again by the ensure th
   // that read is made, so however fast it is, it has not taken the lock over before the read the swap is made in.
   let stopped = null;
   const letGo = () => { if (stopped) { process.kill(stopped, 'SIGCONT'); stopped = null; } };
+  t.after(() => letGo());
   const restoreReader = api.injectSpawnedLockReader((ctx, read) => {
     if (swap.swapped) return read(ctx);
     swap.armed = true;
@@ -288,7 +289,8 @@ test('#437: a lock replaced between the two reads is read again by the ensure th
   let handle;
   try {
     handle = await api.ensureStudyService(storeDir, {
-      onChild(child) { registerOwnedProcess(child, 'study service'); child.ref(); process.kill(child.pid, 'SIGSTOP'); stopped = child.pid; },
+      // Stopped first: registering it looks its identity up, which takes as long as the machine makes it.
+      onChild(child) { process.kill(child.pid, 'SIGSTOP'); stopped = child.pid; registerOwnedProcess(child, 'study service'); child.ref(); },
     });
   } finally { letGo(); restoreReader(); swap.restore(); }
   t.after(() => api.stopStudyService(storeDir, { expectedInstanceId: handle.instanceId }).catch(() => {}));
