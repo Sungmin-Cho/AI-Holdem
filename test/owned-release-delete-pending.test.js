@@ -2488,8 +2488,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
       if (replacement) {
         await replacement.stop();
         replacement = null;
-        // Setting the parent's place aside must not hide a release that left the lock: gone at once, as a rename back over
-        // that place always required (a name still pending would refuse it too).
+        // Setting the parent's place aside must not hide a release that left the lock, so it is gone at once. (A name still
+        // pending on Windows would refuse a rename back over that place too.)
         assert.ok(absent(parent.dir), 'the process in the parent\'s place let its lock go');
       }
       putBack();
