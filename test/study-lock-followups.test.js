@@ -396,6 +396,62 @@ test('#388 (3a′): a descriptor that comes back short is read once and judged c
     assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
     assert.equal(seen.transfers, 0, 'no transfer of a descriptor opened oversized');
   });
+  await t.test('a descriptor of the limit that grows past it while it is read is judged oversized, and what was read is not used', async (t) => {
+    // #537: a whole, valid descriptor is transferred and the file is one byte past the limit at the second look. The
+    // answer is the one for a file already too big (the service writes it anew): not a refusal of the read, which stops
+    // the service, and not the bytes read, which here would say its dead owner left a stopped service.
+    const file = descriptorPath(storeDir);
+    const text = fs.readFileSync(file, 'utf8').trimEnd();
+    fs.writeFileSync(file, text.padEnd(4096, ' '));
+    t.after(() => fs.writeFileSync(file, text));
+    const opens = [];
+    let grown = false;
+    let descriptorTransfers = 0;
+    fileReads(t, (name) => {
+      const kind = isDescriptor(name) ? 'descriptor' : isStudyLockRecord(name) ? 'lock' : null;
+      if (kind) opens.push(kind);
+      return kind !== null;
+    }, ({ read, length }) => {
+      const of = opens.at(-1);
+      const got = read(length);
+      if (of === 'descriptor') {
+        descriptorTransfers += 1;
+        if (!grown) { fs.appendFileSync(file, ' '); grown = true; }
+      }
+      return got;
+    });
+    const error = await failureOf(api.inspectStudyService(storeDir));
+    assert.ok(grown, 'the descriptor grew while it was read');
+    assert.equal(error?.code, 'STUDY_DESCRIPTOR_CORRUPT');
+    assert.doesNotMatch(error.message, /read:/);
+    // The lock record is read after the descriptor only if the descriptor read came back with an answer.
+    assert.ok(opens.slice(opens.indexOf('descriptor')).includes('lock'), `the inspect went on to the lock record: ${opens}`);
+    assert.equal(descriptorTransfers, 1, 'only the read it grew under transferred anything of the descriptor');
+  });
+  await t.test('a descriptor grown past the limit and replaced at its name while it is read is taken as gone, not as oversized', {
+    skip: WIN32 && 'the check is the same code on every platform; replacing a name held open differs on Windows',
+  }, async (t) => {
+    // The control for #537: the size allowance is for the file still at the name. One replaced under the read is gone,
+    // as before, and with its dead owner that is a stopped service; taken as oversized it would fail the inspect.
+    const file = descriptorPath(storeDir);
+    const text = fs.readFileSync(file, 'utf8').trimEnd();
+    const aside = `${file}.aside`;
+    fs.writeFileSync(file, text.padEnd(4096, ' '));
+    t.after(() => { fs.rmSync(aside, { force: true }); fs.writeFileSync(file, text); });
+    let replaced = false;
+    fileReads(t, isDescriptor, ({ read, length }) => {
+      const got = read(length);
+      if (!replaced) {
+        fs.renameSync(file, aside);
+        fs.appendFileSync(aside, ' ');
+        fs.writeFileSync(file, text, { mode: 0o600 });
+        replaced = true;
+      }
+      return got;
+    });
+    assert.deepEqual(await api.inspectStudyService(storeDir), { status: 'stopped' });
+    assert.ok(replaced, 'the descriptor was replaced while it was read');
+  });
   await t.test('one byte per transfer', async (t) => {
     // Room for a whole descriptor read byte by byte, so a read on would end in a parsed descriptor, not this bound.
     const seen = fileReads(t, isDescriptor, ({ read }) => read(1), { limit: 4 * fs.statSync(descriptorPath(storeDir)).size });

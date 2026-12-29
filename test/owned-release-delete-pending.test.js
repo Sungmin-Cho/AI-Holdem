@@ -90,6 +90,16 @@ function holdOpen(file, { lingerMs = LINGER_MS, maxMs = 120_000, kind = 'file', 
 const failureCode = (fn) => { try { fn(); return null; } catch (error) { return error.code; } };
 // Absent means lstat answers ENOENT. existsSync is false for a delete-pending name too (EPERM).
 const absent = (file) => failureCode(() => fs.lstatSync(file)) === 'ENOENT';
+// A killed process may leave a name of its lock held: on Windows Node 20 a process it started (a PowerShell) can outlive it
+// with the file open, the name stays until that one closes it, and the directory is not empty till then. Removed until the
+// directory's name is gone, within the bound (#560).
+async function removeLeftLock(dir) {
+  await until(() => {
+    const refused = failureCode(() => fs.rmSync(dir, { recursive: true, force: true }));
+    if (![null, 'ENOTEMPTY', 'EPERM', 'EBUSY'].includes(refused)) assert.fail(`rm ${dir}: ${refused}`);
+    return absent(dir);
+  });
+}
 
 test('#265 A premise: a name deleted while another process holds it stays delete-pending only before libuv 1.49 on Windows', async (t) => {
   const root = createOwnedTempDir('holdem-delete-pending');
@@ -1378,12 +1388,26 @@ test('#384: hasLiveLockHolder reads a Windows sharing violation again within its
 // its last read fell after it let go — and a run whose premise did not hold is run again (three runs, then it fails with what
 // each saw, never skipped, a correct answer of such a run included). A run whose premise held fails at once on any other
 // answer than "read, not held": that is the product.
-async function readPidFileWhileHeldWithoutSharing(t, { goAfterCall = false } = {}) {
+// What one run of it says, from the reader's answer and the holder's account. A holder that has not ended within its bound
+// is late, not wrong: a right answer of such a run is not taken (the run is made again), while an answer that is wrong
+// although the holder let go in time is judged at once — no lateness of the holder's end explains it (#585). And an answer
+// no holder could explain, whatever it did or said: without a served read, anything but "held" after the whole bound
+// (`elapsed`, on the clock the reader bounds itself by).
+function judgeHeldRead({ codes, held, elapsed, letGoAfter, gap, exit }) {
+  const ok = codes.at(-1) === 'read' && held === false;
+  // A read that was served shows the holder had let go before the reader's last look: whatever the reader did after that is
+  // its own (a wrong answer after a served read is judged at once, however long the reader waited before it).
+  const letGoInTime = codes.at(-1) === 'read' || (letGoAfter !== null && letGoAfter + gap <= DELETE_PENDING_WAIT_MS);
+  const neverRight = !ok && !(held === true && elapsed >= DELETE_PENDING_WAIT_MS);
+  return { ok, premise: neverRight || (letGoInTime && !(ok && exit === 'late')) };
+}
+
+async function readPidFileWhileHeldWithoutSharing(t, { goAfterCall = false, lingerMs = 0, closeMs = 10_000 } = {}) {
   const gameDir = createOwnedTempDir('holdem-384-holder-shared');
   const pidFile = path.join(gameDir, LOCK_NAME, 'pid');
   fs.mkdirSync(path.dirname(pidFile));
   fs.writeFileSync(pidFile, '4194300\n');
-  const holder = holdWithoutSharing(pidFile, { goFile: path.join(createOwnedTempDir('holdem-384-holder-go'), 'go'), holdMs: 300 });
+  const holder = holdWithoutSharing(pidFile, { goFile: path.join(createOwnedTempDir('holdem-384-holder-go'), 'go'), holdMs: 300, lingerMs });
   try {
     await holder.held;
     const codes = []; // each read of the pid file: its refusal's code, or 'read'
@@ -1410,20 +1434,19 @@ async function readPidFileWhileHeldWithoutSharing(t, { goAfterCall = false } = {
     // The seam: a holder told to go only once the reader has given up — as late as a holder can be.
     if (goAfterCall) { goAt = Date.now(); holder.go(); }
     // The holder's own account (it lets go on its own, 300 ms after it saw go).
-    const exit = await within(holder.closed, 10_000, 'the holder did not close');
+    const exit = await within(holder.closed, closeMs, 'the holder did not close').catch(() => 'late');
     const { goSeenAt, closedAt } = holder.times();
     const letGoAfter = closedAt === null ? null : closedAt - startedAt;
     const marks = [startedAt, ...readAt, endedAt];
     const gap = marks.reduce((most, at, index) => (index === 0 ? most : Math.max(most, at - marks[index - 1])), 0);
     // The one thing that does not depend on the load: the reader's first read was refused by the sharing violation.
     assert.equal(codes[0], 'EBUSY', `the first read was not refused by the sharing violation: ${codes.join(',') || 'none'}`);
-    // A read that was served shows the holder had let go before the reader's last look: whatever the reader did after that is
-    // its own (a wrong answer after a served read is judged at once, however long the reader waited before it).
-    const premise = codes.at(-1) === 'read' || (letGoAfter !== null && letGoAfter + gap <= DELETE_PENDING_WAIT_MS);
+    const { ok, premise } = judgeHeldRead({ codes, held, elapsed, letGoAfter, gap, exit });
     const detail = `node ${process.versions.node}: ${held} after ${Math.round(elapsed)} ms, ${codes.length} reads (${codes.at(-1)}), longest gap between reads ${gap} ms; `
       + `holder: go sent ${goAt === null ? '?' : goAt - startedAt} ms, seen ${goSeenAt === null ? '?' : goSeenAt - startedAt} ms, let go ${letGoAfter ?? '?'} ms after the read began `
-      + `(the premise: a served read, or that plus the longest gap, ${DELETE_PENDING_WAIT_MS} ms at most), exit ${exit}; ${holder.output()}`;
-    return { ok: codes.at(-1) === 'read' && held === false, premise, detail, held, codes, exit, letGoAfter };
+      + `(the premise: a served read, or that plus the longest gap, ${DELETE_PENDING_WAIT_MS} ms at most; a right answer also needs `
+      + `the holder ended within ${closeMs} ms), exit ${exit}; ${holder.output()}`;
+    return { ok, premise, detail, held, codes, exit, letGoAfter };
   } finally {
     await holder.stop();
   }
@@ -1450,6 +1473,45 @@ test('#475 Windows: a holder that lets go after the reader gave up is a premise 
   const outcome = await untilPremiseHolds((run) => readPidFileWhileHeldWithoutSharing(t, { goAfterCall: run === 1 }),
     { what: '#475 a late holder' });
   assert.ok(outcome.run >= 2 && outcome.ok && outcome.unmet.length === outcome.run - 1, outcome.detail);
+});
+
+test('#585 Windows: a holder that has not ended in time is a premise that did not hold, and the next run is judged', async (t) => {
+  if (!WIN32) { t.skip('Windows sharing modes'); return; }
+  // It lets go as any other and then does not end: the first run's answer is right, and is not taken.
+  const outcome = await untilPremiseHolds((run) => readPidFileWhileHeldWithoutSharing(t, run === 1 ? { lingerMs: 30_000, closeMs: 1_000 } : {}),
+    { what: '#585 a holder that is late to end' });
+  assert.ok(outcome.run >= 2 && outcome.ok && outcome.unmet.length === outcome.run - 1, outcome.detail);
+  assert.match(outcome.unmet[0], /exit late/);
+});
+
+// #585: the judgement of a run, on any platform.
+test('#585 a late holder makes a right answer a premise that did not hold, and leaves a wrong one judged', () => {
+  const run = (over) => judgeHeldRead({ codes: ['EBUSY', 'read'], held: false, elapsed: 400, letGoAfter: 400, gap: 20, exit: 0, ...over });
+  const refused = ['EBUSY', 'EBUSY'];
+  const bound = DELETE_PENDING_WAIT_MS;
+  assert.deepEqual([
+    run({}),
+    run({ exit: 'late' }),
+    run({ exit: 'late', letGoAfter: null }),
+    run({ exit: 'late', held: true }),
+    run({ exit: 'late', codes: refused, held: true, elapsed: bound }),
+    run({ exit: 'late', codes: refused, held: true, elapsed: bound, letGoAfter: null }),
+    run({ codes: refused, held: true, elapsed: bound, letGoAfter: bound }),
+    run({ exit: 'late', codes: ['EBUSY'], held: false, letGoAfter: null }),
+    run({ exit: 'late', codes: refused, held: 'threw EBUSY', letGoAfter: null }),
+    run({ exit: 'late', codes: refused, held: true, elapsed: bound - 1, letGoAfter: null }),
+  ], [
+    { ok: true, premise: true },
+    { ok: true, premise: false },
+    { ok: true, premise: false },
+    { ok: false, premise: true },
+    { ok: false, premise: true },
+    { ok: false, premise: false },
+    { ok: false, premise: false },
+    { ok: false, premise: true },
+    { ok: false, premise: true },
+    { ok: false, premise: true },
+  ]);
 });
 
 // #475: what a run whose premise did not hold costs, on any platform.
@@ -2306,6 +2368,35 @@ test('#384: a lost parent attach is sent again only while the parent reads as th
     rows.map(([label, , , expected]) => [label, expected]));
 });
 
+// #533: what a case of the #384 test below does to the parent's lock, inside one proof of the running service: a name the
+// proof listed is not there when it is asked about, and the lock is back before the proof ends.
+test('#533 a lock moved away and put back inside a proof: the same names come back to a final refusal, new names are proved again', async () => {
+  const { aclTransaction } = await service();
+  const proofAround = (putBack) => {
+    const root = createOwnedTempDir('holdem-study-put-back');
+    fs.mkdirSync(path.join(root, '.training'), { mode: 0o700 });
+    let parent = acquireOwnedLock(root, 'loop.lock.d');
+    const movedLock = path.join(root, 'moved-loop-lock');
+    let proofs = 0;
+    const prove = (entries, { onUnproven }) => {
+      proofs += 1;
+      if (proofs > 1) return true;
+      fs.renameSync(parent.dir, movedLock);
+      parent = putBack(root, parent, movedLock);
+      onUnproven('powershell:status=1 Could not find file');
+      return false;
+    };
+    try {
+      // The proofs made by the time the body runs: a changed listing is proved again before anything is done.
+      return ['proved', aclTransaction({ root, training: path.join(root, '.training') }, () => proofs, { platform: 'win32', prove })];
+    } catch (error) { return [error.code, proofs]; } finally { releaseOwnedLock(parent); }
+  };
+  assert.deepEqual([
+    proofAround((root, held, movedLock) => { fs.renameSync(movedLock, held.dir); return held; }),
+    proofAround((root, held, movedLock) => takeLockAnew(root, held, [movedLock])),
+  ], [['STUDY_DESCRIPTOR_CORRUPT', 1], ['proved', 2]]);
+});
+
 // A lock held by a live process other than this one, until `stop()`: the child takes it, says so, and lets it go when
 // its stdin ends.
 async function liveOwnedLock(dir, name) {
@@ -2325,6 +2416,27 @@ process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`,
     closed.then((code) => reject(new Error(`the owner exited ${code} before it held the lock: ${err}`)));
   });
   return { pid: child.pid, stop: async () => { child.stdin.end(); assert.equal(await closed, 0, err); } };
+}
+
+// A parent's lock that a case moved away (`away`: where its record, or the whole lock, went), put back as a parent would
+// have it again: what is left is set aside and the lock is taken anew — nothing is renamed back. A running service proves
+// the names of this lock around its own reads: a name that comes back as the same one inside a proof reads as a listing that
+// held still with a name it could not prove, which is final and stops the service (#533). Names that are new are a listing
+// that changed, and the proof is made again.
+function takeLockAnew(storeDir, held, away) {
+  for (const file of [...away, held.dir]) setAside(file, path.join(storeDir, `aside-${randomUUID()}`));
+  return acquireOwnedLock(storeDir, 'loop.lock.d');
+}
+
+// A program that holds a name may refuse its rename for a moment (Windows): made again until it goes, within a bound.
+function setAside(file, aside) {
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  for (const started = performance.now(); !absent(file);) {
+    try { fs.renameSync(file, aside); return; } catch (error) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || performance.now() - started > 5_000) throw error;
+      Atomics.wait(pause, 0, 0, 20);
+    }
+  }
 }
 
 // #384: the same reading with a real service, on every platform: the client's request to attach its parent is
@@ -2352,13 +2464,12 @@ process.stdin.on('end', () => { releaseOwnedLock(handle); process.exit(0); });`,
 test('#384: a real service\'s parent attach refused another way ends at once; the transport retries are main\'s', { timeout: STOP_BUDGET }, async (t) => {
   const { watchParentRecord } = await import('./helpers/parent-record-watch.mjs');
   const storeDir = createOwnedTempDir('holdem-study-attach-answer');
-  const parent = acquireOwnedLock(storeDir, 'loop.lock.d');
+  let parent = acquireOwnedLock(storeDir, 'loop.lock.d');
   const record = path.join(parent.dir, 'pid');
   const moved = path.join(storeDir, 'moved-loop-record');
   const movedLock = path.join(storeDir, 'moved-loop-lock');
   const putBack = () => {
-    if (fs.existsSync(movedLock)) fs.renameSync(movedLock, parent.dir);
-    if (fs.existsSync(moved)) fs.renameSync(moved, record);
+    if (fs.existsSync(movedLock) || fs.existsSync(moved)) parent = takeLockAnew(storeDir, parent, [movedLock, moved]);
   };
   let replacement = null;
   t.after(async () => { await replacement?.stop(); putBack(); releaseOwnedLock(parent); });
@@ -2373,7 +2484,13 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
           detail.every((pattern) => pattern.test(String(error.message))), watch.posts, watch.afterPost(), watch.atPost > 0]);
     } finally {
       watch.restore();
-      if (replacement) { await replacement.stop(); replacement = null; }
+      if (replacement) {
+        await replacement.stop();
+        replacement = null;
+        // Setting the parent's place aside must not hide a release that left the lock, so it is gone at once. (A name still
+        // pending on Windows would refuse a rename back over that place too.)
+        assert.ok(absent(parent.dir), 'the process in the parent\'s place let its lock go');
+      }
       putBack();
     }
   };
@@ -2482,6 +2599,8 @@ test('#384: a real service\'s parent attach refused another way ends at once; th
       failAfterPost: () => Object.assign(new Error(`EACCES: permission denied, open '${record}'`), { code: 'EACCES', errno: -13, syscall: 'open', path: record }),
       detail: [/EACCES/] }),
   ];
+  // The one real service ran through every case: one that stopped answers "attached" to all that follow, with no request.
+  assert.equal((await api.inspectStudyService(storeDir)).status, 'running', JSON.stringify(seen));
   assert.deepEqual(seen, [
     ['STUDY_DESCRIPTOR_CORRUPT', true, 1, 0, true],
     // 500 STUDY_DESCRIPTOR_CORRUPT: no open of the parent's record after it.
@@ -3341,7 +3460,7 @@ test('#347 C: the service child clears only dead reclaimers\' names and still re
     first.children[0].kill('SIGKILL');
     await until(() => failureCode(() => process.kill(first.handle.pid, 0)) === 'ESRCH');
     // The lock now names another dead process; the descriptor still names the service killed above.
-    fs.rmSync(dir, { recursive: true, force: true });
+    await removeLeftLock(dir);
     await deadOwnedLock(training, 'study.lock.d');
     await killedReclaim(training, 'study.lock.d');
     const { code, err } = await serveChild(tt, first.storeDir).closed;
@@ -3410,7 +3529,7 @@ test('#347 C: the service child clears only dead reclaimers\' names and still re
     const value = JSON.parse(fs.readFileSync(file, 'utf8'));
     live.children[0].kill('SIGKILL');
     await until(() => failureCode(() => process.kill(live.handle.pid, 0)) === 'ESRCH');
-    fs.rmSync(lockPath(live.storeDir), { recursive: true, force: true });
+    await removeLeftLock(lockPath(live.storeDir));
     const training = path.join(live.storeDir, '.training');
     const probe = acquireOwnedLock(training, 'identity-probe.lock.d');
     fs.writeFileSync(file, JSON.stringify({ ...value, pid: probe.pid, startTime: probe.startTime }));

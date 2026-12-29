@@ -14,7 +14,18 @@ import { newDeck } from '../../engine/cards.js';
 import { createOwnedTempDir } from './owned-fixtures.mjs';
 import { createCoachControl } from '../../tools/coach-control.js';
 
-export const execFileAsync = promisify(execFile);
+const execFileRaw = promisify(execFile);
+// A failed command says how it failed. A child killed at its time bound leaves "Command failed" and an empty stderr and
+// nothing else, so its exit, its signal, whether it was killed, how long it ran and its output go into the message (#534).
+export async function execFileAsync(file, args, options) {
+  const started = performance.now();
+  try { return await execFileRaw(file, args, options); }
+  catch (error) {
+    error.message = `${error.message.trimEnd()}\n[code=${error.code} signal=${error.signal} killed=${error.killed} after ${Math.round(performance.now() - started)} ms, `
+      + `bound ${options?.timeout ?? 'none'}] stdout=${JSON.stringify(error.stdout)} stderr=${JSON.stringify(error.stderr)}`;
+    throw error;
+  }
+}
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const CLI = path.join(ROOT, 'engine/cli.js');
 export const COACH_CLI = path.join(ROOT, 'tools/coach-control.js');
@@ -340,6 +351,16 @@ export async function waitUntilDead(pid, timeoutMs = 2_000) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.fail(`pid ${pid} did not exit`);
+}
+
+// A process this test spawned is waited for by its own exit, not by its pid. Once it has exited and this process has seen
+// that, Windows may give the pid to another process, which a poll of the pid takes for this one still running (#512).
+export async function waitUntilExited(child, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (child.exitCode === null && child.signalCode === null) {
+    if (Date.now() >= deadline) assert.fail(`child ${child.pid} did not exit`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 }
 
 // A wait bounded for in-process proofs; on win32 each proof behind the loop is
