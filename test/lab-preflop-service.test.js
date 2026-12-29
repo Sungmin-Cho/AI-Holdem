@@ -328,6 +328,8 @@ test('no request, no start message and no stored result brings the calibration\'
   const planted = lab(t);
   assert.equal(writeCachedResult(hashOf(HU), encodeResult(stored), { dir: planted.cache }), true);
   assert.equal(readCachedResult(hashOf(HU), { expect: { identity: stored.hashes.model, seats: 2 }, dir: planted.cache }), null);
+  // (a file that is not what its name says is taken away as it is read)
+  assert.equal(writeCachedResult(hashOf(HU), encodeResult(stored), { dir: planted.cache }), true);
   const begun = await planted.service.preflopSolve({ ...HU }, planted.send);
   assert.equal(planted.made.length, 1, 'solved, not read');
 

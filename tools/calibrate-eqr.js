@@ -5,8 +5,9 @@
 // What came of it: no table was adopted, and the product's is v1. The fourth table had 0.49 of v1's error on what it was fitted to, but the ranges solved with
 // it were not those it was fitted to (one moved by 11.2 points of all hands; 5 is the limit), so the validation was not opened: neither it nor the reserve has
 // been looked at. tools/eqr-v2/ has the plan, the choice of the form and that outcome (result.json, with v1's errors). It was made by the code of the commit
-// that result.json names, and this copy goes on with neither of its two kinds of files: a solved flop has the digest of the solve's code in its name (`solveCode`),
-// and ranges, sums and tables say which code of the whole tool made them (`measureCode`). A calibration that goes on from here is registered anew.
+// that result.json names. A solved flop is read again while the code of the solve is what it was (`solveCode`, in its name); ranges, sums and tables only by the
+// copy of the tool that made them (`measureCode`), but for a second pass that is handed over by name (`take`, HANDED). A calibration that goes on from here is
+// registered anew.
 //
 //   node tools/calibrate-eqr.js take    --out DIR --from OLD        the second pass, from the folder of the older copy of this tool that made it
 //   node tools/calibrate-eqr.js forms   --out DIR                   DIR/p2/halves.json and form.json: which form, and whether to go on. Once
