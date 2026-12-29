@@ -11,6 +11,7 @@
     "study": "node --input-type=module -e \"import fs from 'node:fs'; import {ensureStudyService,studyRestartNotice} from './tools/study-service.js'; if(process.argv.length!==2) throw new Error('usage: node tools/study-service.js open <absolute store, quoted>'); const handle=await ensureStudyService(process.argv[1]); fs.writeSync(1,handle.studyUrl+'\\n'); const notice=studyRestartNotice(handle,process.argv[1]); if(notice){try{fs.writeSync(2,notice+'\\n')}catch{}} process.exit(0);\" --",
     "study:stop": "node --input-type=module -e \"import fs from 'node:fs'; import {inspectStudyService,stopStudyService} from './tools/study-service.js'; if(process.argv.length!==2) throw new Error('usage: node tools/study-service.js stop <absolute store, quoted>'); const handle=await inspectStudyService(process.argv[1]); if(handle.status==='running') await stopStudyService(process.argv[1],{expectedInstanceId:handle.instanceId}); fs.writeSync(1,'학습 서비스를 정지했습니다.\\n'); process.exit(0);\" --",
     "learning-eval": "node tools/learning-eval.js",
+    "solver-library": "node tools/solver-library.js",
     "app": "node tools/app-service.js",
     "app:stop": "node tools/app-service.js stop",
     "test:lobby:browser": "node test/browser/lobby-session-journey.mjs --out-dir output/playwright/ui-journey/lobby",
