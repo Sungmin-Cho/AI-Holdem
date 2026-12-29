@@ -45,7 +45,7 @@ export const THREEWAY_VIEW = Object.freeze({
   //                 1/2 x (5,866 + 11,733) and a third of a mass of 5,866; and 250 for the last products          11,006
   //   prize money   each of the nine orders is what a sum is more than it was at the reading before, and no two outcomes are more
   //                 than D apart: three readings of all pairs, of the equal ones twice and of those of which q has the stronger
-  //                 twice, 3 x (4,540 + 2 x 2,100 + 2 x 4,520)                                                   53,340
+  //                 twice, 3 x (4,540 + 2 x 2,100 + 2 x 4,520). (Two left: 3 x 5,866, which is less)              53,340
   // and 500 for the sums over actions and cards on the way up. All of it x 1.31 for cards to come: the chance of one is 1 / 43 and
   // 1 / 42, and 49 and 48 are gone through. That is 1.7e-12 and 7.9e-12. Over 1e-4, with the error of the mass that is
   // divided by (so small a one is summed again: 1.5e-10 of itself), a value is off by at most 1.7e-8 D and 7.9e-8 D. Either D is at most

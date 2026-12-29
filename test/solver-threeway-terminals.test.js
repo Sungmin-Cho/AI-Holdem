@@ -108,8 +108,16 @@ for (const [name, board, few, count] of CASES) {
             u[W] = 1;
             terminals.outcomes(pl, alive, u, rq, rr, mass, strengths, out);
             near(out, (i) => rows[i][W], `winners ${W} of ${alive}`);
-            // Two that tie have an equal part, which every pair has to begin with: no sum is of those pairs alone.
-            if (W !== alive || alive === 7) none(out, (i) => rows[i][W], `winners ${W} of ${alive}`);
+            none(out, (i) => rows[i][W], `winners ${W} of ${alive}`);
+            // The same of all other winners: what one set of them is worth nothing for leaves nothing, with the mass and without.
+            const rest = Float64Array.from(u, (one, k) => (one === 1 ? 0 : 3 + k));
+            const others = (i) => sum([...rows[i]].map((m, k) => m * rest[k]));
+            terminals.outcomes(pl, alive, rest, rq, rr, mass, strengths, out);
+            near(out, others, `all but the winners ${W} of ${alive}`);
+            none(out, others, `all but the winners ${W} of ${alive}`);
+            if (((alive >> pl) & 1) === 0 || alive === 1 << pl) continue;
+            terminals.outcomes(pl, alive, rest, rq, rr, left.fill(NaN), strengths, out, false);
+            none(out, others, `all but the winners ${W} of ${alive}, with the mass`);
           }
           const u = Float64Array.from({ length: 8 }, () => 20 * rnd() - 10);
           terminals.outcomes(pl, alive, u, rq, rr, mass, strengths, out);

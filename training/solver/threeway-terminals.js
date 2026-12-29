@@ -373,7 +373,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
     const [q, r] = [(pl + 1) % 3, (pl + 2) % 3];
     const listOf = (p, reach) => { const list = []; for (let j = 0; j < size[p]; j += 1) if (reach[j] !== 0) list.push(j); return list; };
     const [listQ, listR] = [listOf(q, rq), listOf(r, rr)];
-    const limit = TINIEST + EXACT_BELOW * listQ.reduce((sum, j) => sum + rq[j], 0) * listR.reduce((sum, k) => sum + rr[k], 0);
+    const limit = EXACT_BELOW * listQ.reduce((sum, j) => sum + rq[j], 0) * listR.reduce((sum, k) => sum + rr[k], 0);
     const { c1: q1, c2: q2 } = hands[q];
     const { c1: r1, c2: r2 } = hands[r];
     const held = new Float64Array(D * D);
@@ -417,9 +417,9 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
   const tieS = new Float64Array(D);
   const tieR = new Float64Array(D * D);
   /**
-   * What h has of a pot over an equal part of it: out[h] = win x (pairs that h beats) + tie x (pairs of which h ties one and beats the
-   * other) - lose x (pairs that beat h). The pairs that tie with h all round get an equal part, and are in none of the three: where
-   * everybody always ties, the result is 0 and not what is left of a pot after three have taken a third.
+   * out[h] = win x (pairs that h beats) + tie x (pairs of which h ties one and beats the other) - lose x (pairs that beat h). In chips
+   * that is what h has of a pot over an equal part of it: the pairs that tie with h all round get an equal part, and are in none of the
+   * three. Where everybody always ties, the result is 0 and not what is left of a pot after three have taken a third.
    * `rival`: the one opponent whose hand counts (the other's cards are out of the deck all the same), or -1 for both. `mass`: pairMass
    * of these reaches, or, if not `ready`, where it goes.
    */
@@ -490,7 +490,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
           const m = upTo[g] - below[g] - all;
           if (counting) { if (waits(2, g)) out[order[g]] += release(2, g, m); }
           else if (m > nothing) out[order[g]] += tie * m;
-          else if (m !== 0) out[order[g]] += settle(oneOf(meet(c, d, Q, lowQ, highQ, R, 0, lowR), meet(c, d, Q, 0, lowQ, R, lowR, highR)), 2, g, tie * m);
+          else if (m !== 0) out[order[g]] += settle(oneOf(meet(c, d, Q, lowQ, highQ, R, 0, lowR), meet(c, d, R, lowR, highR, Q, 0, lowQ)), 2, g, tie * m);
         }
         if (both) for (let z = lowR; z < highR; z += 1) { const x = R.c1[z]; const y = R.c2[z]; tieS[x] = 0; tieS[y] = 0; tieR[x * D + y] = 0; tieR[y * D + x] = 0; }
       }
@@ -507,7 +507,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
       if (m === 0) continue;
       const highQ = liveQ ? Q.before[notStrongerQ[g]] : Q.count;
       const highR = liveR ? R.before[notStrongerR[g]] : R.count;
-      out[order[g]] += settle(oneOf(meet(c, d, Q, highQ, Q.count, R, 0, R.count), meet(c, d, Q, 0, highQ, R, highR, R.count)), 3, g, -lose * m);
+      out[order[g]] += settle(oneOf(meet(c, d, Q, highQ, Q.count, R, 0, R.count), meet(c, d, R, highR, R.count, Q, 0, highQ)), 3, g, -lose * m);
     }
   }
 
@@ -691,9 +691,8 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
       const value = u[alive];
       for (let i = 0; i < n; i += 1) out[i] = value * mass[i];
     } else if (others !== (bitQ | bitR)) {
-      const even = u[alive];
-      showdown(pl, others === bitQ ? (pl + 1) % 3 : (pl + 2) % 3, rq, rr, table, u[me] - even, 0, even - u[others], mass, ready, out);
-      for (let i = 0; i < n; i += 1) out[i] += even * mass[i];
+      // Won, tied and lost each have their own mass: what is worth nothing leaves nothing, and a hand that meets only such pairs has 0.
+      showdown(pl, others === bitQ ? (pl + 1) % 3 : (pl + 2) % 3, rq, rr, table, u[me], u[alive], -u[others], mass, ready, out);
     } else if (alive & me) {
       orders(pl, [u[me], u[me], u[me], u[me | bitQ], u[me | bitR], u[alive], u[bitQ], u[bitR], u[others]], true, rq, rr, table, ready ? null : mass, out);
     } else {

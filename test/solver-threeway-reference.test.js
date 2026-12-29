@@ -192,4 +192,14 @@ test('a hand that the others can hardly meet plays by the deals there are', () =
     assert.ok(Math.abs(expected) > 1e-10 && Math.abs(expected) < 1e-6, `${expected}`);
     assert.ok(Math.abs(regret / expected - 1) <= 1e-2, `action ${a}: ${regret} for ${expected}`);
   });
+  // ... and what it does from then on is what the deals say.
+  const sum = (list) => list.reduce((total, x) => total + x, 0);
+  for (let it = 2; it <= 6; it += 1) {
+    solver.iterate();
+    slow.iterate();
+    const cells = firstRegrets(spot, pages())[i].map((x) => Math.max(0, x));
+    const theirs = cells.map((_, a) => Math.max(0, root.regrets[a * n + i]));
+    assert.ok(sum(cells) > 0 && sum(theirs) > 0, `after ${it}`);
+    cells.forEach((x, a) => assert.ok(Math.abs(x / sum(cells) - theirs[a] / sum(theirs)) <= 1e-2, `after ${it}, action ${a}: ${x / sum(cells)} for ${theirs[a] / sum(theirs)}`));
+  }
 });
