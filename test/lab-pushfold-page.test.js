@@ -500,6 +500,33 @@ test('a read of the finished solve that failed, its result or a node\'s grid, is
   assert.deepEqual([state.retryContent, retry.hidden], [null, true]);
 });
 
+test('the button of a read of the finished solve that failed goes as the read is let go of, also when the paint after it fails (#596)', async (t) => {
+  for (const [what, act] of [['another solve', (page) => page.controller.pfStart({ seats: 2, stacksBb: [9, 9], ante: false, payouts: null })], ['another node', (page) => page.controller.pfPick('1:1')]]) {
+    const refuse = { node: 1 };
+    const page = await open(t, { script: {
+      '/api/lab/pushfold-solve': (path, init) => (init.method === 'POST' ? { ok: true, pushfold: { id: 'abc', phase: 'running', iterations: 1, maxIterations: 100, converged: false, done: false } }
+        : { ok: true, pushfold: { phase: 'done', iterations: 25, maxIterations: 100, converged: true, done: true }, result: result() }),
+      '/api/lab/pushfold-node': (path, init) => (refuse.node > 0 ? ((refuse.node -= 1), { ok: false, code: 'LOCKED' }) : { ok: true, grid: grid(JSON.parse(init.body).key) }),
+    } });
+    const retry = page.$('lab-retry');
+    page.$('tab-pushfold').click();
+    page.$('pf-form').dispatch('submit');
+    await until(() => page.controller.state.pf.error === 'LOCKED', 'the first grid refused');
+    await page.controller.settled();
+    assert.equal(retry.hidden, false);
+    const lookup = page.doc.getElementById;
+    page.doc.getElementById = (id) => { if (id === 'lab-retry') throw new Error('a paint that fails'); return lookup.call(page.doc, id); };
+    const acted = act(page);
+    const hidden = retry.hidden;
+    page.doc.getElementById = lookup;
+    assert.ok(page.paintErrors.length >= 1, 'the paint did fail');
+    page.paintErrors.splice(0);
+    await acted;
+    await page.controller.settled();
+    assert.equal(hidden, true, what);
+  }
+});
+
 test('a missed hand whose node could not be read is asked again once it can (#596)', async (t) => {
   let refused = false;
   const page = await open(t, { script: {

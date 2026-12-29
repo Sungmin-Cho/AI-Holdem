@@ -621,6 +621,31 @@ test('a read of a finished solve that failed, its summary or a node, is made aga
   assert.deepEqual([state.retryContent, state.pre.error, retry.hidden], [null, null, true]);
 });
 
+test('the button of a read of a finished solve that failed goes as the read is let go of, also when the paint after it fails (#596)', async (t) => {
+  for (const [what, act] of [['another solve', (page) => page.$('pre-form').dispatch('submit')], ['another node', (page) => page.controller.preBack(0)]]) {
+    const refuse = { node: 0 };
+    const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => ({ ok: true, preflop: META('done'), ...(init.method === 'POST' ? {} : { summary: SUMMARY() }) }),
+      '/api/lab/preflop-node': (path, init) => (refuse.node > 0 ? ((refuse.node -= 1), { ok: false, code: 'LOCKED' }) : nodeAnswer(path, init)) } });
+    const retry = page.$('lab-retry');
+    page.$('tab-preflop').click();
+    page.$('pre-form').dispatch('submit');
+    await until(() => page.cells().length === 169, 'the grid');
+    await page.controller.settled();
+    refuse.node = 1;
+    await page.controller.preDescend(2);
+    assert.equal(retry.hidden, false);
+    const lookup = page.doc.getElementById;
+    page.doc.getElementById = (id) => { if (id === 'lab-retry') throw new Error('a paint that fails'); return lookup.call(page.doc, id); };
+    act(page);
+    const hidden = retry.hidden;
+    page.doc.getElementById = lookup;
+    assert.ok(page.paintErrors.length >= 1, 'the paint did fail');
+    page.paintErrors.splice(0);
+    await page.controller.settled();
+    assert.equal(hidden, true, what);
+  }
+});
+
 test('a read of a finished solve that failed waits for the user, however often its tab was opened meanwhile (#596)', async (t) => {
   let refused = 0;
   const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => ({ ok: true, preflop: META('done'), ...(init.method === 'POST' ? {} : { summary: SUMMARY() }) }),

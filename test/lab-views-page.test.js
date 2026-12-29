@@ -1894,6 +1894,26 @@ test('the spot tab, a class open, whose views went with a failure: the opponent\
   await page.settled();
   assert.deepEqual(reads().slice(before), [{ solveId: 'solve-1', revision: 40, path: [], extra: true }]);
   assert.ok(state.more?.extra, 'its values are on the page again');
+  // The class is still the one open, with its combos: back on the strategy they are there, and what the views say of them is read.
+  before = reads().length;
+  page.press('전략');
+  assert.equal(state.detail, 'AA');
+  assert.ok(state.node.detail?.length > 0, 'its combos did not go');
+  await page.settled();
+  assert.deepEqual(reads().slice(before), [{ solveId: 'solve-1', revision: 40, path: [], detail: 'AA', extra: true }]);
+  assert.deepEqual([state.detail, Boolean(state.more?.extra?.detail)], ['AA', true]);
+  // (Closed by the user it is closed.)
+  await page.controller.select('AA');
+  await page.settled();
+  assert.deepEqual([state.detail, state.node.detail], [null, undefined]);
+  await page.controller.select('AA');
+  await page.settled();
+  // A node gone to from the opponent's view has no class open: it was open at the node that was left.
+  page.press('상대 레인지');
+  await page.settled();
+  await page.controller.descend(0);
+  await page.settled();
+  assert.deepEqual([state.path, state.detail], [[0], null]);
 });
 
 test('a played decision\'s comparison, a class open, whose views went with a failure: the opponent\'s view reads them without the class, and puts them on the page (#574)', async (t) => {
@@ -1955,6 +1975,47 @@ test('a played decision\'s comparison goes once another tab\'s solve is found in
     assert.doesNotMatch(page.view(), /이 패의 행동별 값과 모델 빈도/, said);
     assert.deepEqual([state.solve, page.status().includes(labError('LAB_NOT_FOUND'))], [null, true], said);
   }
+});
+
+test('a played decision\'s comparison is off the screen as another solve is heard of in its place, also when the paint after it fails (#596)', async (t) => {
+  for (const views of [true, false]) {
+    const svc = playedService('turn');
+    svc.answers['/api/lab/presets'] = () => ({ ...PREFLOP_PRESETS, ...(views ? {} : { labViews: undefined }) });
+    const page = await comparedPlayed(t, 'turn', svc);
+    svc.refusals['/api/lab/pushfold-solve'] = { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'solve-9', spotId: 'spot-9', street: 'river' } };
+    await page.controller.setMode('pushfold');
+    const start = svc.hold('/api/lab/pushfold-solve');
+    const started = page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+    await start.reached;
+    // Back on its tab before the start is answered: the comparison is there, and stays while it is asked for again.
+    const back = page.controller.setMode('mine');
+    assert.match(page.view(), /이 패의 행동별 값과 모델 빈도/, String(views));
+    const mend = page.breakPaint();
+    start.go();
+    await started;
+    const left = page.view();
+    mend();
+    await back;
+    await page.settled();
+    assert.doesNotMatch(left, /이 패의 행동별 값과 모델 빈도/, String(views));
+  }
+});
+
+test('the button of a turn or river read that failed is off the screen under a cover also when the paint after it fails (#596)', async (t) => {
+  // (Held back, not let go of: it would do nothing until the cover is lifted.)
+  const page = await open(t, { svc: viewsService() });
+  await riverSolved(page);
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_BUSY' };
+  await page.controller.select('AA');
+  await page.settled();
+  const retry = page.$('lab-retry');
+  assert.equal(retry.hidden, false);
+  const mend = page.breakPaint('lab-retry');
+  page.hide();
+  const { hidden } = retry;
+  mend();
+  await page.settled();
+  assert.equal(hidden, true);
 });
 
 test('a played decision\'s comparison stays where a read of its views fails, and the page\'s button reads them again', async (t) => {

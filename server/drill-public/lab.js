@@ -434,8 +434,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     }
     // (The solve is no longer there, another one in its place: a played decision's comparison with it goes too, with the node it was
     // made at. Its tab compares it again, and hears that. Of a solve that failed the comparison stays, as its node does.)
-    if (answer && answer.code !== 'LAB_FAILED' && state.spot?.hero && state.mine) Object.assign(state, { mine: null, node: null, path: [], steps: [], detail: null, accuracy: null });
-    if (!forgot && !state.more && !state.feedbackMore && !state.equityRefused) return;
+    const compared = Boolean(answer && answer.code !== 'LAB_FAILED' && state.spot?.hero && state.mine);
+    if (compared) Object.assign(state, { mine: null, node: null, path: [], steps: [], detail: null, accuracy: null });
+    if (!compared && !forgot && !state.more && !state.feedbackMore && !state.equityRefused) return;
     // (A refusal of the equities says how long they would take at a node of that solve: it goes with them.)
     Object.assign(state, { more: null, feedbackMore: null, equityRefused: null });
     offScreen('views');
@@ -1512,7 +1513,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       await content('/api/lab/node', body, () => go(path, steps, detail), wanted,
         (answer) => {
           const kept = refused?.at === key ? refused : state.equityRefused?.at === key ? state.equityRefused : null;
-          Object.assign(state, { node: answer.node, path, steps, detail, more: views ? { extra: answer.extra ?? null, equity: answer.equity ?? null } : null, equityRefused: kept });
+          // (The opponent's view is read without the class open at this node: it stays open, with its combos, for the views
+          // that have it. Of a hand with its decision locked by hand it closes, as it did.)
+          const open = state.view === 'opponent' && !heldHero() && state.detail !== null && JSON.stringify(path) === JSON.stringify(state.path);
+          Object.assign(state, { node: open ? { ...answer.node, detail: state.node?.detail ?? null } : answer.node, path, steps, detail: open ? state.detail : detail, more: views ? { extra: answer.extra ?? null, equity: answer.equity ?? null } : null, equityRefused: kept });
           put = true;
         },
         { detail: Boolean(detail), redo: () => goNow(path, steps, detail, latest, refused), own: equity ? ['LAB_SPEC_INVALID'] : [],
@@ -2380,6 +2384,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (state.retryContent?.of !== of) return;
     state.retryContent = null;
     tabSaid(of);
+    // (Its button too, whatever paints next: it would do nothing.)
+    offScreen('retry');
   }
   // The minute is the postflop view's: what is on screen is covered a minute after the gate last let something through, and an
   // answer that comes late is shown and arms the minute again (the service passes its gate on every request, so what it answers was
@@ -3437,10 +3443,14 @@ export function mountLab({ doc = document, location = window.location, history =
   // Taken while a paint is going on (by something that paint set off), it is taken again once that paint is over.
   // - `views` (what the lab's views said of a solve is over: it failed, was replaced, or a played hand's flop decisions went): the
   //   view and the flop decisions, nothing else (#445 PR-D design 10).
-  const SCRUB_RANK = { views: -1, tab: 0, cover: 1, said: 2, flop: 3, lost: 4, lock: 5, withdraw: 6, leave: 7 };
+  // - `retry` (a tab's own read that failed is no longer to be made again: `dropTabRetry`): its button, nothing else.
+  const SCRUB_RANK = { retry: -2, views: -1, tab: 0, cover: 1, said: 2, flop: 3, lost: 4, lock: 5, withdraw: 6, leave: 7 };
   function scrub(kind = 'leave', code = null) {
     const rank = SCRUB_RANK[kind] ?? SCRUB_RANK.leave;
     if (rendering && (!scrubbedDuring || rank > SCRUB_RANK[scrubbedDuring.kind])) scrubbedDuring = { kind, code };
+    // (A retry that went with what comes off, or that a cover holds back: its button would do nothing.)
+    const deadRetry = () => { if (!state.retryContent || state.veiled) hideNode(controlBoxes.retry); };
+    if (kind === 'retry') { try { deadRetry(); } catch { /* the next paint hides it */ } return; }
     if (kind === 'views') {
       for (const step of [() => emptyBox(viewBox), () => emptyBox(flopHandBox), () => hideNode(flopHandBox), () => emptyBox(solvedHandBox), () => hideNode(solvedHandBox)]) { try { step(); } catch { /* the next step is taken all the same */ } }
       return;
@@ -3460,8 +3470,7 @@ export function mountLab({ doc = document, location = window.location, history =
       () => hideNode(flopBoxes.panel),
       () => emptyBox(flopBoxes.estimate),
       () => emptyBox(anBoxes.line),
-      // (A retry that went with what comes off, or that a cover holds back: its button would do nothing.)
-      () => { if (!state.retryContent || state.veiled) hideNode(controlBoxes.retry); },
+      deadRetry,
     ];
     if (rank >= SCRUB_RANK.said) steps.push(() => emptyBox(controlBoxes.status));
     if (rank >= SCRUB_RANK.flop) steps.push(() => emptyBox(solveBoxes.line), () => emptyBox(solveBoxes.note));
