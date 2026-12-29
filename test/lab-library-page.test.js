@@ -318,7 +318,6 @@ test('depths are set side by side over the largest set every one of them has', a
 test('a depth that has lost a flop since they were counted: all of them are read over the set they still have', async (t) => {
   const svc = libraryService();
   for (const id of [CONFIG, OTHER, 'btn-bb-srp-100-light']) svc.lib.fill(id, 95);
-  await svc.lib.known();
   const page = await libraryTab(t, { svc });
   await svc.lib.known();
   await page.poll();
