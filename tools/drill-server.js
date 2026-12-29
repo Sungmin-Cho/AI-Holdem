@@ -288,7 +288,7 @@ const LAB_FIELDS = {
     payouts: labPayouts, replace: anySolveId }, ['seats', 'stacksBb', 'ante', 'payouts']],
   // A preflop solve (#498 PR-B1): the shape here, what it means in the service (training/preflop-solver/request.js).
   'preflop-solve': [{ seats: (value) => Number.isInteger(value) && value >= 2 && value <= 9, stacksBb: labStacks, anteBbPercent: wholeNumber,
-    payouts: labPayouts, eqr: string(16), replace: anySolveId }, ['seats', 'stacksBb', 'anteBbPercent', 'payouts']],
+    payouts: labPayouts, replace: anySolveId }, ['seats', 'stacksBb', 'anteBbPercent', 'payouts']],
   // (`ends`: with the flop end each action leads to, #498 PR-C3.)
   'preflop-node': [{ id: isPreflopId, node: (value) => Number.isInteger(value) && value >= 0 && value < 100_000, ends: (value) => value === true }, ['id', 'node']],
   'preflop-stop': [{ id: isPreflopId }, ['id']],
@@ -308,10 +308,10 @@ const LAB_FIELDS = {
   // (`street: 'flop'`: a flop decision's spot, made inside the gate; without it, what it always was. `prizes: true`: a tournament
   // hand's is solved for what it was played for, and says so; without it, in chips. `ante: true`: a hand with a big-blind ante is
   // solved too; without it, refused for it.)
-  // (`ranges: 'preflop'`: with the ranges of a finished preflop solve of the hand's own game, #498 PR-C3; `eqr` names its table. Such a spot is
-  // solved in chips alone, and a hand's ante is part of its game: neither `prizes` nor `ante` goes with it.)
+  // (`ranges: 'preflop'`: with the ranges of a finished preflop solve of the hand's own game, #498 PR-C3. Such a spot is solved in
+  // chips alone, and a hand's ante is part of its game: neither `prizes` nor `ante` goes with it.)
   'hand-spot': [{ gameId: string(64), handNo: (value) => Number.isSafeInteger(value) && value >= 1, decisionId: string(64), tree: string(16),
-    street: (value) => value === 'flop', prizes: (value) => value === true, ante: (value) => value === true, ranges: (value) => value === 'preflop', eqr: string(16) }, ['gameId', 'handNo', 'decisionId']],
+    street: (value) => value === 'flop', prizes: (value) => value === true, ante: (value) => value === true, ranges: (value) => value === 'preflop' }, ['gameId', 'handNo', 'decisionId']],
   // (One range of each player: how many those are, the spot's id says, below.)
   'spot-edit': [{ spotId: labId, ranges: (value) => Array.isArray(value) && value.length <= 3 && value.every(labRange) }, ['spotId', 'ranges']],
   'spot-ranges': [{ spotId: labId }, ['spotId']],
@@ -562,8 +562,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // The store's ownership was proved before the request was taken up and is proved again as content leaves (the lab's
           // gate): whatever is read or worked out between the two, nothing the gate guards leaves without that second proof.
           typedBody(body, ...(route === 'spot' && ofPlayers ? LAB_THREEWAY_SPOT : labFieldsOf(route, body)));
-          // An EQR table is of a preflop solve, and what a hand was played for, or that its ante is taken, is no part of asking for a spot with such ranges.
-          if (route === 'hand-spot' && (body.ranges === undefined ? body.eqr !== undefined : body.prizes !== undefined || body.ante !== undefined)) fail('USAGE');
+          // What a hand was played for, or that its ante is taken, is no part of asking for a spot with a preflop solve's ranges.
+          if (route === 'hand-spot' && body.ranges !== undefined && (body.prizes !== undefined || body.ante !== undefined)) fail('USAGE');
           if (route === 'spot-edit' && body.ranges.length !== (namesThreeway(body.spotId) ? 3 : 2)) fail('USAGE');
           if (route === 'node' && body.side === 2 && !namesThreeway(body.solveId)) fail('USAGE');
           // Three players' values are told of the revision the caller saw, and of no other.

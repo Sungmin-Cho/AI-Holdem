@@ -5,10 +5,6 @@
 // the live solve of another kind alone; the refusals the tab says in its own words.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { createLabController } from '../server/drill-public/lab.js';
 
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
@@ -1188,42 +1184,4 @@ test('a postflop start names, as its turn comes, the solve the page holds then, 
     assert.equal(h.sent('POST', '/api/lab/solve')[0].body.replace, kind === 'preflop' ? ID : 'pf-new', `${kind}: the postflop start named the solve the page held as its turn came`);
     assert.equal(h.state.solve.solveId, 'c'.repeat(24), kind);
   }
-});
-
-// ---------------------------------------------------------------- the EQR table a start names (#498 PR-C2, DESIGN §14.3.8)
-/** What the start on the preflop tab sends, by what the service said it takes, from a page of these files or of `create`. */
-async function startSent(preflop, create = createLabController) {
-  const requests = [];
-  const api = async (path, options = {}) => {
-    const route = `${options.method ?? 'GET'} ${path.split('?')[0]}`;
-    requests.push({ route, body: options.body });
-    if (route === 'GET /api/lab/presets') return { ok: true, ...(preflop === undefined ? {} : { preflop }) };
-    if (route === 'POST /api/lab/preflop-solve') return { ok: true, preflop: META('starting') };
-    return { ok: true, locked: false };
-  };
-  const controller = create({ api, now: () => 1_000_000, onWithdraw() {}, setTimer: () => 1, clearTimer() {}, setDeadline: () => ({}), clearDeadline() {} });
-  await controller.start();
-  await controller.setMode('preflop');
-  await controller.preStart(INPUT);
-  await controller.settled();
-  return requests.find(({ route }) => route === 'POST /api/lab/preflop-solve').body;
-}
-
-test('C2: a start names table v2 to a service that lists it, and no table to one that does not', async () => {
-  assert.deepEqual(await startSent({ seats: { min: 2, max: 9 }, eqr: ['v1', 'v2'] }), { ...INPUT, eqr: 'v2' });
-  for (const preflop of [{ seats: { min: 2, max: 9 } }, { seats: { min: 2, max: 9 }, eqr: ['v1'] }, undefined]) assert.deepEqual(await startSent(preflop), INPUT);
-});
-
-test('C2: lab.js beside a lab-format.js that does not know the table names none: files put back one after the other', async (t) => {
-  const root = new URL('../', import.meta.url);
-  const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'lab-mixed-'));
-  t.after(() => fs.rmSync(copy, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(copy, 'package.json'), '{ "type": "module" }');
-  for (const folder of ['server', 'shared']) fs.cpSync(new URL(folder, root), path.join(copy, folder), { recursive: true });
-  const file = path.join(copy, 'server', 'drill-public', 'lab-format.js');
-  const text = fs.readFileSync(file, 'utf8');
-  assert.match(text, /^export const LAB_EQR_TABLE = 'v2';$/m);
-  fs.writeFileSync(file, text.replace(/^export const LAB_EQR_TABLE = 'v2';$/m, ''));
-  const mixed = await import(pathToFileURL(path.join(copy, 'server', 'drill-public', 'lab.js')).href);
-  assert.deepEqual(await startSent({ seats: { min: 2, max: 9 }, eqr: ['v1', 'v2'] }, mixed.createLabController), INPUT);
 });

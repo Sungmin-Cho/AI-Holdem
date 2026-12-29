@@ -140,6 +140,7 @@ export function prepareShared({
   const E = model.pairE;
   const allInPair = () => pairMatrices('allin', (a, b) => E[a * C + b]);
   const isIcmTree = tree.utility?.kind === 'icm';
+  // The additive rule, here and in every branch below: only the calibration tool uses it (tools/calibrate-eqr.js). The product's table is v1.
   /** What the flop end `t` of two seats is to its table: endState's { potType, band, rels }, with `side` and `key` where the table adds (eqr-offset.js). */
   const flopOf = (t, flop) => {
     if (eqr === null || eqr.effects === undefined || t.inSeats.length !== 2) return flop;
@@ -895,7 +896,7 @@ export function createPart(shared, unitIndex) {
     }
   }
 
-  // ---- the flop ends of two seats by an additive table (eqr-offset.js, DESIGN §14.5.2). Their shares are taken by themselves, before a pot, a debit or a
+  // ---- the flop ends of two seats by an additive table (the calibration tool's only, the product is v1's; eqr-offset.js, DESIGN §14.5.2). Their shares are taken by themselves, before a pot, a debit or a
   // folded seat's reach is multiplied in: a class whose share is below nothing gives the pot up. Both seats' values are of the same reaches, so the rule
   // reads what is there. `floorStats`: what of this pass came to such an end, and at how much of it a class gave up.
   const floorStats = shared.floorOf === null ? null : new Float64Array(2);

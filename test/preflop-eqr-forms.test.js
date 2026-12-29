@@ -288,7 +288,7 @@ test('F12: the four conditions, each on its own, and a reference that does bette
 });
 
 test('the mix of the look ahead is the plan\'s, and the calibration has two situations or more of each of its cells', () => {
-  const plan = JSON.parse(fs.readFileSync(new URL('../training/preflop-solver/eqr-v2-plan.json', import.meta.url), 'utf8'));
+  const plan = JSON.parse(fs.readFileSync(new URL('../tools/eqr-v2/plan.json', import.meta.url), 'utf8'));
   const count = (rows) => rows.reduce((sum, { cell }) => ({ ...sum, [cell]: (sum[cell] ?? 0) + 1 }), {});
   assert.deepEqual(count(plan.validation), { ...VALIDATION_MIX });
   const calibration = count(plan.calibration);

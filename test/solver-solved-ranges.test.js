@@ -68,8 +68,8 @@ test('S3: the pot, what is behind and who acts first at an end, by hand; the las
 
 // A finished result as the service holds it: its request, its spec and tables, and the ends of its tree.
 const PINS = { pair: 'a'.repeat(64), triple: 'b'.repeat(64) };
-function heldOf({ stacksBb, anteBbPercent, eqr, converged = true, chance = uneven }) {
-  const request = preflopLabRequest({ seats: stacksBb.length, stacksBb, anteBbPercent, payouts: null, ...(eqr === undefined ? {} : { eqr }) });
+function heldOf({ stacksBb, anteBbPercent, converged = true, chance = uneven }) {
+  const request = preflopLabRequest({ seats: stacksBb.length, stacksBb, anteBbPercent, payouts: null });
   const { spec, tables, hash } = labSpecOf(request, { pins: PINS });
   const tree = buildTree(spec, tables);
   const made = resultOf(tree, chance);
@@ -99,7 +99,7 @@ test('S10: a result that is not of the tree its request makes is a fault, not an
 });
 
 test('S2, S10: the source of a preset spot from an end of a solve: its ranges first to act first, who raised last, where it comes from; other ends and results that did not converge are none', () => {
-  const held = heldOf({ stacksBb: [60, 100, 40], anteBbPercent: 50, eqr: 'v2' });
+  const held = heldOf({ stacksBb: [60, 100, 40], anteBbPercent: 50 });
   const history = '0r230 1f 2r920 0c';
   const source = solvedPresetSource(held, history);
   const reach = reachReader(held.result, 3)(history).map(rangeOfReach);
@@ -107,7 +107,7 @@ test('S2, S10: the source of a preset spot from an end of a solve: its ranges fi
   assert.deepEqual([source.positions, source.aggressor, source.seated, source.potType, source.depth], [['BB', 'BTN'], 0, 3, '3bp', 40]);
   assert.deepEqual([source.pot, source.behind], [19.4, [30.3, 30.3]]);
   assert.deepEqual(source.origin, { specHash: held.result.hashes.spec, seats: 3, stacksBb: [60, 100, 40], anteBbPercent: 50, history,
-    eqr: { id: 'v2', status: held.tables.eqr.status }, abstraction: ['tree-v2', 'eqr-v1-uncalibrated'], projection: [] });
+    eqr: { id: 'v1', status: 'uncalibrated' }, abstraction: ['tree-v2', 'eqr-v1-uncalibrated'], projection: [] });
   assert.deepEqual(solvedOrigin(held, history), source.origin);
   assert.deepEqual(solvedPresetSource(held, '0f 1l 2k').aggressor, null);
   // the depth is that of the two who see the flop: a shorter seat that folded says nothing of it

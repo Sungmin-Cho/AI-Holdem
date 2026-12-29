@@ -19,7 +19,7 @@ export function groupsOf(places) {
   return [0, 1].map((odd) => ({ odd, places: places.filter((place) => place % 2 === odd).sort((a, b) => a - b) })).filter((group) => group.places.length > 0)
     .map(({ odd, places: own }) => { if (own.length !== 4) throw invalid('a group is of four flops'); return { odd, places: own, halves: [[own[0], own[2]], [own[1], own[3]]] }; });
 }
-/** How many of the validation's situations are of each cell (eqr-v2-plan.json; a test counts them there): the mix the look ahead is weighed by. */
+/** How many of the validation's situations are of each cell (tools/eqr-v2/plan.json; a test counts them there): the mix the look ahead is weighed by. */
 export const VALIDATION_MIX = Object.freeze({ 'limped/b4': 2, 'limped/b5': 2, 'limped/b6': 3, 'raised/b3': 4, 'raised/b4': 3, 'raised/b5': 5, 'raised/b6': 2, '3bet/b3': 3 });
 
 /** Who the two seats of a flop end are to a table, from its history: { side (who raised last: 1 in position, -1 out of it, 0 nobody), lowerFirst (whether the lower seat acts first) }. */

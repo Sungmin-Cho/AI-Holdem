@@ -22,9 +22,9 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_K
   LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows,
   LAB_THREE_ALLIN_KO, LAB_THREE_ELSEWHERE_KO, LAB_THREE_GAIN_NOTE_KO, LAB_THREE_HONESTY_KO, LAB_THREE_LOCKED_KO, LAB_THREE_NO_COMBO_KO, LAB_THREE_NO_TRAINER_KO, LAB_THREE_STREET_NOTE_KO,
   gainTable, seatRange, threeEstimateLines, threeFoldedText, threeLineLabel, threeSpotLines, threeTakesText, threeTreeLabel, threeTreeName, threeTrioLabel } from './lab-format.js';
-// (#498 PR-C2, DESIGN §14.3.8: read by its name at run time, not imported by it. While files are put back to an earlier version this file and
-// lab-format.js may come from two versions; one that does not know the table's sentences then has no such name, and v1 is asked for. So with
-// the sentences of ranges that come from a finished preflop solve, #498 PR-C3: without them none of it is asked for.)
+// (#498 PR-C3: the sentences of ranges that come from a finished preflop solve are read by their names at run time, not imported by them. While files
+// are put back to an earlier version this file and lab-format.js may come from two versions; one that has no such names leaves the page whole, and
+// none of it is asked for.)
 import * as labFormat from './lab-format.js';
 
 const POLL_MS = 1000;
@@ -1903,9 +1903,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   /**
    * Builds and solves the spot of one played decision with the ranges of a finished preflop solve of its hand's game (a flop decision: shows what
-   * solving it takes). `table`: the EQR table that solve is asked for with, as `preTable` names it.
+   * solving it takes).
    */
-  function pickSolved(decisionId, tree, street, table = preTable()) {
+  function pickSolved(decisionId, tree, street) {
     const hand = state.hand;
     const gen = flopHandGen;
     const wanted = () => gen === flopHandGen && state.hand === hand && state.mode === 'mine' && !state.veiled && !state.locked;
@@ -1917,19 +1917,19 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       state.notice = '스팟을 만들고 있습니다.';
       emit();
       const flop = street === 'flop';
-      const made = usable(await ask('/api/lab/hand-spot', { method: 'POST', body: { gameId: hand.gameId, handNo: hand.handNo, decisionId, tree, ...(flop ? { street } : {}), ranges: 'preflop', ...table } }));
+      const made = usable(await ask('/api/lab/hand-spot', { method: 'POST', body: { gameId: hand.gameId, handNo: hand.handNo, decisionId, tree, ...(flop ? { street } : {}), ranges: 'preflop' } }));
       state.notice = '';
       if (!wanted()) { heardLate(made); return; }
       if (!made.ok) {
         const { code } = made;
-        refuse(code, () => pickSolved(decisionId, tree, street, table), wanted, 'hand');
+        refuse(code, () => pickSolved(decisionId, tree, street), wanted, 'hand');
         // (Why, in the numbers the service said: it came through the gate just now.)
         if (!retryable(code) && !hidesContent(code) && !serviceLost(code)) { state.refused = made; opened(); }
         void enqueue(show);
         return;
       }
       // (`preflop`: the body that starts the solve of the hand's game, when there is none yet.)
-      if (!made.eligible) { mark({ refused: { decisionId, street, tree, table, reason: made.reason, body: made.preflop ?? null } }); opened(); void enqueue(show); return; }
+      if (!made.eligible) { mark({ refused: { decisionId, street, tree, reason: made.reason, body: made.preflop ?? null } }); opened(); void enqueue(show); return; }
       install({ spotId: made.spotId, spec: made.spec, context: made.context, hero: made.hero, origin: { gameId: hand.gameId, handNo: hand.handNo, decisionId, solved: true },
         ...(flop ? { estimate: made.estimate ?? null } : {}) });
       await begun();
@@ -1945,11 +1945,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const refused = state.solvedHand?.refused;
     if (!refused?.body || !solvedOn() || !pfUsable()) return Promise.resolve();
     const { gameId, handNo } = state.solvedHand;
-    const { decisionId, street, tree, table, body } = refused;
+    const { decisionId, street, tree, body } = refused;
     leaveTab('preflop');
     // (What is offered there was to start something else in the place of another solve: this hand's start asks for the place itself.)
     state.pre.occupied = null;
-    state.link = { gameId, handNo, decisionId, street, tree, table, body, solveId: null };
+    state.link = { gameId, handNo, decisionId, street, tree, body, solveId: null };
     emit();
     return startLinked();
   }
@@ -1966,7 +1966,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     leaveTab('mine');
     emit();
     void enqueue(show);
-    return pickSolved(link.decisionId, link.tree, link.street, link.table);
+    return pickSolved(link.decisionId, link.tree, link.street);
   }
   /** The flop end that an action of the preflop node on screen leads to is what the form's spots are made from. */
   function takeSource(actionIndex) {
@@ -2706,11 +2706,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     heldOver();
     noOffers();
   }
-  // The EQR table a preflop solve is asked for with: the one lab-format.js has the sentences of, if the service lists it; else none is named (v1).
-  const preTable = () => {
-    const table = labFormat.LAB_EQR_TABLE;
-    return typeof table === 'string' && (state.presets?.preflop?.eqr ?? []).includes(table) ? { eqr: table } : {};
-  };
   /**
    * Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts }`. A solve this page holds, of any kind, is named as the one it replaces.
    * `link` (#498 PR-C3): the solve is of a played hand's game, and `input` the whole body the service gave for it, sent as it is; any other start, one
@@ -2743,7 +2738,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         // for a push/fold start — the service may let that solve go whatever its answer says (design 10).
         if (old && old === state.solve?.solveId) { dropViews(); emit(); }
         // (It may take its turn behind a solve that is being asked for, as a push/fold start does.)
-        const answer = usable(await ask('/api/lab/preflop-solve', { method: 'POST', ...patience('river', { queued: true }), body: { ...input, ...(link === null ? preTable() : {}), ...(old ? { replace: old } : {}) } }));
+        const answer = usable(await ask('/api/lab/preflop-solve', { method: 'POST', ...patience('river', { queued: true }), body: { ...input, ...(old ? { replace: old } : {}) } }));
         if (answer.code === 'DISPOSED') return;
         if (!answer.ok) {
           // (A table the start needs is not there, or not the committed one: the refusal says which, and the tab words it from the

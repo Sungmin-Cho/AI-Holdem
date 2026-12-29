@@ -169,7 +169,7 @@ test('the spec refuses what is outside the supported range', () => {
     base({ tree: { caps: [3, 2, 3, 2] } }),
     base({ maxIterations: 3001 }),
     base({ gainTarget: 0.011 }),
-    base({ eqr: 'v9' }),
+    base({ eqr: 'v2' }),
   ];
   for (const input of bad) assert.throws(() => resolveSpec(input), { code: 'PREFLOP_SPEC_INVALID' }, JSON.stringify(input));
   // (#498 PR-B2a, DESIGN §12.2) stacks that differ seat by seat are in range: taken, under their own hash

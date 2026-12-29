@@ -175,8 +175,9 @@ export function createHolder(shared, units, { bb }) {
           p.leaves();
           p.measure(bb);
           // ICM: the part's three-seat flop clipping figures of this pass (DESIGN §13.4.6)
-          // (an additive table, chips: its flop ends of two seats and what was given up there, DESIGN §14.5.2)
-          answers.push({ unit: u, t: copy(p.out), b: copy(p.outB), ...(shared.icm === null ? {} : { clip: copy(p.clipStats) }), ...(p.floorStats === null ? {} : { floor: copy(p.floorStats) }) });
+          answers.push(shared.icm === null ? { unit: u, t: copy(p.out), b: copy(p.outB) } : {
+            unit: u, t: copy(p.out), b: copy(p.outB), clip: copy(p.clipStats),
+          });
         } else throw internal(`no request kind ${kind}`);
       }
       return { seq, kind, iteration, units: answers };
@@ -242,7 +243,7 @@ export function createCore(shared, plan, {
   const weights = classWeights(model, n);
   const bounds = answerBounds(tree, shared.floorOf === null ? 0 : 2 * shared.tables.eqr.most);
   const state = {
-    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null, clip: null, floor: null,
+    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null, clip: null,
   };
 
   const request = (kind, iteration) => {
@@ -321,10 +322,6 @@ export function createCore(shared, plan, {
   })();
   const checkClip = (u, x) => {
     if (!isF64(x.clip, 3) || !x.clip.every((v, i) => v >= 0 && v <= CLIP_BOUNDS[i])) throw badReply(`unit ${u}: clipping figures outside what a part can compute`);
-  };
-
-  const checkFloor = (u, x) => {
-    if (!isF64(x.floor, 2) || !(x.floor[0] >= 0 && x.floor[0] <= 1 + 1e-9 && x.floor[1] >= 0 && x.floor[1] <= x.floor[0] * (1 + 1e-9))) throw badReply(`unit ${u}: floor figures outside what a part can compute`);
   };
 
   const checkExcess = () => {
@@ -410,7 +407,6 @@ export function createCore(shared, plan, {
     const answersB = unitsOf(replyB, askB, (u, x) => {
       checkSlots(u, x, [['t', bounds.value], ['b', bounds.excess]]);
       if (shared.icm !== null) checkClip(u, x);
-      if (root.floorStats !== null) checkFloor(u, x);
     });
     root.leaves();
     for (let u = 0; u < unitCount; u += 1) root.addSlots(u, answersB[u].t, answersB[u].b);
@@ -420,13 +416,11 @@ export function createCore(shared, plan, {
     const clip = shared.icm === null ? null : sumByUnit([
       { unit: -1, values: root.clipStats }, ...answersB.map((x, u) => ({ unit: u, values: x.clip })),
     ], 3);
-    const floor = root.floorStats === null ? null : sumByUnit([{ unit: -1, values: root.floorStats }, ...answersB.map((x, u) => ({ unit: u, values: x.floor }))], 2);
     const { gains, ev } = rootValues(root, shared, bb);
     if (!gains.every((g) => Number.isFinite(g) && g >= GAIN_FLOOR) || !ev.every(Number.isFinite)) throw badReply('a gain below 0 or not finite');
     checkPublished(gains, ev);
     const ok = gains.every((g) => g <= gainTarget);
     state.clip = clip;
-    state.floor = floor;
     if (!ok && it !== maxIterations) {
       state.t = it;
       state.gains = gains;

@@ -19,7 +19,6 @@ import { startDrillServer } from '../tools/drill-server.js';
 import { labGate } from '../tools/drill-cli.js';
 import { positionPairs, presetOptions } from '../training/solver/presets.js';
 import { HOST_ID } from '../training/solver/from-replay.js';
-import { LAB_EQR } from '../training/preflop-solver/request.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { flopWorkers } from './helpers/lab-flop-worker.mjs';
 import { writeCrafted } from './helpers/preflop-crafted.mjs';
@@ -127,11 +126,5 @@ test('S1: a node of a finished preflop solve and the presets, asked for as befor
   const { preflop: { solveId } } = JSON.parse((await ask('POST', 'preflop-solve', body)).text);
   step('the solve', await ask('GET', `preflop-solve?id=${solveId}`));
   for (const node of [0, 1, 2]) step(`node ${node}`, await ask('POST', 'preflop-node', { id: solveId, node }));
-  for (const query of ['', '?solvedRanges=0', '?solvedRanges=', '?other=1']) {
-    // (The preflop tables a request may name are said since #498 PR-C2: they are taken out by name, and the rest is what it was.)
-    const { status, text } = await ask('GET', `presets${query}`);
-    const tables = `,"eqr":${JSON.stringify(LAB_EQR)}`;
-    assert.equal(text.split(tables).length, 2, 'the tables are said once');
-    step(`presets${query}`, { status, text: text.replace(tables, '') });
-  }
+  for (const query of ['', '?solvedRanges=0', '?solvedRanges=', '?other=1']) step(`presets${query}`, await ask('GET', `presets${query}`));
 });

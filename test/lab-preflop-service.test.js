@@ -17,12 +17,14 @@ import { labDescriptor, labSpecOf, labUtilityOf, preflopLabRequest } from '../tr
 import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
 import { createPreflopSolver } from '../training/preflop-solver/solver.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
+import { PRODUCT_EQR, buildEqrTable, offsetDefinition } from '../training/preflop-solver/eqr.js';
+import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { jointModel } from '../training/preflop-solver/model.js';
 import { pairSource } from '../training/pushfold/pf-source.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 import { pushFoldTablesStatus } from '../tools/pushfold-tables.js';
-import { writeCachedResult } from '../tools/preflop-cache.js';
+import { readCachedResult, writeCachedResult } from '../tools/preflop-cache.js';
 import { solverThreads } from '../tools/solver-resources.js';
 import { icmResults } from './helpers/preflop-icm-results.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
@@ -220,7 +222,7 @@ test('a heads-up solve: started with metadata, over with a summary and nodes thr
   assert.equal(start.maxBytes, allowanceOf(HU, 2));
   // what the page is told of the tab
   assert.deepEqual(it.service.presets().preflop, { seats: { min: 2, max: 9 }, stacksBb: { min: 15, max: 100 }, ante: { min: 10, max: 100 },
-    deadlines: { headsUp: 60_000, more: 480_000, graceMs: 60_000 }, eqr: ['v1', 'v2'] });
+    deadlines: { headsUp: 60_000, more: 480_000, graceMs: 60_000 } });
   await it.over(solveId);
   const done = await it.json('GET', `preflop-solve?id=${solveId}`);
   assert.equal(done.status, 200);
@@ -275,10 +277,6 @@ test('what is not taken is refused before anything else, with its reason; an inv
     [{ ...HU, anteBbPercent: 9 }, 400, { code: 'LAB_SPEC_INVALID' }],
     [{ ...HU, anteBbPercent: 101 }, 400, { code: 'LAB_SPEC_INVALID' }],
     [{ ...HU, payouts: [4000, 6000] }, 400, { code: 'PAYOUTS_INVALID' }],
-    // (#498 PR-C2) an EQR table there is none of; no table at all is not to be asked for either
-    [{ ...HU, eqr: 'v3' }, 400, { code: 'LAB_SPEC_INVALID' }],
-    [{ ...HU, eqr: 'none' }, 400, { code: 'LAB_SPEC_INVALID' }],
-    [{ ...HU, eqr: 2 }, 400, { code: 'USAGE' }],
   ];
   for (const [body, status, answer] of cases) assert.deepEqual(await it.json('POST', 'preflop-solve', body), { status, ok: false, ...answer }, JSON.stringify(body));
   // the stored record of a structure is not a request's payouts: a shape the route refuses
@@ -290,6 +288,53 @@ test('what is not taken is refused before anything else, with its reason; an inv
   assert.equal(wta.preflop.specHash, hashOf(HU));
   assert.equal(it.made.length, 1);
   assert.deepEqual(it.made[0].posted[0].request, { seats: 2, stacks: [1500, 1500], ante: 0, gainTarget: 0.009 });
+});
+
+// The kernel keeps the additive rule of flop ends for the calibration tool (tools/calibrate-eqr.js): its table was not adopted (tools/eqr-v2/result.json).
+test('no request, no start message and no stored result brings the calibration\'s additive table into a solve: every spec is of table v1', async (t) => {
+  const v1 = PRODUCT_EQR.v1();
+  assert.deepEqual([Object.keys(PRODUCT_EQR), v1.definition.rule, Object.hasOwn(v1, 'effects')], [['v1'], 'eqr1', false]);
+  const lifted = { id: 'v2', status: 'calibrated', source: null, effects: [{ name: 'base', oop: new Array(169).fill(300), ip: new Array(169).fill(-300) }] };
+  const table = buildEqrTable(offsetDefinition(lifted));
+  const words = { eqr: 'v2', eqrTable: lifted, table: 'v2', tables: { eqr: lifted }, rule: 'offset', effects: lifted.effects, spec: { eqr: 'v2' }, tree: { eqr: 'v2' } };
+  const it = await served(t);
+  for (const [key, value] of [...Object.entries(words), ['eqr', 'v1'], ['eqr', { id: 'v2', hash: table.hash }]]) {
+    assert.deepEqual(await it.json('POST', 'preflop-solve', { ...HU, [key]: value }), { status: 400, ok: false, code: 'USAGE' }, `the route: ${key}`);
+    assert.equal(await codeOf(it.service.preflopSolve({ ...HU, [key]: value }, it.send)), 'LAB_SPEC_INVALID', `the service: ${key}`);
+    assert.throws(() => preflopLabRequest({ ...HU, [key]: value }), { code: 'PREFLOP_SPEC_INVALID' }, `the request: ${key}`);
+  }
+  assert.equal(it.made.length, 0);
+  // a request as read, with more put on it, makes the spec it made; a spec that names the table is none without the table itself, which only its caller can hand over
+  const read = preflopLabRequest(HU);
+  const plain = labSpecOf(read, { pins: PINS });
+  const more = labSpecOf({ ...read, ...words }, { pins: PINS });
+  assert.deepEqual([more.hash, more.spec.eqr, more.tables.eqr.hash], [plain.hash, { id: 'v1', hash: v1.hash }, v1.hash]);
+  const named = { schema: 1, seats: 2, stacks: [1500, 1500], gainTarget: 0.009, eqr: 'v2' };
+  assert.throws(() => resolveSpec(named), { code: 'PREFLOP_SPEC_INVALID' });
+
+  // a result on such a table where the game's own would be: another spec's, so it is not read, and the game is solved
+  const { spec, tables } = resolveSpec(named, { eqrTable: table });
+  const pair = pairSource(openAllin2(fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url)), PINS.pair));
+  const solver = createPreflopSolver(spec, tables, jointModel(2, { pair }, { pair: PINS.pair }));
+  while (!solver.step(25).done);
+  const stored = solver.result();
+  assert.ok(stored.converged && stored.hashes.spec !== hashOf(HU));
+  const planted = lab(t);
+  assert.equal(writeCachedResult(hashOf(HU), encodeResult(stored), { dir: planted.cache }), true);
+  assert.equal(readCachedResult(hashOf(HU), { expect: { identity: stored.hashes.model, seats: 2 }, dir: planted.cache }), null);
+  const begun = await planted.service.preflopSolve({ ...HU }, planted.send);
+  assert.equal(planted.made.length, 1, 'solved, not read');
+
+  // what the child is told names no table; and one told of it all the same solves the spec of v1, which it checks by its hash
+  const start = planted.made[0].posted[0];
+  assert.deepEqual([Object.keys(start.request).sort(), Object.keys(start.tables)], [['ante', 'gainTarget', 'seats', 'stacks'], ['pair']]);
+  await planted.over(begun.preflop.solveId);
+  assert.equal(await planted.state(begun.preflop.solveId), 'done');
+  const answers = [];
+  const job = createPreflopJob({ post: (message) => answers.push(message), createWorker: fakeWorkerFactory() });
+  job.handle({ ...start, eqrTable: table, eqr: 'v2', request: { ...start.request, ...words }, tables: { ...start.tables, eqr: table } });
+  const answer = await until(() => answers.find((message) => message.id === start.id), 'the child answers');
+  assert.deepEqual([answer.ok, start.specHash], [true, hashOf(HU)], JSON.stringify(answer));
 });
 
 test('B2a: a heads-up solve of two stacks: told to the child seat by seat, over with the summary of its stacks, cached under its own spec', async (t) => {
@@ -585,72 +630,6 @@ test('a child of before B1 answers the start as a request it does not know: the 
   const riverStart = await it.json('POST', 'solve', { spotId: river, iterations: 1 });
   assert.deepEqual([riverStart.status, riverStart.solve.state], [200, 'running']);
   assert.equal(it.made.length, 2);
-});
-
-// ---------------------------------------------------------------- the EQR table a request names (#498 PR-C2, DESIGN §14.3.8)
-const V2 = Object.freeze({ ...HU, eqr: 'v2' });
-const eqrLabels = (summary) => summary.abstraction.filter((label) => label.startsWith('eqr-'));
-
-test('C2: a request that names v2 is another solve than the one that names no table: told to the child, kept apart in the cache, each a hit for itself', async (t) => {
-  const it = await served(t);
-  const done = async (body) => {
-    const started = await it.json('POST', 'preflop-solve', body);
-    assert.equal(started.status, 200);
-    await it.over(started.preflop.solveId);
-    return it.json('GET', `preflop-solve?id=${started.preflop.solveId}`);
-  };
-  const first = await done(HU);
-  assert.deepEqual(eqrLabels(first.summary), ['eqr-v1-uncalibrated']);
-  const second = await done(V2);
-  assert.equal(it.made.length, 2, 'a result of v1 does not answer for v2');
-  assert.deepEqual(it.made[1].posted[0].request, { seats: 2, stacks: [1500, 1500], ante: 0, gainTarget: 0.009, eqr: 'v2' });
-  assert.deepEqual([second.preflop.specHash, first.preflop.specHash], [hashOf(V2), hashOf(HU)]);
-  assert.notEqual(hashOf(V2), hashOf(HU));
-  assert.deepEqual(eqrLabels(second.summary), ['eqr-v2-calibrated']);
-  assert.equal(cacheFiles(it.cache).length, 2);
-  // each is found again, held and from the disk, and a request that names v1 is the one that names none
-  for (const [body, label] of [[HU, 'eqr-v1-uncalibrated'], [V2, 'eqr-v2-calibrated'], [{ ...HU, eqr: 'v1' }, 'eqr-v1-uncalibrated']]) assert.deepEqual(eqrLabels((await done(body)).summary), [label]);
-  assert.equal(it.made.length, 2);
-  const other = lab(t, { preflopCacheDir: it.cache });
-  for (const [body, label] of [[HU, 'eqr-v1-uncalibrated'], [V2, 'eqr-v2-calibrated']]) {
-    const hit = await other.service.preflopSolve(body, () => {});
-    assert.equal(hit.preflop.state, 'done');
-    assert.deepEqual(eqrLabels((await other.service.preflopStatus(hit.preflop.solveId, () => {})).summary), [label]);
-  }
-  assert.equal(other.made.length, 0);
-  // a cached result of v2 while a measurement run is open: that it is there is said, nothing of what it holds
-  it.gate.closed = true;
-  const { preflop } = await it.json('POST', 'preflop-solve', V2);
-  assert.equal(preflop.state, 'done');
-  const LOCKED = { status: 409, ok: false, code: 'GRID_LOCKED' };
-  assert.deepEqual(await it.json('GET', `preflop-solve?id=${preflop.solveId}`), LOCKED);
-  assert.deepEqual(await it.json('POST', 'preflop-node', { id: preflop.solveId, node: 0 }), LOCKED);
-});
-
-test('C2: a live solve of v2 is its own request\'s, not that of the same table size without a table', async (t) => {
-  const it = await served(t, { solver: { preflopJob: stalled } });
-  const { preflop } = await it.json('POST', 'preflop-solve', V2);
-  assert.equal((await it.json('POST', 'preflop-solve', V2)).preflop.solveId, preflop.solveId);
-  const other = await it.json('POST', 'preflop-solve', HU);
-  assert.deepEqual([other.status, other.code], [409, 'LAB_OCCUPIED']);
-});
-
-test('C2: a child of files that know no table but v1 solves v1: a request of v2 fails with nothing kept, one that names none is solved', async (t) => {
-  // (the files put back to an earlier version under a service that is still running: such a child does not read `eqr`)
-  const earlier = (post) => {
-    const job = createPreflopJob({ post, createWorker: fakeWorkerFactory() });
-    return { handle(message) { if (message.type === 'preflopStart') { const { eqr, ...request } = message.request; job.handle({ ...message, request }); } else job.handle(message); } };
-  };
-  const it = await served(t, { solver: { preflopJob: earlier } });
-  const started = await it.json('POST', 'preflop-solve', V2);
-  const failed = await until(async () => { const got = await it.json('GET', `preflop-solve?id=${started.preflop.solveId}`); return got.preflop.state === 'failed' ? got : null; });
-  assert.deepEqual([failed.preflop.code, failed.summary], ['LAB_FAILED', undefined]);
-  await until(() => it.made[0].terminated, 'its child is ended');
-  assert.deepEqual(cacheFiles(it.cache), []);
-  assert.deepEqual(await it.json('POST', 'preflop-node', { id: started.preflop.solveId, node: 0 }), { status: 500, ok: false, code: 'LAB_FAILED' });
-  const plain = await it.json('POST', 'preflop-solve', HU);
-  await it.over(plain.preflop.solveId);
-  assert.deepEqual(eqrLabels((await it.json('GET', `preflop-solve?id=${plain.preflop.solveId}`)).summary), ['eqr-v1-uncalibrated']);
 });
 
 // ---------------------------------------------------------------- the place it shares with the other kinds

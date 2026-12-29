@@ -6,7 +6,6 @@
 // and 'payouts' of B1 and B2a are no longer told).
 import { isWinnerTakeAll, normalizePayouts } from '../../shared/payouts.js';
 import { ICM_OUTCOME } from './icm-ends.js';
-import { PRODUCT_EQR } from './eqr.js';
 import { PreflopError, invalid } from './errors.js';
 import { specHash } from './identity.js';
 import { tableModelIdentity } from './model.js';
@@ -17,24 +16,19 @@ export const LAB_STACK_BB = Object.freeze({ min: 15, max: 100 });
 export const LAB_ANTE_PERCENT = Object.freeze({ min: 10, max: 100 });
 // The class count of the committed all-in tables (HAND_CLASSES).
 export const LAB_CLASSES = 169;
-const KEYS = new Set(['seats', 'stacksBb', 'anteBbPercent', 'payouts', 'eqr']);
-// The EQR tables a request may name (#498 PR-C2, DESIGN §14.3.8). A request that names none is v1's, as it was before there was a choice: a
-// page that cannot tell a result of v2 never gets one.
-export const LAB_EQR = Object.freeze(['v1', 'v2']);
+const KEYS = new Set(['seats', 'stacksBb', 'anteBbPercent', 'payouts']);
 
 const unsupported = (reason, message) => Object.assign(new PreflopError('PREFLOP_UNSUPPORTED', message), { reason });
 
 /**
  * `{ seats, stacksBb, anteBbPercent, payouts }` → `{ seats, stacks (chips), ante (chips), stacksBb (from the chips),
- * anteBbPercent }`, `prizes` (the normalized shares) for an ICM request only, and `eqr` for one that names another table than v1: any
- * other request is what it was before.
+ * anteBbPercent }`, and `prizes` (the normalized shares) for an ICM request only: a chip request is what it was before.
  * PREFLOP_SPEC_INVALID or PAYOUTS_INVALID when it is not a request; then PREFLOP_UNSUPPORTED ('icm-flat').
  */
 export function preflopLabRequest(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) throw invalid('the request is an object');
   for (const key of Object.keys(input)) if (!KEYS.has(key)) throw invalid(`unknown field ${key}`);
-  const { seats, stacksBb, anteBbPercent = 0, payouts = null, eqr = 'v1' } = input;
-  if (!LAB_EQR.includes(eqr)) throw invalid(`eqr is one of ${LAB_EQR.join(', ')}`);
+  const { seats, stacksBb, anteBbPercent = 0, payouts = null } = input;
   if (!Number.isInteger(seats) || seats < 2 || seats > 9) throw invalid('seats is a whole number from 2 to 9');
   if (!Array.isArray(stacksBb) || stacksBb.length !== seats) throw invalid('one stack per seat');
   const stacks = stacksBb.map((stack) => {
@@ -58,7 +52,6 @@ export function preflopLabRequest(input) {
     // the stacks in big blinds from the chips (#498 PR-B2a): 15.1 + 0.2 and 15.3 are the same stack, and say so
     seats, stacks, ante: anteBbPercent * (BB / 100), stacksBb: stacks.map((chips) => chips / BB), anteBbPercent,
     ...(icm ? { prizes: [...normalized.shares] } : {}),
-    ...(eqr === 'v1' ? {} : { eqr }),
   };
 }
 
@@ -68,11 +61,6 @@ export function preflopLabRequest(input) {
  * same spec.
  */
 export const labUtilityOf = (prizes) => (prizes === undefined || prizes === null ? undefined : { kind: 'icm', prizes: [...prizes], outcome: ICM_OUTCOME });
-/**
- * What a result of a request is held to besides its hash and its model (lab-view.js checkResult): its seats, its utility, and whether it tells how much of
- * the flops was given up (#498 PR-C2: chips on an additive table; in prize money nobody gives up).
- */
-export const labExpects = ({ seats, prizes, eqr = 'v1' }) => ({ seats, utility: labUtilityOf(prizes), floor: prizes === undefined && PRODUCT_EQR[eqr]().effects !== undefined });
 
 /** The model kind a solve of that many seats reads: the joint models up to three seats, the independent one above. */
 export const labModelKind = (seats) => (seats === 2 ? 'joint2' : seats === 3 ? 'joint3' : 'independent');
@@ -101,7 +89,6 @@ export function labSpecOf(request, { pins, gainTarget = DEFAULT_GAIN_TARGET }) {
   const { spec, tables } = resolveSpec({
     schema: SPEC_SCHEMA, seats: request.seats, stacks: request.stacks, ante: request.ante, gainTarget,
     ...(request.prizes === undefined ? {} : { utility: labUtilityOf(request.prizes) }),
-    ...(request.eqr === undefined ? {} : { eqr: request.eqr }),
   });
   const identity = tableModelIdentity({ kind: labModelKind(request.seats), classes: LAB_CLASSES, pins });
   const hash = specHash(spec, tables, identity, { exact: false, rank: Math.min(LOWRANK_TERMS, LAB_CLASSES) });

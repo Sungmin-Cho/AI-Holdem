@@ -99,8 +99,8 @@ function removeIfSame(file, seen, fsApi) {
 }
 
 /**
- * The decoded result of that spec hash, or null (a miss). Never throws. `expect`: { identity, seats, utility, floor }, the model,
- * the table and the utility (undefined: chip EV) the hash was made for, and whether its EQR table asks for floor figures: the result must be that one
+ * The decoded result of that spec hash, or null (a miss). Never throws. `expect`: { identity, seats, utility }, the model,
+ * the table and the utility (undefined: chip EV) the hash was made for: the result must be that one
  * (training/preflop-solver/lab-view.js checkResult), as a solve's result must be before it is kept.
  */
 export function readCachedResult(hash, { expect, dir = solverCacheDir(), fsApi = fs } = {}) {

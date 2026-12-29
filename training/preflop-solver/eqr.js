@@ -6,14 +6,14 @@
 // covers the definition and every R value it builds, so two tables that differ only in a number have different hashes.
 // Only + - * / are used to build R (no pow, exp or log, whose results may differ between engines).
 //
-// Table v2 (#498 PR-C2, DESIGN §14.5) is calibrated on heads-up flop solves of the lab. Of two seats at the flop it does not scale an equity, it adds to it
-// (eqr-offset.js, which also has the floor under a share): `rule: 'offset'`. Three seats are v1's, rule and numbers: nothing was measured of them.
-// v1 stays as it was: a spec that names no table is v1's.
+// v1 is the product's only table. A table calibrated on heads-up flop solves of the lab was made and not adopted (#498 PR-C2; tools/eqr-v2/result.json says
+// why, and how far v1 was from those solves). Its rule stays for the tool that makes such tables (tools/calibrate-eqr.js), which hands one to resolveSpec by
+// itself: `rule: 'offset'` does not scale an equity of two seats at the flop, it adds to it (eqr-offset.js, which also has the floor under a share). Three
+// seats are v1's, rule and numbers.
 import { HAND_CLASSES } from '../../shared/poker-eval.js';
 import { canonicalJson, float64Le, sha256Hex } from './identity.js';
 import { invalid } from './errors.js';
 import { largestOffset, readEffects } from './eqr-offset.js';
-import { EQR_V2 } from './eqr-v2.js';
 
 const RANKS = '23456789TJQKA';
 export const SPR_BOUNDS = Object.freeze([0.5, 1, 2, 4, 7, 12]); // seven bands; a boundary value is in the upper band
@@ -108,19 +108,14 @@ export function buildEqrTable(definition) {
 export const eqrTableHash = (table) => sha256Hex(canonicalJson(table.definition), float64Le(table.R));
 
 let held = null;
-let heldV2 = null;
 /** The product tables by id (built once). */
 export const PRODUCT_EQR = Object.freeze({
   v1: () => {
     if (held === null) held = buildEqrTable(DEFINITION_V1);
     return held;
   },
-  v2: () => {
-    if (heldV2 === null) heldV2 = buildEqrTable(offsetDefinition(EQR_V2));
-    return heldV2;
-  },
 });
-/** The definition of a calibrated table from its effects and where they come from (eqr-v2.js; the calibration's own tables too). */
+/** The definition of a table of the calibration from its effects and where they come from (the tool's; no product table is one). */
 export function offsetDefinition({ id, status, effects, source }) {
   return { ...DEFINITION_V1, id, status, rule: 'offset', normalize: { two: 'offset', three: DEFINITION_V1.normalize.three }, effects, source };
 }

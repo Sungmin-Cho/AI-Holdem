@@ -1,6 +1,12 @@
-// The runs behind the EQR table v2 (#498 PR-C2, DESIGN §14.3 and §14.5): it solves the preflop games of a pass, solves flops with the ranges they end in,
+// The runs behind a calibrated EQR table (#498 PR-C2, DESIGN §14.3 and §14.5): it solves the preflop games of a pass, solves flops with the ranges they end in,
 // chooses the form of the table on the second pass, and makes the table and its verdict from what they give. A development tool: no service, page or test
 // starts it, it reads no store, and all it writes is under the folder it is given.
+//
+// What came of it: no table was adopted, and the product's is v1. The fourth table had 0.49 of v1's error on what it was fitted to, but the ranges solved with
+// it were not those it was fitted to (one moved by 11.2 points of all hands; 5 is the limit), so the validation was not opened: neither it nor the reserve has
+// been looked at. tools/eqr-v2/ has the plan, the choice of the form and that outcome (result.json, with v1's errors). It was made by the code of the commit
+// that result.json names; this copy reads neither its solves nor its passes, whose names have that code's digest in them. A calibration that goes on from here
+// is registered anew.
 //
 //   node tools/calibrate-eqr.js take    --out DIR --from OLD        the second pass, from the folder of the older copy of this tool that made it
 //   node tools/calibrate-eqr.js forms   --out DIR                   DIR/p2/halves.json and form.json: which form, and whether to go on. Once
@@ -8,7 +14,7 @@
 //   node tools/calibrate-eqr.js flops   --out DIR --pass P [--seconds N] [--only TEXT]
 //   node tools/calibrate-eqr.js sums    --out DIR --pass P          what the curve needs of every flop, on --threads threads
 //   node tools/calibrate-eqr.js fit     --out DIR --pass p2|p3|p4   DIR/P/measured.json, curves.json and, last, table.json
-//   node tools/calibrate-eqr.js open    --out DIR --pass validation|reserve    DIR/opening-P.json, which is committed as eqr-v2-opening.json
+//   node tools/calibrate-eqr.js open    --out DIR --pass validation|reserve    DIR/opening-P.json, which is committed as tools/eqr-v2/opening.json
 //   node tools/calibrate-eqr.js verdict --out DIR --pass validation|reserve    DIR/P/validation.json
 //   node tools/calibrate-eqr.js trees   --out DIR --pass p3|p4 [--seconds N]   DIR/P/trees.json: two situations of the pass the validation was opened
 //                                                                   for, on the standard tree as well
@@ -69,8 +75,8 @@ import { solverMemory } from './solver-resources.js';
 
 const SELF = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(SELF), '..');
-const PLAN_FILE = path.join(ROOT, 'training/preflop-solver/eqr-v2-plan.json');
-const OPENING_FILE = path.join(ROOT, 'training/preflop-solver/eqr-v2-opening.json');
+const PLAN_FILE = path.join(ROOT, 'tools/eqr-v2/plan.json');
+const OPENING_FILE = path.join(ROOT, 'tools/eqr-v2/opening.json');
 /**
  * The second pass as the older copy of this tool left it (DESIGN §14.5.6): the sha256 of its ranges.json, and the digest of the code its flops were solved by,
  * which is in their names. (Of the files that digest is of, those that changed since then are read by no flop solve; `take` solves one again to see it.)
@@ -84,7 +90,7 @@ export const CALIBRATION_FLOPS = Object.freeze(['Jc8c4d', '9c7d3h', 'AcQdTc', 'K
  */
 export const RULED = Object.freeze({ form: '36a471bc1e3ef8ae73052b935f9dc607e52904a799ec1ac6cffdd4cec3ac1a6c', code: '03fe202832ba450f06a0358d06e984eef158d0a32a4de3d2928a06342791269e',
   failed: 'the bias is above its limits: 8.4 points of the pot in one situation of a four-bet pot (4bet/b2, 6|100|100|0f 1r230 2f 3f 4r920 5f 1r2116 4c), a cell the validation has none of; the limit is 5',
-  ruling: 'msg_99e25553c1d0, 2026-12-29, after the scores were seen: the third pass is opened as an exception of this one condition; the validation decides as it was to decide, and any later condition that fails ends it' });
+  ruling: '2026-12-29, after the scores were seen: the third pass is opened as an exception of this one condition; the validation decides as it was to decide, and any later condition that fails ends it' });
 /**
  * The two four-bet pots that are measured beside the validation, on flops drawn as its are (`eqr-v2|fourbet|<situation>|<k>`). Of the validation's games,
  * solved on table v1, the ends of a four-bet pot with two seats that are reached in a hundredth of a percent of hands or more (there are four); of those whose
@@ -568,7 +574,7 @@ function openedAs(out, pass, of, seams) {
 }
 /**
  * Makes the opening record of a validation (or of the reserve) under `out`: of a candidate that does well enough on what it was fitted to and whose ranges
- * stand still. It opens nothing by itself: it is registered, committed as eqr-v2-opening.json, and the validation runs from a copy of that commit. The
+ * stand still. It opens nothing by itself: it is registered, committed as tools/eqr-v2/opening.json, and the validation runs from a copy of that commit. The
  * reserve is for another candidate than the one that was validated.
  */
 function openOnce({ out, pass, log, seams }) {
@@ -591,7 +597,7 @@ function openOnce({ out, pass, log, seams }) {
   writeAtomic(file, json(record));
   log(`${file}: ${table.id}, ratio ${ratio}, bias ${bias}, ranges moved by ${(100 * most) / ALL_HANDS} points at the most`);
   for (const key of ['plan', 'code', 'form', 'candidate', 'curves']) log(`  ${key} ${record[key]}`);
-  log('register these before the validation starts; it runs from a copy of the commit that has this file as training/preflop-solver/eqr-v2-opening.json');
+  log('register these before the validation starts; it runs from a copy of the commit that has this file as tools/eqr-v2/opening.json');
 }
 /** The candidate of an opened validation, as lineageOf has it. Every command of a validation begins here: without the record in this copy, or with another candidate, form, plan or code than it names, none does anything. */
 function openedFor(out, asked, seams) {

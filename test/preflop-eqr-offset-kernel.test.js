@@ -1,17 +1,16 @@
 // The additive table in the preflop solver (#498 PR-C2, DESIGN §14.5.7, §14.5.8 F5 to F10, F14): what the kernel pays at a two-seat flop end against the rule
-// by the deal, in each of the three card models; what a gain is; what a result carries; prize money; and that v1 is what it was.
+// by the deal, in each of the three card models; what a gain is; prize money; and that v1 is what it was.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EQR_DEFINITION_V1, PRODUCT_EQR, buildEqrTable } from '../training/preflop-solver/eqr.js';
+import { EQR_DEFINITION_V1, PRODUCT_EQR, buildEqrTable, offsetDefinition } from '../training/preflop-solver/eqr.js';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { buildTree } from '../training/preflop-solver/tree.js';
 import { endState } from '../training/preflop-solver/endstate.js';
 import { prepareShared } from '../training/preflop-solver/kernel.js';
 import { evaluateProfile } from '../training/preflop-solver/profile.js';
 import { createPreflopSolver } from '../training/preflop-solver/solver.js';
-import { decodeResult, encodeResult } from '../training/preflop-solver/result.js';
+import { encodeResult } from '../training/preflop-solver/result.js';
 import { answerBounds, createCore, planSplit, runSync, sameThreadTransport } from '../training/preflop-solver/split.js';
-import { checkResult, summaryOf } from '../training/preflop-solver/lab-view.js';
 import { independentModel, jointModel } from '../training/preflop-solver/model.js';
 import { startPreflopSolve } from '../tools/lab-solver-preflop.js';
 import { icmUtility, independentTuples, jointTuples, profileOf } from './helpers/preflop-icm.mjs';
@@ -174,7 +173,7 @@ test('F7: a gain is what a seat has by other choices before the flop with the se
   }
 });
 
-test('F8: a solve whose flop ends have classes that give up is the same bytes on one thread and on three, and its result carries how much of the flops that was', async () => {
+test('F8: a solve whose flop ends have classes that give up is the same bytes on one thread and on three', async () => {
   const C = 4;
   const table = tableOf(C, 1600);
   const input = snapshotOf(C, 21);
@@ -190,17 +189,10 @@ test('F8: a solve whose flop ends have classes that give up is the same bytes on
   const [one, three] = [await solve(table, 1), await solve(table, 3)];
   assert.deepEqual([one.threads, three.threads], [1, 3]);
   assert.ok(Buffer.from(encodeResult(one.result)).equals(Buffer.from(encodeResult(three.result))));
-  const { flopFloor } = one.result;
-  assert.ok(flopFloor.flooredMass > 0 && flopFloor.flopMass < 1 && flopFloor.flooredShare === flopFloor.flooredMass / flopFloor.flopMass, JSON.stringify(flopFloor));
-  assert.deepEqual([flopFloor.flopMass, flopFloor.flooredMass], one.floor, 'of every part of the tree');
+  const [flopMass, flooredMass] = one.floor;
+  assert.ok(flooredMass > 0 && flooredMass < flopMass && flopMass < 1, `${one.floor}`);
+  assert.deepEqual(three.floor, one.floor);
   assert.ok(one.result.abstraction.includes(`eqr-${table.id}-test`));
-  // it is checked with the rest of the result, both ways, after the cache too; the summary says it
-  const back = decodeResult(encodeResult(one.result));
-  const expect = { hash: back.hashes.spec, identity: back.hashes.model, seats: 4 };
-  assert.deepEqual([checkResult(back, { ...expect, floor: true }), checkResult(back, expect)], [true, false]);
-  for (const change of [{ flooredMass: -1e-3 }, { flooredMass: flopFloor.flopMass * 1.01 }, { flooredShare: 0.5 }, { flopMass: Number.NaN }, { more: 1 }, { flopMass: 1.1 }]) assert.equal(checkResult({ ...back, flopFloor: { ...flopFloor, ...change } }, { ...expect, floor: true }), false, JSON.stringify(change));
-  assert.equal(checkResult((({ flopFloor: _gone, ...rest }) => rest)(back), { ...expect, floor: true }), false);
-  assert.deepEqual(summaryOf(back, { seats: 4, stacksBb: [40, 40, 40, 40], anteBbPercent: 100 }).flopFloor, flopFloor);
 });
 
 test('F9: in prize money every deal\'s share is cut to nothing and all of the pot, nobody gives up, and what the seats have adds up as it did', () => {
@@ -296,7 +288,6 @@ test('F14: what a seat may be said to win is bound by the table\'s largest corre
   };
   const seldom = publish(0.002);
   assert.ok(seldom.gains[0] > 50, `more than the chips in play: ${seldom.gains[0]}`);
-  assert.deepEqual(seldom.floor[1], 0, 'nobody gives up: the second class keeps the other player\'s share above nothing');
   assert.deepEqual([answerBounds(tree), answerBounds(tree, 0.5)].map(({ chips, value, excess, won }) => [chips, value, excess, won]), [[5000, 30000, 60000, 5000], [5000, 45000, 90000, 7500]]);
 });
 
@@ -304,29 +295,15 @@ test('F1: v1 reads as it did, and a table of corrections has three seats of v1',
   const v1 = PRODUCT_EQR.v1();
   assert.equal(v1.hash, '1dcb7429dbbe93c971390b6950b6b6ac947e0adccc86884de125a79b02a9ce68');
   assert.deepEqual([Object.hasOwn(v1, 'effects'), Object.hasOwn(v1, 'most')], [false, false]);
-  const v2 = PRODUCT_EQR.v2();
-  assert.deepEqual(v2.R.slice(v2.R.length / 2), v1.R.slice(v1.R.length / 2));
-  assert.ok(v2.R.slice(0, v2.R.length / 2).every((x) => x === 0));
-  assert.deepEqual([v2.minThreeShare, v2.definition.rule, v2.definition.normalize, v2.definition.position], [v1.minThreeShare, 'offset', { two: 'offset', three: 'additive' }, EQR_DEFINITION_V1.position]);
+  const none = () => new Array(169).fill(0);
+  const mine = buildEqrTable(offsetDefinition({ id: 'mine', status: 'test', source: null, effects: [{ name: 'base', oop: none(), ip: none() }] }));
+  assert.deepEqual(mine.R.slice(mine.R.length / 2), v1.R.slice(v1.R.length / 2));
+  assert.ok(mine.R.slice(0, mine.R.length / 2).every((x) => x === 0));
+  assert.deepEqual([mine.minThreeShare, mine.definition.rule, mine.definition.normalize, mine.definition.position], [v1.minThreeShare, 'offset', { two: 'offset', three: 'additive' }, EQR_DEFINITION_V1.position]);
   const effects = [{ name: 'base', oop: [1, 2], ip: [3, 4] }];
   const build = (change) => buildEqrTable({ id: 'x', status: 'test', rule: 'offset', classes: 2, position: 0, playByClass: [0, 0], effects, ...change });
   assert.deepEqual([...build({}).effects[0].ip], [3, 4]);
   for (const bad of [[], [{ name: 'raiser', oop: [1, 2], ip: [3, 4] }], [...effects, ...effects], [{ ...effects[0], oop: [1] }], [{ ...effects[0], oop: [1, 0.5] }], [{ ...effects[0], ip: [1001, 0] }], [effects[0], { name: 'moon', oop: [1, 2], ip: [3, 4] }], null]) assert.throws(() => build({ effects: bad }), { code: 'PREFLOP_SPEC_INVALID' }, JSON.stringify(bad));
-});
-
-test('F8: a unit\'s floor figures are looked at one by one: what no part can compute fails the solve, though the sum would pass', () => {
-  const { spec, tables } = specOf(tableOf(3, 60), { seats: 3, stacks: [3000, 3000, 3000], ante: 100, maxIterations: 50 });
-  const model = jointModel(3, syntheticBundle(3, 33));
-  const run = (change) => splitSolve(spec, tables, model, { threads: 2, tamper: (reply) => (change !== null && reply.kind === 'bestResponse' && reply.iteration === 25 ? change(reply) : reply) });
-  const whole = run(null);
-  while (whole.core.state.t < 25) whole.step(1);
-  assert.equal(whole.core.state.floor.length, 2);
-  const set = (first, second = null) => (reply) => { const [a, b] = reply.units; a.floor = Float64Array.from(first); if (second !== null && b !== undefined) b.floor = Float64Array.from(second); return reply; };
-  for (const change of [set([0.01, 0.02], [0.1, 0]), set([-1e-3, 0]), set([1.1, 0]), set([0.5, -1e-3]), set([NaN, 0]), set([0.1]), (reply) => { delete reply.units[0].floor; return reply; }]) {
-    const broken = run(change);
-    assert.throws(() => { while (broken.core.state.t < 26) broken.step(1); }, { code: 'PREFLOP_WORKER_FAILED' }, String(change));
-    assert.deepEqual([broken.core.state.gains, broken.core.state.ev, broken.core.state.floor], [null, null, null], 'nothing of it is published');
-  }
 });
 
 test('F4: on both sides of the threshold the kernel and the prediction give the pot up alike', () => {

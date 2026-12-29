@@ -761,22 +761,13 @@ test('F13: the one form.json that was ruled on goes on, though it says not to: i
   assert.deepEqual([record.form, record.ruled], [ruledOlder.form, ruledOlder]);
 });
 
-test('F13: the ruling the tool has is of the form.json that is kept, which says not to go on and why; with it the measurement goes on without being told to', async (t) => {
-  const kept = (name) => new URL(`../training/preflop-solver/eqr-v2-${name}.json`, import.meta.url);
-  const text = fs.readFileSync(kept('form'), 'utf8');
+test('F13: the ruling the tool has is of the form.json that is kept, which says not to go on and why', () => {
+  const text = fs.readFileSync(new URL('../tools/eqr-v2/form.json', import.meta.url), 'utf8');
   const form = JSON.parse(text);
   assert.deepEqual([RULED.form, RULED.code], [createHash('sha256').update(text).digest('hex'), form.code]);
-  assert.equal(form.halves, createHash('sha256').update(fs.readFileSync(kept('halves'))).digest('hex'));
   assert.deepEqual([form.taken, form.proceed, form.conditions, form.why], ['O3', false, [true, true, true, false], ['the bias is above its limits']]);
   assert.equal(form.plan, loadPlan().sha);
   assert.match(RULED.failed, new RegExp(`${(100 * form.bias.beyond).toFixed(1).replace('.', '\\.')} points.*the limit is 5`));
-  // nothing is given here but the folder: the plan, the ruling and the rest are the tool's own. (The next thing that is asked for is the ranges, which are not there.)
-  const out = folder(t);
-  fs.mkdirSync(path.join(out, 'p2'));
-  for (const name of ['form', 'halves']) fs.copyFileSync(kept(name), path.join(out, 'p2', `${name}.json`));
-  await assert.rejects(main(['fit', '--out', out, '--pass', 'p2'], { log: quiet }), /ENOENT.*ranges\.json/);
-  fs.writeFileSync(path.join(out, 'p2', 'form.json'), text.replace('"proceed":false', '"proceed":false '));
-  await assert.rejects(main(['fit', '--out', out, '--pass', 'p2'], { log: quiet }), /by other code/);
 });
 
 test('F13: the second pass\'s table is no candidate; the third\'s is, when it does well on its own data and its ranges stand still; the fourth\'s, once, when they do not', async (t) => {
