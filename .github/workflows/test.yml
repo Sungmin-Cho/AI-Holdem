@@ -170,6 +170,42 @@ concurrency:
 # Four partitions could not do it: the whole Linux suite is 109.1 min on Node 20 (median), 27.3 for each of four in an equal split.
 # The next heavy file goes to recovery (29.2 max; Linux services, 26.2). Cost: a run has 20 Windows + 10 Linux matrix jobs, 37 jobs
 # in all (before: 35), against the 20 concurrent jobs of the Free plan, so two more wait for a slot, and each spends its own set-up.
+# #520 (the private directories of the tests are made in batches on Windows, and two files moved): a Windows job spent about 4 min
+# less (13% of the test step) once one PowerShell child made the directories a test file asks for. Test minutes, median/max,
+# Node 20 | Node 22, from nine runs (main push runs 52404440088, 52384073972 and seven before them) and PR 604's run 52421898928.
+# before (the layout of main 11aefbd6, as timed), Windows:
+#   study-a 29.5/33.4 | 27.6/29.6
+#   study-b 32.3/39.6 | 33.6/38.1
+#   learning-a 30.2/37.5 | 30.3/35.9
+#   learning-b 34.2/35.7 | 27.8/33.4
+#   loop 29.3/34.8 | 29.5/33.1
+#   loop-b 25.0/28.2 | 25.9/33.6
+#   loop-c 30.2/34.7 | 32.1/35.6
+#   recovery 32.3/36.5 | 30.6/35.2
+#   study-c 31.7/34.6 | 27.8/33.5
+#   rest 32.3/38.4 | 33.4/38.4
+# after, modelled (not timed): each sample's Windows file times are scaled by what that file took with the batches in PR 603's
+# run 52413693448, against main's runs 52404440088 and 52384073972 and by the runner's speed; files that make no directory
+# keep their time.
+#   study-a 26.9/30.4 | 25.2/27.0
+#   study-b 26.2/31.9 | 27.1/30.5
+#   learning-a 27.7/33.1 | 27.9/32.6
+#   learning-b 29.0/30.5 | 23.7/28.3
+#   loop 25.1/30.0 | 25.2/28.4
+#   loop-b 24.2/27.3 | 25.0/31.6
+#   loop-c 27.4/31.5 | 29.1/32.7
+#   recovery 28.3/32.2 | 26.7/30.9
+#   study-c 26.7/29.1 | 23.3/28.1
+#   rest 24.9/29.6 | 25.5/29.6
+# after, Linux (the batches are Windows only):
+#   services 28.5/34.5 | 25.2/32.7
+#   loops 24.4/25.0 | 20.5/23.9
+#   mixed 21.0/24.5 | 21.8/24.5
+#   mixed-b 22.4/30.6 | 22.1/27.8
+#   rest 28.1/32.7 | 23.0/26.9
+# Moves: study-restart loop-c -> loop-b and study-lock-permission study-b -> learning-a (on Linux study-restart goes from services
+# to mixed). The next heavy file goes to study-c (29.1 max, the most room; Linux loops, 25.0 max), then loop (30.0; Linux
+# mixed-b, 30.6). The job minus test minutes on Windows was 0.6 median / 2.6 max over 197 jobs of these runs.
 # Re-plan: `node scripts/ci-shard-timing.mjs collect <run>... --out <dir>` (gh, first attempts; push runs; --allow-pr also takes
 # pull request runs, with the head commit's tree, so only from a branch that had main in it), then
 # `node scripts/ci-shard-timing.mjs table <dir> --header [--assume <file>=<minutes>]` prints the lines above for the tree's layout and
