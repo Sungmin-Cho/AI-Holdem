@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { skipOnWin32, studyBudget } from './helpers/platform.js';
-import { descriptorPath, lockPath, launch, request } from './helpers/study-service-fixtures.mjs';
+import { descriptorPath, lockPath, launch, launchWithDiagnostics, request } from './helpers/study-service-fixtures.mjs';
 import { LAB_LIMITS } from '../tools/lab-service.js';
 
 const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Ks', '9d', '4c', '7h', '2s'], tree: 'light' };
@@ -17,23 +17,6 @@ const STOP_BUDGET = studyBudget({ coldStarts: 2, warmCalls: 4, extraMs: 30_000 }
 const READ_BUDGET = studyBudget({ coldStarts: 1, warmCalls: READS + 10, extraMs: 60_000 });
 
 const absent = (file) => { try { fs.lstatSync(file); return false; } catch (error) { return error.code === 'ENOENT'; } };
-
-// The service's stderr and its diagnostic events go to the platform diagnostics directory. CI already sets one (and
-// prints it after the run); a local run gets its own. Only what was appended after the launch is read back: the CI
-// files are shared with every other test, and pids are reused.
-async function launchWithDiagnostics(t, options = {}) {
-  const before = process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS;
-  const dir = before ?? createOwnedTempDir('holdem-lab-diagnostics');
-  const files = { log: path.join(dir, 'study-children.log'), events: path.join(dir, 'events.jsonl'), proofs: path.join(dir, 'proofs.jsonl') };
-  const starts = Object.fromEntries(Object.entries(files).map(([key, file]) => [key, fs.existsSync(file) ? fs.statSync(file).size : 0]));
-  process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS = dir;
-  let launched;
-  try { launched = await launch(t, options); }
-  finally { if (before === undefined) delete process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS; else process.env.AI_HOLDEM_PLATFORM_DIAGNOSTICS = before; }
-  const appended = (key) => (fs.existsSync(files[key]) ? fs.readFileSync(files[key]).subarray(starts[key]).toString('utf8') : '');
-  const rows = (key) => appended(key).split('\n').filter(Boolean).flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } });
-  return { ...launched, appended, rows };
-}
 
 test('#359: a stop whose listener close rejects still removes the descriptor and the lock, says why, and the next start succeeds', { timeout: STOP_BUDGET }, async (t) => {
   // The seam makes the listener's close reject after the listener is closed, as it does when the lab has not
