@@ -31,6 +31,21 @@ test('the errors and the biases of a pass are those of its situations, for v1 an
   });
 });
 
+test('table v1 pays the caller of a raise too much, and the big blind calls the more for it; the measured tables do neither', () => {
+  // (a bias is of the seat that acts first: the caller, when the last raiser is in position)
+  const raised = record.situations.filter(({ cell }) => !cell.startsWith('limped'));
+  const caller = (which, k) => raised.map((one) => (one.group.endsWith('OOP') ? -1 : 1) * one[which][k][1]);
+  PASSES.forEach((pass, k) => {
+    assert.deepEqual([raised.length, caller('v1', k).filter((x) => x > 0).length], [33, 32], pass);
+    assert.ok(mean(caller('v1', k)) > 500 && Math.abs(mean(caller('table', k))) < 50, pass);
+  });
+  const { v1, p4, stacksBb } = record.blinds;
+  stacksBb.forEach((bb, i) => {
+    for (const { call, raise, fold } of [v1, p4]) assert.ok(Math.abs(call[i] + raise[i] + fold[i] - 100) < 0.21, `${bb}`);
+    assert.ok(v1.call[i] > 80 && p4.call[i] < 50, `${bb}`);
+  });
+});
+
 test('two of the three conditions held for the last table, and the ranges did not stand still', () => {
   const { ratio, bias } = record.passes.p4;
   assert.deepEqual([mayBeValidated({ ratio, bias: bias.table / 1e4 }), mayBeValidated({ ratio: record.limits.ratio + 1e-9, bias: 0 }), mayBeValidated({ ratio: 0, bias: record.limits.bias / 1e4 + 1e-9 })], [true, false, false]);
