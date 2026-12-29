@@ -14,6 +14,7 @@ import { studyCodeVersion, studyVersionState, STUDY_CODE_VERSION } from './study
 import { lstatExact, fstatExact, plainIdOf } from '../shared/exact-stat.js';
 import { boundedNetworkCall } from './bounded-network-call.js';
 import { shellQuote } from './shell-quote.js';
+import { createSelfCheck, isMomentaryRefusal } from './study-self-check.js';
 
 const SELF = fileURLToPath(import.meta.url);
 const LOCK = 'study.lock.d';
@@ -125,7 +126,8 @@ export async function runCleanupStep(step, fn, { deadline, platform = process.pl
 // proofs (#249) would shrink that to under 2 s and triple the children every live service
 // — idle ones included, until they expire — keeps spawning, which starved other children
 // on CI. After a completed checkpoint, keep starts at least 6 s apart on win32 so the
-// saving lowers that load instead. The first checkpoint still waits only `minMs`.
+// saving lowers that load instead. The first checkpoint still waits only `minMs`. This is the pace of checkpoints that
+// succeed: one refused for a moment is made again sooner (#586, tools/study-self-check.js).
 const WIN32_CHECKPOINT_PERIOD_MS = 6000;
 export function nextCheckpointDelay(minMs, lastDurationMs, platform = process.platform) {
   if (platform !== 'win32' || !(lastDurationMs > 0)) return minMs;
@@ -178,6 +180,11 @@ export function proofRefusalToken(reason) {
     return `proof-${kind}-${CODE_TOKEN.test(code) ? code : 'unknown'}`;
   }
   return `proof-${kind}`;
+}
+// #586: the errno of a proof that could not even look at the file (its token's `error` kind), and of no other: the rest are
+// verdicts about the file, or a proof that could not be run.
+export function proofErrno(refusal) {
+  return /^proof-error-(E[A-Z0-9]+)$/.exec(refusal ?? '')?.[1];
 }
 function privatePathRefusal(file, privateMode) {
   if (activeScope()?.has(file)) return null;
@@ -404,9 +411,6 @@ function unsafeFile(stat, privateMode, file) {
   if (stat.nlink !== 1) return 'nlink';
   if (process.platform === 'win32') return privatePathRefusal(file, privateMode);
   return (privateMode ? (stat.mode & 0o777) === 0o600 : (stat.mode & 0o022) === 0) ? null : 'mode';
-}
-function safeFile(stat, privateMode, file) {
-  return unsafeFile(stat, privateMode, file) === null;
 }
 function readPrivate(ctx, file, maxBytes, { privateMode = true, allowOversized = false, reclaimState, readOn = false } = {}) {
   if (process.platform === 'win32' && !inTransaction) return aclTransaction(ctx, () => readPrivate(ctx, file, maxBytes, { privateMode, allowOversized, reclaimState, readOn }));
@@ -879,7 +883,7 @@ function optionsForChild(options) {
   if (options.port !== undefined && options.port !== 0) throw new TypeError('study port must be 0');
   const testOptions = options.testOptions ?? {};
   if (!testOptions || typeof testOptions !== 'object' || Array.isArray(testOptions)
-    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents','lockDirectoryError','codeVersion','restartHoldFile','releaseHoldFile','disposeHoldFile','lockFault'].includes(key))) throw new TypeError('invalid study test options');
+    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents','lockDirectoryError','codeVersion','restartHoldFile','releaseHoldFile','disposeHoldFile','lockFault','settleReads'].includes(key))) throw new TypeError('invalid study test options');
   const idleTimeoutMs = testOptions.idleTimeoutMs ?? 10 * 60 * 1000;
   const checkpointMs = testOptions.checkpointMs ?? 1000;
   // #256 test seam: hold the first descriptor publish, so a client provably meets the new
@@ -917,6 +921,11 @@ function optionsForChild(options) {
   // check would refuse such a directory first (POSIX needs mode 0700); ENOSPC is a failure that is not a refused permission.
   // Carried to the child only when set.
   if (lockDirectoryError !== undefined && !['EPERM', 'EACCES', 'ENOSPC'].includes(lockDirectoryError)) throw new TypeError('invalid study test options');
+  // #586 test seam (`settleReads`): a refusal of the child's own files (EPERM, EBUSY) is judged as Windows judges it, on a
+  // system where it is no moment, so what a service does then can be tested there too. Nothing else changes. Carried to the
+  // child only when set.
+  const { settleReads } = testOptions;
+  if (settleReads !== undefined && settleReads !== true) throw new TypeError('invalid study test options');
   if (noteParents !== undefined && noteParents !== false && noteParents !== true) throw new TypeError('invalid study test options');
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 100 || idleTimeoutMs > 600000
     || !Number.isSafeInteger(checkpointMs) || checkpointMs < 25 || checkpointMs > 1000
@@ -925,7 +934,7 @@ function optionsForChild(options) {
     || (clearHoldFile !== undefined && (typeof clearHoldFile !== 'string' || !path.isAbsolute(clearHoldFile)))) throw new TypeError('invalid study lifetime');
   return { idleTimeoutMs, checkpointMs, ...(publishDelayMs && { publishDelayMs }), ...(reclaimHoldFile && { reclaimHoldFile }), ...(clearHoldFile && { clearHoldFile }),
     ...(closeFailure && { closeFailure }), ...(noteParents && { noteParents }), ...(lockDirectoryError && { lockDirectoryError }),
-    ...(codeVersion !== undefined && { codeVersion }), ...(restartHoldFile && { restartHoldFile }), ...(releaseHoldFile && { releaseHoldFile }), ...(disposeHoldFile && { disposeHoldFile }), ...(lockFault && { lockFault }) };
+    ...(codeVersion !== undefined && { codeVersion }), ...(restartHoldFile && { restartHoldFile }), ...(releaseHoldFile && { releaseHoldFile }), ...(disposeHoldFile && { disposeHoldFile }), ...(lockFault && { lockFault }), ...(settleReads && { settleReads }) };
 }
 
 // #306: on Windows a name deleted while another process reads it stays pending — before libuv 1.49
@@ -1297,13 +1306,15 @@ export function stopStudyService(storeDir, options = {}) {
   return withClientPhase('stop', () => withClientDeadline(() => stopStudyServiceWithinBudget(storeDir, options)));
 }
 
-// #384, a stated boundary: the checkpoint and the check before every authorized, same-origin API or internal request
-// (a static page such as lab.html is served without it; an unauthorized request is answered 401 before it) read the
-// service's own lifetime lock here, and a refused read — a Windows sharing violation included — stops the service
-// (STUDY_CHILD_STOPPED checkpoint/request …). The check before a request is the synchronous proof that the service
-// still holds its lock (#256, #347 rely on it, right before a lab request in particular); deferring it would serve a
-// request without that proof. The cost: the request in progress fails and what lived only in memory (a solve under
-// way, edited ranges) is lost; while the holder keeps the file, an ensure right after can fail too.
+// The checkpoint, the check before every authorized, same-origin API or internal request (a static page such as lab.html is
+// served without it; an unauthorized request is answered 401 before it) and the lab's proof read the service's own lifetime
+// lock here. The check before a request is the synchronous proof that the service still holds its lock (#256, #347 rely on
+// it, right before a lab request in particular), and nothing is answered without it. A read refused for a moment (a Windows
+// sharing violation or a name pending deletion) says nothing about the lock: it is made again for about four seconds, while
+// requests wait and the lab is told LOCKED (#586, tools/study-self-check.js). Anything else, and a refusal that lasts,
+// stops the service (STUDY_CHILD_STOPPED checkpoint/request …): the request in progress fails and what lived only in memory
+// (a solve under way, edited ranges) is lost; while the holder keeps the file, an ensure right after can fail too.
+// Stated boundaries: the reads at the service's start, its first publish and an attach's reads of the parent are made once.
 function assertOwnLock(ctx, own) {
   const current = readLock(ctx);
   if (current?.status !== 'alive' || current.pid !== own.pid || current.startTime !== own.startTime
@@ -1325,20 +1336,24 @@ function publish(ctx, own, value) {
   assertOwnLock(ctx, own);
   const file = path.join(ctx.training, DESCRIPTOR);
   const before = readPrivate(ctx, file, MAX_DESCRIPTOR, { allowOversized: true });
+  // (A new file's ACL is proved here, live. A proof that could not look at the file keeps its errno, #586.)
+  const assertSafe = (stat) => { const refusal = unsafeFile(stat, true, file); if (refusal) failFs({ code: proofErrno(refusal) }); };
   let fd;
   try {
     assertOwnLock(ctx, own);
     fd = fs.openSync(file, fs.constants.O_WRONLY | NOFOLLOW | NONBLOCK
       | (before ? 0 : fs.constants.O_CREAT | fs.constants.O_EXCL), 0o600);
     const opened = fstatExact(fd);
-    if (!safeFile(opened, true, file) || (before && !sameInode(before.stat, opened))) fail();
+    assertSafe(opened);
+    if (before && !sameInode(before.stat, opened)) fail();
     assertContext(ctx);
     if (!sameInode(opened, statOrNull(file))) fail();
     const bytes = Buffer.from(JSON.stringify(value));
     fs.ftruncateSync(fd, 0);
     fs.writeFileSync(fd, bytes); fs.fsyncSync(fd);
     assertContext(ctx);
-    if (!sameInode(opened, statOrNull(file)) || !safeFile(fs.fstatSync(fd), true, file)) fail();
+    if (!sameInode(opened, statOrNull(file))) fail();
+    assertSafe(fs.fstatSync(fd));
     rememberProved(file);
     markAclDirty();
   } finally { if (fd !== undefined) fs.closeSync(fd); }
@@ -1399,8 +1414,9 @@ function holdUntilFile(file) {
 // the registration. (Two directory checks that both completed and disagree throw: the registration stays.) And the ACL
 // transaction around the checkpoint proves the parent's loop.lock.d and pid as candidates too: a parent that lets its
 // lock go while its pid file is left pending deletion (a remover without POSIX delete — Node 20, or a file system that
-// refuses it) makes that proof answer EPERM and stops the service — fixing that means splitting the service's own-lock
-// proof from its watch of parents (a lifetime lock change).
+// refuses it) makes that proof answer EPERM. The service lives through it for as long as it does through a refusal of its
+// own files (#586), and stops when it lasts — fixing that means splitting the service's own-lock proof from its watch of
+// parents (a lifetime lock change).
 // The registered lock's stored record: the same directory, pid file, pid and start time, and the same evidence line
 // (#256; none on a three-line record). A record is never rewritten, so a read of that record gives the same line; a
 // record with another line beside identities that all compare equal (inode numbers and a pid given out again, a start
@@ -1480,7 +1496,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     if (lockPermissionDenied(error)) fail('STUDY_LOCK_PERMISSION_DENIED', `fs=${error.code}`, error.code);
     throw error;
   } finally { fs.mkdirSync = realMkdir; }
-  let server, timer, value, stopping = false, instanceId;
+  let server, value, stopping = false, instanceId;
   // #446: set at the moment a restart can no longer be refused (the guarded shutdown's commit, or a confirmed one); never cleared.
   let restartCommitted = false;
   // The version of the code this process loaded, computed once now and said in the health answer from here on.
@@ -1499,7 +1515,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
   // report that the lock stopped being alive. Say why, on the same stderr the
   // startup failure uses: discarded in production, read by a piped caller.
   const stop = async (reason = 'requested', { guarded = false, onListenerClosed } = {}) => {
-    if (stopping) return; stopping = true; clearTimeout(timer);
+    if (stopping) return; stopping = true; check.end();
     // A guarded restart closes the listener first and the lab's disposal can outlast it: nothing the process holds open then
     // keeps it up, and it must not end before its descriptor and lock are cleaned.
     const keepAlive = guarded ? setInterval(() => {}, 1000) : null;
@@ -1567,37 +1583,53 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
       if (disposalLeft) process.exit(0);
     }
   };
-  const checkpoint = () => {
-    if (stopping) return;
-    setProofPhase('checkpoint');
-    try {
-      aclTransaction(ctx, () => {
-        assertOwnLock(ctx, own);
-        const descriptor = readDescriptor(ctx);
-        if (descriptor.state !== 'valid' || JSON.stringify(descriptor.value) !== JSON.stringify(value)) publish(ctx, own, value);
-        const liveParent = checkParents(parents, () => readLock(ctx, true), parentNotes);
-        if (liveParent || hadLiveParent) lastActivity = Date.now();
-        hadLiveParent = liveParent;
-      });
-      if (Date.now() - lastActivity >= config.idleTimeoutMs) void stop('idle');
-    } catch (error) { void stop(`checkpoint ${error?.code ?? error?.name ?? 'unknown'} ${String(error?.stack ?? '').split('\n').slice(0, 3).join(' / ')}`); }
-    finally { setProofPhase(null); }
-  };
+  // Whether a refusal of the service's own files is one that ends when another program lets them go (#586).
+  const momentsOf = config.settleReads ? 'win32' : process.platform;
+  // Its look at its own lock and descriptor, at a checkpoint, before a request and as the lab's proof (tools/study-self-check.js).
+  // Each look is one synchronous proof phase.
+  const check = createSelfCheck({
+    look() {
+      setProofPhase('beforeRequest');
+      try { aclTransaction(ctx, () => { assertOwnLock(ctx, own); readDescriptor(ctx); }); }
+      finally { setProofPhase(null); }
+    },
+    checkpoint({ waiting }) {
+      setProofPhase('checkpoint');
+      try {
+        aclTransaction(ctx, () => {
+          assertOwnLock(ctx, own);
+          const descriptor = readDescriptor(ctx);
+          if (descriptor.state !== 'valid' || JSON.stringify(descriptor.value) !== JSON.stringify(value)) {
+            // The open and the write of the descriptor throw the system's own error: here alone it is told like a read's.
+            try { publish(ctx, own, value); }
+            catch (error) { if (momentsOf === 'win32' && ['EPERM', 'EBUSY'].includes(error?.code)) failFs(error); throw error; }
+          }
+          const liveParent = checkParents(parents, () => readLock(ctx, true), parentNotes);
+          if (liveParent || hadLiveParent) lastActivity = Date.now();
+          hadLiveParent = liveParent;
+        });
+      } finally { setProofPhase(null); }
+      // (Requests that waited for this very checkpoint are answered first: the next one may find the service idle.)
+      if (!waiting && Date.now() - lastActivity >= config.idleTimeoutMs) void stop('idle');
+    },
+    momentary: (error) => isMomentaryRefusal(error, momentsOf),
+    failed(who, error) { void stop(`${who} ${error?.code ?? error?.name ?? 'unknown'} ${String(error?.stack ?? '').split('\n').slice(0, 3).join(' / ')}`); },
+    confirm() {
+      // A committed restart says so (also while its stop is under way); any other stop is the refusal it always was.
+      if (restartCommitted) throw Object.assign(new Error('STUDY_RESTARTING'), { code: 'STUDY_RESTARTING' });
+      if (stopping) fail();
+    },
+    stopping: () => stopping,
+    delay: (took) => nextCheckpointDelay(config.checkpointMs, took ?? 0),
+  });
   try {
     const drillToken = randomBytes(32).toString('hex'), controlToken = randomBytes(32).toString('hex');
     instanceId = randomUUID();
     const health = { pid: own.pid, startTime: own.startTime, instanceId, storeIdentity: ctx.storeIdentity };
     server = await startDrillServer({ storeDir: ctx.root, token: drillToken, health, codeVersion: codeVersion ?? undefined,
       startGuard() { if (restartCommitted) throw Object.assign(new Error('STUDY_RESTARTING'), { code: 'STUDY_RESTARTING' }); },
-      beforeRequest() {
-        setProofPhase('beforeRequest');
-        try { aclTransaction(ctx, () => { assertOwnLock(ctx, own); readDescriptor(ctx); }); }
-        catch (error) { void stop(`request ${error?.code ?? error?.name ?? 'unknown'} ${String(error?.stack ?? '').split('\n').slice(0, 3).join(' / ')}`); throw error; }
-        finally { setProofPhase(null); }
-        // A committed restart says so (also while its stop is under way); any other stop is the refusal it always was.
-        if (restartCommitted) throw Object.assign(new Error('STUDY_RESTARTING'), { code: 'STUDY_RESTARTING' });
-        if (stopping) fail();
-      },
+      beforeRequest: () => check.admit(),
+      proof: () => { check.proveNow(); },
       onActivity() { lastActivity = Date.now(); },
       parentRegistry: { controlToken,
         // A stated boundary (#388 (1)): an attach whose body arrives after a stop began (past `beforeRequest`, while
@@ -1652,16 +1684,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     value = { schemaVersion: 1, ...health, drillToken, controlToken };
     if (config.publishDelayMs) { await sleep(config.publishDelayMs); if (stopping) return; }
     publish(ctx, own, value);
-    let lastCheckpointMs = 0;
-    const scheduleCheckpoint = () => {
-      timer = setTimeout(() => {
-        const started = Date.now();
-        checkpoint();
-        lastCheckpointMs = Date.now() - started;
-        if (!stopping) scheduleCheckpoint();
-      }, nextCheckpointDelay(config.checkpointMs, lastCheckpointMs));
-    };
-    scheduleCheckpoint();
+    check.start();
     process.once('SIGTERM', () => { void stop('SIGTERM'); });
     process.once('SIGINT', () => { void stop('SIGINT'); });
   } catch (error) { await stop(`startup ${error?.code ?? error?.name ?? 'unknown'}`); throw error; }

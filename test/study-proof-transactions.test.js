@@ -6,7 +6,7 @@ import path from 'node:path';
 import { ownedIdentityStatus } from '../engine/state.js';
 import {
   aclTransaction, withClientAclScope, markAclDirty, nextCheckpointDelay, memoizedStartTimeOf,
-  isStudyTransportFailure, shouldRetryLiveWait,
+  isStudyTransportFailure, shouldRetryLiveWait, proofErrno,
 } from '../tools/study-service.js';
 
 function countingProve() {
@@ -55,7 +55,7 @@ test('nextCheckpointDelay stretches only on win32 after a slow checkpoint', () =
 });
 
 // #249: cheaper proofs must not multiply the PowerShell children an idle service spawns.
-test('win32 checkpoints start at least 6 s apart after the first, however fast they were', () => {
+test('win32 checkpoints that succeed start at least 6 s apart after the first, however fast they were', () => {
   assert.equal(nextCheckpointDelay(1000, 0, 'win32'), 1000, 'the first checkpoint keeps its own delay');
   assert.equal(nextCheckpointDelay(50, 0, 'win32'), 50);
   assert.equal(nextCheckpointDelay(1000, 550, 'win32'), 5450, 'two ~260 ms proofs: 6 s start to start');
@@ -63,6 +63,16 @@ test('win32 checkpoints start at least 6 s apart after the first, however fast t
   assert.equal(nextCheckpointDelay(50, 100, 'win32'), 5900);
   assert.equal(nextCheckpointDelay(1000, 2100, 'win32'), 4200, 'two ~1 s proofs: unchanged from before #249');
   assert.equal(nextCheckpointDelay(8000, 100, 'win32'), 8000);
+});
+
+// #586: a proof that could not even look at the file names its errno; every other refusal of it is a verdict or a proof that
+// could not be run, and has none.
+test('the errno of a private-path proof is that of a file it could not look at, and of nothing else', () => {
+  assert.equal(proofErrno('proof-error-EPERM'), 'EPERM');
+  assert.equal(proofErrno('proof-error-EBUSY'), 'EBUSY');
+  for (const refusal of ['proof-error-unknown', 'proof-error-TypeError', 'proof-stat-EPERM', 'proof-acl', 'proof-shape', 'proof-powershell-null-ETIMEDOUT', 'proof-powershell-1-EPERM', 'type', 'uid', 'nlink', 'mode', null, undefined]) {
+    assert.equal(proofErrno(refusal), undefined, String(refusal));
+  }
 });
 
 test('live wait retries transport resets while the same owner is alive', () => {
