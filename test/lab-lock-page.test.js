@@ -944,20 +944,25 @@ test('why a tendency filled nothing goes with the reading it was said of; what i
 });
 
 test('a selection made after a read that failed takes that failure off the screen as it is made, not when its own answer comes (#574)', async (t) => {
-  const { page } = await heldHand(t);
-  const { state } = page.controller;
-  await page.controller.select('AA');
-  await page.settled();
-  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
-  await page.controller.back(0);
-  await page.settled();
-  assert.deepEqual([state.readError, page.$('lab-retry').hidden], ['LAB_FAILED', false]);
-  assert.ok(page.status().includes(labError('LAB_FAILED')));
-  const held = page.svc.hold('/api/lab/node');
-  page.press('상대 레인지');
-  await held.reached;
-  assert.deepEqual([page.status().includes(labError('LAB_FAILED')), page.$('lab-retry').hidden], [false, true], 'the failure before, and a button that would do nothing');
-  held.go();
-  await page.settled();
-  assert.ok(state.more?.extra);
+  for (const paints of [true, false]) {
+    const { page } = await heldHand(t);
+    const { state } = page.controller;
+    await page.controller.select('AA');
+    await page.settled();
+    page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+    await page.controller.back(0);
+    await page.settled();
+    assert.deepEqual([state.readError, page.$('lab-retry').hidden], ['LAB_FAILED', false]);
+    assert.ok(page.status().includes(labError('LAB_FAILED')));
+    const button = page.$('lab-retry');
+    const held = page.svc.hold('/api/lab/node');
+    const mend = paints ? null : page.breakPaint('lab-retry');
+    page.press('상대 레인지');
+    await held.reached;
+    assert.deepEqual([page.status().includes(labError('LAB_FAILED')), button.hidden], [false, true], `the failure before, and a button that would do nothing, painted: ${paints}`);
+    mend?.({ paint: false });
+    held.go();
+    await page.settled();
+    assert.ok(state.more?.extra);
+  }
 });

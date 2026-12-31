@@ -1469,7 +1469,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const said = () => `${screenWaits()}|${state.readError}|${Boolean(state.retryContent)}`;
     const before = said();
     supersede();
-    if (said() !== before) emit();
+    // (Its button by itself first, as with a tab's own retry: the paint may not get that far.)
+    if (said() !== before) { offScreen('retry'); emit(); }
     const mine = turn;
     return enqueue(async () => {
       if (mine !== turn) return;
