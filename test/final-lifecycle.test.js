@@ -61,6 +61,21 @@ test('a pause click locks the table until the pause settles, and closing the men
  assert.equal(dom.$('table-lock').hidden,true);
 });
 
+// #499 A: the table page's document belongs to one game (its address names it), and leaving the game takes the
+// document away, so an answer it still waits for has no screen to paint. Here for the participant page.
+test('#499 the participant page never leaves one game\'s document in place for another',async()=>{
+ const dom=elements(),source=fs.readFileSync(new URL('../server/public/join.js',import.meta.url),'utf8');let state;
+ const context={...dom,sessionStorage:{getItem:()=> 'fixture'},fetch:async()=>({ok:true,json:async()=>state}),polling:false,fails:0,latest:null,tableIdentity:null,summaryIdentity:null,finalSummary:null,finalPanelKey:null,tableGame:null,binds:0,paintFinal(){},loadSummary(){},paintProvider(){},paintWaiting(){},bindBridge(){context.binds+=1;},repaintContext(){}};
+ vm.createContext(context);vm.runInContext(source.slice(source.indexOf('async function poll()'),source.indexOf("$('join-form').onsubmit")),context);
+ const poll=async({gameId='one',gameEpoch='epoch',viewerGeneration=1,playerId='h1',status='ended'}={})=>{state={me:{roomRole:'seated',playerId,viewerGeneration},room:{status:'locked'},game:{state:status,gameId,gameEpoch,final:null}};await context.poll();assert.equal(context.fails,0);return dom.$('table');};
+ for(const [label,change,src] of [['another game',{gameId:'two',gameEpoch:'next'},/appGame=two&epoch=next/],['another epoch',{gameEpoch:'next'},/appGame=one&epoch=next/],['another viewer generation',{viewerGeneration:2},/appGame=one&epoch=epoch/],['no seat',{playerId:null},null],['the lobby',{status:'lobby'},null]]) {
+  const record=await poll();assert.match(record.src,/appGame=one&epoch=epoch&terminal=1$/);
+  assert.equal(await poll(),record,'the same game keeps its document');
+  const binds=context.binds,next=await poll(change);
+  assert.notEqual(next,record,label);assert.equal(context.binds,binds+1,label);
+  if(src)assert.match(next.src,src,label);else assert.equal(next.getAttribute('src'),null,label);
+ }
+});
 // #486: a poll can carry a null epoch (the app could not read the state file at that moment). A frame attached with it
 // is refused for good, and the lobby does not attach the same game twice.
 test('#486 the lobby attaches the table once the game epoch is known, and keeps it when a later poll has none',()=>{

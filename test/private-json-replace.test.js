@@ -87,6 +87,13 @@ test('#486 replacements at every open but the last still give the last file, and
   assertRefused(duringOpens(file, (n) => replaceFile(file, { n }), () => readPrivateJson(file)), ATTEMPTS, 'never settles');
 });
 
+test('#451 a private JSON read that may look once refuses a file that is replaced under it', () => {
+  const { file } = fixture();
+  const read = () => readPrivateJson(file, 1024, 1);
+  assertRefused(duringOpens(file, [() => replaceFile(file, { n: 1 })], read), 1, 'replaced');
+  assert.deepEqual(duringOpens(file, [], read).value, { n: 1 });
+});
+
 // Each shape is refused where it is first seen: at the first look, and at the second one after a plain replacement.
 const linkTo = (file) => fs.linkSync(file, `${file}.link-${asides += 1}`);
 const big = (n) => ({ n, pad: 'x'.repeat(200) });
