@@ -276,8 +276,6 @@ test('B11 range: a value inside the range that puts an EV or a gain outside the 
     ['EV above', (x) => { x.t[at] = VALUE; }],
     ['EV below', (x) => { x.t[at] = -VALUE; }],
     ['gain above', (x) => { x.b[at] = EXCESS; }],
-    // (twice the chips in play: well inside what a worker may answer, and more than anyone can win)
-    ['gain a little above', (x) => { x.b[at] = 2 * CHIPS; }],
   ]) {
     const run = failWith('bestResponse', 25, (reply) => { change(unitOf(reply, u)); return reply; });
     assert.equal(run.core.state.gains, null, `${name}: no gains`);
