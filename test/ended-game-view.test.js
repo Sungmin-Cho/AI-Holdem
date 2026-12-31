@@ -29,12 +29,12 @@ function dealt() {
   state.sessionToken = TOKEN;
   return state;
 }
-// p2 and the host fold, so a finished hand has cards its showdown did not turn over.
+// p2 and the guest fold, so a finished hand has a bot's and a participant's cards its showdown did not turn over.
 function playOut(state) {
   let next = state;
-  for (let step = 0; !legalFor(next).handOver; step += 1) {
+  while (!legalFor(next).handOver) {
     const { toAct, canCheck } = legalFor(next);
-    next = applyAction(next, toAct, step < 2 ? 'fold' : canCheck ? 'check' : 'call').state;
+    next = applyAction(next, toAct, ['p2', 'h1'].includes(toAct) ? 'fold' : canCheck ? 'check' : 'call').state;
   }
   return next;
 }
@@ -135,9 +135,9 @@ for (const [name, build] of CASES) {
       assert.deepEqual(answer.body.log, live ? [{ seq: 1, text: 'blinds' }] : [], `${label}: the log is as it was saved`);
     }
     if (live) {
-      assert.ok(hiddenFrom('h1', live, engine).length >= 4, 'the case has cards to hide');
-      const own = (live.hand ?? live.lastHand).holes.h1;
-      assert.ok(own.every((card) => shows(JSON.stringify(viewFor(live, 'h1')), card)), 'and the search finds a card that is shown');
+      const { h1, user } = (live.hand ?? live.lastHand).holes;
+      assert.ok(h1.every((card) => hiddenFrom('user', live, engine).includes(card)), 'the case has the participant\'s cards to hide');
+      assert.ok(user.every((card) => shows(JSON.stringify(viewFor(live, 'user')), card)), 'and the search finds a card that is shown');
     }
     assert.deepEqual(bytesOf(h.dir), before, 'no file of the ended game changes');
   });

@@ -45,7 +45,7 @@ async function boot(t, { state = 'ended', session = null, summaryCache } = {}) {
     snapshot: () => {
       world.count += 1;
       const gameEpoch = world.reads?.length ? (world.reads.length > 1 ? world.reads.shift() : world.reads[0]) : world.epoch;
-      return { gameId: GAME, gameEpoch, state: world.state };
+      return { gameId: manager.current.gameId, gameEpoch, state: world.state };
     },
     session: session ? { loop: Object.assign(session.loop, {
       skipHandResult: (handNo) => { calls.skip.push(handNo); return { skipped: true }; },
@@ -62,7 +62,16 @@ async function boot(t, { state = 'ended', session = null, summaryCache } = {}) {
     const response = await fetch(url, { method: payload ? 'POST' : 'GET', headers: headers(over), ...(payload ? { body: JSON.stringify(payload) } : {}) });
     return { status: response.status, body: await response.json() };
   };
-  return { app, world, calls, manager, call, headers, epoch, sessionDir };
+  // The same request with its body in two parts: `change` runs once the first check is made, before the rest.
+  const late = async (route, change) => {
+    const before = world.count, body = JSON.stringify(route.body());
+    const answer = await postSplit(`${app.origin}/api/game/${GAME}/${route.name}`, headers(), body.slice(0, 5), body.slice(5), async () => {
+      while (world.count === before) await new Promise((resolve) => setTimeout(resolve, 5));
+      change();
+    });
+    return { status: answer.status, body: JSON.parse(answer.text) };
+  };
+  return { app, world, calls, manager, call, late, headers, epoch, sessionDir };
 }
 async function bootLive(t, { training = [], state = 'finalizing' } = {}) {
   const relay = await fakeRelay({ snapshotExtra: { training } });
@@ -94,6 +103,11 @@ test('#499 every one-shot host route answers an unread epoch 503 and another gam
       h.world.epoch = OTHER_EPOCH;
       assert.deepEqual(await h.call(route), STALE, `${route.name}: another epoch`);
       h.world.epoch = h.epoch;
+      for (const [value, want] of [[null, RETRY], [OTHER_EPOCH, STALE]]) {
+        h.world.reads = [value, h.epoch];
+        assert.deepEqual(await h.call(route), want, `${route.name}: the first check refuses by itself`);
+        h.world.reads = null;
+      }
     }
   }
   assert.deepEqual(live.calls, { skip: [], interrupt: [] });
@@ -116,17 +130,22 @@ test('#499 the checks after the work answer the same way, and say nothing of the
       assert.deepEqual(await h.call(route), want, `${route.name}: ${value === null ? 'unread' : 'another epoch'} at the end`);
       h.world.reads = null;
     }
+    // Each of these reads decides by itself: one that fails is not made good by the next. (The quiz has a
+    // read for the app's state alone; its checks are taken one at a time below.)
+    if (route !== QUIZ) for (let at = 0; at < last; at += 1) for (const [value, want] of [[null, RETRY], [OTHER_EPOCH, STALE]]) {
+      h.world.reads = [...Array(at).fill(h.epoch), value, h.epoch];
+      assert.deepEqual(await h.call(route), want, `${route.name}: ${value === null ? 'unread' : 'another epoch'} at read ${at + 1} only`);
+      h.world.reads = null;
+    }
   }
 });
 
 test('#499 a quiz body that arrives while the epoch is unread is told to ask again', TIMEOUT, async (t) => {
   const h = await boot(t);
-  for (const [route, body] of [[QUIZ, QUIZ.body()], [QUIZ_ANSWER, QUIZ_ANSWER.body()]]) {
-    for (const [value, want] of [[null, RETRY], [OTHER_EPOCH, STALE]]) {
-      h.world.reads = [h.epoch, value];
-      assert.deepEqual(await h.call(route, { body }), want, route.name);
-      h.world.reads = null;
-    }
+  for (const route of [QUIZ, QUIZ_ANSWER]) for (const [value, want] of [[null, RETRY], [OTHER_EPOCH, STALE]]) {
+    // Only the first read once the body is in: a check made before the body would miss it.
+    assert.deepEqual(await h.late(route, () => { h.world.reads = [value, h.epoch]; }), want, route.name);
+    h.world.reads = null;
   }
 });
 
@@ -176,16 +195,7 @@ test('#499 skip-result looks at the game again once its body is in, and never sk
   const h = await bootLive(t, { state: 'playing' });
   const nextCalls = [];
   const nextLoop = { skipHandResult: (handNo) => { nextCalls.push(handNo); return { skipped: true }; } };
-  const url = `${h.app.origin}/api/game/${GAME}/skip-result`;
-  const late = async (change) => {
-    const before = h.world.count;
-    const body = JSON.stringify({ handNo: 1 });
-    const answer = await postSplit(url, h.headers(), body.slice(0, 5), body.slice(5), async () => {
-      while (h.world.count === before) await new Promise((resolve) => setTimeout(resolve, 5));
-      change();
-    });
-    return { status: answer.status, body: JSON.parse(answer.text) };
-  };
+  const late = (change) => h.late(SKIP, change);
   const current = h.manager.current, session = h.manager.session;
   const restore = () => { h.manager.current = current; h.manager.session = session; h.world.epoch = h.epoch; };
   assert.deepEqual(await late(() => {

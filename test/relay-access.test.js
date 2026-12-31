@@ -281,10 +281,11 @@ test('no denial, capability or error carries the session token, pid, port or sta
 // #499 B: the engine and the relay replace state.json and lock.json whole, so a read of either can
 // meet one ordinary replacement between any two of its steps. Only that shape is read again.
 const FS_STEPS = ['lstatSync', 'openSync', 'fstatSync', 'readSync', 'closeSync'];
+const START = 50_000; // the app has run for a while
 // Counts the file steps one read of `file` takes, and runs `before[step](n)` ahead of the nth call. The
 // clock the reads look at stands still unless a case moves it, so a slow machine reaches no time limit.
 function watchReads(t, file, before = {}) {
-  const steps = [], fds = new Set(), seen = {}, clock = { now: 0 };
+  const steps = [], fds = new Set(), seen = {}, clock = { now: START };
   t.mock.method(performance, 'now', () => clock.now);
   let changing = false; // the change itself may read the same file
   for (const name of FS_STEPS) {
@@ -347,10 +348,10 @@ test('#499 a name that never holds still is refused after five opens, and a slow
     assert.equal(watch.openFds(), 0);
     t.mock.restoreAll();
   }
-  // [what the time passes in, the clock after it, the opens the one second leaves]
+  // [what the time passes in, how much has passed by its nth, the opens the one second leaves]
   for (const [step, at, opens] of [['openSync', (n) => 600 * n, 2], ['lstatSync', (n) => [0, 999, 1000][n - 1], 2], ['lstatSync', (n) => [0, 1000][n - 1], 1]]) {
     const r = rig();
-    const pass = (name) => (n) => { if (name === step) watch.clock.now = at(n); if (name === 'openSync') replaceSame(r.session.lockPath); };
+    const pass = (name) => (n) => { if (name === step) watch.clock.now = START + at(n); if (name === 'openSync') replaceSame(r.session.lockPath); };
     const watch = watchReads(t, r.session.lockPath, { lstatSync: pass('lstatSync'), openSync: pass('openSync') });
     assertDenied(await denial(r.access.capture().use(r.request(), r.send)), 'LOCK_BAD', r);
     assert.equal(watch.seen.openSync, opens, `no open starts once the second is over (${step})`);

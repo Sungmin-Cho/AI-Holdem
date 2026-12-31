@@ -157,9 +157,10 @@ async function poll() {
     if (!$('waiting').hidden) paintWaiting(state);
     const identityOf = (gameEpoch) => inGame && state.game?.gameId && gameEpoch
       ? `${state.game.gameId}:${gameEpoch}:${state.me.viewerGeneration}` : null;
-    // #499: a poll without an epoch could not read it just now, which says nothing against the table that is
-    // shown (the lobby's rule, #486). Another game, viewer or seat still takes that table away.
-    const kept = !state.game?.gameEpoch && tableIdentity !== null && identityOf(tableGame?.gameEpoch) === tableIdentity;
+    // #499: a poll without an epoch could not read it just now, which says nothing against the live table that
+    // is shown (the lobby's rule, #486): its stream asks again by itself. Another game, viewer or seat still takes
+    // it away. The screen of a game that is over stops asking after a few failures, so it is opened again instead.
+    const kept = !state.game?.gameEpoch && !['completed','ended'].includes(state.game?.state) && tableIdentity !== null && identityOf(tableGame?.gameEpoch) === tableIdentity;
     const identity = kept ? tableIdentity : identityOf(state.game?.gameEpoch);
     if (identity !== tableIdentity) {
       // Remove the old document and its SSE/card/receipt state before any new game.
