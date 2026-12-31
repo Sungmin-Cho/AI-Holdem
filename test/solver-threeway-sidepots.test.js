@@ -3,6 +3,7 @@
 // solver-threeway-engine.test.js, whole solves against counting deals in solver-threeway-reference.test.js.)
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { scoreCards } from '../shared/poker-eval.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { NODE } from '../training/solver/kernel-base.js';
@@ -14,7 +15,7 @@ import { createTerminals } from '../training/solver/threeway-terminals.js';
 import { THREEWAY_TREES } from '../training/solver/threeway-tree.js';
 import { SIDE_VALUES, hasSidePot, settle, threewayModel, threewayTables } from '../training/solver/threeway-utility.js';
 import { spec } from './helpers/solver-kernel-fixtures.mjs';
-import { cellsOf, decisionsOf, farthest, handsOf, ints, random, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { EMPTY_SEAT, cellsOf, decisionsOf, even, farthest, handsOf, ints, random, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 import { takenBack } from './helpers/solver-threeway-reference.mjs';
 
 const LOW = ['8s', '3d', '4c', '7h', '2s'];
@@ -128,6 +129,27 @@ test('... and the same strategies are worth the same and gain the same under bot
   }
 });
 
+test('the empty seat of a game of two has nothing in the table of chips, as in the model', () => {
+  for (const alive of [3, 5, 6]) {
+    const absent = [0, 1, 2].find((p) => !((alive >> p) & 1));
+    const spot = makeThreeway({ street: 'river', board: ints(LOW), pot: 9, stacks: even(17), hands: [0, 1, 2].map((p) => (p === absent ? EMPTY_SEAT : handsOf([['AsAd'], ['KsKd'], ['QsQd']][p]))), sizes: THREEWAY_TREES.small, alive, held: 4 });
+    const model = threewayModel(spot);
+    const { chips } = threewayTables(spot);
+    let ends = 0;
+    spot.templateSet.templates.forEach((T, t) => {
+      for (let node = 0; node < T.size; node += 1) {
+        if (T.kind[node] !== NODE.FOLD && T.kind[node] !== NODE.SHOWDOWN) continue;
+        ends += 1;
+        const commit = Array.from(T.commitAt.subarray(3 * node, 3 * node + 3));
+        // Shared equally by who is in, or all of it for the one who is left.
+        for (const p of [0, 1, 2]) assert.ok(Math.abs(chips[t][5 * node + p] - model.value(p, commit, T.aliveAt[node], T.aliveAt[node])) <= 1e-12, `${alive}, ${commit}, player ${p}`);
+        assert.equal(chips[t][5 * node + absent], 0);
+      }
+    });
+    assert.ok(ends > 5);
+  }
+});
+
 // ------------------------------------------------------------ the pairs of hands behind every order
 /** `count` different hands out of `cards`, with weights in (0, 1]. */
 function randomHands(rnd, cards, count) {
@@ -199,6 +221,26 @@ for (const [name, board, few, count] of [['a dry board', ['Ks', '9d', '4c', '7h'
     assert.ok(zeros > 1000 && came.size >= 60, `${zeros} ${came.size}`);
   });
 }
+test('a pair of hands that is hardly ever there counts in each of the three orders that a side pot tells apart', () => {
+  // Player 0 has a pair of nines. The one with less beats it with kings a millionth of the time, and its other hand shares a nine with it;
+  // of the third player's hands one shares the eight, and one, a millionth as well, is weaker, as strong or stronger. That is a pair of
+  // 1e-12 of the reaches, less than rounding may leave of nothing.
+  const board = ['Ks', '9d', '4c', '7h', '2d'];
+  for (const [other, order] of [['6c5c', [1, 2, 0]], ['9c8c', [0, 1, 0]], ['Qc9h', [0, 2, 1]]]) for (const short of [1, 2]) for (const looks of [0, 16384]) {
+    const deep = 3 - short;
+    const hands = [handsOf(['9s8s'])];
+    hands[short] = handsOf(['9s6d', 'AhKd'], [1, 1e-6]);
+    hands[deep] = handsOf(['8s5d', other], [1, 1e-6]);
+    const terminals = createTerminals({ hands, board: ints(board), general: true, sided: true, looks });
+    const strength = []; [strength[0], strength[short], strength[deep]] = order;
+    const [W, V] = [best(strength, [0, 1, 2]), best(strength, [0, deep])];
+    const out = new Float64Array(1);
+    const left = new Float64Array(1);
+    terminals.sideOutcomes(0, short, sideValues(0, short, 1 | (1 << deep), (w, v) => (w === W && v === V ? 1 : 0)), hands[1].weight, hands[2].weight, left, terminals.tableFor([]), out, false);
+    assert.ok(Math.abs(out[0] - 1e-12) <= 1e-14, `${other}, ${short} short, ${looks}: ${out[0]}`);
+  }
+});
+
 /**
  * The values sideOutcomes is given for player pl, from a value of (who wins the main pot, who wins the side pot). Written out here as
  * the strengths of pl's own hand and the two others': `a` first, the short one's unless that is pl.
@@ -328,6 +370,33 @@ test('which of the two games it is goes by whole ten-thousandths of a big blind'
   }
   // Nothing to play for besides: asked for either way it is one description.
   assert.equal(describeThreeway(normalizeThreewaySpot({ ...SPOT, stacks: [6, 6, 12.5] })), describeThreeway(normalizeThreewaySpot({ ...one, stacks: [6, 6, 12.5] })));
+});
+
+test('a spot of version 1 has the tree it had, and solves to what it did', () => {
+  // Taken from the code before side pots (62946efe): the hash of the templates, and the values and gains after a few iterations.
+  const before = [
+    ['river', 'large', [23.7, 23.7, 23.7], false, 'e03c2dc1623e5e40', [5.324058295, -2.415360782, -2.908697513], [0.523370913, 0.921636723, 1.092504483]],
+    ['river', 'medium', [8.1, 7.4, 8.1], false, 'a9316ebbd080fd05', [4.712625745, -2.247108761, -2.465516984], [0.821338346, 0.329908457, 0.343790354]],
+    ['river', 'medium', [7.4, 8.1, 8.1], true, 'a9316ebbd080fd05', [2.726192307, -1.536703608, -1.654985872], [0.178184822, 0.089371894, 0.192166874]],
+    ['turn', 'small', [6.1, 6.1, 9], false, '3f5d3b2bf5a1624a', [4.743787807, -2.129242091, -2.614545716], [0.503341964, 0.342533416, 0.262265791]],
+    ['flop', 'small', [2.6, 2.6, 2.6], false, '0121b1a99658d821', [2.872633005, -0.378285633, -2.494347372], [0.56023142, 0, 0.533895717]],
+  ];
+  const ranges = [{ AA: 1, QJs: 0.3, '76s': 0.55 }, { JTs: 0.2, KQs: 1, '65s': 0.4 }, { 88: 1, A9s: 0.6, QTs: 0.7 }];
+  for (const [street, tree, stacks, prizes, hash, values, gains] of before) {
+    const what = `${street} ${tree} ${stacks}`;
+    const utility = { kind: 'icm', stacks: [...stacks, 14], starts: [...stacks.map((x, p) => Math.round((x + [2.5, 2.7, 2.73][p]) * 1e4) / 1e4), 14], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
+    const asked = { schemaVersion: 1, kind: 'threeway', street, board: ['Ks', '9d', '4c', '7h', '2s'].slice(0, { flop: 3, turn: 4, river: 5 }[street]), pot: 7.93, stacks, ranges, tree, line: null, observed: null, ...(prizes ? { utility } : {}) };
+    const spot = prepareThreewaySpot(asked);
+    // Where the two smallest stacks are the same, version 2 asks for the same spot.
+    if (new Set([...stacks].sort((a, b) => a - b).slice(0, 2)).size === 1) assert.equal(prepareThreewaySpot({ ...asked, schemaVersion: 2, sidePot: 'exact' }).description, spot.description, what);
+    const { templates, root } = spot.templateSet;
+    const listed = templates.map((T) => [...[T.kind, T.player, T.childStart, T.childCount, T.kids, T.aliveAt, T.commitAt, T.exitIndex, T.exitTemplate].map((list) => Array.from(list)), T.meta]);
+    assert.equal(createHash('sha256').update(JSON.stringify([root, listed])).digest('hex').slice(0, 16), hash, what);
+    const { solver } = createLocalThreeway({ spot });
+    for (let it = 0; it < (street === 'flop' ? 1 : 6); it += 1) solver.iterate();
+    const now = solver.gains();
+    assert.ok(farthest(now.values, values) <= 1e-8 && farthest(now.gains, gains) <= 1e-8, `${what}: ${now.values}; ${now.gains}`);
+  }
 });
 
 test('no spot with a side pot is solved in the lab yet, and none is told the time of another', () => {

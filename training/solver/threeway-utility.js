@@ -170,6 +170,7 @@ export function threewayTables(spot, { general: asked = false } = {}) {
         table[5 * node + 4] = side;
         if (alive === 7) continue;
         for (let p = 0; p < 3; p += 1) {
+          if (!((spot.alive >> p) & 1)) continue; // (The empty seat of an oracle game has nothing.)
           let even = -base - commit[p];
           if (sureTo === p) even += sure;
           if ((alive >> p) & 1 && main > 0) even += main / 2;

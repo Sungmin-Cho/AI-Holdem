@@ -56,7 +56,7 @@ export const THREEWAY_VIEW = Object.freeze({
   // Where a pot has a side pot. In chips the two parts together are no more than the pot, and with three left there is no part that is
   // equal: no more than the above. Two left, of which one has put in less: an equal part is up to half of D away from the start, 2,933 for the
   // third: 12,482 with the last products and sums, 1.8e-8 D over 1e-4. In prize money the pairs of which the one with less has the best hand
-  // are three parts more (19,447, 29,853 and 19,447: threeway-terminals.js), 122,587 with the rest: 1.8e-7 D over 1e-4, which could show.
+  // are three parts more (19,449, 29,857 and 19,449: threeway-terminals.js), 122,595 with the rest: 1.8e-7 D over 1e-4, which could show.
   // Such a spot, a tournament with a side pot at some end, asks twice the share: 0.00072 BB.
   facingShare: 1e-4,
   sideFacingShare: 2e-4,

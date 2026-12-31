@@ -8,8 +8,9 @@ import { rangeHands } from '../training/solver/ranges.js';
 import { SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { THREEWAY_VIEW, createThreewaySolution } from '../training/solver/threeway-solution.js';
 import { createLocalThreeway } from '../training/solver/threeway-split.js';
-import { makeThreeway } from '../training/solver/threeway-spot.js';
+import { makeThreeway, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES } from '../training/solver/threeway-tree.js';
+import { hasSidePot } from '../training/solver/threeway-utility.js';
 import { even, decisionsOf, handsOf, ints, random, within, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 import { playOut } from './helpers/solver-threeway-reference.mjs';
 
@@ -40,8 +41,10 @@ function pathsOf(spot, cards) {
   return out;
 }
 
-// The least share a hand must meet to have a value: in prize money with a side pot twice the usual.
-const leastOf = ({ utility, stacks }) => (utility !== null && new Set(stacks).size > 1 ? 2e-4 : 1e-4);
+// The least share a hand must meet to have a value: in prize money twice the usual where a showdown of all three has a side pot, which is
+// one that they come to with different amounts in.
+const leastOf = ({ utility, templateSet }) => (utility !== null && templateSet.templates.some((T) => Array.from(T.kind)
+  .some((kind, node) => kind === NODE.SHOWDOWN && T.aliveAt[node] === 7 && new Set(T.commitAt.subarray(3 * node, 3 * node + 3)).size > 1)) ? 2e-4 : 1e-4);
 
 /** Everything numbers(path) says, by going through every deal of three hands. */
 function counter(spot, solver) {
@@ -413,6 +416,21 @@ test('and so does what a hand can meet, where nearly all of a range is blocked',
     const aces = [...spot.hands[2].cls].findIndex((cls) => HAND_CLASSES[cls] === 'AA');
     near(facing[aces] / (sum([...reach[0]]) * sum([...reach[1]])), 1e-4, 2.1e-10, 'the share');
     assert.deepEqual([held[aces], valued[aces]], [true, shown], `${other}`);
+  }
+});
+
+test('in prize money twice the share is asked where a showdown has a side pot, and not wherever the stacks differ', async () => {
+  // A share of 1.52e-4. In `small` no line comes to a showdown of all three with more in from two of them than from the third.
+  const asked = { schemaVersion: 2, sidePot: 'exact', kind: 'threeway', street: 'river', board: ['Ac', 'Ad', '9h', '3s', '8c'], pot: 4, stacks: [21, 20, 21], ranges: [{ AA: 1, KK: 1 }, { AJs: 0.8889, QQ: 0.0037 }, { AJs: 0.8889, TT: 0.0037 }],
+    line: null, observed: null, utility: { kind: 'icm', stacks: [21, 20, 21], starts: [22, 22, 22], payouts: [5000, 3000, 2000], seats: [0, 1, 2] } };
+  for (const [tree, sided, shown] of [['small', false, true], ['medium', true, false]]) {
+    const spot = prepareThreewaySpot({ ...asked, tree });
+    const { solver } = createLocalThreeway({ spot });
+    solver.iterate();
+    const { facing, reach, held, valued } = await createThreewaySolution({ spot, solver }).numbers([]);
+    const aces = [...spot.hands[0].cls].findIndex((cls) => HAND_CLASSES[cls] === 'AA');
+    near(facing[aces] / (sum([...reach[1]]) * sum([...reach[2]])), 1.521111e-4, 1e-9, 'the share');
+    assert.deepEqual([hasSidePot(spot), leastOf(spot), held[aces], valued[aces]], [sided, sided ? 2e-4 : 1e-4, true, shown], tree);
   }
 });
 

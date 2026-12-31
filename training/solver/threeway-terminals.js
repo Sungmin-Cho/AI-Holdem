@@ -54,7 +54,8 @@ const EXACT_BELOW = 1e-3;
  *   what one of them is more than it was before                                                                     22,325
  * A showdown takes one or two of these from another; with those subtractions that is up to 11,733. The largest, 22,325, is 2.5e-12.
  * Where there is a side pot (sideParts) the pairs of the one hand that is contended with alone, 5,866, less what is in them of the pairs
- * so far, 4,540, less what q has grown by, 9,041: 19,447; and that taken from two of the first kinds again, 29,853, which is 3.3e-12.
+ * so far, 4,540, less what q has grown by, 9,041: 19,449 with the two subtractions; and that taken from two of the first kinds again, 29,857,
+ * which is 3.3e-12.
  */
 const NOTHING = 4e-12;
 /**

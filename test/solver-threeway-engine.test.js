@@ -86,7 +86,7 @@ function playBoth({ behind, cards, choose, menu = MENU, seen = {} }) {
       const strength = table.ids.map((id) => (T.kind[node] === NODE.SHOWDOWN ? scoreCards([...holes[id], ...board].map(cardInt)) : 1));
       const expected = stacksAt(behind, pot, commit, alive, strength);
       // (An odd chip of a pot that is shared goes to one of the winners.)
-      table.stacks().forEach((stack, p) => assert.ok(Math.abs(stack - expected[p]) <= 2, `${where}: the engine leaves ${table.stacks()}, the tree ${expected}`));
+      table.stacks().forEach((stack, p) => assert.ok(Math.abs(stack - expected[p]) < 1, `${where}: the engine leaves ${table.stacks()}, the tree ${expected}`));
       const { side, sure } = settle(pot, commit, alive);
       if (T.kind[node] === NODE.SHOWDOWN) count(side > 0 ? 'side pot' : sure > 0 ? 'left over' : 'one pot');
       return { stacks: table.stacks(), commit, alive, line };
@@ -174,6 +174,14 @@ test('a bet of less than a big blind is possible all in, and who has yet to act 
   const { commit } = playBoth({ behind: [5000, 20_000, 20_000], cards: LADDER, choose: written(['allin', 'call', 'call', 'check', 'check', 'check', 'check'], offered) });
   assert.deepEqual(commit, [5000, 5000, 5000]);
   assert.match(offered[1], /^1:fold call0\.5 .*allin2$/);
+});
+
+test('after an opening all-in of less than a big blind the least raise is a big blind more, where the menu asks for less', () => {
+  // (A raise of 0.1 of the pot is less than that. The pot is 3.)
+  const menu = { 3: sizes([0.33], [0.1], 2), 2: sizes([0.33], [0.1], 2) };
+  const offered = [];
+  const { commit } = playBoth({ behind: [1000, 100_000, 100_000], cards: LADDER, menu, choose: written(['allin', 1.1, 'call', 'check', 'check', 'check', 'check'], offered) });
+  assert.deepEqual([offered[1], commit], ['1:fold call0.1 raise1.1', [1000, 11_000, 11_000]]);
 });
 
 test('a short all-in does not open the betting again; a full raise behind it does', () => {
