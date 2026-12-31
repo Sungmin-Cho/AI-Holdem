@@ -128,15 +128,17 @@ test('a solve given its factors is the solve that decomposes them, byte for byte
   }
 });
 
+/** Other factors that pass for these: the last owner class' first value is another, and that is not the class that is looked at. */
+function passingFor({ want, bytes }) {
+  const other = Uint8Array.from(bytes);
+  new Float64Array(other.buffer)[C * C * want.rank + (C - 1) * want.rank] *= 1.5;
+  return other;
+}
+
 test('the factors that were given are the ones that are read: others that pass for them give another result', () => {
   for (const [name, game, model] of CASES) {
-    const { want, key, bytes } = factorsOf(game, model());
-    // (the last owner class' first value: not of the class that is looked at)
-    const other = Uint8Array.from(bytes);
-    const values = new Float64Array(other.buffer);
-    const at = C * C * want.rank + (C - 1) * want.rank;
-    values[at] *= 1.5;
-    assert.notEqual(Buffer.compare(solved(game, model(), { key, bytes: other }).bytes, solved(game, model()).bytes), 0, name);
+    const own = factorsOf(game, model());
+    assert.notEqual(Buffer.compare(solved(game, model(), { key: own.key, bytes: passingFor(own) }).bytes, solved(game, model()).bytes), 0, name);
   }
 });
 
@@ -157,8 +159,9 @@ test('bytes that are not this model\'s factors are not used: the solve decompose
       const { bytes: got, made } = solved(game, model(), { key, bytes: given });
       assert.deepEqual([Buffer.compare(got, expected), made?.key, Buffer.compare(made?.bytes ?? new Uint8Array(0), bytes)], [0, key, 0], `${name}: ${what}`);
     }
-    // under another key they are another model's or another rule's: not used, and nothing is said to whoever asked for those
-    const { bytes: got, made } = solved(game, model(), { key: 'f'.repeat(64), bytes });
+    // under another key they are another model's or another rule's: not used (these would show in the result), and nothing is said
+    // to whoever asked for those
+    const { bytes: got, made } = solved(game, model(), { key: 'f'.repeat(64), bytes: passingFor({ want, bytes }) });
     assert.deepEqual([Buffer.compare(got, expected), made], [0, null], name);
   }
 });

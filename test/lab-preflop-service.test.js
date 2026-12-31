@@ -1724,6 +1724,7 @@ test('#614: factors kept in a broken file are not given to a solve: it is asked 
 test('#614: what is said of the factors is kept only as it was asked: under that key, the pinned bytes, once, by the solve in the place', async (t) => {
   const says = {
     'another key': ({ key }) => [{ key: 'f'.repeat(64), bytes: madeOf(key) }],
+    'another key, with its own pinned bytes': () => [{ key: 'f'.repeat(64), bytes: madeOf('f'.repeat(64)) }],
     'another length': ({ key }) => [{ key, bytes: madeOf(key, CHIP_FACTORS - 8) }],
     'one byte other': ({ key }) => { const bytes = madeOf(key); bytes[CHIP_FACTORS - 1] ^= 1; return [{ key, bytes }]; },
     'no bytes': ({ key }) => [{ key, bytes: 'factors' }],
@@ -1741,6 +1742,33 @@ test('#614: what is said of the factors is kept only as it was asked: under that
   await until(() => child.said.filter(({ event }) => event === 'factors').length === 2, 'both are said');
   const [name] = factorsFiles(twice);
   assert.equal(fs.readFileSync(path.join(twice.cache, name)).at(-1), parseInt(message.factors.key.slice(0, 2), 16));
+  // said again, or by a child that was given them: not written, though they are the pinned ones
+  const again = factorsLab(t, (post) => {
+    const job = stalled(post);
+    return { handle(message) {
+      job.handle(message);
+      if (message.type === 'preflopStart') for (let k = 0; k < 2; k += 1) post({ event: 'factors', key: message.factors.key, bytes: madeOf(message.factors.key), notices: 0 });
+    } };
+  });
+  const asked = (await again.service.preflopSolve(FOUR, () => {})).preflop.solveId;
+  let said = 0;
+  const second = again.made[0].hold(({ event }) => event === 'factors' && (said += 1) === 2);
+  await until(() => again.made[0].holding() === 1 && factorsFiles(again).length === 1, 'the first is kept, the second waits');
+  const file = path.join(again.cache, factorsFiles(again)[0]);
+  const taken = () => { const bytes = fs.readFileSync(file); fs.unlinkSync(file); return bytes; };
+  const kept = taken();
+  second();
+  await ticks(8);
+  assert.deepEqual(factorsFiles(again), []);
+  fs.writeFileSync(file, kept);
+  const given = (await again.service.preflopSolve({ ...FOUR, stacksBb: [20, 20, 20, 20], replace: asked }, () => {})).preflop.solveId;
+  const both = again.made[1].hold(({ event }) => event === 'factors');
+  await until(() => again.made[1].holding() === 2, 'it is about to say what it was given');
+  assert.equal(Buffer.compare(again.made[1].posted[0].factors.bytes, madeOf(again.made[1].posted[0].factors.key)), 0);
+  taken();
+  both();
+  await ticks(8);
+  assert.deepEqual([factorsFiles(again), await again.state(given)], [[], 'running']);
   // by a solve that was stopped meanwhile: let be
   const stopped = factorsLab(t, decomposing());
   const { solveId } = (await stopped.service.preflopSolve(FOUR, () => {})).preflop;
