@@ -1099,9 +1099,9 @@ test('a child not confirmed gone keeps a flop start and a preflop start from mak
   await until(async () => (await other.state(preId)) === 'running');
   const child = other.made.at(-1);
   child.unconfirmed = true;
-  assert.equal(await codeOf(other.service.solve({ spotId: other.flop, iterations: 2, replace: preId })), 'LAB_STUCK');
   const made = other.made.length;
-  assert.equal(child.terminateCalls, 1);
+  assert.equal(await codeOf(other.service.solve({ spotId: other.flop, iterations: 2, replace: preId })), 'LAB_STUCK');
+  assert.deepEqual([other.made.length, child.terminateCalls], [made, 1], 'no child beside the one not confirmed gone');
   child.lose();
   const flopAgain = await other.json('POST', 'solve', { spotId: other.flop, iterations: 2, replace: preId });
   assert.deepEqual([flopAgain.status, other.made.length], [200, made + 1]);
