@@ -11,6 +11,7 @@ import { NODE } from '../training/solver/kernel-base.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { buildTree } from '../training/solver/tree.js';
 import { makeThreeway } from '../training/solver/threeway-spot.js';
+import { createThreewaySolution } from '../training/solver/threeway-solution.js';
 import { createLocalThreeway } from '../training/solver/threeway-split.js';
 import { THREEWAY_TREES, buildThreewayTemplates } from '../training/solver/threeway-tree.js';
 import { spec } from './helpers/solver-kernel-fixtures.mjs';
@@ -125,25 +126,40 @@ for (const [street, stack, iterations, all, cards] of [['river', 17.23, 200, SEA
   }
 }
 
-test('what stands in the cells of a hand that holds a dealt card changes nothing', () => {
-  const board = boardOn('turn');
-  const three = makeThreeway({ street: 'turn', board: ints(board), pot: POT, stacks: even(9.11), hands: [0, 1, 1].map((p) => rangeOn(RANGES[p], board)), sizes: TREE });
-  const [clean, other] = [0, 1].map(() => createLocalThreeway({ spot: three }));
-  for (let it = 0; it < 3; it += 1) { clean.solver.iterate(); other.solver.iterate(); }
-  const [mine, theirs] = [clean.pages(), other.pages()];
-  const cells = { there: [], dealt: [] };
-  for (const [key, { address, player, actions }] of decisionsOf(three)) {
-    const { page, at } = cellsOf(three, address);
-    const { c1, c2 } = three.hands[player];
-    const dealt = ints(key.split(' ').filter((step) => /^[2-9TJQKA][shdc]$/.test(step)));
-    for (let i = 0; i < c1.length; i += 1) for (let a = 0; a < actions.length; a += 1) cells[dealt.includes(c1[i]) || dealt.includes(c2[i]) ? 'dealt' : 'there'].push([page, at + a * c1.length + i]);
-  }
-  assert.ok(cells.dealt.length > 1000 && cells.there.length > cells.dealt.length);
-  cells.dealt.forEach(([page, x], k) => { theirs.regrets[page][x] = 1 + (k % 7); theirs.sums[page][x] = 1 + (k % 5); });
-  for (let it = 0; it < 2; it += 1) { clean.solver.iterate(); other.solver.iterate(); }
-  for (const kind of ['regrets', 'sums']) for (const [page, x] of cells.there) if (!Object.is(mine[kind][page][x], theirs[kind][page][x])) assert.fail(`${kind} ${page} ${x}: ${mine[kind][page][x]} ${theirs[kind][page][x]}`);
-  assert.deepEqual(other.solver.gains(), clean.solver.gains());
-});
+// (On the flop one card is dealt after the other: a hand may hold either.)
+const SMALL = [['AsAd', 'KhQh', '6c5c'], ['KdQd', 'AhQs', '8d7s'], ['QcJd', 'JhTh', 'AsKh']];
+for (const [name, street, stacks, sizes, hands, dealt] of [
+  ['a turn', 'turn', even(9.11), TREE, [0, 1, 1].map((p) => rangeOn(RANGES[p], boardOn('turn'))), ['Qs']],
+  ['a flop with a side pot', 'flop', [1.2, 2.63, 2.63], THREEWAY_TREES.small, SMALL.map((combos) => handsOf(combos)), ['Qs', 'Ah']]]) {
+  test(`what stands in the cells of a hand that holds a dealt card changes nothing: ${name}`, async () => {
+    const three = makeThreeway({ street, board: ints(boardOn(street)), pot: POT, stacks, hands, sizes });
+    const [clean, other] = [0, 1].map(() => createLocalThreeway({ spot: three }));
+    for (let it = 0; it < 3; it += 1) { clean.solver.iterate(); other.solver.iterate(); }
+    const [mine, theirs] = [clean.pages(), other.pages()];
+    const cells = { there: [], held: [] };
+    for (const [key, { address, player, actions }] of decisionsOf(three)) {
+      const { page, at } = cellsOf(three, address);
+      const { c1, c2 } = three.hands[player];
+      const out = ints(key.split(' ').filter((step) => /^[2-9TJQKA][shdc]$/.test(step)));
+      for (let i = 0; i < c1.length; i += 1) for (let a = 0; a < actions.length; a += 1) cells[out.includes(c1[i]) || out.includes(c2[i]) ? 'held' : 'there'].push([page, at + a * c1.length + i]);
+    }
+    assert.ok(cells.held.length > 1000 && cells.there.length > cells.held.length, `${cells.held.length} ${cells.there.length}`);
+    cells.held.forEach(([page, x], k) => { theirs.regrets[page][x] = 1 + (k % 7); theirs.sums[page][x] = 1 + (k % 5); });
+    const same = async (when) => {
+      assert.deepEqual(other.solver.gains(), clean.solver.gains(), when);
+      // What is said of the first decision of each street, all three having checked.
+      const [a, b] = [clean, other].map(({ solver }) => createThreewaySolution({ spot: three, solver }));
+      for (let cards = 0; cards <= dealt.length; cards += 1) {
+        const path = dealt.slice(0, cards).flatMap((card) => [0, 0, 0, card]);
+        assert.deepEqual(await b.numbers(path), await a.numbers(path), `${when}: ${path}`);
+      }
+    };
+    await same('before another step');
+    for (let it = 0; it < 2; it += 1) { clean.solver.iterate(); other.solver.iterate(); }
+    for (const kind of ['regrets', 'sums']) for (const [page, x] of cells.there) if (!Object.is(mine[kind][page][x], theirs[kind][page][x])) assert.fail(`${kind} ${page} ${x}: ${mine[kind][page][x]} ${theirs[kind][page][x]}`);
+    await same('after it');
+  });
+}
 
 // The third player checks, and folds to a bet. Its hand (3h3d on K 9 4 7 2) loses to every hand of the other two and its
 // cards are in neither range: it takes nothing from the pot and blocks nothing. A value is counted from an equal share of
