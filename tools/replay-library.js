@@ -109,15 +109,17 @@ const sameLeaf = (a, b) => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every((k
 const replacedLeaf = (current) => (current && (isSafeFile(current) || isUnlinked(current)) ? busy() : unavailable());
 // #606: on Windows a name that is being renamed over is missing for a moment (35-200 ms measured on CI), with the
 // writer's temporary file (engine/state.js writeJsonAtomic, `<name>.<pid>.tmp`) beside it. A file that comes back
-// is a retry; one that does not is refused as before. One request spends at most ABSENT_RECHECK_MS on this over
-// all its files (a scan of many games counts it on the byte budget they share), and a temporary older than
-// WRITER_TEMP_FRESH_MS is a dead writer's: nothing is waited for.
+// is a retry; one that does not is refused as before. One call of the library spends at most ABSENT_RECHECK_MS
+// waiting for this over all its files (a scan of many games counts it on the byte budget they share), and a
+// temporary older than WRITER_TEMP_FRESH_MS is a dead writer's: nothing is waited for.
 const ABSENT_RECHECK_MS = 1000;
 const ABSENT_POLL_MS = 10;
 const WRITER_TEMP_FRESH_MS = 10_000;
-const WRITER_TEMP_RE = /^(.+)\.\d+\.tmp$/;
+// Only state.json is written over in place (a hand archive is written once), so only its absence at a first look
+// can be a live writer's.
+const WRITER_TEMP_RE = /^state\.json\.\d+\.tmp$/;
 // What one request has waited for absent files (`tally.waitedMs`); `signal` ends its waiting.
-const patienceFor = (signal = null, tally = {}) => ({ tally, writing: new Map(), signal });
+const patienceFor = (signal = null, tally = {}) => ({ tally, signal });
 
 function takeBudget(budget, bytes) {
   if (!budget) return;
@@ -531,7 +533,12 @@ export function createReplayLibrary(storeDir, options = {}) {
     const after = inspectChain(root, dirNames);
     if (after.missing || !sameChain(chain, after)) throw unavailable();
     const now = lstatOrNull(leaf);
-    if (now && isUnlinked(now)) throw replacementError(root, dirNames, chain, leaf);
+    if (now && isUnlinked(now)) {
+      const replaced = replacementError(root, dirNames, chain, leaf);
+      // A file the opener refused stays refused (#606): only a read, or an open that missed, is looked at again.
+      if (failure && failure.code !== 'ENOENT') replaced.absent = false;
+      throw replaced;
+    }
     if (failure) {
       if (failure.code === 'ENOENT') {
         if (!now) return null;
@@ -542,8 +549,7 @@ export function createReplayLibrary(storeDir, options = {}) {
       // only after the current leaf and its original ancestors passed inspection.
       if (failure.code === 'UNSAFE_PATH' && now && isSafeFile(now)) throw now.size > maxBytes ? overLimit() : busy();
       if (now && isSafeFile(now) && !sameLeaf(before, now)) throw now.size > maxBytes ? overLimit() : busy();
-      // A file the opener refused as unsafe stays refused, whatever the name answers now.
-      throw failure.code === 'TOO_LARGE' ? overLimit() : now || failure.code === 'UNSAFE_PATH' ? unavailable() : gone();
+      throw failure.code === 'TOO_LARGE' ? overLimit() : unavailable();
     }
     if (!now) throw gone();
     if (!isSafeFile(now)) throw unavailable();
@@ -551,28 +557,23 @@ export function createReplayLibrary(storeDir, options = {}) {
     return { bytes, stat: before };
   }
 
-  // The leaf names in `dir` a live writer's temporary stands beside, listed once a request.
-  async function beingWritten(dir, patience) {
-    let names = patience.writing.get(dir);
-    if (names) return names;
-    names = new Set();
-    patience.writing.set(dir, names);
+  // Whether a live writer's temporary for state.json stands in `dir`; the listing stops when the waiting would.
+  async function beingWritten(dir, until, signal) {
     try {
       let seen = 0;
       for await (const entry of await fs.promises.opendir(dir)) {
-        if ((seen += 1) > MAX_ENTRIES || patience.signal?.aborted) break;
-        const target = WRITER_TEMP_RE.exec(entry.name)?.[1];
-        if (!target) continue;
+        if ((seen += 1) > MAX_ENTRIES || signal?.aborted || clock.now() >= until) break;
+        if (!WRITER_TEMP_RE.test(entry.name)) continue;
         try {
-          if (Math.abs(clock.wall() - fs.lstatSync(path.join(dir, entry.name)).mtimeMs) < WRITER_TEMP_FRESH_MS) names.add(target);
+          if (Math.abs(clock.wall() - fs.lstatSync(path.join(dir, entry.name)).mtimeMs) < WRITER_TEMP_FRESH_MS) return true;
         } catch { /* renamed away since it was listed: the look after this finds the file */ }
       }
     } catch { /* no listing: nothing is known to be coming */ }
-    return names;
+    return false;
   }
 
   // Whether a file that just looked absent is there again, a file under the same directories. A file that was
-  // there a moment ago (`wasThere`) is waited for; otherwise only one a writer's temporary file says is coming.
+  // there a moment ago (`wasThere`) is waited for; otherwise only a state.json a writer's temporary says is coming.
   async function cameBack(root, dirNames, chain, fileName, { wasThere, patience }) {
     const dir = path.join(root, ...dirNames);
     const sameDirs = () => { const now = inspectChain(root, dirNames); return !now.missing && sameChain(chain, now); };
@@ -584,7 +585,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     const until = began + ABSENT_RECHECK_MS - (patience.tally.waitedMs ?? 0);
     let now = look();
     if (away(now) && began < until && sameDirs()) {
-      const coming = wasThere || (await beingWritten(dir, patience)).has(fileName);
+      const coming = wasThere || (fileName === 'state.json' && await beingWritten(dir, until, patience.signal));
       if (patience.signal?.aborted) throw aborted();
       now = look(); // the rename may have finished while the directory was listed
       while (coming && away(now) && clock.now() < until) {
@@ -664,6 +665,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     const found = [];
     for (const [at, gameId] of names.entries()) {
       if (at > 0 && at % YIELD_EVERY === 0) await yieldTurn();
+      if (patience.signal?.aborted) throw aborted();
       try {
         const session = lstatOrNull(path.join(sessionsPath, gameId));
         if (!session) continue;
