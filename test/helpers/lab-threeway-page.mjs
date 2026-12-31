@@ -290,7 +290,7 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
     const solve = { ...done, solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target, running, stopped, elapsedMs: iteration * 1000,
       ...(running ? { limitMs } : {}), ...rest, ...measured };
     const reached = measuredAt !== null && gains.maxGainShare <= GOAL;
-    const can = ['running', 'done'].includes(state) && running === (stopped === null) && Object.keys(rest).every((name) => SAID.has(name)) && iteration >= before.iteration && iteration <= target && Number.isInteger(target) && (stopped !== 'target' || iteration === target) && (stopped !== 'stopped' || iteration < target) && (stopped !== 'deadline' || solve.elapsedMs >= limitMs)
+    const can = ['running', 'done'].includes(state) && running === (stopped === null) && Object.entries(rest).every(([name, value]) => SAID.has(name) && value !== undefined) && iteration >= before.iteration && iteration <= target && (stopped !== 'target' || iteration === target) && (stopped !== 'stopped' || iteration < target) && (stopped !== 'deadline' || solve.elapsedMs >= limitMs)
       && (stopped === 'goal' ? reached && onTheWay === iteration : !(reached && onTheWay !== null && onTheWay === measuredAt))
       && (measuredAt === null || gains.maxGainShare === Math.max(...gains.gainShares)) && Object.keys(measured).every((name) => rest[name] === undefined || isDeepStrictEqual(rest[name], measured[name]));
     assert.ok(can, `no solve stands like this: ${JSON.stringify({ iteration, state, stopped, target, said: rest, measured, elapsedMs: solve.elapsedMs, from, before })}`);

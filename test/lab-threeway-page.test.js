@@ -1007,7 +1007,8 @@ test('the scripted solve of three stands as a real one can: measured where the s
   no(40, 'running', { ...within, stopped: 'goal' });
   no(40, 'done', { ...past, stopped: null });
   no(40, 'running', { ...past, iteration: 3 });
-  no(40, 'running', { ...past, target: null });
+  for (const target of [null, undefined]) no(40, 'running', { ...past, target });
+  no(240, 'done', { stopped: 'goal', maxGainShare: undefined });
   // One that did its last iteration has not been stopped: it is at its target.
   no(300, 'done', { ...past, stopped: 'stopped' });
   page.svc.stand(20, 'running', past);
