@@ -51,16 +51,14 @@ export const THREEWAY_CLASSES = Object.freeze({
 /** How many times faster two to five workers are than one; more count as five. A river is solved by one. */
 export const THREEWAY_SPEEDUP = Object.freeze({ flop: Object.freeze([1, 1.78, 2.58, 3.16, 3.75]), turn: Object.freeze([1, 1.84, 2.72, 3.53, 3.97]), river: Object.freeze([1]) });
 /**
- * How much longer an iteration is in a tournament spot than the chip times above say: what is below a fold counts too, and who wins it.
- * Those times are of the sums before issue 548. With the sums since, a tournament spot takes at most 2 times what the chip spot took
- * before, on the boards measured; where three cards of the board or more are of one rank, and many hands tie, up to 2.16 times (three aces,
- * on the turn and the river; no such flop was measured). On a river that everybody ties on it is 3 times; such a solve is one of
- * seconds, and the deadline holds for it as for all.
+ * How much longer an iteration is in a tournament spot than the chip times above say, by street: what is below a fold counts too, and who
+ * wins it. Those times are of the sums before issue 548; with the sums since, a tournament spot takes up to 1.9 times what the chip spot
+ * took before on the flop, 2.16 on the turn (three aces) and 2.3 on the river (two pairs, where many hands tie and the chip time above is
+ * somewhat short as well). The next tenth above; no flop on which many hands tie was measured, and it has the number of the turn. It was one
+ * number until this was measured: a river lasts seconds, and turns would have been refused for it. On a river that everybody ties on it is
+ * 3 times. It says whether a solve may start; what ends one that takes longer is its deadline.
  */
-export const THREEWAY_ICM_FACTOR = 2;
-export const THREEWAY_ICM_TRIPS_FACTOR = 2.2;
-/** Which of the two it is on a board (ints). */
-export const threewayIcmFactor = (board) => (board.some((card) => board.filter((other) => other >> 2 === card >> 2).length >= 3) ? THREEWAY_ICM_TRIPS_FACTOR : THREEWAY_ICM_FACTOR);
+export const THREEWAY_ICM_FACTOR = Object.freeze({ flop: 2.2, turn: 2.2, river: 2.4 });
 /** The gains are looked at every twentieth iteration: six traversals, and one iteration's work again. */
 const CHECKED = 1.16;
 
@@ -120,7 +118,7 @@ export function threewayEstimate(spot, { threads }, classes = THREEWAY_CLASSES) 
   const shape = { street, tree: spot.tree, ends: layout.ends, hands };
   const taken = threewayTaken(shape, classes);
   const { nanos, iterations } = threewayClass(shape, classes) ?? { nanos: THREEWAY_FASTEST[street] };
-  const perIterationMs = (layout.ends * hands * nanos) / speedup(street, threads) / 1e6 * (taken && spot.utility !== null ? threewayIcmFactor(spot.board) : 1);
+  const perIterationMs = (layout.ends * hands * nanos) / speedup(street, threads) / 1e6 * (taken && spot.utility !== null ? THREEWAY_ICM_FACTOR[street] : 1);
   const estimate = { decisions: layout.decisionInstances, ends: layout.ends, hands, cells: layout.cells, bytes: estimateThreewayBytes(spot, { threads }).total,
     perIterationMs, solveMs: taken ? perIterationMs * iterations * CHECKED : perIterationMs, solveBound: taken ? 'about' : 'at-least' };
   for (const key of ['decisions', 'ends', 'hands', 'cells', 'bytes', 'perIterationMs', 'solveMs']) {
