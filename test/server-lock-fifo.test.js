@@ -3,7 +3,7 @@
 // an open that blocks stops its whole process, and the bound below is what ends it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,6 +11,7 @@ import {
   initGame, readJson, startExternalServer, terminateIfAlive, tmpGame, writeLoopStateFixture,
 } from './helpers/game-loop-fixtures.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { readRegularFile } from '../shared/platform-files.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const url = (relative) => JSON.stringify(pathToFileURL(path.resolve(HERE, relative)).href);
@@ -78,3 +79,15 @@ for (const [swapAt, code] of [['before', 'BAD_SERVER_LOCK'], ['pinned', 'SERVER_
     assert.doesNotThrow(() => process.kill(external.child.pid, 0), 'the relay was not signalled');
   });
 }
+
+// A FIFO with a writer opens at once and may never end: it is refused for what it is, with nothing read from it.
+test('#546 a FIFO that has a writer is refused before anything is read from it', { skip: process.platform === 'win32' ? 'POSIX FIFO' : false }, (t) => {
+  const file = path.join(createOwnedTempDir('server-lock-fifo-546'), 'lock.json');
+  execFileSync('mkfifo', [file]);
+  const writer = fs.openSync(file, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+  t.after(() => fs.closeSync(writer));
+  fs.writeSync(writer, '{}');
+  assert.throws(() => readRegularFile(file), { code: 'NOT_REGULAR_FILE' });
+  const left = Buffer.alloc(8);
+  assert.equal(left.toString('utf8', 0, fs.readSync(writer, left)), '{}');
+});

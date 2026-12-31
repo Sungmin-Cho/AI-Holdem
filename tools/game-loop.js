@@ -156,7 +156,7 @@ import {
 import { projectNotices } from './notice-projection.js';
 import { shellQuote } from './shell-quote.js';
 import { SERVER_IDENTITY_CHANGE_TOKENS, absorbedDiagnostic, failureDiagnostic, projectDiagnosticCode } from './diagnostic-codes.js';
-import { recordDiagnosticEvent } from '../shared/platform-files.js';
+import { readRegularFile, recordDiagnosticEvent } from '../shared/platform-files.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ENGINE_CLI = path.join(ROOT, 'engine/cli.js');
@@ -1747,12 +1747,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     }
     return lock;
   };
-  // #546: non-blocking, so that a FIFO at the path is refused by the checks that follow each read instead of stopping the loop in open(2).
-  const SERVER_LOCK_OPEN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
   const openServerLockPin = () => {
     let fd;
     try {
-      fd = fs.openSync(lockPath, SERVER_LOCK_OPEN);
+      // #546: non-blocking, so that a FIFO is refused by the check below instead of stopping the loop here.
+      fd = fs.openSync(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     } catch (error) {
       if (error.code === 'ENOENT') return null;
       throw codedError('BAD_SERVER_LOCK', 'SERVER_LOCK을 열 수 없습니다.', { cause: error });
@@ -1780,7 +1779,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     let raw;
     try {
       stat = fs.lstatSync(lockPath, { bigint: true });
-      raw = fs.readFileSync(lockPath, { encoding: 'utf8', flag: SERVER_LOCK_OPEN });
+      raw = readRegularFile(lockPath, { noFollow: true });
     } catch (error) {
       throw codedError('SERVER_LOCK_REPLACED', '검증 중 server lock이 사라졌습니다.', { cause: error });
     }

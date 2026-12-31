@@ -562,7 +562,7 @@ test('#546 a relay that ended before the probe and was not reaped yet retires no
 
   const reply = await runPublisher(dir, ['--from', envelope, ...retireArgs(record, { pid, startTime, port: foreign.port })], { probeLog });
 
-  assert.match(String(reply.code), /^RELAY_BINDING_(CHANGED|UNVERIFIED)$/, JSON.stringify(reply));
+  assertRefused(reply, 'RELAY_BINDING_CHANGED', 'mismatch', 'not reaped');
   assert.equal(primaryProbes(probeLog).length, 1, 'the listener probe is what met it');
   assert.equal(posts(probeLog).length, 0, 'nothing was sent');
   assert.equal(foreign.requests(), 0);

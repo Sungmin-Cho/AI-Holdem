@@ -318,6 +318,7 @@ test('#563 a start that fails leaves no unhandled rejection when the hint initia
     arrange(dir);
     const { outcome, uncaught, servers, fault } = await startFailing({ port: await freePort(), dir });
     servers.closeLeft();
+    assert.equal(fault.thrown.length, 1, label);
     assert.equal(outcome.rejected, fault.thrown[0], `${label}: the start is rejected with the write failure`);
     assert.deepEqual(uncaught, [], label);
   }
