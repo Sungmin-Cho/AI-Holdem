@@ -113,6 +113,15 @@ test('a report says what it is of, and every number with what it is a share of',
   assert.deepEqual([false, true].map((icm) => libraryFlopEnd({ config: { ...CONFIG, icm }, end })), ['착취 가능성(시작 팟 대비) 0.28% · 반복 140번', `${own} 0.28% · 반복 140번`]);
 });
 
+test('how far a set may be from all flops is said of that very set, in a report and side by side', () => {
+  for (const [flops, usual, worst, value] of [[25, 3.2, 5.4, 0.28], [49, 1.4, 3.5, 0.23], [95, 0.7, 1.6, 0.18]]) {
+    const one = { ...TOLD, report: { ...REPORT, set: `fs1-${flops}`, flops, errors: { all: { usual, worst }, groups: { usual: 9.1, worst: 9.2 }, value } } };
+    for (const { lines } of [libraryReportView(one), libraryCompareView([one, { ...one, config: { ...CONFIG, depth: 40 } }])]) {
+      for (const said of [`플랍 ${flops}개가 1,755개를 대신`, `보통 ${usual}%p, 클 때 ${worst}%p였고`, `BB의 값은 팟의 ${value}% 안에서`]) assert.ok(lines.join('\n').includes(said), `${flops}: ${said}`);
+    }
+  }
+});
+
 test('a value goes with what it was read of, and that is said of one that too few flops have too', () => {
   assert.equal(libraryValueText({ value: null, mixed: 0.31, one: 0.19, none: 0.5 }, CONFIG), '내지 않음 — 플랍 무게의 31.0%는 섞은 전략의 값, 19.0%는 모든 패가 한 행동만 한다고 친 값, 50.0%는 값 없음');
   assert.match(libraryValueText({ value: 1, mixed: 1, one: 0, none: 0 }, { ...CONFIG, icm: true }), /^1\.00 상금 등가 BB — 플랍 무게의 100\.0%는 섞은 전략의 값, 0\.0%/);
@@ -143,6 +152,10 @@ test('depths side by side, each value by its own pot', () => {
   // The flops that were not solved well are counted as soon as one depth has some.
   const mixed = libraryCompareView([{ ...TOLD, config: { ...CONFIG, depth: 100 }, report: exact }, { ...TOLD, config: { ...CONFIG, depth: 100 } }]);
   assert.deepEqual([mixed.rows.at(-1), /얕은 스택/.test(mixed.lines.join())], [['덜 풀린 플랍', '0개', '1개'], false]);
+  // One shallow stack among them is enough for what is said of the ranges; and where no bet was made there are no sizes to tell.
+  const none = libraryCompareView([100, 40].map((depth) => ({ ...TOLD, config: { ...CONFIG, depth }, report: { ...REPORT, all: sums({ first: { ...rate(0), sizes: [] } }) } })));
+  assert.match(none.lines.join(), /얕은 스택/);
+  assert.deepEqual(none.rows[1].slice(1), ['—', '—']);
 });
 
 test('one flop: where a decision is, what the whole range does there, and one class of it', () => {

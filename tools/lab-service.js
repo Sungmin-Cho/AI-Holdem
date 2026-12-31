@@ -3021,7 +3021,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
 
     /** Solves what a bundle has not got: `{ bundle, replace }`. The place is asked for as any solve asks for it. */
     async libraryStart({ bundle, replace = null }, send) {
-      theShelf();
+      // (The addresses are counted before the place is asked for: whoever wants it does not wait for that.)
+      await theShelf().prepare();
       // (Of what is in the way, which it is and no more.)
       const free = () => {
         const held = occupied(replace);
@@ -3029,8 +3030,6 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       };
       return turnOf(true, send, async () => {
         open();
-        // (The addresses are counted before the gate, where others would wait for that.)
-        await shelf.prepare();
         if (shelf.ready(bundle) === null) {
           await passes(send, free);
           // What is live was named, and makes room. A solve that failed is no solve in the way, and is told of as before: the batch

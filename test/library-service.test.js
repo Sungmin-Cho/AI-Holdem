@@ -3,9 +3,11 @@
 // child is one that is told what to do.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -17,6 +19,7 @@ import { BATCH_LIMITS, startLibraryBatch } from '../tools/library-batch.js';
 import { serviceLibrary } from '../tools/library-lab.js';
 import { createLibraryStore } from '../tools/library-store.js';
 import { createPushFoldLab } from '../tools/pushfold-lab-service.js';
+import { solverMemory } from '../tools/solver-resources.js';
 import { BUNDLES, CONFIGS, bundleItems, bundleOf } from '../training/solver/library/grid.js';
 import { flopLines } from '../training/solver/library/item.js';
 import { icmModel } from '../training/solver/icm-table.js';
@@ -49,6 +52,7 @@ async function until(found, what) { for (let k = 0; k < 4000; k += 1) { const go
 const errorOf = async (promise) => { try { await promise; } catch (error) { return error; } throw new Error('nothing was refused'); };
 const file = (store, name) => path.join(store, '.training', name);
 const run = (store, open) => { fs.mkdirSync(path.join(store, '.training'), { recursive: true }); if (open) fs.writeFileSync(file(store, 'drill-session.json'), JSON.stringify(openRun())); else fs.rmSync(file(store, 'drill-session.json')); };
+const seen = (store) => JSON.parse(fs.readFileSync(file(store, 'grid-exposure-log.json'), 'utf8')).rows.map(({ spotKey }) => spotKey).sort();
 const views = (store) => (fs.existsSync(file(store, 'grid-exposure-log.json')) ? JSON.parse(fs.readFileSync(file(store, 'grid-exposure-log.json'), 'utf8')).rows.length : 0);
 
 /**
@@ -266,12 +270,41 @@ test('the thread of an analysis\' push/fold solve is seen to go before the batch
   const ending = new Promise((resolve) => { gone = resolve; });
   threads[0].terminate = () => ending;
   assert.equal((await service.analysisStop(run.id, () => {})).run.state, 'stopped');
+  // (What a first start has to count is counted: this one comes to the thread at once.)
+  await service.library(() => {});
   const begun = service.libraryStart({ bundle: BUNDLE }, () => {});
   await sleep(LOOK * 6);
   assert.equal(workers.length, 0, 'its end was not seen');
   gone();
   await begun;
   await until(() => workers.length === 1, 'the batch solves');
+});
+
+test('the thread of a push/fold solve that failed is seen to go before the batch makes a child, though nobody has the place', async (t) => {
+  const { service, made, threads, log, begin, solving } = lab(t);
+  await service.pushfoldSolve({ ...PUSH_FOLD }, () => {});
+  let gone;
+  threads[0].ending = new Promise((resolve) => { gone = resolve; });
+  threads[0].emit('message', { event: 'failed' });
+  await service.library(() => {});
+  const begun = begin();
+  await sleep(LOOK * 6);
+  assert.deepEqual([made.length, threads[0].ended], [0, false], 'its end was not seen');
+  gone();
+  await begun;
+  await solving(1);
+  assert.ok(log.indexOf('thread gone') < log.indexOf('child 0 made'), log.join(', '));
+});
+
+test('a start says so when the solver of a solve that is over cannot be seen to go, and begins nothing', async (t) => {
+  const { service, made, log, begin, status } = lab(t, { limits: { ...LAB_LIMITS, terminateMs: 20 } });
+  const { spotId } = await service.spot(FLOP, () => {});
+  await service.solve({ spotId }, () => {});
+  made[0].ending = new Promise(() => {});
+  made[0].break();
+  await until(() => log.includes('child 0 told to go'), 'the failed child is let go of');
+  assert.equal((await errorOf(begin())).code, 'LAB_STUCK');
+  assert.deepEqual([await status(), made.length], [null, 1]);
 });
 
 test('while a request of the user\'s is on its way the batch takes no place, whatever became of the one before', async (t) => {
@@ -376,20 +409,80 @@ test('the first request a service has: it keeps the place while it waits at the 
   const free = [];
   let come;
   const arrived = new Promise((resolve) => { come = resolve; });
-  // The gate is not to be had once, by the user's request: it asks again a little later, and the batch is asked for between.
-  let proofs = 0;
-  const proof = () => { proofs += 1; if (proofs === 1) { come(); throw Object.assign(new Error('not just now'), { code: 'LOCKED' }); } };
+  // The gate is not to be had by the user's request, which asks again and again, until the batch has been asked for.
+  const asking = new AsyncLocalStorage();
+  let shut = true;
+  const proof = () => { if (shut && asking.getStore() === '/api/lab/pushfold-solve') { come(); throw Object.assign(new Error('not just now'), { code: 'LOCKED' }); } };
   const last = { state: 'running', code: null, waiting: null, done: 0, total: 49, skipped: [], failed: 0, leftMs: 1, basis: 'reference', solving: false };
   const start = ({ place }) => { free.push(place.free()); return { status: () => last, ended: Promise.resolve(last), stop: async () => last, wanted() {} }; };
-  const handle = await startDrillServer({ storeDir: store, token: TOKEN, proof, labLibrary: { store: createLibraryStore({ dir: path.join(fresh('cache'), 'library') }), codeSame: () => true, start } });
-  t.after(() => handle.close());
-  const ask = (route, body) => fetch(`http://127.0.0.1:${handle.port}/api/lab/${route}`, { method: 'POST', headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((response) => response.json());
+  const handler = createDrillHandler({ storeDir: store, token: TOKEN, proof, labLibrary: { store: createLibraryStore({ dir: path.join(fresh('cache'), 'library') }), codeSame: () => true, start } });
+  const server = http.createServer((req, res) => asking.run(req.url, () => handler(req, res)));
+  await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+  t.after(async () => { await handler.dispose(); server.close(); server.closeAllConnections(); });
+  const ask = (route, body) => fetch(`http://127.0.0.1:${server.address().port}/api/lab/${route}`, { method: 'POST', headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json' }, body: JSON.stringify(body) }).then((response) => response.json());
   const asked = ask('pushfold-solve', { ...PUSH_FOLD, replace: `flop-${'a'.repeat(24)}` });
   await arrived;
   const begun = await ask('library-start', { bundle: BUNDLE });
-  // (Where the machine was too slow for that the user's solve is there first, and has the place by itself.)
-  if (begun.ok) assert.deepEqual(free, [false]); else assert.equal(begun.code, 'LAB_OCCUPIED');
+  shut = false;
+  assert.deepEqual([begun.ok, free], [true, [false]]);
   assert.equal((await asked).ok, true);
+});
+
+test('a service that is closing answers a request that is none as it does without a library', async (t) => {
+  const said = [];
+  for (const more of [{}, { labLibrary: { store: createLibraryStore({ dir: path.join(fresh('cache'), 'library') }), codeSame: () => true } }]) {
+    const handler = createDrillHandler({ storeDir: fresh('store'), token: TOKEN, ...more });
+    const server = http.createServer(handler);
+    await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve); });
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    await handler.dispose();
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/lab/solve`, { method: 'POST', headers: { 'x-drill-token': TOKEN, 'content-type': 'application/json' }, body: '{}' });
+    said.push([response.status, await response.text()]);
+  }
+  assert.deepEqual(said[0], [400, '{"ok":false,"code":"USAGE"}']);
+  assert.deepEqual(said[1], said[0]);
+});
+
+test('what wants the place, or the machine, is heard of as it comes, and nothing else is', async (t) => {
+  const { service, ask } = await served(t);
+  const { expect, enter } = service;
+  let told;
+  service.expect = () => { told.push('heard'); const settled = expect(); return () => { told.push('settled'); settled(); }; };
+  service.enter = (send) => { told.push('gate'); return enter(send); };
+  // (None is a request as it should be: what it asks for is looked at later.)
+  for (const [route, order] of [['solve', ['heard', 'settled']], ['pushfold-solve', ['heard', 'settled']], ['preflop-solve', ['heard', 'settled']], ['field-icm', ['heard', 'settled']], ['fgs', ['heard', 'settled']],
+    ['analysis-start', ['heard', 'gate', 'settled']], ['library-start', ['gate']], ['spot', []], ['node', []], ['stop', []], ['icm', []]]) {
+    told = [];
+    assert.equal((await ask(`lab/${route}`, {})).status, 400, route);
+    assert.deepEqual(told, order, route);
+  }
+});
+
+test('a first start counts the addresses before it asks for the place: a solve that comes meanwhile does not wait for that', async (t) => {
+  let count;
+  const counted = new Promise((resolve) => { count = resolve; });
+  const { service, made, begin } = lab(t, { yieldTurn: () => counted });
+  const begun = errorOf(begin());
+  const { spotId } = await service.spot(RIVER, () => {});
+  const solved = service.solve({ spotId, iterations: 5 });
+  try { await until(() => made.length === 1, 'the user\'s solve is made'); } finally { count(); }
+  const { solveId } = await solved;
+  const { code, solve } = await begun;
+  assert.deepEqual([code, solve, made.length], ['LAB_OCCUPIED', { solveId }, 1], 'and is in the place when the start comes to it');
+});
+
+test('a flop of the library gets of the machine what a flop solve gets that asks for no more', async (t) => {
+  // The first flop of this one takes more than two fifths of eight gibibytes, with one thread as with four.
+  const { spec: { spot } } = bundleItems(bundleOf('base'), labChart).find(({ config }) => config === 'btn-bb-srp-40-light');
+  const last = { state: 'running', code: null, waiting: null, done: 0, total: 1, skipped: [], failed: 0, leftMs: 1, basis: 'reference', solving: false };
+  for (const [gib, fits] of [[8, false], [16, true]]) {
+    let place;
+    const { service } = lab(t, { memory: solverMemory, totalMemory: () => gib * 2 ** 30, start: (given) => { place = given.place; return { status: () => last, ended: Promise.resolve(last), stop: async () => last, wanted() {} }; } });
+    await service.libraryStart({ bundle: BUNDLE }, () => {});
+    const admitted = place.admit(spot);
+    const limit = Math.floor(gib * 2 ** 30 * 0.4);
+    assert.deepEqual([admitted.fits, admitted.limit, admitted.maxBytes, admitted.needed > 0.4 * 8 * 2 ** 30], [fits, limit, limit, true], JSON.stringify(admitted));
+  }
 });
 
 test('the folder is looked through, and the addresses are counted, once the gate has been left', async (t) => {
@@ -425,6 +518,14 @@ for (const [name, request] of [['fieldIcm', FIELD], ['fgs', FGS]]) test(`a compu
   assert.equal(said.length, 1);
   await sleep(LOOK * 4);
   assert.deepEqual([it.made.length, (await it.status()).waiting], [1, 'place']);
+});
+
+test('a computation whose child was not seen to end keeps the batch from the place for as long as that is so', async (t) => {
+  const it = lab(t, { icmSlot: { busy: () => true, unconfirmed: () => true, dispose: async () => {}, run: async () => { throw new Error('none is asked for'); } } });
+  await it.begin();
+  await it.waiting('place');
+  await sleep(LOOK * 4);
+  assert.equal(it.made.length, 0);
 });
 
 test('a game, a measurement run: the child goes, and the batch waits', async (t) => {
@@ -608,8 +709,8 @@ test('a run that opens as an answer is made: it is not written, and no view is r
     assert.deepEqual([said, views(it.store)], [[], 0]);
     run(it.store, false);
     it.files.read = read;
-    await ask(it.service, (payload) => said.push(Object.keys(payload)));
-    assert.deepEqual([said.length, views(it.store) > 0], [1, true], 'without a run it is written, and told as seen');
+    await ask(it.service, (payload) => said.push(payload));
+    assert.deepEqual([said.length, seen(it.store)], [1, [...ITEMS[0].spec.source.spotKeys].sort()], 'without a run it is written, and every chart behind it told as seen');
   }
 });
 

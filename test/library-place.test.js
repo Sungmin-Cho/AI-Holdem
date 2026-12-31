@@ -52,11 +52,29 @@ test('the place is free while nothing of the user\'s is in it or was asked for',
   assert.deepEqual([place.free(), place.take(ticket)], [true, null], 'what was given before is worth nothing');
 });
 
-test('a large-field computation has the place, and for a minute after it', () => {
+test('a large-field computation has the place, and for a minute after its child is first seen to be gone', () => {
   const { at, place } = lab();
   at.computing = true;
   assert.equal(place.free(), false);
+  at.now += 90_000;
+  assert.equal(place.free(), false, 'however long it takes');
   at.computing = false;
+  at.now += 2_000;
+  assert.equal(place.free(), false);
+  at.now += 59_999;
+  assert.equal(place.free(), false);
+  at.now += 1;
+  assert.equal(place.free(), true);
+});
+
+test('a computation that was answered before its child was seen to end: the minute is from when the child had gone', async () => {
+  const { at, place, beside } = lab();
+  at.computing = true;
+  assert.equal(await beside(() => {}, async () => 'result'), 'result');
+  // Nobody looks, for no batch is there; the child goes, and only then is one begun.
+  at.now += 61_000;
+  at.computing = false;
+  assert.equal(place.free(), false);
   at.now += 59_999;
   assert.equal(place.free(), false);
   at.now += 1;

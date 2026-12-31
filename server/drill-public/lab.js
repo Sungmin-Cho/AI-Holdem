@@ -474,6 +474,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // A measurement run is open (or the drill's state cannot be read): everything comes off the screen.
   function lockScreen(code) {
+    // (A batch that was told to go before this says nothing of one that another page began since.)
+    if (!state.locked) state.lib.stopSent = false;
     unwatch();
     dropReachRefusal();
     clearContent();
@@ -3352,20 +3354,19 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const { config, there } = state.lib;
     const depths = there ? libraryDepths(there.configs, config) : [];
     if (depths.length < 2) return Promise.resolve();
-    let most = Math.min(...depths.map(({ have }) => libraryWhole(have)));
     return libReading({ compare: null }, async (still) => {
-      for (;;) {
+      // Each over the largest set it has, and all again over the smallest of those where they are not the same.
+      for (let most = '';;) {
         const reports = [];
         for (const { id } of depths) {
-          const answer = await libAsk(`library-report?config=${encodeURIComponent(id)}&most=${most}`);
+          const answer = await libAsk(`library-report?config=${encodeURIComponent(id)}${most}`);
           if (!answer.ok) return { answer };
           if (!still()) return {};
           reports.push(answer);
         }
-        // (A flop may have gone since they were counted: one of them is of a smaller set then, and all are read of that.)
         const least = Math.min(...reports.map(({ report }) => report.flops));
         if (reports.every(({ report }) => report.flops === least)) return { put: { compare: reports } };
-        most = least;
+        most = `&most=${least}`;
       }
     });
   }

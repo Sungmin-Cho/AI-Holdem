@@ -72,7 +72,8 @@ export function serviceLibrary({ storeDir, dir: given = null }) {
 export function createLibraryLab({ store, place, playing, measuring, codeSame, chartOf, start = startLibraryBatch,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), now = () => performance.now(), limits = LIBRARY_LAB_LIMITS }) {
   let batch = null; // { bundle, run }: the last one, over or not
-  let neededAt = 0; // when it was last seen to solve, or was started
+  let neededAt = 0; // when it was last seen to solve or to have solved something, or was started
+  let solved = 0; // how many it had then
   let closed = false;
   let checking = null;
   const known = new Map(); // hash -> { stamp, whole }: what a file was found to be, while it is that file
@@ -179,14 +180,17 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
     /** Whether the service is needed for it, asked again and again: while it solves, and for some hours of a game it waits for. */
     needed() {
       if (live() === null) return false;
-      const { solving, waiting } = batch.run.status();
-      if (solving) neededAt = now();
+      const { solving, waiting, done } = batch.run.status();
+      // (A small item may be begun and done between two times this is asked.)
+      if (solving || done !== solved) neededAt = now();
+      solved = done;
       return solving || (waiting === 'game' && now() - neededAt < limits.gameMs);
     },
 
     /** The report of a configuration over the largest set that is whole, or over `most` flops at the most: { config, source, report }. */
     async report(id, { most = Infinity } = {}) {
       const config = configFor(id);
+      if (wholeSet(() => true, most).set === null) throw coded('LAB_SPEC_INVALID', 'no set is of so few flops');
       const contents = new Map();
       for (const [flop, hash] of addresses(config)) {
         const content = read(hash);
@@ -195,7 +199,6 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
         if (closed) throw coded('LAB_NOT_FOUND', 'the lab is closed');
       }
       const { set, missing } = wholeSet((flop) => contents.has(flop), most);
-      if (set === null && missing === 0) throw coded('LAB_SPEC_INVALID', 'no set is of so few flops');
       if (set === null) throw coded('LIBRARY_SET_MISSING', 'not all flops of the smallest set are solved', { reason: 'flops', missing });
       return { config: about(config), source: contents.values().next().value.spec.source, report: libraryReport(set, contents) };
     },

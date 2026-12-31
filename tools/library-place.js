@@ -29,10 +29,11 @@ const stuck = () => Object.assign(new Error('a solver could not be stopped'), { 
 export function createLibraryPlace({ owned, retire, held, slots, computing, admit, createWorker, now = () => performance.now(), limits = PLACE_LIMITS }) {
   let asking = 0; // the user's requests that are not settled
   let turn = 0; // how many there have been
+  // When the last computation beside the place had ended, as far as was seen: null while one is there, or was when that was last looked at.
   let computedAt = -Infinity;
   const free = () => {
-    if (computing()) computedAt = now();
-    return asking === 0 && !held() && [...owned].every((entry) => entry.retired) && now() - computedAt >= limits.computedMs;
+    computedAt = computing() ? null : computedAt ?? now();
+    return computedAt !== null && asking === 0 && !held() && [...owned].every((entry) => entry.retired) && now() - computedAt >= limits.computedMs;
   };
   async function end(entry) {
     await retire(entry, 'library');
@@ -54,7 +55,8 @@ export function createLibraryPlace({ owned, retire, held, slots, computing, admi
     beside: (tell, run) => during(async () => {
       tell();
       await Promise.all([...owned].filter((entry) => entry.library).map(end));
-      try { return await run(); } finally { computedAt = now(); }
+      // (It may be answered before its child was seen to end.)
+      try { return await run(); } finally { computedAt = computing() ? null : now(); }
     }),
     place: {
       free,

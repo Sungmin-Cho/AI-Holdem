@@ -219,6 +219,13 @@ test('the service is needed while it solves, and for four hours of a game since 
   assert.equal(one.needed(), false, 'nor any later');
   at.status = { ...RUNNING, solving: false };
   assert.equal(one.needed(), false, 'running is not solving');
+  // An item that was begun and done since this was last asked: the hours are from now.
+  at.status = { ...RUNNING, state: 'waiting', waiting: 'game', solving: false, done: RUNNING.done + 1 };
+  assert.equal(one.needed(), true);
+  at.now += 4 * hour - 1;
+  assert.equal(one.needed(), true);
+  at.now += 1;
+  assert.equal(one.needed(), false);
   at.status = { ...RUNNING, state: 'done', solving: false };
   assert.equal(one.needed(), false);
 });
@@ -226,6 +233,7 @@ test('the service is needed while it solves, and for four hours of a game since 
 test('a report is of the largest set that is whole, and says how many flops are missing when none is', async (t) => {
   const { lab: one, put } = lab(t);
   await assert.rejects(one.report('nothing'), { code: 'LAB_SPEC_INVALID' });
+  await assert.rejects(one.report(CONFIG, { most: 24 }), { code: 'LAB_SPEC_INVALID' }, 'whatever is solved');
   put(ICM.slice(0, 24));
   await assert.rejects(one.report(CONFIG), { code: 'LIBRARY_SET_MISSING', reason: 'flops', missing: 1 });
   put(ICM.slice(24));
