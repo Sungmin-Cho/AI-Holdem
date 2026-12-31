@@ -10,7 +10,7 @@ import { startServer } from '../server/server.js';
 import { createGameLoop } from '../tools/game-loop.js';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import {
-  initGame, makeAdapter, readJson, resolverFor, tmpGame, waitUntilDead, WIN32_SCALE, writeLoopStateFixture,
+  initGame, makeAdapter, readJson, resolverFor, tmpGame, WIN32_SCALE, writeLoopStateFixture,
 } from './helpers/game-loop-fixtures.mjs';
 
 // #552: startServer() writes lock.json in the listen callback. A write that fails there used to be thrown
@@ -246,16 +246,15 @@ test('#563 a lock.json left by a relay that failed after the rename does not sto
     dir: createOwnedTempDir('relay-lock-write-552'), store: gameDir, port: await freePort(), token: init.sessionToken, renamed: true,
   });
   assert.deepEqual(failed.ended, { code: 1, signal: null }, failed.stderr);
-  await waitUntilDead(failed.pid);
   const left = readJson(path.join(gameDir, 'lock.json'));
   assert.deepEqual([left.serverPid, left.sessionToken], [failed.pid, init.sessionToken], 'the failed relay left its lock');
 
   const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { port: 0, waitMs: 0 } });
   t.after(() => loop.requestStop().catch(() => {}));
   assert.equal((await loop.resume()).phase, 'playing');
-  assert.notEqual(loop.serverPid, failed.pid);
   const lock = readJson(path.join(gameDir, 'lock.json'));
   assert.equal(lock.serverPid, loop.serverPid, 'the lock names the new relay');
+  assert.notEqual(lock.startedAt, left.startedAt, 'and is not the one that was left');
   assert.equal((await fetch(`http://127.0.0.1:${lock.port}/api/health`, { headers: { connection: 'close' } })).status, 200);
 });
 

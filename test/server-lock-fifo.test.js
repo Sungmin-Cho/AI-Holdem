@@ -17,8 +17,8 @@ const url = (relative) => JSON.stringify(pathToFileURL(path.resolve(HERE, relati
 const BOUND_MS = 20_000;
 
 // Resumes the game and prints the code it was refused with. `swapAt` puts a FIFO at lock.json: 'before' the loop looks, once it has
-// pinned the file ('pinned': at the first start-time read), or between the lstat and the open of a later check ('lstat').
-function resumeWithFifo(gameDir, swapAt) {
+// pinned the file ('pinned': at the first start-time read of the relay it names), or between the lstat and the open of a later check ('lstat').
+function resumeWithFifo(gameDir, swapAt, relayPid) {
   const script = path.join(createOwnedTempDir('server-lock-fifo-546'), 'resume.mjs');
   fs.writeFileSync(script, `
     import fs from 'node:fs';
@@ -26,7 +26,7 @@ function resumeWithFifo(gameDir, swapAt) {
     import { createGameLoop } from ${url('../tools/game-loop.js')};
     import { serverProcessStartTime } from ${url('../engine/state.js')};
     import { makeAdapter, resolverFor } from ${url('./helpers/game-loop-fixtures.mjs')};
-    const [gameDir, lockPath, swapAt] = process.argv.slice(2);
+    const [gameDir, lockPath, swapAt, relayPid] = process.argv.slice(2);
     let swapped = false;
     let pinned = false;
     const swap = () => {
@@ -44,8 +44,10 @@ function resumeWithFifo(gameDir, swapAt) {
     if (swapAt === 'before') swap();
     const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { port: 0, waitMs: 0,
       processStartTime: (pid) => {
-        pinned = true;
-        if (swapAt === 'pinned') swap();
+        if (pid === Number(relayPid)) {
+          pinned = true;
+          if (swapAt === 'pinned') swap();
+        }
         return serverProcessStartTime(pid);
       } } });
     const code = await loop.resume().then(() => 'RESUMED', (error) => error.code ?? String(error));
@@ -53,7 +55,7 @@ function resumeWithFifo(gameDir, swapAt) {
     process.exit(0);
   `);
   return new Promise((resolve) => {
-    execFile(process.execPath, [script, gameDir, path.join(gameDir, 'lock.json'), swapAt],
+    execFile(process.execPath, [script, gameDir, path.join(gameDir, 'lock.json'), swapAt, String(relayPid)],
       { encoding: 'utf8', timeout: BOUND_MS, killSignal: 'SIGKILL' }, (error, stdout, stderr) => {
         if (error) resolve({ code: error.killed ? 'STUCK' : 'FAILED', stderr });
         else resolve(JSON.parse(stdout));
@@ -70,7 +72,7 @@ for (const [swapAt, code] of [['before', 'BAD_SERVER_LOCK'], ['pinned', 'SERVER_
     t.after(() => terminateIfAlive(external.child));
     assert.equal(readJson(path.join(gameDir, 'lock.json')).serverPid, external.child.pid);
 
-    assert.deepEqual(await resumeWithFifo(gameDir, swapAt), { code, swapped: true });
+    assert.deepEqual(await resumeWithFifo(gameDir, swapAt, external.child.pid), { code, swapped: true });
 
     assert.equal(fs.lstatSync(path.join(gameDir, 'lock.json')).isFIFO(), true, 'the entry is left in place');
     assert.doesNotThrow(() => process.kill(external.child.pid, 0), 'the relay was not signalled');

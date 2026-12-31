@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startServer } from '../server/server.js';
 import { gameEpochOf, sha256Hex } from '../publish-contract.js';
 import { serverProcessStartTime } from '../engine/state.js';
+import { createCoachControl } from '../tools/coach-control.js';
 import { createTrainingControl } from '../tools/training-control.js';
 import * as pipeline from '../tools/training-pipeline.js';
 import { writeSecurityFixtures } from './helpers/security-fixtures.js';
@@ -54,6 +55,7 @@ function runPublisher(dir, args, faults = {}) {
   set('HOLDEM_TEST_PROBE_DELAY_MS', faults.delayMs);
   set('HOLDEM_TEST_PROBE_BREAK', faults.breakProbe);
   set('HOLDEM_TEST_AFTER_PROBE', faults.afterProbe);
+  set('HOLDEM_TEST_HOLD_PROBE', faults.holdProbe);
   if (faults.lockText !== undefined) {
     set('HOLDEM_TEST_LOCK_FILE', path.join(dir, 'lock.json'));
     set('HOLDEM_TEST_LOCK_TEXT', faults.lockText);
@@ -572,9 +574,9 @@ test('#546 a retirement ended by the loop\'s bound between its two checks is fin
   const { dir, args, untouched } = await recordedRefusal(t);
   const probeLog = path.join(dir, 'probes.log');
   let child;
-  const running = runPublisher(dir, args, { delayMs: SLOW_MS, probeLog, onChild: (made) => { child = made; } });
-  for (let n = 0; n < 3_000 && primaryProbes(probeLog).length < 2; n += 1) await sleep(10);
-  assert.equal(posts(probeLog).length, 1, 'the relay has answered');
+  const running = runPublisher(dir, args, { holdProbe: 2, probeLog, onChild: (made) => { child = made; } });
+  for (let n = 0; n < 3_000 && !linesOf(probeLog).includes('held'); n += 1) await sleep(10);
+  assert.ok(linesOf(probeLog).includes('held'), 'the relay has answered and the second check is out');
   child.kill('SIGTERM');
   const ended = await running;
   assert.equal(ended.ok, false);
@@ -587,4 +589,29 @@ test('#546 a retirement ended by the loop\'s bound between its two checks is fin
   assert.equal(reply.retired, true);
   assert.equal(fs.existsSync(attemptFile(dir)), false);
   assert.equal(linesOf(rejectionLog(dir)).length, 1);
+});
+
+// #546: a coach publish reads lock.json once more after its POST, to settle the coach queue under the publish lock.
+test('#546 a FIFO at lock.json while a coach publish settles leaves the queue pending and ends the publisher', { skip: process.platform === 'win32' ? 'POSIX FIFO' : false }, async (t) => {
+  const dir = tmpQ3('holdem-546-coach-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const answering = await answeringListener(t, { status: 200, reply: { ok: true, revision: 1 }, onRequest: () => makeFifo(path.join(dir, 'lock.json')) });
+  writeJson(path.join(dir, 'lock.json'), { serverPid: process.pid, port: answering.port, sessionToken: TOKEN });
+  const snapshotFile = path.join(dir, 'ui-snapshot.json');
+  const statsFile = path.join(dir, 'stats.json');
+  writeJson(snapshotFile, { revision: 0, publishId: 0, view: null, log: [], coach: [], review: null, history: [] });
+  writeJson(statsFile, { perPlayer: { user: { sample: 1, vpip: 0.2 } } });
+  const cc = createCoachControl();
+  const owner = '22222222-2222-4222-8222-222222222222';
+  const { descriptors: [task] } = await cc.beginOwner({ gameDir: dir, owner, completed: 1, statsFile, snapshotFile });
+  writeJson(task.exactResultPath, { handNo: 1, text: 'settled later' });
+  await cc.accept({ gameDir: dir, owner, handNo: 1, generation: task.generation });
+
+  const reply = await runPublisher(dir, ['--from', cc.loadAuthority(dir).publishQueue['1'].exactEnvelopePath], { timeoutMs: FIFO_BOUND_MS });
+
+  assert.equal(answering.requests.length, 1);
+  assert.equal(reply.ok, true, JSON.stringify(reply));
+  assert.equal(reply.hadCoach, true);
+  assert.equal(reply.reconcilePending, true);
+  assert.equal(fs.existsSync(path.join(dir, 'publish.lock.d')), false, 'the publish lock is released');
 });

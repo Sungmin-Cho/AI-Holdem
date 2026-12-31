@@ -1283,8 +1283,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   // #546: a publisher takes 35s at most when its steps all run to their own bounds (the publish lock 20s, the POST 10s, the
   // coach settlement 5s). A retirement checks the relay twice around its POST (listener probe 5s and a start-time read of up
   // to 10s, on Windows 15s, each): 60s, on Windows 70s. A publish that also waits 60s for the user's action (standalone only)
-  // adds 70s to its 30 to 35 and gets 71. The bounds are not raised for that: it takes every step stuck at once, and a publisher
-  // ended here leaves the recorded attempt, which the next start takes up again.
+  // adds up to 70s to its 30 to 35 and gets 71, so a wait for the lock can use up what the user was given. The bounds are not
+  // raised for that: a publisher ended here before its relay answered leaves the recorded attempt, one ended after it leaves
+  // what was published (or the evidence of the retirement), and the next start goes on from either.
   const childTimeoutMs = opts.childTimeoutMs ?? 60_000;
   const osVerifyMs = opts.osVerifyMs ?? 5_000;
   const localHttpProbeMs = opts.localHttpProbeMs ?? LOCAL_HTTP_PROBE_MS;
