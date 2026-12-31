@@ -144,6 +144,22 @@ test('#499 the relay read behind the quiz keeps the reason of its refusal', TIME
     assert.deepEqual(await h.call(QUIZ), STALE, `another epoch from read ${at + 1}`);
     h.world.reads = null;
   }
+  // The epoch is unread at one check only: that check refuses by itself, and one before the relay is
+  // asked leaves it unasked.
+  const { requests } = h.relay.seen;
+  let asked = 0;
+  requests.push = (...rows) => { asked = h.world.count; return Array.prototype.push.apply(requests, rows); };
+  h.world.count = 0;
+  assert.equal((await h.call(QUIZ)).status, 200);
+  delete requests.push;
+  assert.ok(asked > 2 && asked < total, 'checks on both sides of the relay read');
+  for (let at = 0; at < total; at += 1) for (const [value, want] of [[null, RETRY], [OTHER_EPOCH, STALE]]) {
+    const before = requests.length;
+    h.world.reads = [...Array(at).fill(h.epoch), value, h.epoch];
+    assert.deepEqual(await h.call(QUIZ), want, `${value === null ? 'unread' : 'another epoch'} at read ${at + 1} only`);
+    assert.equal(requests.length - before, at < asked ? 0 : 1, `read ${at + 1}: asked of the relay`);
+    h.world.reads = null;
+  }
   // Another selection of the same game comes before an unread epoch.
   h.manager.current = { gameId: GAME, sessionDir: h.sessionDir, selectionVersion: 1 };
   const capture = h.manager.session.loop.captureRelayAccess;
@@ -183,4 +199,23 @@ test('#499 skip-result looks at the game again once its body is in, and never sk
   assert.deepEqual([h.calls.skip, nextCalls], [[], []], 'nothing was skipped');
   assert.deepEqual(await late(() => {}), { status: 200, body: { skipped: true } });
   assert.deepEqual([h.calls.skip, nextCalls], [[1], []]);
+});
+
+test('#499 a read of the state that selects another ended game never pairs that game with the files of the one before', TIMEOUT, async (t) => {
+  const h = await boot(t);
+  const first = h.manager.current;
+  const nextDir = path.join(path.dirname(h.sessionDir), 'next');
+  const next = createGame({ aiCount: 2, startStack: 1000, levelEvery: 50 });
+  next.sessionToken = 'd'.repeat(64);
+  fs.mkdirSync(nextDir);
+  saveState(nextDir, { ...structuredClone(startHand(next).state), gameOver: true, result: 'abort', phase: 'idle', hand: null });
+  const nextEpoch = gameEpochOf(next.sessionToken);
+  const real = h.manager.snapshot;
+  for (const route of [{ name: 'snapshot' }, QUIZ, QUIZ_ANSWER]) for (const [gameId, epoch] of [[OTHER_GAME, nextEpoch], [GAME, h.epoch], [GAME, nextEpoch]]) {
+    h.manager.current = first;
+    // As the session manager does when it finds an external loop gone.
+    h.manager.snapshot = () => { h.manager.current = { gameId: OTHER_GAME, sessionDir: nextDir, selectionVersion: 2 }; h.world.epoch = nextEpoch; return real(); };
+    assert.deepEqual(await h.call(route, { gameId, over: { 'x-game-epoch': epoch } }), STALE, `${route.name} ${gameId === GAME ? 'the game before' : 'the game after'}`);
+    h.world.epoch = h.epoch;
+  }
 });

@@ -113,22 +113,25 @@ test('actual table initial snapshot failure rejects its SSE attempt and reconnec
 });
 
 // #499 A: the record of an ended game (terminal=1) asks again after a failure that can pass, with the
-// stream's own waits and an end, and stops at once at a refusal for good.
+// stream's own waits and an end, and stops at once at a refusal for good. The page's own branch is what
+// runs: from the opener to the end of the branch that a record takes.
 const recordBlock=()=>{
   const app=fs.readFileSync(new URL('../server/public/app.js',import.meta.url),'utf8');
-  const start=app.indexOf('async function openRecord('),end=app.indexOf('\nif (!token)',start);
+  const start=app.indexOf('async function openRecord('),end=app.indexOf('\nelse {\n',start);
   assert.ok(start>0&&end>start,'the record has its own opener');
-  return app.slice(start,end);
+  const block=app.slice(start,end);
+  assert.match(block,/\nelse if \(appGameId && .*terminal/);
+  return block;
 };
 function recordPage(answers,random=.5) {
   const f=fixture(()=>{}),asked=[],shown=[],elements={};
-  const context={ui:{},AbortController,recoverFinalSnapshot:(options)=>f.context.recover({...options,schedule:f.context.setTimeout,cancel:f.context.clearTimeout,random:()=>random}),
+  const context={ui:{},AbortController,URLSearchParams,token:'t',appGameId:'g',location:{search:'?terminal=1'},recoverFinalSnapshot:(options)=>f.context.recover({...options,schedule:f.context.setTimeout,cancel:f.context.clearTimeout,random:()=>random}),
     TERMINAL_CODES:new Set(['UNAUTHORIZED','STALE_GAME','SESSION_INACTIVE','NOT_SEATED']),
     $:id=>elements[id]??={textContent:''},
     getSnapshot:async({signal})=>{asked.push(signal);const answer=answers[Math.min(asked.length,answers.length)-1];if(answer instanceof Error)throw answer;return answer;},
     renderSnapshot:s=>shown.push(['render',s.revision]),paintEndedControls:()=>shown.push(['controls']),
     setConn:(on,text)=>shown.push(['conn',on,text]),showBootError:text=>shown.push(['error',text])};
-  vm.runInNewContext(recordBlock()+'\nthis.opened=openRecord();',context);
+  vm.runInNewContext(`this.opened=(async()=>{${recordBlock()}\n})();`,context);
   return {f,context,asked,shown,elements};
 }
 const refusal=code=>Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code});

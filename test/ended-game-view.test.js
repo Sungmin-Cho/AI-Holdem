@@ -52,6 +52,7 @@ const CASES = [
   ['before any hand', () => [null, abort(dealt())]],
   ['inside its first hand', () => { const live = inHand1(); return [live, abort(live)]; }],
   ['between hands, the last frame still in play', () => [startHand(dealt(), { deck: newDeck() }).state, abort(afterHand1())]],
+  ['between hands, the last frame a finished hand on hold', () => { const live = afterHand1(); return [live, abort(live)]; }],
   ['inside its second hand', () => { const live = inHand2(); return [live, abort(live)]; }],
   ['by its last hand, not aborted', () => {
     const over = afterHand1();
@@ -61,10 +62,13 @@ const CASES = [
 
 function writeSnapshot(dir, live, change = (raw) => raw) {
   const view = viewFor(live, 'user');
+  // Only a finished hand's frame may carry a hold.
+  const resultHold = view.handInProgress ? null
+    : { handNo: view.handNo, startAt: '2026-12-01T00:00:00.000Z', until: '2026-12-01T00:00:04.000Z', runoutStepMs: 0, runoutStreets: 0 };
   fs.writeFileSync(path.join(dir, 'ui-snapshot.json'), JSON.stringify(change({
     revision: 7, publishId: 3, view, views: { user: view }, log: [{ seq: 1, text: 'blinds' }], coach: [], history: [],
     decision: { decisionId: 'd-1-preflop-1', toAct: 'user' }, hint: { decisionId: 'd-1-preflop-1' },
-    turnDeadline: { decisionId: 'd-1-preflop-1', at: '2026-12-01T00:00:00.000Z' },
+    turnDeadline: { decisionId: 'd-1-preflop-1', at: '2026-12-01T00:00:00.000Z' }, resultHold,
     levelClock: { levelMs: 120_000, remainingMs: 5_000, at: '2026-12-01T00:00:00.000Z', running: true, nextBlinds: [50, 100] },
     projectionAnchor: { gameEpoch: EPOCH, stateVersion: live.stateVersion, handNo: live.handNo, publishId: 3, revision: 7 },
   })));
@@ -132,7 +136,7 @@ for (const [name, build] of CASES) {
     }
     if (live) {
       assert.ok(hiddenFrom('h1', live, engine).length >= 4, 'the case has cards to hide');
-      const own = (live.hand?.holes ?? {}).h1;
+      const own = (live.hand ?? live.lastHand).holes.h1;
       assert.ok(own.every((card) => shows(JSON.stringify(viewFor(live, 'h1')), card)), 'and the search finds a card that is shown');
     }
     assert.deepEqual(bytesOf(h.dir), before, 'no file of the ended game changes');

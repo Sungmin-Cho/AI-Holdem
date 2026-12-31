@@ -173,6 +173,20 @@ test('answering a due bank item on the end screen records one review and the stu
   assert.equal(after.bank.dueCount, 0, 'the study room counts one fewer due item');
 });
 
+test('#499 an epoch that changed or could not be read once the answer is recorded is refused without the reference', { timeout: 120_000 }, async (t) => {
+  const f = await dueGame(t);
+  const real = f.manager.snapshot;
+  let reads = 0, last = Infinity, value;
+  f.manager.snapshot = () => ({ ...real(), ...(++reads >= last ? { gameEpoch: value } : {}) });
+  assert.equal((await f.answer(BTN, '72o', 'fold')).status, 200);
+  last = reads; // the one after the answer was recorded
+  for (const [epoch, want] of [[null, { status: 503, body: { code: 'RELAY_UNAVAILABLE' } }], ['f'.repeat(64), { status: 409, body: { code: 'STALE_GAME' } }]]) {
+    reads = 0; value = epoch;
+    assert.deepEqual(await f.answer(BTN, '72o', 'fold'), want);
+    assert.equal(reads, last, 'the last check is the one that refused');
+  }
+});
+
 test('the same answer sent again, or another answer to the same question, counts once', async (t) => {
   const f = await dueGame(t);
   assert.equal((await f.answer(BTN, '72o', 'fold')).body.review.recorded, true);

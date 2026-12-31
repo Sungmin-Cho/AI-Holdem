@@ -51,22 +51,22 @@ const LOCK_MAX_BYTES = 64 * 1024;
 const READ_ATTEMPTS = 5;
 const READ_BUDGET_MS = 1_000;
 function readPinned(file, missing, bad, maxBytes = Infinity) {
-  const started = performance.now();
+  const end = performance.now() + READ_BUDGET_MS;
   for (let attempt = 1; ; attempt += 1) {
-    const read = readPinnedOnce(file, missing, bad, maxBytes);
+    const read = readPinnedOnce(file, missing, bad, maxBytes, attempt === 1 ? Infinity : end);
     if (read) return read;
-    if (attempt === READ_ATTEMPTS || performance.now() - started >= READ_BUDGET_MS) throw deny(bad);
+    if (attempt === READ_ATTEMPTS) throw deny(bad);
   }
 }
-// The file, or null when it was replaced while it was being read.
-function readPinnedOnce(file, missing, bad, maxBytes) {
+// The file, or null when it was replaced while it was being read. It is not opened from `openUntil` on.
+function readPinnedOnce(file, missing, bad, maxBytes, openUntil) {
   let before;
   try {
     before = fs.lstatSync(file, { bigint: true });
   } catch (error) {
     throw deny(error.code === 'ENOENT' ? missing : bad);
   }
-  if (!before.isFile() || before.nlink > 1n || before.size > maxBytes) throw deny(bad);
+  if (!before.isFile() || before.nlink > 1n || before.size > maxBytes || performance.now() >= openUntil) throw deny(bad);
   let fd;
   try {
     fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW | NONBLOCK);

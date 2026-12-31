@@ -281,9 +281,11 @@ test('no denial, capability or error carries the session token, pid, port or sta
 // #499 B: the engine and the relay replace state.json and lock.json whole, so a read of either can
 // meet one ordinary replacement between any two of its steps. Only that shape is read again.
 const FS_STEPS = ['lstatSync', 'openSync', 'fstatSync', 'readSync', 'closeSync'];
-// Counts the file steps one read of `file` takes, and runs `before[step](n)` ahead of the nth call.
+// Counts the file steps one read of `file` takes, and runs `before[step](n)` ahead of the nth call. The
+// clock the reads look at stands still unless a case moves it, so a slow machine reaches no time limit.
 function watchReads(t, file, before = {}) {
-  const steps = [], fds = new Set(), seen = {};
+  const steps = [], fds = new Set(), seen = {}, clock = { now: 0 };
+  t.mock.method(performance, 'now', () => clock.now);
   let changing = false; // the change itself may read the same file
   for (const name of FS_STEPS) {
     const real = fs[name];
@@ -300,7 +302,7 @@ function watchReads(t, file, before = {}) {
       return out;
     });
   }
-  return { steps, seen, openFds: () => fds.size };
+  return { steps, seen, clock, openFds: () => fds.size };
 }
 // The same bytes under a new inode, as an atomic writer leaves them.
 function replaceSame(file) {
@@ -327,9 +329,11 @@ for (const which of FILES) for (const step of ORDERS) {
 test('#499 a read that meets no replacement takes the same file steps as before', async (t) => {
   for (const which of FILES) {
     const r = rig();
-    const watch = watchReads(t, r.session[which]);
-    r.access.capture();
+    // However slow it is: the time limit is on reading again.
+    const watch = watchReads(t, r.session[which], { lstatSync: () => { watch.clock.now += 5_000; } });
+    const capability = r.access.capture();
     assert.deepEqual(watch.steps, FS_STEPS, which);
+    assert.equal(await capability.use(r.request(), r.send), 'sent');
     t.mock.restoreAll();
   }
 });
@@ -343,12 +347,15 @@ test('#499 a name that never holds still is refused after five opens, and a slow
     assert.equal(watch.openFds(), 0);
     t.mock.restoreAll();
   }
-  const r = rig();
-  let now = 0;
-  t.mock.method(performance, 'now', () => now);
-  const watch = watchReads(t, r.session.lockPath, { openSync: () => { now += 600; replaceSame(r.session.lockPath); } });
-  assertDenied(await denial(r.access.capture().use(r.request(), r.send)), 'LOCK_BAD', r);
-  assert.equal(watch.seen.openSync, 2, 'no open starts once the second is over');
+  // [what the time passes in, the clock after it, the opens the one second leaves]
+  for (const [step, at, opens] of [['openSync', (n) => 600 * n, 2], ['lstatSync', (n) => [0, 999, 1000][n - 1], 2], ['lstatSync', (n) => [0, 1000][n - 1], 1]]) {
+    const r = rig();
+    const pass = (name) => (n) => { if (name === step) watch.clock.now = at(n); if (name === 'openSync') replaceSame(r.session.lockPath); };
+    const watch = watchReads(t, r.session.lockPath, { lstatSync: pass('lstatSync'), openSync: pass('openSync') });
+    assertDenied(await denial(r.access.capture().use(r.request(), r.send)), 'LOCK_BAD', r);
+    assert.equal(watch.seen.openSync, opens, `no open starts once the second is over (${step})`);
+    t.mock.restoreAll();
+  }
 });
 
 // What takes the replaced name's place is judged like any other entry, at once.
