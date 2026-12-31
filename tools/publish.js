@@ -9,6 +9,7 @@ import { performance } from 'node:perf_hooks';
 import { serverProcessStartTime, withNamedLock, writeJsonAtomic } from '../engine/state.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { createListenerOwnedBy } from './listener-ownership.js';
+import { readPinned } from './relay-access.js';
 // #339: every network call of this one-shot process ends at its budget. A POST that never settled
 // used to exit 13 with no reply, so its caller never learned which recorded body it carried.
 import { boundedNetworkCall } from './bounded-network-call.js';
@@ -178,10 +179,10 @@ function parseArgs(argv) {
   return out;
 }
 
-function readJson(file, code, label) {
+function readJson(file, code, label, read = (name) => fs.readFileSync(name, 'utf8')) {
   let raw;
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    raw = read(file);
   } catch {
     bail(code, `${label}를 읽을 수 없습니다: ${file}`);
   }
@@ -193,8 +194,13 @@ function readJson(file, code, label) {
   return null;
 }
 
+// #546: lock.json is read as the relay access check reads it (tools/relay-access.js). A FIFO at that path is refused at once
+// instead of parking this process, and with it the publish lock, in open(2) until the loop's bound; so are a symbolic link
+// and a second hard link, which the loop refuses too. What the text means is decided by the callers, as before.
+const readRelayLockText = (file) => readPinned(file, 'LOCK_MISSING', 'LOCK_BAD').raw;
+
 function readLock(gameDir) {
-  const lock = readJson(path.join(gameDir, 'lock.json'), 'NO_LOCK', 'lock.json');
+  const lock = readJson(path.join(gameDir, 'lock.json'), 'NO_LOCK', 'lock.json', readRelayLockText);
   const port = Number(lock?.port);
   if (!lock || typeof lock !== 'object' || Array.isArray(lock)
     || !Number.isInteger(port) || port < 1 || port > 65535
@@ -504,7 +510,7 @@ function refuseRelayBinding(code, message, reason, ms) {
 function assertRelayLock(gameDir, opts, lock) {
   let recorded;
   try {
-    recorded = JSON.parse(fs.readFileSync(path.join(gameDir, 'lock.json'), 'utf8'));
+    recorded = JSON.parse(readRelayLockText(path.join(gameDir, 'lock.json')));
   } catch {
     refuseRelayBinding('RELAY_BINDING_UNVERIFIED', 'relay lock을 다시 확인할 수 없어 폐기하지 않았습니다.', 'lock-unreadable');
   }

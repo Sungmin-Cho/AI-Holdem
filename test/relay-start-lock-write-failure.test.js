@@ -7,7 +7,11 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../server/server.js';
+import { createGameLoop } from '../tools/game-loop.js';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
+import {
+  initGame, makeAdapter, readJson, resolverFor, tmpGame, waitUntilDead, WIN32_SCALE, writeLoopStateFixture,
+} from './helpers/game-loop-fixtures.mjs';
 
 // #552: startServer() writes lock.json in the listen callback. A write that fails there used to be thrown
 // out of the callback, outside the start promise: the promise never settled and the server kept listening
@@ -91,6 +95,7 @@ async function startFailing({ port, dir, closeFails = false }) {
   const uncaught = [];
   const onUncaught = (error) => uncaught.push(error);
   process.on('uncaughtException', onUncaught);
+  process.on('unhandledRejection', onUncaught);
   let outcome;
   const limit = deadline(3000, { pending: true });
   try {
@@ -110,6 +115,7 @@ async function startFailing({ port, dir, closeFails = false }) {
   } finally {
     limit.clear();
     process.off('uncaughtException', onUncaught);
+    process.off('unhandledRejection', onUncaught);
     http.Server.prototype.close = realClose;
     fault.restore();
     servers.restore();
@@ -186,22 +192,21 @@ test('#552 after a failed start the same directory and port start normally and w
   }
 });
 
-test('#552 run as a program, a failed lock.json write ends the process with code 1 and frees the port', async () => {
-  const dir = createOwnedTempDir('relay-lock-write-552');
-  const port = await freePort();
+// The relay as a program, whose rename onto lock.json fails: before the file is there, or after.
+async function runFailingRelay({ dir, store, port, token, renamed = false }) {
   const preload = path.join(dir, 'fail-lock-writes.cjs');
   fs.writeFileSync(preload, [
     "const fs = require('node:fs');",
     "const path = require('node:path');",
     'const real = fs.renameSync;',
     'fs.renameSync = function renameSync(from, to, ...rest) {',
+    `  if (${renamed}) real.call(this, from, to, ...rest);`,
     "  if (path.basename(String(to)) === 'lock.json') throw Object.assign(new Error('EIO: injected lock.json write failure'), { code: 'EIO', syscall: 'rename' });",
-    '  return real.call(this, from, to, ...rest);',
+    `  if (!${renamed}) return real.call(this, from, to, ...rest);`,
     '};',
     '',
   ].join('\n'));
-  const store = path.join(dir, 'store');
-  const child = spawn(process.execPath, ['--require', preload, SERVER_JS, '--game-dir', store, '--port', String(port), '--token', TOKEN], {
+  const child = spawn(process.execPath, ['--require', preload, SERVER_JS, '--game-dir', store, '--port', String(port), '--token', token], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, NODE_OPTIONS: '' },
   });
@@ -216,9 +221,105 @@ test('#552 run as a program, a failed lock.json write ends the process with code
     limit.promise.then((value) => { child.kill('SIGTERM'); return value; }),
   ]);
   limit.clear();
+  return { ended, stdout, stderr, pid: child.pid };
+}
+
+test('#552 run as a program, a failed lock.json write ends the process with code 1 and frees the port', async () => {
+  const dir = createOwnedTempDir('relay-lock-write-552');
+  const port = await freePort();
+  const store = path.join(dir, 'store');
+  const { ended, stdout, stderr } = await runFailingRelay({ dir, store, port, token: TOKEN });
   assert.deepEqual(ended, { code: 1, signal: null }, `stdout: ${stdout} stderr: ${stderr}`);
   assert.equal(stdout.includes('listening'), false, 'a relay that could not write its lock does not say it is listening');
   assert.match(stderr, /EIO: injected lock\.json write failure/);
   assert.equal(await rebind(port), true);
   assert.equal(fs.existsSync(path.join(store, 'lock.json')), false);
+});
+
+// #563: a write that fails after its rename leaves lock.json behind, naming a relay that has ended. The product always runs the
+// relay as a process of its own, so that pid is dead and the loop's rule for a dead relay takes the file away.
+test('#563 a lock.json left by a relay that failed after the rename does not stop the next start of the game', { timeout: 30_000 * WIN32_SCALE }, async (t) => {
+  const gameDir = tmpGame();
+  const init = await initGame(gameDir);
+  writeLoopStateFixture(gameDir, init.sessionToken, { phase: 'bootstrap' });
+  const failed = await runFailingRelay({
+    dir: createOwnedTempDir('relay-lock-write-552'), store: gameDir, port: await freePort(), token: init.sessionToken, renamed: true,
+  });
+  assert.deepEqual(failed.ended, { code: 1, signal: null }, failed.stderr);
+  await waitUntilDead(failed.pid);
+  const left = readJson(path.join(gameDir, 'lock.json'));
+  assert.deepEqual([left.serverPid, left.sessionToken], [failed.pid, init.sessionToken], 'the failed relay left its lock');
+
+  const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { port: 0, waitMs: 0 } });
+  t.after(() => loop.requestStop().catch(() => {}));
+  assert.equal((await loop.resume()).phase, 'playing');
+  assert.notEqual(loop.serverPid, failed.pid);
+  const lock = readJson(path.join(gameDir, 'lock.json'));
+  assert.equal(lock.serverPid, loop.serverPid, 'the lock names the new relay');
+  assert.equal((await fetch(`http://127.0.0.1:${lock.port}/api/health`, { headers: { connection: 'close' } })).status, 200);
+});
+
+test('#563 closing the relay ends an open long poll at once and clears its timer', async () => {
+  const WAIT_MS = 98_765; // no other timer of this process has it
+  const real = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout };
+  const timers = [];
+  const cleared = new Set();
+  globalThis.setTimeout = function setTimeoutWatched(callback, ms, ...rest) {
+    const timer = real.setTimeout.call(this, callback, ms, ...rest);
+    if (ms === WAIT_MS) timers.push(timer);
+    return timer;
+  };
+  globalThis.clearTimeout = function clearTimeoutWatched(timer) { cleared.add(timer); return real.clearTimeout.call(this, timer); };
+  let relay;
+  try {
+    relay = await startServer({ gameDir: createOwnedTempDir('relay-close-563'), port: 0, token: TOKEN });
+    const ended = new Promise((resolve) => {
+      http.get(`http://127.0.0.1:${relay.port}/api/wait-action?token=${TOKEN}&expectDecisionId=d-1-preflop-0&timeoutMs=${WAIT_MS}`, (res) => {
+        res.resume();
+        res.once('end', () => resolve(`answered ${res.statusCode}`));
+      }).once('error', (error) => resolve(error.code));
+    });
+    for (let n = 0; n < 500 && timers.length === 0; n += 1) await sleep(10);
+    assert.equal(timers.length, 1, 'the long poll waits');
+    assert.equal(cleared.has(timers[0]), false);
+
+    const closing = relay.close();
+    assert.equal(cleared.has(timers[0]), true, 'its timer is cleared by the close itself');
+    const limit = deadline(5_000, 'still open');
+    assert.equal(await Promise.race([ended, limit.promise]), 'ECONNRESET', 'the waiting client is cut off, not answered');
+    assert.equal(await Promise.race([closing.then(() => 'closed'), limit.promise]), 'closed');
+    limit.clear();
+  } finally {
+    Object.assign(globalThis, real);
+    for (const timer of timers) clearTimeout(timer);
+    relay?.server.closeAllConnections();
+  }
+});
+
+test('#563 startedAt is the clock to the millisecond', async (t) => {
+  const at = '2026-03-04T05:06:07.089Z';
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(at) });
+  const dir = createOwnedTempDir('relay-started-at-563');
+  const relay = await startServer({ gameDir: dir, port: 0, token: TOKEN });
+  try { assert.equal(readJson(path.join(dir, 'lock.json')).startedAt, at); }
+  finally { await relay.close(); }
+});
+
+// The hint evidence is read beside the start, and a start that fails does not wait for it.
+test('#563 a start that fails leaves no unhandled rejection when the hint initialization fails too', async () => {
+  const cases = [
+    ['no engine state', () => {}],
+    ['a state that is not JSON', (dir) => fs.writeFileSync(path.join(dir, 'state.json'), '{not json')],
+    ['a state that is a directory', (dir) => fs.mkdirSync(path.join(dir, 'state.json'))],
+    ['no reference source', (dir) => fs.writeFileSync(path.join(dir, 'state.json'),
+      JSON.stringify({ sessionToken: TOKEN, config: { hintContractVersion: 1, hints: 'on' } }))],
+  ];
+  for (const [label, arrange] of cases) {
+    const dir = createOwnedTempDir('relay-hint-563');
+    arrange(dir);
+    const { outcome, uncaught, servers, fault } = await startFailing({ port: await freePort(), dir });
+    servers.closeLeft();
+    assert.equal(outcome.rejected, fault.thrown[0], `${label}: the start is rejected with the write failure`);
+    assert.deepEqual(uncaught, [], label);
+  }
 });

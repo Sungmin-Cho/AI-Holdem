@@ -1280,6 +1280,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   // average 32에서도 그대로였지만(2026-09-11), 느린 기기의 node 부팅·프로세스
   // 테이블 조회는 그 배수를 쉽게 먹는다. 만료는 기동 실패로 직결되므로 넉넉히 둔다.
   const serverStartMs = opts.serverStartMs ?? 20_000;
+  // #546: a publisher takes 35s at most when its steps all run to their own bounds (the publish lock 20s, the POST 10s, the
+  // coach settlement 5s). A retirement checks the relay twice around its POST (listener probe 5s and a start-time read of up
+  // to 10s, on Windows 15s, each): 60s, on Windows 70s. A publish that also waits 60s for the user's action (standalone only)
+  // adds 70s to its 30 to 35 and gets 71. The bounds are not raised for that: it takes every step stuck at once, and a publisher
+  // ended here leaves the recorded attempt, which the next start takes up again.
   const childTimeoutMs = opts.childTimeoutMs ?? 60_000;
   const osVerifyMs = opts.osVerifyMs ?? 5_000;
   const localHttpProbeMs = opts.localHttpProbeMs ?? LOCAL_HTTP_PROBE_MS;
@@ -1741,10 +1746,12 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     }
     return lock;
   };
+  // #546: non-blocking, so that a FIFO at the path is refused by the checks that follow each read instead of stopping the loop in open(2).
+  const SERVER_LOCK_OPEN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
   const openServerLockPin = () => {
     let fd;
     try {
-      fd = fs.openSync(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      fd = fs.openSync(lockPath, SERVER_LOCK_OPEN);
     } catch (error) {
       if (error.code === 'ENOENT') return null;
       throw codedError('BAD_SERVER_LOCK', 'SERVER_LOCK을 열 수 없습니다.', { cause: error });
@@ -1772,7 +1779,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     let raw;
     try {
       stat = fs.lstatSync(lockPath, { bigint: true });
-      raw = fs.readFileSync(lockPath, 'utf8');
+      raw = fs.readFileSync(lockPath, { encoding: 'utf8', flag: SERVER_LOCK_OPEN });
     } catch (error) {
       throw codedError('SERVER_LOCK_REPLACED', '검증 중 server lock이 사라졌습니다.', { cause: error });
     }

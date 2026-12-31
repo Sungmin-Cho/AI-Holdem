@@ -50,7 +50,8 @@ const LOCK_MAX_BYTES = 64 * 1024;
 // chance for the request: `same` still compares it with what the capture pinned.
 const READ_ATTEMPTS = 5;
 const READ_BUDGET_MS = 1_000;
-function readPinned(file, missing, bad, maxBytes = Infinity) {
+// Exported for the publisher's reads of the same lock.json (tools/publish.js, #546): how a file is read, not what authorizes.
+export function readPinned(file, missing, bad, maxBytes = Infinity) {
   const end = performance.now() + READ_BUDGET_MS;
   for (let attempt = 1; ; attempt += 1) {
     const read = readPinnedOnce(file, missing, bad, maxBytes, attempt === 1 ? Infinity : end);

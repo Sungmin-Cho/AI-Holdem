@@ -6,7 +6,7 @@
 // (test/helpers/slow-listener-probe.mjs).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -58,6 +58,10 @@ function runPublisher(dir, args, faults = {}) {
     set('HOLDEM_TEST_LOCK_FILE', path.join(dir, 'lock.json'));
     set('HOLDEM_TEST_LOCK_TEXT', faults.lockText);
   }
+  if (faults.lockFifo) {
+    set('HOLDEM_TEST_LOCK_FILE', path.join(dir, 'lock.json'));
+    set('HOLDEM_TEST_LOCK_FIFO', '1');
+  }
   set('HOLDEM_TEST_RELAY_PID', faults.relayPid);
   set('HOLDEM_TEST_RELAY_IDENTITY', faults.identity);
   set('HOLDEM_TEST_LOCK_AT', faults.lockAt);
@@ -66,12 +70,13 @@ function runPublisher(dir, args, faults = {}) {
   // The publisher's own ordering seam: it pauses after its locked read of lock.json.
   set('AI_HOLDEM_PUBLISH_CHECKPOINT_DIR', faults.checkpoints);
   return new Promise((resolve) => {
-    execFile(process.execPath, ['--import', SLOW_PROBE, TOOL, ...args, '--game-dir', dir],
-      { encoding: 'utf8', env, timeout: 60_000 }, (error, stdout) => {
+    const child = execFile(process.execPath, ['--import', SLOW_PROBE, TOOL, ...args, '--game-dir', dir],
+      { encoding: 'utf8', env, timeout: faults.timeoutMs ?? 60_000 }, (error, stdout) => {
         let envelope = null;
         try { envelope = JSON.parse(String(stdout).trim()); } catch { /* the assertion names it */ }
-        resolve(envelope ?? { ok: false, code: error?.code ?? 'NO_REPLY' });
+        resolve(envelope ?? { ok: false, code: error?.code ?? 'NO_REPLY', killed: error?.killed === true });
       });
+    faults.onChild?.(child);
   });
 }
 
@@ -484,4 +489,102 @@ test('a probe that fails after an accepted resend keeps the attempt', async (t) 
   assert.equal(accepting.requests.length, 1, 'the resend was taken');
   assertRefused(reply, 'RELAY_BINDING_UNVERIFIED', 'probe-failed', 'the check after an accepted resend');
   untouched('accepted, then the probe failed');
+});
+
+// #546: lock.json is read without waiting on what is at its path. A FIFO without a writer stops a plain read in open(2), and the
+// publisher with it, holding the publish lock; the bound here only ends such a publisher, a prompt refusal never comes near it.
+const FIFO_BOUND_MS = 15_000;
+const POSIX_ONLY = process.platform === 'win32' ? 'POSIX FIFO' : false;
+const makeFifo = (file) => { fs.rmSync(file, { force: true }); execFileSync('mkfifo', [file]); };
+
+test('#546 a FIFO at lock.json is NO_LOCK at the first read, for every use of it', { skip: POSIX_ONLY }, async (t) => {
+  const { dir, args, untouched } = await recordedRefusal(t);
+  makeFifo(path.join(dir, 'lock.json'));
+  const probeLog = path.join(dir, 'probes.log');
+  for (const [label, argv] of [['retirement', args], ['epoch', ['--print-game-epoch']]]) {
+    const reply = await runPublisher(dir, argv, { probeLog, timeoutMs: FIFO_BOUND_MS });
+    assert.equal(reply.code, 'NO_LOCK', `${label}: ${JSON.stringify(reply)}`);
+  }
+  assert.deepEqual(linesOf(probeLog), [], 'nothing was probed or sent');
+  assert.equal(fs.lstatSync(path.join(dir, 'lock.json')).isFIFO(), true, 'the entry is left in place');
+  untouched('FIFO');
+});
+
+test('#546 a FIFO that takes the place of lock.json while the probe is out refuses the retirement unsent', { skip: POSIX_ONLY }, async (t) => {
+  const { dir, args, untouched } = await recordedRefusal(t);
+  const probeLog = path.join(dir, 'probes.log');
+  const reply = await runPublisher(dir, args, { lockFifo: true, probeLog, timeoutMs: FIFO_BOUND_MS });
+  assertRefused(reply, 'RELAY_BINDING_UNVERIFIED', 'lock-unreadable', 'FIFO before the POST');
+  assert.equal(posts(probeLog).length, 0, 'nothing was sent');
+  untouched('FIFO before the POST');
+});
+
+test('#546 a FIFO that takes the place of lock.json while the relay answers keeps the attempt', { skip: POSIX_ONLY }, async (t) => {
+  const { dir, envelope, record, lock, binding, untouched } = await recordedRefusal(t);
+  const answering = await answeringListener(t, {
+    status: 400,
+    reply: { ok: false, code: 'FORBIDDEN_LITERAL' },
+    onRequest: () => makeFifo(path.join(dir, 'lock.json')),
+  });
+  writeJson(path.join(dir, 'lock.json'), { ...lock, port: answering.port });
+  const reply = await runPublisher(dir, ['--from', envelope, ...retireArgs(record, { ...binding, port: answering.port })],
+    { timeoutMs: FIFO_BOUND_MS });
+  assert.equal(answering.requests.length, 1, 'the refusal was received');
+  assertRefused(reply, 'RELAY_BINDING_UNVERIFIED', 'lock-unreadable', 'FIFO after the reply');
+  untouched('FIFO after the reply');
+});
+
+// #546: a relay that ended but was not reaped keeps its pid and start time, and no listener. The probe refuses it.
+test('#546 a relay that ended before the probe and was not reaped yet retires nothing', { skip: process.platform === 'win32' ? 'POSIX zombie' : false }, async (t) => {
+  const { dir, envelope, record, lock, untouched } = await recordedRefusal(t);
+  const foreign = await foreignListener(t);
+  const go = path.join(dir, 'relay-may-end');
+  // The parent never returns to its event loop, so nothing collects the child that ended.
+  const parent = spawn(process.execPath, ['-e', `
+    const child = require('node:child_process').spawn(process.execPath, ['-e',
+      'const fs = require("node:fs"); setInterval(() => { if (fs.existsSync(process.argv[1])) process.exit(0); }, 20)', ${JSON.stringify(go)}], { stdio: 'ignore' });
+    require('node:fs').writeSync(1, child.pid + '\\n');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120_000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => parent.kill('SIGKILL'));
+  parent.stdout.setEncoding('utf8');
+  const [line] = await once(parent.stdout, 'data', { signal: AbortSignal.timeout(10_000) });
+  const pid = Number(line);
+  const startTime = serverProcessStartTime(pid);
+  assert.equal(typeof startTime, 'string');
+  fs.writeFileSync(go, '');
+  const stat = () => { try { return execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim(); } catch { return ''; } };
+  for (let n = 0; n < 500 && !stat().startsWith('Z'); n += 1) await sleep(20);
+  assert.match(stat(), /^Z/, 'the relay ended and is still in the process table');
+  writeJson(path.join(dir, 'lock.json'), { ...lock, serverPid: pid, port: foreign.port });
+  const probeLog = path.join(dir, 'probes.log');
+
+  const reply = await runPublisher(dir, ['--from', envelope, ...retireArgs(record, { pid, startTime, port: foreign.port })], { probeLog });
+
+  assert.match(String(reply.code), /^RELAY_BINDING_(CHANGED|UNVERIFIED)$/, JSON.stringify(reply));
+  assert.equal(primaryProbes(probeLog).length, 1, 'the listener probe is what met it');
+  assert.equal(posts(probeLog).length, 0, 'nothing was sent');
+  assert.equal(foreign.requests(), 0);
+  untouched('not reaped');
+});
+
+// #546: the loop ends a publisher that outlives its bound (execFile's SIGTERM). Whatever it held then is taken up by the next one.
+test('#546 a retirement ended by the loop\'s bound between its two checks is finished by the next publisher', async (t) => {
+  const { dir, args, untouched } = await recordedRefusal(t);
+  const probeLog = path.join(dir, 'probes.log');
+  let child;
+  const running = runPublisher(dir, args, { delayMs: SLOW_MS, probeLog, onChild: (made) => { child = made; } });
+  for (let n = 0; n < 3_000 && primaryProbes(probeLog).length < 2; n += 1) await sleep(10);
+  assert.equal(posts(probeLog).length, 1, 'the relay has answered');
+  child.kill('SIGTERM');
+  const ended = await running;
+  assert.equal(ended.ok, false);
+  assert.equal(fs.existsSync(path.join(dir, 'publish.lock.d')), true, 'it ended holding the publish lock');
+  untouched('ended between the checks');
+
+  const reply = await runPublisher(dir, args);
+
+  assert.equal(reply.ok, true, `${reply.code}: ${reply.message}`);
+  assert.equal(reply.retired, true);
+  assert.equal(fs.existsSync(attemptFile(dir)), false);
+  assert.equal(linesOf(rejectionLog(dir)).length, 1);
 });
