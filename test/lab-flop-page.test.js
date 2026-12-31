@@ -2132,6 +2132,10 @@ test('how long the page waits for an answer: what the service itself waits and t
   };
   assert.deepEqual(await waits(PRESETS, 'flop'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': 2 * REPLY_MS + 10_000, 'GET solve': undefined, 'POST stop': 2 * REPLY_MS + 10_000, 'POST node': 2 * REPLY_MS + 10_000 });
   assert.deepEqual(await waits(PRESETS, 'river'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': REPLY_MS + 40_000, 'GET solve': undefined, 'POST stop': undefined, 'POST node': undefined });
+  // (A service that does not say how long its queue may be: as long as its solver may take.)
+  const { queueMs: _queueMs, ...limits } = PRESETS.limits;
+  const told = await waits({ ...PRESETS, limits }, 'flop');
+  assert.deepEqual([told['POST solve'], told['POST stop'], told['POST node']], [REPLY_MS + 10_000, REPLY_MS + 10_000, REPLY_MS + 10_000]);
   assert.deepEqual(await waits(OLD_PRESETS, 'river'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': undefined, 'GET solve': undefined, 'POST stop': undefined, 'POST node': undefined });
 });
 

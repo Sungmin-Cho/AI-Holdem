@@ -281,7 +281,7 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
     const before = { iteration: svc.solve.iteration ?? 0, elapsedMs: svc.solve.elapsedMs ?? 0, measuredAt: svc.solve.measuredAt ?? null };
     if (svc.solve.state !== 'running') from = before;
     const limitMs = from.elapsedMs + (svc.streets[svc.solve.spotId] === 'flop' ? 1_800_000 : 300_000);
-    const target = rest.target ?? svc.solve.target ?? 300;
+    const target = rest.target === undefined ? svc.solve.target ?? 300 : rest.target;
     const look = iteration === target ? iteration : iteration - (iteration % 20);
     const onTheWay = look > from.iteration ? look : null;
     const measuredAt = (running ? onTheWay ?? from.measuredAt : iteration) || null;
@@ -290,7 +290,7 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
     const solve = { ...done, solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target, running, stopped, elapsedMs: iteration * 1000,
       ...(running ? { limitMs } : {}), ...rest, ...measured };
     const reached = measuredAt !== null && gains.maxGainShare <= GOAL;
-    const can = ['running', 'done'].includes(state) && running === (stopped === null) && Object.keys(rest).every((name) => SAID.has(name)) && iteration >= before.iteration && iteration <= target && (stopped !== 'target' || iteration === target) && (stopped !== 'deadline' || solve.elapsedMs >= limitMs)
+    const can = ['running', 'done'].includes(state) && running === (stopped === null) && Object.keys(rest).every((name) => SAID.has(name)) && iteration >= before.iteration && iteration <= target && Number.isInteger(target) && (stopped !== 'target' || iteration === target) && (stopped !== 'stopped' || iteration < target) && (stopped !== 'deadline' || solve.elapsedMs >= limitMs)
       && (stopped === 'goal' ? reached && onTheWay === iteration : !(reached && onTheWay !== null && onTheWay === measuredAt))
       && (measuredAt === null || gains.maxGainShare === Math.max(...gains.gainShares)) && Object.keys(measured).every((name) => rest[name] === undefined || isDeepStrictEqual(rest[name], measured[name]));
     assert.ok(can, `no solve stands like this: ${JSON.stringify({ iteration, state, stopped, target, said: rest, measured, elapsedMs: solve.elapsedMs, from, before })}`);
