@@ -138,7 +138,7 @@ const refusal=code=>Object.assign(new Error('AUTHORITY_UNAVAILABLE'),{code});
 const RECORD={revision:4,view:{gameOver:true}},FAILED=['error','기록을 불러오지 못했습니다.'];
 
 test('#499 the record page asks again after a retryable failure and then shows the record',async()=>{
-  for(const failure of [refusal('RELAY_UNAVAILABLE'),refusal('NETWORK_ERROR'),new TypeError('fetch failed'),{revision:4,view:null}]) {
+  for(const failure of [refusal('RELAY_UNAVAILABLE'),refusal('NETWORK_ERROR'),new TypeError('fetch failed'),{}]) {
     const page=recordPage([failure,failure,RECORD]);
     await flush();assert.equal(page.asked.length,1);
     assert.equal(page.elements['action-status'].textContent,'기록을 불러오는 중…');
@@ -174,6 +174,12 @@ test('#499 the record page stops at once at a refusal for good, and after five f
   // A record that cannot be drawn is not asked for again.
   const broken=recordPage([RECORD]);broken.context.renderSnapshot=()=>{throw Error('UI_RENDER_FAILED');};
   await flush();await settled(broken.context.opened);assert.equal(broken.asked.length,1);assert.deepEqual(broken.shown.at(-1),FAILED);
+});
+test('#499 a record whose table cannot be restored is shown as before, with the log it carries',async()=>{
+  // An old game's saved screen without a projection anchor: asking again would bring the same answer.
+  const page=recordPage([{revision:4,view:null,log:[{seq:1}],code:'VIEW_NOT_READY'}]);
+  await flush();await settled(page.context.opened);assert.equal(page.asked.length,1);
+  assert.deepEqual(page.shown,[['render',4],['controls'],['conn',false,'게임 종료']]);
 });
 test('#499 the end of a live table still recovers its last snapshot as before',async()=>{
   const f=fixture(()=>{});let calls=0;

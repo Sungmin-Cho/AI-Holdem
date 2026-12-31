@@ -364,6 +364,7 @@ const UNSAFE_AFTER_REPLACEMENT = process.platform === 'win32' ? [] : [
   ['a symlink to a valid file', (file) => { fs.copyFileSync(file, `${file}.real`); fs.rmSync(file); fs.symlinkSync(`${file}.real`, file); }],
   ['a file with a second link', (file) => { fs.copyFileSync(file, `${file}.a`); fs.linkSync(`${file}.a`, `${file}.b`); fs.renameSync(`${file}.a`, file); }],
   ['a FIFO with no writer', (file) => { fs.rmSync(file); assert.equal(spawnSync('mkfifo', [file]).status, 0); }],
+  ['a file over the size limit', (file) => { fs.writeFileSync(`${file}.big`, Buffer.alloc(64 * 1024 + 1, 0x20)); fs.renameSync(`${file}.big`, file); }],
   ['a directory', (file) => { fs.rmSync(file); fs.mkdirSync(file); }],
 ];
 for (const [name, put] of UNSAFE_AFTER_REPLACEMENT) for (const step of ORDERS) {

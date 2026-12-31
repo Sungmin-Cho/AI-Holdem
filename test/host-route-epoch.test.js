@@ -66,7 +66,10 @@ async function boot(t, { state = 'ended', session = null, summaryCache } = {}) {
   const late = async (route, change) => {
     const before = world.count, body = JSON.stringify(route.body());
     const answer = await postSplit(`${app.origin}/api/game/${GAME}/${route.name}`, headers(), body.slice(0, 5), body.slice(5), async () => {
-      while (world.count === before) await new Promise((resolve) => setTimeout(resolve, 5));
+      for (let turn = 0; world.count === before; turn += 1) {
+        assert.ok(turn < 2_000, 'the request reached its first check');
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
       change();
     });
     return { status: answer.status, body: JSON.parse(answer.text) };
@@ -137,6 +140,14 @@ test('#499 the checks after the work answer the same way, and say nothing of the
       assert.deepEqual(await h.call(route), want, `${route.name}: ${value === null ? 'unread' : 'another epoch'} at read ${at + 1} only`);
       h.world.reads = null;
     }
+  }
+});
+
+test('#499 an epoch that changes or cannot be read while the summary is built is refused without it', TIMEOUT, async (t) => {
+  for (const [value, want] of [[null, RETRY], [OTHER_EPOCH, STALE]]) {
+    let h = null;
+    h = await boot(t, { summaryCache: { get: async () => { if (h) h.world.epoch = value; return { ok: true, complete: true }; }, peek: () => null, clear() {} } });
+    assert.deepEqual(await h.call({ name: 'summary' }), want);
   }
 });
 

@@ -14,6 +14,7 @@ import { newDeck } from '../engine/cards.js';
 import { saveState } from '../engine/state.js';
 import { spectatorView, viewFor } from '../engine/views.js';
 import { gameEpochOf } from '../publish-contract.js';
+import { createActionReceiptStore } from '../server/action-receipts.js';
 
 const TIMEOUT = { timeout: process.platform === 'win32' ? 120_000 : 30_000 };
 const GAME = '00000000-0000-4000-8000-000000000451';
@@ -83,7 +84,9 @@ async function boot(t, live, engine, { state = 'ended', change } = {}) {
   fs.mkdirSync(dir);
   saveState(dir, structuredClone(engine)); // it numbers the state it is given
   if (live) writeSnapshot(dir, live, change);
-  fs.writeFileSync(path.join(dir, 'action-receipts.json'), JSON.stringify({ decisionId: 'd-1-preflop-1', phase: 'accepted' }));
+  // An action the relay took and never settled: a relay started on this folder would settle it.
+  createActionReceiptStore(dir, EPOCH).accept({ decisionId: 'd-1-preflop-1', requestId: 'r-451', action: 'call' }, 'd-1-preflop-1');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'ui-action-receipt.json'), 'utf8')).phase, 'accepted');
   fs.writeFileSync(path.join(dir, 'events.jsonl'), '{"seq":1}\n');
   const room = createRoomManager({ storeDir: root });
   room.open({ totalSeats: 4 });

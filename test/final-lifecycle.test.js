@@ -61,32 +61,20 @@ test('a pause click locks the table until the pause settles, and closing the men
  assert.equal(dom.$('table-lock').hidden,true);
 });
 
-// #499 A and D: the table page's document belongs to one game (its address names it), and leaving the
-// game takes the document away, so an answer it still waits for has no screen to paint. A poll that
-// cannot read the epoch says nothing about the game, so it does not take the document away.
-test('#499 the participant page keeps its live table while the epoch is unread, and replaces it for anything that did change',async()=>{
+// #499 A: the table page's document belongs to one game (its address names it), and leaving the game takes the
+// document away, so an answer it still waits for has no screen to paint. Here for the participant page.
+test('#499 the participant page never leaves one game\'s document in place for another',async()=>{
  const dom=elements(),source=fs.readFileSync(new URL('../server/public/join.js',import.meta.url),'utf8');let state;
  const context={...dom,sessionStorage:{getItem:()=> 'fixture'},fetch:async()=>({ok:true,json:async()=>state}),polling:false,fails:0,latest:null,tableIdentity:null,summaryIdentity:null,finalSummary:null,finalPanelKey:null,tableGame:null,binds:0,paintFinal(){},loadSummary(){},paintProvider(){},paintWaiting(){},bindBridge(){context.binds+=1;},repaintContext(){}};
  vm.createContext(context);vm.runInContext(source.slice(source.indexOf('async function poll()'),source.indexOf("$('join-form').onsubmit")),context);
- const poll=async({gameId='one',gameEpoch='epoch',viewerGeneration=1,playerId='h1',status='playing'}={})=>{state={me:{roomRole:'seated',playerId,viewerGeneration},room:{status:'locked'},game:{state:status,gameId,gameEpoch,final:null}};await context.poll();assert.equal(context.fails,0);return dom.$('table');};
- assert.equal((await poll({gameEpoch:null})).getAttribute('src'),null,'no table before the first epoch');
- const table=await poll(),src=table.src;assert.match(src,/appGame=one&epoch=epoch$/);
- const binds=context.binds;
- assert.equal(await poll({gameEpoch:null}),table);assert.equal(table.src,src);assert.equal(await poll(),table);assert.equal(context.binds,binds);
- assert.deepEqual({...context.tableGame},{gameId:'one',gameEpoch:'epoch'});
- for(const [label,change] of [['another game',{gameId:'two'}],['another viewer generation',{viewerGeneration:2}],['no seat',{playerId:null}],['the lobby',{status:'lobby'}]]) {
-  const kept=await poll();assert.match(kept.src,/appGame=one/);
-  const next=await poll({...change,gameEpoch:null});
-  assert.notEqual(next,kept,label);assert.equal(next.getAttribute('src'),null,label);assert.equal(context.tableGame,null,label);
+ const poll=async({gameId='one',gameEpoch='epoch',viewerGeneration=1,playerId='h1',status='ended'}={})=>{state={me:{roomRole:'seated',playerId,viewerGeneration},room:{status:'locked'},game:{state:status,gameId,gameEpoch,final:null}};await context.poll();assert.equal(context.fails,0);return dom.$('table');};
+ for(const [label,change,src] of [['another game',{gameId:'two',gameEpoch:'next'},/appGame=two&epoch=next/],['another epoch',{gameEpoch:'next'},/appGame=one&epoch=next/],['another viewer generation',{viewerGeneration:2},/appGame=one&epoch=epoch/],['no seat',{playerId:null},null],['the lobby',{status:'lobby'},null]]) {
+  const record=await poll();assert.match(record.src,/appGame=one&epoch=epoch&terminal=1$/);
+  assert.equal(await poll(),record,'the same game keeps its document');
+  const binds=context.binds,next=await poll(change);
+  assert.notEqual(next,record,label);assert.equal(context.binds,binds+1,label);
+  if(src)assert.match(next.src,src,label);else assert.equal(next.getAttribute('src'),null,label);
  }
- // The record of a game that is over may have given up in the same moment: it is opened again, as before.
- for(const status of ['completed','ended']) {
-  const record=await poll({status,viewerGeneration:3});assert.match(record.src,/appGame=one&epoch=epoch&terminal=1$/);
-  const gone=await poll({status,viewerGeneration:3,gameEpoch:null});assert.notEqual(gone,record);assert.equal(gone.getAttribute('src'),null);
-  assert.match((await poll({status,viewerGeneration:3})).src,/&terminal=1$/);await poll();
- }
- const before=await poll();const after=await poll({gameId:'two',gameEpoch:'next'});
- assert.notEqual(after,before,'another game never gets the old document');assert.match(after.src,/appGame=two&epoch=next/);
 });
 // #486: a poll can carry a null epoch (the app could not read the state file at that moment). A frame attached with it
 // is refused for good, and the lobby does not attach the same game twice.

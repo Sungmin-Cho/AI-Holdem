@@ -34,7 +34,7 @@ function retryDelay(failures,random) {
   return Math.min(15000,Math.min(15000,1500*2**Math.min(failures-1,4))*(.8+.4*random()));
 }
 // Up to five asks, eight seconds each; null when none gave the snapshot. The record page (`record`, #499) waits
-// between them as the stream does, asks no more after a refusal for good, and needs a view it can show.
+// between them as the stream does and asks no more after a refusal for good.
 export async function recoverFinalSnapshot({getSnapshot,signal=new AbortController().signal,schedule=setTimeout,cancel=clearTimeout,random=Math.random,record=false}) {
   for(let attempt=0;attempt<5&&!signal.aborted;attempt++) {
     const current=new AbortController();
@@ -42,7 +42,7 @@ export async function recoverFinalSnapshot({getSnapshot,signal=new AbortControll
     const timer=schedule(abort,8000);
     try {
       const snapshot=await abortable(Promise.resolve().then(()=>getSnapshot({signal:current.signal})),current.signal);
-      if(snapshot && (record?snapshot.view:Object.hasOwn(snapshot,'view')))return snapshot;
+      if(snapshot && Object.hasOwn(snapshot,'view'))return snapshot;
     } catch(error) {if(record && TERMINAL_CODES.has(error?.code))return null;} finally {cancel(timer);signal.removeEventListener('abort',abort);current.abort();}
     if(attempt<4&&!signal.aborted)try{await delay(record?retryDelay(attempt+1,random):3000,signal,schedule,cancel);}catch{return null;}
   }
