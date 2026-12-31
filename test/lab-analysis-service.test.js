@@ -18,6 +18,7 @@ import { pushedRow } from './helpers/lab-analysis-rows.mjs';
 import { DONE, FILE, codeOf, lab, measured, measuring, readJson, recorded, sleep, states, stub, thread, training, until } from './helpers/lab-analysis-service.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { sourceSnapshot } from './helpers/replay-library-fixture.mjs';
+import { heldAdmissions } from './helpers/preflop-admissions.mjs';
 
 // (The lab keeps nothing in the event loop: see test/lab-service.test.js.)
 const holdLoop = setInterval(() => {}, 1000);
@@ -679,6 +680,26 @@ test('a solve is watched over from its first word on, however long the lock it w
   quiet.held.on = false;
   assert.equal((await mute.over(other)).state, 'done');
   assert.deepEqual(states(recorded(mute.store).decisions).slice(1), ['1:7 not-solved failed', '1:10 solved', '1:13 solved']);
+});
+
+test('a game that starts while a preflop start waits for its admission is heard of by the analysis\' solve before that is over (#614)', async (t) => {
+  let playing = false;
+  const { held, makeAdmission } = heldAdmissions();
+  const { service, start, over, workers } = await lab(t, { playing: () => playing, makeAdmission, preflopCacheDir: createOwnedTempDir('lab-analysis-cache'), limits: { ...LAB_LIMITS, gameEveryMs: 5 }, solvers: [{ hold: true }, {}] });
+  const run = await start();
+  await until(() => workers.length === 1 && workers[0].posted.length > 0, 'the solve begins');
+  const asked = service.preflopSolve({ seats: 2, stacksBb: [15, 15], anteBbPercent: 0, payouts: null }, () => {}).then(() => null, (error) => error.code);
+  await until(() => held.length === 1, 'the admission is asked');
+  await sleep(20);
+  assert.deepEqual(workers[0].posted.map(({ type }) => type), ['start']);
+  playing = true;
+  await until(() => workers[0].posted.length > 1, 'the solve is told of the game');
+  assert.deepEqual([workers[0].posted[1].type, workers[0].posted[1].active, held[0].over], ['threads', 1, false]);
+  held[0].finish();
+  // (the place is the analysis', which the start does not name)
+  assert.equal(await asked, 'LAB_OCCUPIED');
+  workers[0].finish();
+  assert.equal((await over(run)).state, 'done');
 });
 
 test('a game that starts as a solve ends has it graded on one thread', async (t) => {

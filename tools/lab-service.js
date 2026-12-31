@@ -47,7 +47,6 @@ import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
 import { APART_KIND, apartRow, appendTrainerRow, countApart, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
-import { preflopEstimator } from '../training/preflop-solver/footprint.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
 import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
@@ -57,6 +56,7 @@ import { readCachedResult, writeCachedResult } from './preflop-cache.js';
 import { ANALYSIS_LIMITS, ANALYSIS_RULES, counts, leaksOf, mergeRows, postflopAnswer, postflopCause, pushFoldAnswer, totalsOf, unanswered } from '../training/solver/analysis-record.js';
 import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from './lab-analysis-store.js';
 import { analysisHands, planRows, runAnalysis, startAnalysisWorker, toSolve } from './lab-analysis.js';
+import { startAdmission } from './lab-preflop-admission.js';
 
 
 // The id of a flop spot, and of its solve, says that it is one: which way a request about it goes is known from the request
@@ -447,7 +447,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot, digestOf = specDigest,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS,
   gainTarget = DEFAULT_GAIN_TARGET, preflopCacheDir = undefined, monotonic = () => performance.now(), preflopTableStatus = pushFoldTablesStatus,
-  makeAnalysisThread = startAnalysisWorker, current = () => resolveCurrentSession(storeDir) } = {}) {
+  makeAnalysisThread = startAnalysisWorker, makeAdmission = startAdmission, current = () => resolveCurrentSession(storeDir) } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -467,6 +467,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   const preRecords = new Map();
   const preKept = new Map();
   const preLimits = limits.preflop ?? LAB_LIMITS.preflop;
+  // What a preflop start is let have, being reckoned (#614): the one under way, and any whose thread was not seen to end.
+  const admissions = new Set();
   const threeLimits = limits.threeway ?? LAB_LIMITS.threeway;
   // The analysis of a finished tournament (#545): the live run, which holds the place from its first decision to its last, and
   // a record of the last one that is over. Its push/fold solves have a slot of their own, made when the first one comes.
@@ -1992,35 +1994,28 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       } finally { fs.closeSync(fd); }
     },
   };
-  // The game watch of a live solve, run as its timer would be were it let (DESIGN §11.5 ①): between two synchronous steps of a preflop
-  // start, which holds the service's thread (and with it the timers) for longer than one step. The timer's own condition (`follow`):
-  // the last notice heard; and, as from progress, no sooner than gameEveryMs after the last look. (#498 PR-B2b implementation review
-  // r4: the admission stays synchronous, as B2a's, so nothing else comes in between its steps.)
-  function lookForGame() {
-    for (const entry of [solve, pre]) {
-      if (entry && entry.game && !entry.retired && entry.heard === entry.notices && performance.now() - entry.lookedAt >= limits.gameEveryMs) share(entry);
+  /**
+   * What the solve is let have (PREFLOP_ALLOWANCE times its estimate) on the most threads it fits on, `{ threads, allowance }`, or
+   * LAB_TOO_LARGE with what it needs on one: reckoned on a thread of its own
+   * (tools/lab-preflop-admission.js, #614) from the memory and the threads there are, each read once, now. Other requests are answered
+   * meanwhile, and a game is looked for on the live solve's timer (`follow`); this start keeps its turn, so no other takes the place.
+   */
+  async function preflopAdmit(parsed) {
+    // (No thread is made while an earlier one, whose time was up, has not been confirmed gone: as for the solvers, `vacate`.)
+    for (const earlier of admissions) {
+      try { await earlier.end(); } catch { throw coded('LAB_STUCK', 'the thread of an earlier start could not be stopped'); }
+      admissions.delete(earlier);
     }
-  }
-  // What the solve is let have (PREFLOP_ALLOWANCE times its estimate), on the most threads it fits on: from those there are, one at a
-  // time down to one; the memory and the threads there are, each read once. It runs on the service's own thread, synchronously, and
-  // looks for a game before each of its steps — the estimator, made once, then each count (DESIGN §11.5 ①; #498 PR-B2b
-  // implementation review r3–r4).
-  function preflopAdmit(parsed) {
     // (the model of an ICM solve holds more: the estimate counts it, as the child's does — #498 PR-B2b)
     const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) }, { icm: parsed.utility !== undefined });
     const limit = memory();
-    const most = Math.max(1, threadsNow());
-    let needed = null;
-    lookForGame();
-    // (one estimator for every count: an ICM solve's end-state values are made once — #498 PR-B2b implementation review r2)
-    const estimate = preflopEstimator(parsed.spec, parsed.tables, descriptor);
-    for (let count = most; count >= 1; count -= 1) {
-      lookForGame();
-      const allowance = Math.ceil(PREFLOP_ALLOWANCE * estimate({ threads: count }).total);
-      if (allowance <= limit) return { threads: count, allowance };
-      needed = allowance;
-    }
-    throw reasoned('LAB_TOO_LARGE', 'memory', { needed, limit });
+    const mine = makeAdmission({ spec: parsed.spec, tables: parsed.tables, descriptor, share: PREFLOP_ALLOWANCE, most: Math.max(1, threadsNow()), limit });
+    admissions.add(mine);
+    try {
+      const { threads: count, allowance, needed } = await mine.answer;
+      if (count === undefined) throw reasoned('LAB_TOO_LARGE', 'memory', { needed, limit });
+      return { threads: count, allowance };
+    } finally { if (mine.gone) admissions.delete(mine); }
   }
   // What the child says. (A solve that is over was retired in the step that ended it: nothing it says after that is heard. A game is
   // looked for on the timer `follow` sets, as for a flop solve.)
@@ -2795,7 +2790,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     /**
      * Starts a preflop solve: `{ seats, stacksBb, anteBbPercent, payouts, replace }` (DESIGN §11.4). A request whose result is held
      * or in the cache is answered with a record of it, done, and nothing live is looked at; a live solve of the same spec is that
-     * solve. (The result is looked for again once the start has its turn, and once the place is cleared: #498 PR-B2b reviews r4, r5.) Otherwise its tables are checked, then what it is let have, then the tables are read, and only then is the place cleared
+     * solve. (The result is looked for again after each wait: once the start has its turn, once what it is let have is reckoned, and
+     * once the place is cleared: #498 PR-B2b reviews r4, r5, #614.) Otherwise its tables are checked, then what it is let have is
+     * reckoned (`preflopAdmit`: other requests are answered meanwhile), then the tables are read, and only then is the place cleared
      * (when `replace` names what holds it). Nothing waits for the child.
      */
     async preflopSolve({ replace = null, ...body }, send) {
@@ -2814,9 +2811,15 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         if (done !== null) return done;
         if (pre && pre.specHash === parsed.hash) return pre.solveId;
         preflopTablesThere(parsed.request.seats);
-        const admitted = preflopAdmit(parsed);
-        // (the tables are read and checked in a step of their own)
-        lookForGame();
+        let refusal = null;
+        const admitted = await preflopAdmit(parsed).catch((error) => { refusal = error; });
+        // (That took its time: a flop's request passes the gate again, and is told in there that it may not start.)
+        const mayStart = () => { open(); if (refusal) throw refusal; };
+        if (forFlop) await passes(send, mayStart);
+        mayStart();
+        // (A result of the same spec committed meanwhile, by the service of another store: nothing in the place is ended for it.)
+        const since = finishedRecord(parsed);
+        if (since !== null) return since;
         const tables = loadVerifiedPushFoldTables({ seats: parsed.request.seats, ...tablesOptions(), fsApi: tablesRead });
         await clearPlace(replace, send);
         // (The flop's solver took its time to be gone.)
@@ -3034,7 +3037,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         // once the lab is closed, and each is waited for once: the study service's end waits for this.
         const retired = await Promise.allSettled([...owned].map((entry) => retire(entry, 'closed')));
         // Independent owners: each is asked to end whatever the others say; the first failure is reported after all have tried.
-        const ended = [...retired, ...await Promise.allSettled([pf.dispose(), analysisPf?.dispose()]), ...await icmEnded];
+        const ended = [...retired, ...await Promise.allSettled([pf.dispose(), analysisPf?.dispose(), ...[...admissions].map((one) => one.end())]), ...await icmEnded];
         await chain;
         const failed = ended.find((result) => result.status === 'rejected');
         if (failed) throw failed.reason;
