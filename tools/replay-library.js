@@ -51,6 +51,8 @@ function fail(code, fatal = false) {
 const badRequest = () => fail('REPLAY_BAD_REQUEST');
 const notFound = () => fail('REPLAY_NOT_FOUND');
 const unavailable = () => fail('REPLAY_UNAVAILABLE');
+// The refusal of a file that was there and is not: readSettled looks for it again.
+const gone = () => Object.assign(unavailable(), { absent: true });
 const unsupported = () => fail('REPLAY_UNSUPPORTED');
 const busy = () => fail('REPLAY_BUSY');
 const overLimit = (fatal = false) => fail('REPLAY_LIMIT_EXCEEDED', fatal);
@@ -102,8 +104,15 @@ const sameLeaf = (a, b) => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every((k
 
 // A second atomic replacement can unlink the next regular inode before our
 // recheck too. Both observations mean retry; neither is permission to read or
-// return those bytes. Missing paths, special files and multiple links still fail.
+// return those bytes. Special files and multiple links still fail; a missing
+// path is looked for again (below).
 const replacedLeaf = (current) => (current && (isSafeFile(current) || isUnlinked(current)) ? busy() : unavailable());
+// #606: on Windows a name that is being renamed over is missing for a moment (35-200 ms measured on CI), with the
+// writer's temporary file (engine/state.js writeJsonAtomic, `<name>.<pid>.tmp`) beside it. A file that comes back
+// within this wait is a retry; one that does not is refused as before.
+const ABSENT_RECHECK_MS = 1000;
+const ABSENT_POLL_MS = 10;
+const isWriterTemp = (name, fileName) => name.startsWith(`${fileName}.`) && /^\d+\.tmp$/.test(name.slice(fileName.length + 1));
 
 function takeBudget(budget, bytes) {
   if (!budget) return;
@@ -466,6 +475,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     handsRead: tighten('handsReadBytes', HANDS_READ_BYTES),
     response: tighten('responseBytes', RESPONSE_BYTES),
   };
+  const absentWait = tighten('absentRecheckMs', ABSENT_RECHECK_MS);
   // Exact identities by default (#308): a Number-valued ino past 2^53 (Windows) can match a replacement.
   const { lstatOrNull, inspectChain } = inspectors(options.lstat ?? lstatExact);
   const inflight = new Map();
@@ -482,16 +492,17 @@ export function createReplayLibrary(storeDir, options = {}) {
     const current = lstatOrNull(leaf);
     const after = inspectChain(root, dirNames);
     if (after.missing || !sameChain(chain, after)) return unavailable();
-    return replacedLeaf(current);
+    return current ? replacedLeaf(current) : gone();
   }
 
   // Inspect-open-reinspect around openContained. A leaf that was atomically
   // replaced while its ancestors stayed put is a busy retry (the engine's own
   // saveState does exactly that); anything unsafe stays an unavailable refusal and
   // refused bytes are never returned. Absent files answer null.
-  function readLeaf(root, dirNames, fileName, { maxBytes, budget }) {
+  function readLeaf(root, dirNames, fileName, { maxBytes, budget, seen }) {
     const chain = inspectChain(root, dirNames);
     if (chain.missing) return null;
+    seen.chain = chain;
     const leaf = path.join(root, ...dirNames, fileName);
     const before = lstatOrNull(leaf);
     if (!before) return null;
@@ -524,11 +535,52 @@ export function createReplayLibrary(storeDir, options = {}) {
       // only after the current leaf and its original ancestors passed inspection.
       if (failure.code === 'UNSAFE_PATH' && now && isSafeFile(now)) throw now.size > maxBytes ? overLimit() : busy();
       if (now && isSafeFile(now) && !sameLeaf(before, now)) throw now.size > maxBytes ? overLimit() : busy();
-      throw failure.code === 'TOO_LARGE' ? overLimit() : unavailable();
+      throw failure.code === 'TOO_LARGE' ? overLimit() : now ? unavailable() : gone();
     }
-    if (!now || !isSafeFile(now)) throw unavailable();
+    if (!now) throw gone();
+    if (!isSafeFile(now)) throw unavailable();
     if (!sameLeaf(before, now)) throw busy();
     return { bytes, stat: before };
+  }
+
+  function beingWritten(dir, fileName) {
+    try { return fs.readdirSync(dir).some((name) => isWriterTemp(name, fileName)); } catch { return false; }
+  }
+
+  // Whether a file that just looked absent is there again, a file under the same directories. A file that was
+  // there a moment ago (`wasThere`) is waited for; otherwise only one a writer's temporary file says is coming.
+  async function cameBack(root, dirNames, chain, fileName, { wasThere }) {
+    const dir = path.join(root, ...dirNames);
+    // A look the replace itself refuses is one more look without the file.
+    const look = () => { try { return lstatOrNull(path.join(dir, fileName)); } catch { return null; } };
+    const until = performance.now() + absentWait;
+    let now = look();
+    while (!now && performance.now() < until) {
+      // The rename may have finished between the look and the listing: one more look before giving up.
+      if (!wasThere && !beingWritten(dir, fileName)) { now = look(); break; }
+      await new Promise((resolve) => { setTimeout(resolve, ABSENT_POLL_MS); });
+      now = look();
+    }
+    if (!now || !(isSafeFile(now) || isUnlinked(now))) return false;
+    const after = inspectChain(root, dirNames);
+    return !after.missing && sameChain(chain, after);
+  }
+
+  // readLeaf, with an absent answer looked at again (#606): a file that comes back is REPLAY_BUSY. An `optional`
+  // file is one whose absence at the first look has another answer.
+  async function readSettled(root, dirNames, fileName, { optional = false, ...limited }) {
+    const seen = {};
+    let refusal = null;
+    try {
+      const read = readLeaf(root, dirNames, fileName, { ...limited, seen });
+      if (read || optional || !seen.chain) return read;
+    } catch (error) {
+      if (!error.absent) throw error;
+      refusal = error;
+    }
+    if (await cameBack(root, dirNames, seen.chain, fileName, { wasThere: refusal !== null })) throw busy();
+    if (refusal) throw refusal;
+    return null;
   }
 
   function gate(key, work) {
@@ -589,12 +641,14 @@ export function createReplayLibrary(storeDir, options = {}) {
           continue;
         }
         const state = lstatOrNull(path.join(sessionsPath, gameId, 'state.json'));
-        if (state && isUnlinked(state)) {
-          const names = [CATALOG, SESSIONS, gameId];
-          const sessionChain = { ids: [...chain.ids, `${session.dev}:${session.ino}`] };
-          found.push({ gameId, savedAtMs: null, code: replacementError(root, names, sessionChain, path.join(sessionsPath, gameId, 'state.json')).code });
+        const names = [CATALOG, SESSIONS, gameId];
+        const sessionChain = { ids: [...chain.ids, `${session.dev}:${session.ino}`] };
+        if (!state || isUnlinked(state)) {
+          let refusal = state ? replacementError(root, names, sessionChain, path.join(sessionsPath, gameId, 'state.json')) : gone();
+          if (refusal.absent && await cameBack(root, names, sessionChain, 'state.json', { wasThere: Boolean(state) })) refusal = busy();
+          found.push({ gameId, savedAtMs: null, code: refusal.code });
         }
-        else if (!state || !isSafeFile(state)) found.push({ gameId, savedAtMs: null, code: 'REPLAY_UNAVAILABLE' });
+        else if (!isSafeFile(state)) found.push({ gameId, savedAtMs: null, code: 'REPLAY_UNAVAILABLE' });
         else if (state.size > STATE_BYTES) found.push({ gameId, savedAtMs: state.mtimeMs, code: 'REPLAY_LIMIT_EXCEEDED' });
         else found.push({ gameId, savedAtMs: state.mtimeMs, code: null });
       } catch (error) {
@@ -614,7 +668,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     const chain = inspectChain(root, [CATALOG, SESSIONS, gameId]);
     if (chain.missing) throw notFound();
     await yieldTurn();
-    const read = readLeaf(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget });
+    const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget });
     if (!read) throw unavailable();
     const info = parseState(parseJson(read.bytes));
     return { gameId, savedAtMs: read.stat.mtimeMs, info };
@@ -622,11 +676,12 @@ export function createReplayLibrary(storeDir, options = {}) {
 
   async function loadRecord(root, game, handNo, budget) {
     await yieldTurn();
-    const read = readLeaf(root, [CATALOG, SESSIONS, game.gameId, 'hands'], handFileName(handNo), { maxBytes: HAND_BYTES, budget });
+    const latest = game.info.lastHand;
+    const inState = Boolean(latest && latest.handNo === handNo);
+    const read = await readSettled(root, [CATALOG, SESSIONS, game.gameId, 'hands'], handFileName(handNo), { maxBytes: HAND_BYTES, budget, optional: inState });
     if (read) return parseJson(read.bytes);
     // Only a truly absent archive may fall back, and only to the newest hand.
-    const latest = game.info.lastHand;
-    if (latest && latest.handNo === handNo) {
+    if (inState) {
       if (Buffer.byteLength(JSON.stringify(latest)) > HAND_BYTES) throw overLimit();
       return latest;
     }
@@ -661,7 +716,7 @@ export function createReplayLibrary(storeDir, options = {}) {
         if (entry.code) { games.push(unavailableRow(entry.gameId, entry.savedAtMs, entry.code)); continue; }
         try {
           await yieldTurn();
-          const read = readLeaf(root, [CATALOG, SESSIONS, entry.gameId], 'state.json', { maxBytes: STATE_BYTES, budget });
+          const read = await readSettled(root, [CATALOG, SESSIONS, entry.gameId], 'state.json', { maxBytes: STATE_BYTES, budget });
           if (!read) throw unavailable();
           games.push(gameRow(entry.gameId, entry.savedAtMs, parseState(parseJson(read.bytes))));
         } catch (error) {
@@ -763,7 +818,7 @@ export function createReplayLibrary(storeDir, options = {}) {
       if (chain.missing) throw notFound();
       await yieldTurn();
       if (signal?.aborted) throw aborted();
-      const read = readLeaf(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget });
+      const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget });
       if (!read) throw unavailable();
       const info = parseState(parseJson(read.bytes));
       if (info.completed > MAX_HAND_NO) throw overLimit();
@@ -827,7 +882,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     try {
       if (inspectChain(root, [CATALOG, SESSIONS, gameId]).missing) throw notFound();
       await yieldTurn();
-      const read = readLeaf(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget: { used: 0, limit: STATE_BYTES } });
+      const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget: { used: 0, limit: STATE_BYTES } });
       if (!read) throw unavailable();
       const raw = parseJson(read.bytes);
       return termsOf(raw, parseState(raw));

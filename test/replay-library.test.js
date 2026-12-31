@@ -1433,6 +1433,114 @@ test('reads overlapping a real engine writer (saveState + writeHandArchive in an
   assert.equal((await lib.listGames()).games[0].status, 'unfinished');
 });
 
+// #606: on Windows a name that is being renamed over is missing for a moment (35-200 ms measured on CI), with the
+// engine writer's temporary file beside it. These make that gap with the name the engine's own writer uses.
+function engineTempSuffix(t, game) {
+  const real = fs.renameSync;
+  let suffix;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (path.basename(String(to)) === STATE_FILE) suffix = String(from).slice(String(to).length);
+    return real(from, to);
+  });
+  saveState(game.dir, readJson(statePath(game.dir)));
+  mock.mock.restore();
+  return suffix;
+}
+// `file` under its writer's temporary name while `read` runs; put back (or replaced by `back`) after `after` ms.
+async function inGap(file, suffix, read, { after = 60, back = () => fs.renameSync(file + suffix, file) } = {}) {
+  fs.renameSync(file, file + suffix);
+  const timer = setTimeout(back, after);
+  try { return await read(); } finally { await new Promise((resolve) => setTimeout(resolve, after + 20)); clearTimeout(timer); }
+}
+const leafLooks = (name) => {
+  const seen = { count: 0 };
+  seen.lstat = (file) => { if (path.basename(file) === name) seen.count += 1; return fs.lstatSync(file); };
+  return seen;
+};
+
+test('#606 a file missing while its writer renames over it is a retry once it is back, not a refusal', async (t) => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 2, seed: 606, replayReveal: 'all' });
+  const suffix = engineTempSuffix(t, game);
+  const { lib } = library(store);
+  const state = statePath(game.dir);
+  await inGap(state, suffix, () => rejectCode(lib.readHand(game.gameId, 2), 'REPLAY_BUSY'));
+  await inGap(state, suffix, () => rejectCode(lib.listHands(game.gameId), 'REPLAY_BUSY'));
+  const row = await inGap(state, suffix, async () => (await lib.listGames()).games[0]);
+  assert.deepEqual([row.status, row.unavailableCode], ['unavailable', 'REPLAY_BUSY']);
+  const older = handPath(game.dir, 1);
+  await inGap(older, suffix, () => rejectCode(lib.readHand(game.gameId, 1), 'REPLAY_BUSY'));
+  const hands = await inGap(older, suffix, async () => (await lib.listHands(game.gameId)).hands);
+  assert.deepEqual(hands.map((hand) => hand.unavailableCode), ['REPLAY_BUSY', null]);
+  // The newest hand is also in the state, so a gap at its archive still answers in full.
+  assert.equal((await inGap(handPath(game.dir, 2), suffix, () => lib.readHand(game.gameId, 2))).handNo, 2);
+});
+
+test('#606 a file that is gone at the look after its read is a retry only if it comes back', async () => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 2, seed: 607 });
+  // The refusal #606 failed with: the bytes are read, and the name answers ENOENT at the next looks.
+  const goneAfterRead = (fileName, misses, stale = false) => {
+    let opened = false;
+    let left = misses;
+    return {
+      lstat: (file) => {
+        if (opened && path.basename(file) === fileName) {
+          if (stale) { stale = false; const stat = fs.lstatSync(file); return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { nlink: 0 }); }
+          if (left > 0) { left -= 1; throw Object.assign(new Error('gone'), { code: 'ENOENT' }); }
+        }
+        return fs.lstatSync(file);
+      },
+      openFile: (root, segments, limits) => {
+        const bytes = openContained(root, segments, limits);
+        if (segments.at(-1) === fileName) opened = true;
+        return bytes;
+      },
+      limits: { absentRecheckMs: 100 },
+    };
+  };
+  for (const fileName of [STATE_FILE, 'hand-0002.json']) {
+    for (const stale of [false, true]) {
+      await rejectCode(library(store, goneAfterRead(fileName, 3, stale)).lib.readHand(game.gameId, 2), 'REPLAY_BUSY');
+      await rejectCode(library(store, goneAfterRead(fileName, Infinity, stale)).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+    }
+  }
+});
+
+test('#606 a missing file stays a refusal: none coming, a leftover temporary, something else at its name, another directory', async (t) => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 2, seed: 608 });
+  const suffix = engineTempSuffix(t, game);
+  const state = statePath(game.dir);
+  const kept = fs.readFileSync(state);
+  const restore = () => { fs.rmSync(state, { recursive: true, force: true }); fs.rmSync(state + suffix, { force: true }); fs.writeFileSync(state, kept); };
+  const read = (seen, limits) => rejectCode(library(store, { lstat: seen.lstat, limits }).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+
+  // No writer's temporary beside it: answered at once.
+  let seen = leafLooks(STATE_FILE);
+  fs.rmSync(state);
+  await read(seen);
+  assert.ok(seen.count <= 3, `a file nobody is writing was looked for ${seen.count} times`);
+  restore();
+  // A temporary left behind and no file: looked for, then refused.
+  seen = leafLooks(STATE_FILE);
+  fs.renameSync(state, state + suffix);
+  await read(seen, { absentRecheckMs: 100 });
+  assert.ok(seen.count > 3, `the file was looked for only ${seen.count} times`);
+  restore();
+  // Something that is not a file appears at the name.
+  await inGap(state, suffix, () => read(leafLooks(STATE_FILE)), { back: () => fs.mkdirSync(state) });
+  restore();
+  // The file that appears is in another directory than the one the read started in.
+  const aside = `${game.dir}-aside`;
+  await inGap(state, suffix, () => read(leafLooks(STATE_FILE)), { back: () => {
+    fs.renameSync(game.dir, aside);
+    fs.mkdirSync(game.dir);
+    fs.writeFileSync(state, kept);
+  } });
+  fs.rmSync(aside, { recursive: true, force: true });
+});
+
 test('an inaccessible session is one unavailable row, not a failed catalog', async () => {
   const store=makeStore(), good=buildGame(store,{hands:1}), denied=buildGame(store,{hands:1});
   const deniedState=path.join(fs.realpathSync(denied.dir),'state.json');
