@@ -1721,6 +1721,10 @@ function icmSixCapsLine(digits) {
   return from === undefined ? '' : ` ICM 6인은 칩 EV 6인(단계마다 3명)과 달리 ${from}부터 두 좌석까지만 팟에 남깁니다. 세 좌석이 남는 끝은 ICM 계산이 무거워 풀이 시간을 맞추려고 줄였고, 이 상한이 ICM 값을 얼마나 바꾸는지는 재지 않았습니다.`;
 }
 
+// (#498 PR-C2: one thing that was measured of table v1, tools/eqr-v2/result.json; what of and how is in docs/operations.ko.md. A test reads both numbers
+// where they come from.)
+const EQR_V1_KO = '블라인드가 콜하는 레인지가 실제보다 크게 넓게 나올 수 있습니다(6인 100BB 버튼 오픈에 BB 콜 84%, 기준표 39%).';
+
 /**
  * The sentence of one simplification label (DESIGN §7): every label the result carries is said, one sentence each. `summary`, the
  * result's: some labels say more of a result in prize money (#498 PR-B2b, DESIGN §13.8); without it a label is said as for chip EV.
@@ -1757,7 +1761,7 @@ export function abstractionLine(label, summary = null) {
   }
   if (label === 'eqr-three-additive') return '3인 실현 에퀴티(EQR)는 덧셈 정규화로 맞췄습니다(몫이 드물게 0보다 조금 작습니다. 정확한 에퀴티에서 표 v1의 최소는 −0.057, PR-A가 잰 6인 15BB 앤티 100% 풀이의 3인 플랍 끝에서 분해한 몫의 최소는 −0.0084입니다).';
   const eqr = /^eqr-(.+)-([a-z]+)$/.exec(label);
-  if (eqr) return `플랍까지 간 끝의 실현 에퀴티(EQR)는 표 ${eqr[1]}의 값이고, ${eqr[2] === 'uncalibrated' ? '보정 전' : eqr[2]}입니다.`;
+  if (eqr) return `플랍까지 간 끝의 실현 에퀴티(EQR)는 표 ${eqr[1]}의 값이고, ${eqr[2] === 'uncalibrated' ? '보정 전' : eqr[2]}입니다.${eqr[1] === 'v1' ? ` ${EQR_V1_KO}` : ''}`;
   if (label === 'icm-outcome-v1') return icmOutcomeLine(summary);
   if (label.startsWith('icm-outcome-')) return 'ICM 결과 분포는 근사입니다.';
   if (label === 'no-equilibrium-guarantee') return '3인 이상의 풀이에는 균형 보장이 없습니다.';
