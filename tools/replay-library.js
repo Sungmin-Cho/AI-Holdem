@@ -109,10 +109,14 @@ const sameLeaf = (a, b) => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every((k
 const replacedLeaf = (current) => (current && (isSafeFile(current) || isUnlinked(current)) ? busy() : unavailable());
 // #606: on Windows a name that is being renamed over is missing for a moment (35-200 ms measured on CI), with the
 // writer's temporary file (engine/state.js writeJsonAtomic, `<name>.<pid>.tmp`) beside it. A file that comes back
-// within this wait is a retry; one that does not is refused as before.
+// is a retry; one that does not is refused as before. One request spends at most ABSENT_RECHECK_MS on this over
+// all its files, and a temporary older than WRITER_TEMP_FRESH_MS is a dead writer's: nothing is waited for.
 const ABSENT_RECHECK_MS = 1000;
 const ABSENT_POLL_MS = 10;
-const isWriterTemp = (name, fileName) => name.startsWith(`${fileName}.`) && /^\d+\.tmp$/.test(name.slice(fileName.length + 1));
+const WRITER_TEMP_FRESH_MS = 10_000;
+const WRITER_TEMP_RE = /^(.+)\.\d+\.tmp$/;
+// What one request still has for absent files; `signal` ends its waiting.
+const patienceFor = (signal = null) => ({ spent: 0, writing: new Map(), signal });
 
 function takeBudget(budget, bytes) {
   if (!budget) return;
@@ -475,7 +479,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     handsRead: tighten('handsReadBytes', HANDS_READ_BYTES),
     response: tighten('responseBytes', RESPONSE_BYTES),
   };
-  const absentWait = tighten('absentRecheckMs', ABSENT_RECHECK_MS);
+  const clock = options.clock ?? { now: () => performance.now(), sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) };
   // Exact identities by default (#308): a Number-valued ino past 2^53 (Windows) can match a replacement.
   const { lstatOrNull, inspectChain } = inspectors(options.lstat ?? lstatExact);
   const inflight = new Map();
@@ -506,6 +510,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     const leaf = path.join(root, ...dirNames, fileName);
     const before = lstatOrNull(leaf);
     if (!before) return null;
+    seen.found = true;
     if (isUnlinked(before)) throw replacementError(root, dirNames, chain, leaf);
     if (!isSafeFile(before)) throw unavailable();
     if (before.size > maxBytes) throw overLimit();
@@ -543,32 +548,52 @@ export function createReplayLibrary(storeDir, options = {}) {
     return { bytes, stat: before };
   }
 
-  function beingWritten(dir, fileName) {
-    try { return fs.readdirSync(dir).some((name) => isWriterTemp(name, fileName)); } catch { return false; }
+  // The leaf names in `dir` a live writer's temporary stands beside, listed once a request.
+  async function beingWritten(dir, patience) {
+    let names = patience.writing.get(dir);
+    if (names) return names;
+    names = new Set();
+    patience.writing.set(dir, names);
+    try {
+      let seen = 0;
+      for await (const entry of await fs.promises.opendir(dir)) {
+        if ((seen += 1) > MAX_ENTRIES) break;
+        const target = WRITER_TEMP_RE.exec(entry.name)?.[1];
+        if (!target) continue;
+        try {
+          if (Math.abs(Date.now() - fs.lstatSync(path.join(dir, entry.name)).mtimeMs) < WRITER_TEMP_FRESH_MS) names.add(target);
+        } catch { /* renamed away since it was listed: the look after this finds the file */ }
+      }
+    } catch { /* no listing: nothing is known to be coming */ }
+    return names;
   }
 
   // Whether a file that just looked absent is there again, a file under the same directories. A file that was
   // there a moment ago (`wasThere`) is waited for; otherwise only one a writer's temporary file says is coming.
-  async function cameBack(root, dirNames, chain, fileName, { wasThere }) {
+  async function cameBack(root, dirNames, chain, fileName, { wasThere, patience }) {
     const dir = path.join(root, ...dirNames);
+    const sameDirs = () => { const now = inspectChain(root, dirNames); return !now.missing && sameChain(chain, now); };
     // A look the replace itself refuses is one more look without the file.
     const look = () => { try { return lstatOrNull(path.join(dir, fileName)); } catch { return null; } };
-    const until = performance.now() + absentWait;
+    const began = clock.now();
+    const until = began + ABSENT_RECHECK_MS - patience.spent;
     let now = look();
-    while (!now && performance.now() < until) {
-      // The rename may have finished between the look and the listing: one more look before giving up.
-      if (!wasThere && !beingWritten(dir, fileName)) { now = look(); break; }
-      await new Promise((resolve) => { setTimeout(resolve, ABSENT_POLL_MS); });
-      now = look();
+    if (!now && began < until && sameDirs()) {
+      if (wasThere || (await beingWritten(dir, patience)).has(fileName)) {
+        do {
+          await clock.sleep(ABSENT_POLL_MS);
+          if (patience.signal?.aborted) throw aborted();
+          now = look();
+        } while (!now && clock.now() < until);
+      } else now = look(); // the rename may have finished between the look and the listing
     }
-    if (!now || !(isSafeFile(now) || isUnlinked(now))) return false;
-    const after = inspectChain(root, dirNames);
-    return !after.missing && sameChain(chain, after);
+    patience.spent += clock.now() - began;
+    return Boolean(now) && (isSafeFile(now) || isUnlinked(now)) && sameDirs();
   }
 
   // readLeaf, with an absent answer looked at again (#606): a file that comes back is REPLAY_BUSY. An `optional`
   // file is one whose absence at the first look has another answer.
-  async function readSettled(root, dirNames, fileName, { optional = false, ...limited }) {
+  async function readSettled(root, dirNames, fileName, { optional = false, patience, ...limited }) {
     const seen = {};
     let refusal = null;
     try {
@@ -578,7 +603,7 @@ export function createReplayLibrary(storeDir, options = {}) {
       if (!error.absent) throw error;
       refusal = error;
     }
-    if (await cameBack(root, dirNames, seen.chain, fileName, { wasThere: refusal !== null })) throw busy();
+    if (await cameBack(root, dirNames, seen.chain, fileName, { wasThere: refusal !== null || seen.found === true, patience })) throw busy();
     if (refusal) throw refusal;
     return null;
   }
@@ -610,7 +635,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     } catch { return false; }
   }
 
-  async function enumerateSessions(root) {
+  async function enumerateSessions(root, patience) {
     const sessionsPath = path.join(root, CATALOG, SESSIONS);
     const chain = inspectChain(root, [CATALOG, SESSIONS]);
     if (chain.missing) return [];
@@ -645,7 +670,7 @@ export function createReplayLibrary(storeDir, options = {}) {
         const sessionChain = { ids: [...chain.ids, `${session.dev}:${session.ino}`] };
         if (!state || isUnlinked(state)) {
           let refusal = state ? replacementError(root, names, sessionChain, path.join(sessionsPath, gameId, 'state.json')) : gone();
-          if (refusal.absent && await cameBack(root, names, sessionChain, 'state.json', { wasThere: Boolean(state) })) refusal = busy();
+          if (refusal.absent && await cameBack(root, names, sessionChain, 'state.json', { wasThere: Boolean(state), patience })) refusal = busy();
           found.push({ gameId, savedAtMs: null, code: refusal.code });
         }
         else if (!isSafeFile(state)) found.push({ gameId, savedAtMs: null, code: 'REPLAY_UNAVAILABLE' });
@@ -664,21 +689,21 @@ export function createReplayLibrary(storeDir, options = {}) {
   }
 
   // One state.json snapshot for one request; the caller owns the byte budget.
-  async function loadGame(root, gameId, budget) {
+  async function loadGame(root, gameId, budget, patience) {
     const chain = inspectChain(root, [CATALOG, SESSIONS, gameId]);
     if (chain.missing) throw notFound();
     await yieldTurn();
-    const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget });
+    const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget, patience });
     if (!read) throw unavailable();
     const info = parseState(parseJson(read.bytes));
     return { gameId, savedAtMs: read.stat.mtimeMs, info };
   }
 
-  async function loadRecord(root, game, handNo, budget) {
+  async function loadRecord(root, game, handNo, budget, patience) {
     await yieldTurn();
     const latest = game.info.lastHand;
     const inState = Boolean(latest && latest.handNo === handNo);
-    const read = await readSettled(root, [CATALOG, SESSIONS, game.gameId, 'hands'], handFileName(handNo), { maxBytes: HAND_BYTES, budget, optional: inState });
+    const read = await readSettled(root, [CATALOG, SESSIONS, game.gameId, 'hands'], handFileName(handNo), { maxBytes: HAND_BYTES, budget, optional: inState, patience });
     if (read) return parseJson(read.bytes);
     // Only a truly absent archive may fall back, and only to the newest hand.
     if (inState) {
@@ -709,14 +734,15 @@ export function createReplayLibrary(storeDir, options = {}) {
     return gate(`games:${offset}:${limit}`, async () => {
       const root = rootDir();
       const legacy = legacyPresent(root);
-      const found = root ? await enumerateSessions(root) : [];
+      const patience = patienceFor();
+      const found = root ? await enumerateSessions(root, patience) : [];
       const budget = { used: 0, limit: limits.gamesRead };
       const games = [];
       for (const entry of found.slice(offset, offset + limit)) {
         if (entry.code) { games.push(unavailableRow(entry.gameId, entry.savedAtMs, entry.code)); continue; }
         try {
           await yieldTurn();
-          const read = await readSettled(root, [CATALOG, SESSIONS, entry.gameId], 'state.json', { maxBytes: STATE_BYTES, budget });
+          const read = await readSettled(root, [CATALOG, SESSIONS, entry.gameId], 'state.json', { maxBytes: STATE_BYTES, budget, patience });
           if (!read) throw unavailable();
           games.push(gameRow(entry.gameId, entry.savedAtMs, parseState(parseJson(read.bytes))));
         } catch (error) {
@@ -741,13 +767,14 @@ export function createReplayLibrary(storeDir, options = {}) {
       const root = rootDir();
       if (!root) throw notFound();
       const budget = { used: 0, limit: limits.handsRead };
-      const game = await loadGame(root, gameId, budget);
+      const patience = patienceFor();
+      const game = await loadGame(root, gameId, budget, patience);
       if (game.info.completed > MAX_HAND_NO) throw overLimit();
       const last = Math.min(offset + limit, game.info.completed);
       const hands = [];
       for (let handNo = offset + 1; handNo <= last; handNo += 1) {
         try {
-          const replay = projectReplay(await loadRecord(root, game, handNo, budget), contextFor(game, handNo));
+          const replay = projectReplay(await loadRecord(root, game, handNo, budget, patience), contextFor(game, handNo));
           hands.push({
             handNo,
             blinds: replay.blinds,
@@ -781,9 +808,10 @@ export function createReplayLibrary(storeDir, options = {}) {
       const root = rootDir();
       if (!root) throw notFound();
       const budget = { used: 0, limit: limits.handsRead };
-      const game = await loadGame(root, gameId, budget);
+      const patience = patienceFor();
+      const game = await loadGame(root, gameId, budget, patience);
       if (handNo > game.info.completed) throw game.info.handNo >= handNo ? fail('REPLAY_NOT_COMPLETED') : notFound();
-      const replay = projectReplay(await loadRecord(root, game, handNo, budget), contextFor(game, handNo));
+      const replay = projectReplay(await loadRecord(root, game, handNo, budget, patience), contextFor(game, handNo));
       const row = gameRow(gameId, game.savedAtMs, game.info);
       const seats = game.info.seats.map((seat) => ({ playerId: seat.playerId, name: seat.name, kind: seat.kind }));
       return sized({
@@ -805,7 +833,7 @@ export function createReplayLibrary(storeDir, options = {}) {
 
   async function listReportGames() {
     const root = rootDir();
-    return root ? enumerateSessions(root) : [];
+    return root ? enumerateSessions(root, patienceFor()) : [];
   }
 
   /** identity names the state file read; `known` equal to it skips the hands. */
@@ -818,7 +846,8 @@ export function createReplayLibrary(storeDir, options = {}) {
       if (chain.missing) throw notFound();
       await yieldTurn();
       if (signal?.aborted) throw aborted();
-      const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget });
+      const patience = patienceFor(signal);
+      const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget, patience });
       if (!read) throw unavailable();
       const info = parseState(parseJson(read.bytes));
       if (info.completed > MAX_HAND_NO) throw overLimit();
@@ -855,7 +884,7 @@ export function createReplayLibrary(storeDir, options = {}) {
       for (let handNo = 1; handNo <= info.completed; handNo += 1) {
         if (signal?.aborted) throw aborted();
         try {
-          const record = await loadRecord(root, game, handNo, budget);
+          const record = await loadRecord(root, game, handNo, budget, patience);
           const replay = projectReplay(record, contextFor(game, handNo));
           if (proved) proved = policyVersionsOf(record, aiIds, versions);
           let biased = false;
@@ -882,7 +911,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     try {
       if (inspectChain(root, [CATALOG, SESSIONS, gameId]).missing) throw notFound();
       await yieldTurn();
-      const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget: { used: 0, limit: STATE_BYTES } });
+      const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget: { used: 0, limit: STATE_BYTES }, patience: patienceFor() });
       if (!read) throw unavailable();
       const raw = parseJson(read.bytes);
       return termsOf(raw, parseState(raw));
