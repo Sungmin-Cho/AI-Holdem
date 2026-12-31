@@ -399,6 +399,12 @@ test('a mass of no pair is nothing also where the product of two reaches is hard
     createTerminals({ hands: few, board, general: true, looks })[maker](0, Float64Array.of(2e-162, 2e-162), Float64Array.of(1e-162), mass);
     assert.equal(mass[0], Number.MIN_VALUE, `${maker}, ${looks} steps`);
   }
+  for (const looks of LOOKED) {
+    const [mass, out] = [new Float64Array(1), new Float64Array(1)];
+    const terminals = createTerminals({ hands: few, board, general: true, looks });
+    terminals.outcomes(0, 7, u, Float64Array.of(2e-162, 2e-162), Float64Array.of(1e-162), mass, terminals.tableFor([]), out, false);
+    assert.equal(mass[0], Number.MIN_VALUE, `outcomes, ${looks} steps`);
+  }
 });
 
 test('what lies behind the hands of a vector of reaches is not looked at', () => {

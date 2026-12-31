@@ -3,11 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { THREEWAY_CLASSES, THREEWAY_DEADLINES, THREEWAY_FASTEST, THREEWAY_ICM_FACTOR, THREEWAY_SPEEDUP, admitThreeway, threewayClass, threewayEstimate, threewayHands, threewayMostEnds, threewayTaken } from '../training/solver/threeway-limits.js';
+import { HAND_CLASSES } from '../shared/poker-eval.js';
+import { THREEWAY_CLASSES, THREEWAY_DEADLINES, THREEWAY_FASTEST, THREEWAY_ICM_FACTOR, THREEWAY_ICM_TRIPS_FACTOR, THREEWAY_SPEEDUP, admitThreeway, threewayClass, threewayEstimate, threewayHands, threewayIcmFactor, threewayMostEnds, threewayTaken } from '../training/solver/threeway-limits.js';
 import { estimateThreewayBytes } from '../training/solver/threeway-split.js';
 import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES, threewayShape } from '../training/solver/threeway-tree.js';
-import { measuredSpec } from './helpers/solver-threeway-fixtures.mjs';
+import { ints, measuredSpec } from './helpers/solver-threeway-fixtures.mjs';
 
 const GIB = 1024 ** 3;
 const NAMES = Object.keys(THREEWAY_TREES);
@@ -104,11 +105,11 @@ test('a size that was not solved is refused and its time is said to be at least 
   near(below.solveMs / 1000, seconds(1059, 60, 50) * 1.16);
   const above = admit(high, {}, cut);
   assert.deepEqual([above.fits, above.reason, above.solveBound], [false, 'threeway-tree', 'at-least']);
-  near(above.solveMs / 1000, seconds(10281, 90, 140)); // what its size says, and nothing on top
-  // A size nobody tried: the fastest end seen on the street, the fewest iterations any took. Without the lower size nothing is taken either.
+  near(above.solveMs / 1000, seconds(10281, 90, 1)); // one iteration: a solve may end with its first (test/lab-threeway-job.test.js)
+  // A size nobody tried: the fastest end seen on the street. Without the lower size nothing is taken either.
   const beyond = admit(high, {}, turn([size(1059, 60, 50)]));
   assert.deepEqual([beyond.fits, beyond.reason, beyond.solveBound], [false, 'threeway-tree', 'at-least']);
-  near(beyond.solveMs / 1000, seconds(10281, THREEWAY_FASTEST.turn, 50));
+  near(beyond.solveMs / 1000, seconds(10281, THREEWAY_FASTEST.turn, 1));
   assert.equal(admit(low, {}, turn([])).fits, false);
   // The name goes with the size: a name that has none of the other's room, though the other's tree is the larger one.
   const narrow = turn([size(5000, 60, 50)]);
@@ -116,12 +117,19 @@ test('a size that was not solved is refused and its time is said to be at least 
   // The ranges have more hands than were solved with such a tree: refused as well, by the time, and what is said is again the least.
   const few = (measured) => [size(11_433, 80, 100, true, 20), ...(measured === null ? [] : [size(11_433, 90, 74, measured, 5000)])];
   assert.ok(hands * 10281 > 20 * 11_433);
-  for (const [classes, nanos, iterations] of [[turn(few(null)), THREEWAY_FASTEST.turn, 100], [turn(few(false)), 90, 74]]) {
+  for (const [classes, nanos] of [[turn(few(null)), THREEWAY_FASTEST.turn], [turn(few(false)), 90]]) {
     const wide = admit(high, {}, classes);
     assert.deepEqual([wide.fits, wide.reason, wide.solveBound, wide.hands, wide.mostHands], [false, 'threeway-time', 'at-least', hands, Math.floor((20 * 11_433) / 10281)]);
-    near(wide.solveMs / 1000, seconds(10281, nanos, iterations));
+    near(wide.solveMs / 1000, seconds(10281, nanos, 1));
   }
   assert.equal(admit(high, {}, turn(few(true))).reason, null);
+  // Ranges that are nearly one hand each were solved in 40 iterations, where the solves of such a size had taken 120 and more.
+  const mostly = (hand) => ({ ...Object.fromEntries(HAND_CLASSES.map((cls) => [cls, 0.0001])), [hand]: 1 });
+  const lopsided = prepareThreewaySpot({ schemaVersion: 1, kind: 'threeway', street: 'river', board: ['As', 'Ah', '4c', '7d', '2s'], pot: 8, stacks: [37.5, 37.5, 37.5],
+    ranges: ['QQ', 'KK', 'AA'].map(mostly), tree: 'large', line: null, observed: null });
+  const least = admit(lopsided, {});
+  assert.deepEqual([least.ends, least.hands, least.reason, least.solveBound], [163, 3243, 'threeway-time', 'at-least']);
+  near(least.solveMs, (THREEWAY_FASTEST.river * 163 * 3243) / 1e6);
   // Everything else about it would do, and the time below any deadline: refused all the same.
   const quick = turn([size(11_433, 1, 1, false)]);
   assert.ok(admit(high, {}, quick).solveMs < 100);
@@ -205,6 +213,12 @@ test('more hands take longer, and so does prize money', () => {
   const icm = { kind: 'icm', stacks: [17.5, 17.5, 17.5, 14], starts: [20, 20, 20, 15.5], payouts: [6000, 4000], seats: [0, 1, 2] };
   const prize = admit(spotOf({ street: 'turn', stack: 17.5, utility: icm }), {});
   assert.ok(Math.abs(prize.solveMs / a.solveMs - THREEWAY_ICM_FACTOR) < 1e-12 && THREEWAY_ICM_FACTOR >= 1);
+  // Three of a rank on the board take longer, wherever they lie; a pair or two do not.
+  for (const [cards, factor] of [['AsAhAd', 2.2], ['Ks7s7h7d', 2.2], ['2c2d2h2sAs', 2.2], ['9s4c9hKd9d', 2.2], ['AsAhKdKc', 2], ['KsKd9c4h2s', 2], ['AsKsQsJsTs', 2]]) {
+    assert.equal(threewayIcmFactor(ints(cards.match(/../g))), factor, cards);
+  }
+  const onTrips = (utility) => admitThreeway(prepareThreewaySpot({ ...measuredSpec({ trio: 'co@AsAhAdKh', street: 'turn', tree: 'small', depth: '20', icm: utility }) }), { threads: 5, limit: 16 * GIB });
+  assert.ok(Math.abs(onTrips(true).solveMs / onTrips(false).solveMs - THREEWAY_ICM_TRIPS_FACTOR) < 1e-12);
   assert.ok(prize.bytes > a.bytes);
   // Of a tree that is not taken nothing is added for it: it is the least the solve would take.
   const large = (utility) => threewayEstimate(spotOf({ street: 'turn', tree: 'large', stack: 37.5, utility }), { threads: 5 });
@@ -256,7 +270,7 @@ test('what is said of a solve is no less than it took, and near it where the siz
   }
   const own = (rows, street, tree) => rows.filter((row) => row.street === street && (row.tree === tree || row.ends === shared[street]));
   // What an end took one thread, per hand; in a tournament its share of the factor.
-  const nanosOf = (row) => (row.perIterationMs * 1e6 / row.ends / row.hands) * (THREEWAY_SPEEDUP[row.street][row.threads - 1] ?? 1) / (row.icm ? THREEWAY_ICM_FACTOR : 1);
+  const nanosOf = (row) => (row.perIterationMs * 1e6 / row.ends / row.hands) * (THREEWAY_SPEEDUP[row.street][row.threads - 1] ?? 1) / (row.icm ? threewayIcmFactor(measuredSpot(row).board) : 1);
   for (const street of Object.keys(CARDS)) for (const tree of NAMES) range(street, tree).forEach((one, k, list) => {
     const name = `${street} ${tree} ${one.maxEnds} ${one.maxWork}`;
     const works = (taken) => own(measured.solves, street, tree).filter((row) => row.ends === one.maxEnds && inTime(row, tree) === taken).map((row) => row.ends * row.hands);
@@ -284,11 +298,14 @@ test('the workers and the prize money are worth what was measured', () => {
   const ratios = rows.filter((row) => row.icm).map((row) => row.perIterationMs / rows.find((other) => !other.icm && ['trio', 'street', 'tree', 'depth', 'threads'].every((key) => other[key] === row[key])).perIterationMs);
   assert.ok(ratios.length >= 6 && ratios.every((ratio) => ratio > 1), ratios.join(' '));
   // Measured again when the sums changed (issue 548), one worker: a chip spot before, which is what the times of the sizes are of, and
-  // a tournament spot after. The next tenth above the largest of all these.
+  // a tournament spot after. Three of a rank: the next tenth above the largest. The rest: no more than the 2 there was.
   const since = measured.prizes.map((row) => row.prizesMs / row.chipsBeforeMs);
   assert.deepEqual(measured.prizes.map(({ trio, street, tree, depth }) => `${trio} ${street} ${tree} ${depth}`),
     ['co turn small 20', 'btn turn small 20', 'co@AsAhAdKh turn small 20', 'co@AsAhAdKcQs river medium 20', 'all river medium 20', 'btn flop small 5']);
-  assert.equal(THREEWAY_ICM_FACTOR, Math.ceil(10 * Math.max(...ratios, ...since)) / 10, `${ratios.join(' ')}; ${since.join(' ')}`);
+  const trips = measured.prizes.map((row) => threewayIcmFactor(measuredSpot({ ...row, icm: true }).board) === THREEWAY_ICM_TRIPS_FACTOR);
+  assert.deepEqual(trips, measured.prizes.map(({ trio }) => /@(?=.*(\w)\w.*\1\w.*\1\w)/.test(trio)));
+  assert.equal(THREEWAY_ICM_TRIPS_FACTOR, Math.ceil(10 * Math.max(...since.filter((_, k) => trips[k]))) / 10, since.join(' '));
+  assert.ok(THREEWAY_ICM_FACTOR === 2 && Math.max(...ratios, ...since.filter((_, k) => !trips[k])) <= THREEWAY_ICM_FACTOR, `${ratios.join(' ')}; ${since.join(' ')}`);
   for (const row of measured.prizes) {
     const said = threewayEstimate(measuredSpot({ ...row, icm: true }), { threads: 1 });
     assert.equal(said.solveBound, 'about', label(row));

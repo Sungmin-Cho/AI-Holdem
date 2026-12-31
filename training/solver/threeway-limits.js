@@ -28,9 +28,8 @@ const size = (maxEnds, hands, nanos, iterations, measured = true) => Object.free
  *   nanos       what an end takes one thread, per hand of the three ranges together: the most of its spots, and 5 % more
  *   iterations  how many the slowest of its spots in chips took until no player could gain more than 0.3 % of the pot
  *   measured    false: its spots did not come to 0.5 % of the pot in the time meant for them, and are refused. What is said of
- *               them is a least: `nanos` is that of the street, `iterations` the fewest that one of them did. A size whose only
- *               solve was of a board that takes many iterations is left out instead (a flop of 688,563 ends, 120 to 0.5 %):
- *               that is no least for the other boards
+ *               them is a least: `nanos` is that of the street. `iterations`, the fewest that one of them did, is not said: ranges
+ *               that are nearly one hand each take fewer
  */
 export const THREEWAY_CLASSES = Object.freeze({
   flop: Object.freeze({
@@ -52,12 +51,16 @@ export const THREEWAY_CLASSES = Object.freeze({
 /** How many times faster two to five workers are than one; more count as five. A river is solved by one. */
 export const THREEWAY_SPEEDUP = Object.freeze({ flop: Object.freeze([1, 1.78, 2.58, 3.16, 3.75]), turn: Object.freeze([1, 1.84, 2.72, 3.53, 3.97]), river: Object.freeze([1]) });
 /**
- * How much longer an iteration is in a tournament spot than the chip times above say, on the boards measured: what is below a fold counts too, and
- * who wins it. Those times are of the sums before issue 548. Since then chip spots take less on most boards; a tournament spot on a
- * board with three aces takes up to 2.16 times what the chip spot took before. On a river that everybody ties on it is 3 times the chip
- * spot of before; such a solve is one of seconds, and the deadline holds for it as for all.
+ * How much longer an iteration is in a tournament spot than the chip times above say: what is below a fold counts too, and who wins it.
+ * Those times are of the sums before issue 548. With the sums since, a tournament spot takes at most 2 times what the chip spot took
+ * before, on the boards measured; where three cards of the board or more are of one rank, and many hands tie, up to 2.16 times (three aces,
+ * on the turn and the river; no such flop was measured). On a river that everybody ties on it is 3 times; such a solve is one of
+ * seconds, and the deadline holds for it as for all.
  */
-export const THREEWAY_ICM_FACTOR = 2.2;
+export const THREEWAY_ICM_FACTOR = 2;
+export const THREEWAY_ICM_TRIPS_FACTOR = 2.2;
+/** Which of the two it is on a board (ints). */
+export const threewayIcmFactor = (board) => (board.some((card) => board.filter((other) => other >> 2 === card >> 2).length >= 3) ? THREEWAY_ICM_TRIPS_FACTOR : THREEWAY_ICM_FACTOR);
 /** The gains are looked at every twentieth iteration: six traversals, and one iteration's work again. */
 const CHECKED = 1.16;
 
@@ -108,19 +111,18 @@ export const THREEWAY_TAKES = Object.freeze({
  * What a spot (threeway-spot.js threewaySpotOf) takes on `threads` workers: { decisions, ends, hands, cells, bytes, perIterationMs,
  * solveMs, solveBound }. `solveBound` says what `solveMs` is:
  *   'about'      the size was solved to the target: its time, somewhat rounded up
- *   'at-least'   it was not: the time at the fastest seen on this street, for the fewest iterations that a solve of such a
- *                size did (or, of a size nobody tried, the fewest any took)
+ *   'at-least'   it was not: the time of one iteration at the fastest seen on this street. No solve ends before its first, and one
+ *                may end with it: it is measured at the last iteration it was asked for, and that may be the first
  */
 export function threewayEstimate(spot, { threads }, classes = THREEWAY_CLASSES) {
   const { street, layout } = spot;
   const hands = spot.hands.reduce((sum, h) => sum + h.c1.length, 0);
   const shape = { street, tree: spot.tree, ends: layout.ends, hands };
   const taken = threewayTaken(shape, classes);
-  const fewest = () => Object.values(classes[street]).flat().reduce((low, one) => Math.min(low, one.iterations), Infinity);
-  const { nanos, iterations } = threewayClass(shape, classes) ?? { nanos: THREEWAY_FASTEST[street], iterations: fewest() };
-  const perIterationMs = (layout.ends * hands * nanos) / speedup(street, threads) / 1e6 * (taken && spot.utility !== null ? THREEWAY_ICM_FACTOR : 1);
+  const { nanos, iterations } = threewayClass(shape, classes) ?? { nanos: THREEWAY_FASTEST[street] };
+  const perIterationMs = (layout.ends * hands * nanos) / speedup(street, threads) / 1e6 * (taken && spot.utility !== null ? threewayIcmFactor(spot.board) : 1);
   const estimate = { decisions: layout.decisionInstances, ends: layout.ends, hands, cells: layout.cells, bytes: estimateThreewayBytes(spot, { threads }).total,
-    perIterationMs, solveMs: perIterationMs * iterations * (taken ? CHECKED : 1), solveBound: taken ? 'about' : 'at-least' };
+    perIterationMs, solveMs: taken ? perIterationMs * iterations * CHECKED : perIterationMs, solveBound: taken ? 'about' : 'at-least' };
   for (const key of ['decisions', 'ends', 'hands', 'cells', 'bytes', 'perIterationMs', 'solveMs']) {
     if (!(estimate[key] > 0 && estimate[key] < Infinity)) throw coded('SOLVER_INTERNAL', `an estimate without its ${key}`);
   }

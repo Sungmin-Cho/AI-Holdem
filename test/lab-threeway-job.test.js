@@ -122,6 +122,10 @@ test('the largest of the three shares decides whether the solve is over and whet
     assert.deepEqual(await of(ICM, worth(0.0051, p), 0.003), ['target', 60, false], `prize money, player ${p}, too much`);
   }
   assert.deepEqual(await of(RIVER, at(0.002, 0.0031, 0.002), 0.003), ['target', 60, true]);
+  // The last iteration asked for is measured whichever it is: a solve may be over with its first (which is the least that is said of
+  // the time of a spot that is refused, training/solver/threeway-limits.js).
+  const first = (await solved(RIVER, { target: 1, goal: 0.003 }, { gains: at(0.002, 0.0029, 0.002) })).done.status;
+  assert.deepEqual([first.stopped, first.iteration, first.converged], ['goal', 1, true]);
 });
 
 test('it is said of the strategies that are read alone whether they have converged', async () => {
