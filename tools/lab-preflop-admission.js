@@ -6,8 +6,11 @@
 //
 // One thread for each question. It says its answer and ends by itself; the service is answered once it is gone, so that nothing of it
 // is left beside the solve it admitted. This module is both ends: the thread's when it is started with the mark below.
+//
+// The thread runs the files on the disk now, the service those that were there as it started. Where they are of another version (this
+// file gone, or its answer another) the service reckons by itself, holding its own thread, as every service before #614 did.
 import { parentPort, Worker, workerData } from 'node:worker_threads';
-import { factorsBytes, factorsKey } from '../training/preflop-solver/factors.js';
+import { factorsKey } from '../training/preflop-solver/factors.js';
 import { preflopEstimator } from '../training/preflop-solver/footprint.js';
 
 // (deadlineMs) many times what the slowest took; (heapMb) the largest tree finishes in 192 MB, not in 128.
@@ -19,8 +22,8 @@ const failed = (message) => Object.assign(new Error(message), { code: 'LAB_FAILE
 /**
  * What the solve is let have (`share` times its estimate), on the most threads it fits on: from `most`, one at a time down
  * to one. `{ threads, allowance, factors }`, or `{ needed }`, what it needs on one thread, when that is above `limit`. `factors`: the
- * key and the length in bytes of the factors it decomposes (training/preflop-solver/factors.js), null when it decomposes none; they
- * are told here since only the game's tree says which, and it is made here.
+ * key of the factors it decomposes (training/preflop-solver/factors.js), null when it decomposes none; it is told here since only the
+ * game's tree says which, and it is made here.
  */
 export function admitPreflop({ spec, tables, descriptor, identity, share, most, limit }) {
   // (one estimator for every count: an ICM solve's end-state values are made once — #498 PR-B2b implementation review r2)
@@ -30,7 +33,7 @@ export function admitPreflop({ spec, tables, descriptor, identity, share, most, 
     const allowance = Math.ceil(share * estimate({ threads }).total);
     if (allowance <= limit) {
       const want = estimate.factors;
-      return { threads, allowance, factors: want === null ? null : { key: factorsKey(want, identity), length: factorsBytes(want) } };
+      return { threads, allowance, factors: want === null ? null : factorsKey(want, identity) };
     }
     needed = allowance;
   }
@@ -41,22 +44,22 @@ const makeAdmissionThread = (question) => new Worker(new URL(import.meta.url), {
   execArgv: [], workerData: { role: ROLE, question }, resourceLimits: { maxOldGenerationSizeMb: ADMISSION_LIMITS.heapMb, maxYoungGenerationSizeMb: ADMISSION_LIMITS.youngMb },
 });
 
-// Whether `said` answers a question of so many threads and so much memory. (The thread runs what is on the disk now, the service what
-// was there as it started.)
+// Whether `said` answers a question of so many threads and so much memory.
 function answers(said, { most, limit }) {
   const keys = said !== null && typeof said === 'object' ? Object.keys(said).sort().join() : '';
   if (keys === 'needed') return Number.isSafeInteger(said.needed) && said.needed > limit;
   return keys === 'allowance,factors,threads' && Number.isSafeInteger(said.threads) && said.threads >= 1 && said.threads <= most
     && Number.isSafeInteger(said.allowance) && said.allowance > 0 && said.allowance <= limit
-    && (said.factors === null || (/^[0-9a-f]{64}$/.test(said.factors?.key) && Number.isSafeInteger(said.factors.length) && said.factors.length > 0));
+    && (said.factors === null || (typeof said.factors === 'string' && /^[0-9a-f]{64}$/.test(said.factors)));
 }
 
 /**
- * Asks a thread of its own. `answer` is what admitPreflop says, once the thread is gone; LAB_FAILED when it died, said nothing or
- * nothing that answers, took too long or was ended. `end()` ends it: done once it is gone, LAB_FAILED when that was not seen in time
- * (`answer` is refused then too, and the end may be asked for again). `gone`: whether its end was seen.
+ * Asks a thread of its own. `answer` is what admitPreflop says, once the thread is gone; LAB_FAILED when it ran out of memory, took
+ * too long or was ended. One that ended otherwise without an answer that is one is answered here (`reckon`). `end()` ends it: done
+ * once it is gone, LAB_FAILED when that was not seen in time (`answer` is refused then too, and the end may be asked for again).
+ * `gone`: whether its end was seen.
  */
-export function startAdmission(question, { makeThread = makeAdmissionThread, deadlineMs = ADMISSION_LIMITS.deadlineMs, terminateMs = ADMISSION_LIMITS.terminateMs } = {}) {
+export function startAdmission(question, { makeThread = makeAdmissionThread, reckon = admitPreflop, deadlineMs = ADMISSION_LIMITS.deadlineMs, terminateMs = ADMISSION_LIMITS.terminateMs } = {}) {
   let thread = null;
   let gone = false;
   let said = null;
@@ -66,40 +69,40 @@ export function startAdmission(question, { makeThread = makeAdmissionThread, dea
   const left = new Promise((resolve) => { leave = resolve; });
   const answer = new Promise((resolve, reject) => { settle = { resolve, reject }; });
   answer.catch(() => {}); // (whoever asked may be gone: the service is closing)
-  const late = (ms, act) => { const timer = setTimeout(act, ms); timer.unref?.(); return timer; };
   async function end() {
     if (gone) return;
     trouble ??= failed('the reckoning was ended');
     let timer = null;
-    const waited = new Promise((resolve, reject) => { timer = late(terminateMs, () => reject(failed('the reckoning\'s thread could not be stopped'))); });
+    const waited = new Promise((resolve, reject) => { timer = setTimeout(() => reject(failed('the reckoning\'s thread could not be stopped')), terminateMs); });
     try { Promise.resolve(thread.terminate()).catch(() => {}); } catch { /* its end is waited for all the same */ }
     try { await Promise.race([left, waited]); } catch (error) {
       settle.reject(trouble); // (whoever asked waits no longer for a thread that does not end)
+      thread.unref?.(); // (a termination holds the event loop until the thread is gone, and with it the study service)
       throw error;
     } finally { clearTimeout(timer); }
   }
-  const deadline = late(deadlineMs, () => {
+  const deadline = setTimeout(() => {
     trouble ??= failed('the reckoning took too long');
     end().catch(() => {});
-  });
+  }, deadlineMs);
+  deadline.unref?.();
   const over = () => {
     if (gone) return;
     gone = true;
     clearTimeout(deadline);
     leave();
-    if (trouble) settle.reject(trouble); else if (answers(said, question)) settle.resolve(said); else settle.reject(failed('the reckoning gave no answer'));
+    if (trouble) { settle.reject(trouble); return; }
+    if (answers(said, question)) { settle.resolve(said); return; }
+    try { settle.resolve(reckon(question)); } catch (error) { settle.reject(failed(`the reckoning failed (${error?.message ?? 'no reason'})`)); }
   };
   try {
     thread = makeThread(question);
     thread.on('message', (message) => { said = message; });
-    thread.on('error', (error) => { trouble ??= failed(`the reckoning failed (${error?.code ?? error?.message ?? 'no reason'})`); });
+    thread.on('error', (error) => { if (error?.code === 'ERR_WORKER_OUT_OF_MEMORY') trouble ??= failed('the reckoning ran out of memory'); });
     thread.on('exit', over);
     // Last: a listener added after unref() would hold the event loop again, and with it the study service.
     thread.unref?.();
-  } catch (error) {
-    trouble = failed(`no thread for the reckoning (${error?.code ?? error?.message ?? 'no reason'})`);
-    over();
-  }
+  } catch { over(); /* no thread to be had */ }
   return { answer, end, get gone() { return gone; } };
 }
 

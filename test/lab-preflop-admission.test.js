@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import { ADMISSION_LIMITS, admitPreflop, startAdmission } from '../tools/lab-preflop-admission.js';
 import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
 import { labDescriptor, labSpecOf, preflopLabRequest } from '../training/preflop-solver/request.js';
-import { factorsBytes, factorsKey } from '../training/preflop-solver/factors.js';
+import { factorsKey } from '../training/preflop-solver/factors.js';
 import { tableModelIdentity } from '../training/preflop-solver/model.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 
@@ -25,22 +25,24 @@ function questionOf(body, { most, limit }) {
 const allowanceOf = ({ spec, tables, descriptor }, threads) => Math.ceil(1.7 * estimatePreflopBytes(spec, tables, descriptor, { threads }).total);
 // (what each decomposes: two seats nothing; six in prize money the three-way share and the orderings, 16 terms of 169 classes)
 const WANT = { icm: true, S: true, Q: false, orders: true, rank: 16, classes: 169 };
-const FACTORS = new Map([[HU, null], [SIX_ICM, { key: factorsKey(WANT, tableModelIdentity({ kind: 'independent', classes: 169, pins: PINS })), length: factorsBytes(WANT) }]]);
+const FACTORS = new Map([[HU, null], [SIX_ICM, factorsKey(WANT, tableModelIdentity({ kind: 'independent', classes: 169, pins: PINS }))]]);
 const ticks = async (n = 4) => { for (let k = 0; k < n; k += 1) await new Promise((resolve) => { setImmediate(resolve); }); };
 const settledOf = (promise) => { const seen = { state: 'pending' }; promise.then((value) => { Object.assign(seen, { state: 'answered', value }); }, (error) => { Object.assign(seen, { state: 'refused', code: error.code }); }); return seen; };
 const FAILED = { state: 'refused', code: 'LAB_FAILED' };
 
 /** A thread that says and does only what the test has it do. `stubborn`: asked to end, it does not. */
 function puppet({ stubborn = false } = {}) {
-  const thread = Object.assign(new EventEmitter(), { asked: 0, stubborn, unref() {}, terminate() {
+  const thread = Object.assign(new EventEmitter(), { asked: 0, stubborn, held: true, unref() { thread.held = false; }, terminate() {
     thread.asked += 1;
+    thread.held = true; // (as a Worker's does)
     if (thread.stubborn) return new Promise(() => {});
     setImmediate(() => thread.emit('exit', 1));
     return Promise.resolve(1);
   } });
   return thread;
 }
-const held = (options = {}, thread = puppet(options)) => ({ thread, admission: startAdmission({ most: 4, limit: 1000 }, { makeThread: () => thread, ...options }) });
+const HERE = { threads: 1, allowance: 7, factors: null };
+const held = (options = {}, thread = puppet(options)) => ({ thread, admission: startAdmission({ most: 4, limit: 1000 }, { makeThread: () => thread, reckon: () => HERE, ...options }) });
 
 test('the most threads the estimate fits on, from those there are down to one, or what one needs', () => {
   for (const body of [HU, SIX_ICM]) {
@@ -81,7 +83,7 @@ test('an answer is given once the thread is gone, not as it comes', async () => 
   assert.deepEqual([seen.state, seen.value, admission.gone, thread.asked], ['answered', { threads: 2, allowance: 900, factors: null }, true, 0]);
 });
 
-test('a thread that dies, or ends without a word, or says what is no answer: the start failed', async () => {
+test('a thread that runs out of memory: the start failed; one that dies otherwise, ends without a word or says what is no answer is answered here', async () => {
   {
     const { thread, admission } = held();
     const seen = settledOf(admission.answer);
@@ -90,17 +92,18 @@ test('a thread that dies, or ends without a word, or says what is no answer: the
     await ticks();
     assert.deepEqual(seen, FAILED);
   }
-  const right = { threads: 2, allowance: 900, factors: { key: 'a'.repeat(64), length: 800 } };
+  // (what a service finds whose files on the disk are of another version by now: this module gone, or its answer another)
+  const right = { threads: 2, allowance: 900, factors: 'a'.repeat(64) };
   const wrong = [undefined, null, {}, 7, { ...right, threads: 5 }, { ...right, threads: 0 }, { ...right, threads: 1.5 }, { ...right, allowance: 1001 },
-    { threads: 2 }, { threads: 2, allowance: 900 }, { ...right, allowance: Number.NaN }, { ...right, factors: 'a'.repeat(64) }, { ...right, factors: { key: 'a', length: 800 } },
-    { ...right, factors: { key: 'a'.repeat(64), length: -8 } }, { needed: 1000 }, { needed: '2000' }, { needed: 2000, threads: 2 }];
+    { threads: 2 }, { threads: 2, allowance: 900 }, { ...right, allowance: Number.NaN }, { ...right, factors: 'a' }, { ...right, factors: { toString: null } }, { needed: 1000 }, { needed: '2000' }, { needed: 2000, threads: 2 }];
   for (const said of wrong) {
     const { thread, admission } = held();
     const seen = settledOf(admission.answer);
     if (said !== undefined) thread.emit('message', said);
+    else thread.emit('error', Object.assign(new Error('Cannot find module'), { code: 'ERR_MODULE_NOT_FOUND' }));
     thread.emit('exit', 0);
     await ticks();
-    assert.deepEqual(seen, FAILED, JSON.stringify(said));
+    assert.deepEqual(seen, { state: 'answered', value: HERE }, JSON.stringify(said));
   }
   for (const said of [right, { ...right, factors: null }, { needed: 1001 }]) {
     const { thread, admission } = held();
@@ -112,11 +115,14 @@ test('a thread that dies, or ends without a word, or says what is no answer: the
   }
 });
 
-test('a thread that cannot be made: the start failed, and nothing is left', async () => {
-  const admission = startAdmission({ most: 4, limit: 1000 }, { makeThread: () => { throw new Error('no thread'); } });
-  await assert.rejects(admission.answer, { code: 'LAB_FAILED' });
+test('a thread that cannot be made: answered here, or the start failed when that fails too; nothing is left', async () => {
+  const makeThread = () => { throw new Error('no thread'); };
+  const question = questionOf(HU, { most: 2, limit: 2 ** 50 });
+  const admission = startAdmission(question, { makeThread });
+  assert.deepEqual(await admission.answer, admitPreflop(question));
   assert.equal(admission.gone, true);
   await admission.end();
+  await assert.rejects(startAdmission({ most: 4, limit: 1000 }, { makeThread }).answer, { code: 'LAB_FAILED' });
 });
 
 test('a thread that does not answer in time is ended, and the start failed; one that does not end is told of as it is, until it does', async () => {
@@ -127,9 +133,9 @@ test('a thread that does not answer in time is ended, and the start failed; one 
   }
   const { thread, admission } = held({ deadlineMs: 5, terminateMs: 5, stubborn: true });
   await assert.rejects(admission.answer, { code: 'LAB_FAILED' });
-  assert.deepEqual([thread.asked, admission.gone], [1, false]);
+  assert.deepEqual([thread.asked, admission.gone, thread.held], [1, false, false], 'it holds the process no longer');
   await assert.rejects(admission.end(), { code: 'LAB_FAILED' });
-  assert.equal(thread.asked, 2, 'it is asked again');
+  assert.deepEqual([thread.asked, thread.held], [2, false], 'it is asked again');
   thread.stubborn = false;
   await admission.end();
   assert.deepEqual([thread.asked, admission.gone], [3, true]);

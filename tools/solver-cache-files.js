@@ -31,7 +31,7 @@ const READ_NOW = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
 export const isCacheKey = (key) => typeof key === 'string' && KEY.test(key);
 const rootOf = (kind, dir) => path.join(dir, kind.root);
 
-/** The file of a key, or null for anything that is not one. */
+/** The file of a key, or null for anything that is not one. (A folder that is no path throws, as `path.join` does.) */
 export function contentFileOf(kind, key, { dir = solverCacheDir() } = {}) {
   return isCacheKey(key) ? path.join(rootOf(kind, dir), key.slice(0, 2), `${key}.bin`) : null;
 }
@@ -90,12 +90,14 @@ function removeIfSame(file, seen, fsApi) {
   } catch { /* another service, or nothing to remove */ }
 }
 
+const fileOrNone = (kind, key, dir) => { try { return contentFileOf(kind, key, { dir }); } catch { return null; } };
+
 /**
- * What `take(content)` makes of the content of that key, or null (a miss). Never throws. `take` gives null, or throws, for a
- * content that is not what the key stands for: the file is then removed, as one that fails a check of its own is.
+ * What `take(content, sha256)` makes of the content of that key and its SHA-256 (hex), or null (a miss). Never throws. `take` gives
+ * null, or throws, for a content that is not what the key stands for: the file is then removed, as one that fails a check of its own is.
  */
 export function readContent(kind, key, take, { dir = solverCacheDir(), fsApi = fs } = {}) {
-  const file = contentFileOf(kind, key, { dir });
+  const file = fileOrNone(kind, key, dir);
   if (file === null) return null;
   let bytes;
   const seen = {};
@@ -115,7 +117,7 @@ export function readContent(kind, key, take, { dir = solverCacheDir(), fsApi = f
   const content = bytes.subarray(HEADER);
   if (!crypto.createHash('sha256').update(content).digest().equals(bytes.subarray(40, 72))) return drop();
   let taken;
-  try { taken = take(new Uint8Array(content.buffer, content.byteOffset, content.byteLength)); } catch { return drop(); }
+  try { taken = take(new Uint8Array(content.buffer, content.byteOffset, content.byteLength), bytes.toString('hex', 40, 72)); } catch { return drop(); }
   return taken ?? drop();
 }
 
@@ -164,7 +166,7 @@ function contentFiles(kind, root, fsApi) {
  * are neither counted nor removed.
  */
 export function writeContent(kind, key, content, { dir = solverCacheDir(), fsApi = fs } = {}) {
-  const file = contentFileOf(kind, key, { dir });
+  const file = fileOrNone(kind, key, dir);
   if (file === null) return false;
   if (!(content instanceof Uint8Array) || content.length > kind.maxContentBytes) return false;
   // A file of another kind or version, or one that cannot be read, at the address is not replaced.

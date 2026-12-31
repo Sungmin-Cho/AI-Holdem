@@ -6,8 +6,9 @@
 //   <dir>/preflop/factors/v1/<first two characters of the key>/<key>.bin
 //   'PF5F', then as tools/solver-cache-files.js says; the content: the factors' numbers.
 //
-// The key says all the factors depend on (factorsKey). What is read back is what was written (its SHA-256); whether it is right for a
-// solve is the child's to see, which looks before it uses any and decomposes them itself otherwise.
+// The key says all the factors depend on (factorsKey), and so there is one content that is right for it: `sha256`, which the caller
+// knows beforehand (FACTORS_PINS). Nothing else is written or read back, whoever said it or put it there.
+import crypto from 'node:crypto';
 import { contentFileOf, readContent, writeContent } from './solver-cache-files.js';
 
 // The games of the lab want three kinds at most under one version of the rules (chips with and without side pots, prize money):
@@ -16,7 +17,10 @@ export const FACTORS_CACHE = Object.freeze({ version: 1, maxFiles: 6, maxContent
 const FACTORS = Object.freeze({ ...FACTORS_CACHE, root: `preflop/factors/v${FACTORS_CACHE.version}`, magic: 'PF5F' });
 
 export const factorsFileOf = (key, options) => contentFileOf(FACTORS, key, options);
-/** The bytes kept under that key, `length` of them, or null. Never throws. */
-export const readCachedFactors = (key, length, options) => readContent(FACTORS, key, (content) => (content.length === length ? content : null), options);
-/** Keeps the bytes under that key: true when the file is in place. Never throws. */
-export const writeCachedFactors = (key, content, options) => writeContent(FACTORS, key, content, options);
+/** The bytes kept under that key, those of that SHA-256, or null. Never throws. */
+export const readCachedFactors = (key, sha256, options) => readContent(FACTORS, key, (content, found) => (found === sha256 ? content : null), options);
+/** Keeps the bytes under that key when they are those of that SHA-256: true when the file is in place. Never throws. */
+export function writeCachedFactors(key, content, sha256, options) {
+  if (!(content instanceof Uint8Array) || crypto.createHash('sha256').update(content).digest('hex') !== sha256) return false;
+  return writeContent(FACTORS, key, content, options);
+}

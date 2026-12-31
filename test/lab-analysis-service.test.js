@@ -231,20 +231,23 @@ test('a measurement run that opens once a start has its turn keeps it from endin
     analysis: async ({ service }) => (replace) => service.analysisStart({ gameId: GAME, replace }, () => {}),
   };
   // The first look at the gate, as its turn comes, finds it open and the run opens right after: nothing is ended. Or the second
-  // does, the one the place is taken in: the analysis is over by then, and nothing comes in its place.
-  for (const looks of [1, 2]) for (const [kind, prepare] of Object.entries(starts)) {
+  // does, the one the place is taken in: the analysis is over by then, and nothing comes in its place. (A preflop start looks once
+  // more between the two, when what it is let have is reckoned — #614 — and a run that opens then finds nothing ended either.)
+  for (const looks of [1, 2, 3]) for (const [kind, prepare] of Object.entries(starts)) {
+    const last = kind === 'preflop' ? 3 : 2;
+    if (looks > last) continue;
     let left = 0;
-    const made = await lab(t, { solvers: [{ hold: true }], proof: () => { if (left > 0) { left -= 1; if (left === 0) measuring(made.store); } } });
+    const made = await lab(t, { preflopCacheDir: createOwnedTempDir('lab-analysis-cache'), solvers: [{ hold: true }], proof: () => { if (left > 0) { left -= 1; if (left === 0) measuring(made.store); } } });
     const ask = await prepare(made);
     const run = await made.start();
     await until(() => made.workers.length === 1, 'the solve begins');
     left = looks;
     assert.equal(await codeOf(ask(run.id)), 'GRID_LOCKED', kind);
-    assert.deepEqual([left, made.workers.length, made.workers[0].terminated > 0], [0, 1, looks === 2], kind);
+    assert.deepEqual([left, made.workers.length, made.workers[0].terminated > 0], [0, 1, looks === last], `${kind} ${looks}`);
     measured(made.store);
     const { state, code } = (await made.service.analysisRun(run.id, () => {})).run;
-    assert.deepEqual([state, code], looks === 1 ? ['running', null] : ['stopped', 'REPLACED'], kind);
-    if (looks === 2) assert.equal((await made.start()).state, 'running', `${kind}: nothing holds the place`);
+    assert.deepEqual([state, code], looks < last ? ['running', null] : ['stopped', 'REPLACED'], `${kind} ${looks}`);
+    if (looks === last) assert.equal((await made.start()).state, 'running', `${kind}: nothing holds the place`);
   }
 });
 

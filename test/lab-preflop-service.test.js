@@ -4,6 +4,7 @@
 // postflop job on stand-in kernels, as in test/lab-flop-service.test.js.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1360,6 +1361,7 @@ const sparseTriple = () => {
   fs.truncateSync(file, tableBytes(3));
   return tables;
 };
+const outOfMemory = (admission) => { admission.emit('error', Object.assign(new Error('out of memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' })); admission.die(); };
 const pendingOf = (promise) => { const seen = { over: false }; promise.then((value) => { Object.assign(seen, { over: true, value }); }, (error) => { Object.assign(seen, { over: true, error }); }); return seen; };
 /** A lab whose admissions are held, with a preflop solve of HU that runs in the place. */
 async function heldLab(t, options = {}) {
@@ -1426,7 +1428,7 @@ test('#614: the admission is asked with the threads there are and the memory lim
   assert.deepEqual([it.made[0].posted[0].workers, it.made[0].posted[0].maxBytes, read.memory], [solverThreads(), allowanceOf(HU, solverThreads()), 1]);
 });
 
-test('#614: an admission that dies, is too large or finds its table gone leaves the live solve as it was; the next start is made', async (t) => {
+test('#614: an admission that fails, is too large or finds its table gone leaves the live solve as it was; the next start is made', async (t) => {
   let limit = 2 ** 40;
   let present = true;
   const it = await heldLab(t, { memory: () => limit });
@@ -1438,7 +1440,7 @@ test('#614: an admission that dies, is too large or finds its table gone leaves 
     await until(() => start.over, 'the start is answered');
     return start;
   };
-  assert.equal((await again((admission) => admission.die())).error.code, 'LAB_FAILED');
+  assert.equal((await again(outOfMemory)).error.code, 'LAB_FAILED');
   limit = 1000;
   const large = (await again((admission) => admission.finish())).error;
   assert.deepEqual([large.code, large.reason, large.needed, large.limit], ['LAB_TOO_LARGE', 'memory', allowanceOf(OTHER, 1), 1000]);
@@ -1518,6 +1520,20 @@ test('#614: an admission\'s thread that was not seen to end keeps the next prefl
   assert.deepEqual([start.value?.preflop.state, it.made.length], ['starting', 1]);
 });
 
+test('#614: the lab closes while a start waits for the thread of an earlier one to be gone: once it is, no other is made', async (t) => {
+  const threads = [];
+  const makeAdmission = (question) => startAdmission(question, { deadlineMs: 5, terminateMs: 200, makeThread: () => { threads.push(Object.assign(new EventEmitter(), { asked: 0, unref() {}, terminate() { this.asked += 1; return new Promise(() => {}); } })); return threads.at(-1); } });
+  const it = lab(t, { makeAdmission, solver: { preflopJob: stalled } });
+  assert.equal(await codeOf(it.service.preflopSolve(HU, () => {})), 'LAB_FAILED');
+  const start = pendingOf(it.service.preflopSolve(HU, () => {}));
+  await until(() => threads[0].asked === 2, 'the start asks it to end again');
+  const closing = pendingOf(it.service.dispose());
+  await ticks();
+  threads[0].emit('exit', 1);
+  await until(() => start.over && closing.over, 'both are over');
+  assert.deepEqual([start.error?.code, closing.error, threads.length, it.made.length], ['LAB_NOT_FOUND', undefined, 1, 0]);
+});
+
 test('#614: a game that starts while an admission is reckoned is heard of by the live solve, a preflop\'s and a flop\'s, before the admission is over', async (t) => {
   let game = false;
   const limits = { ...LAB_LIMITS, gameEveryMs: 5 };
@@ -1526,9 +1542,17 @@ test('#614: a game that starts while an admission is reckoned is heard of by the
     const start = pendingOf(it.service.preflopSolve({ ...OTHER, replace: it.liveId }, () => {}));
     await until(() => it.held.length === 2, 'the admission is asked');
     assert.equal(threadsTold(it.made[0]), 0);
+    const heard = it.made[0].hold((message) => message.event === 'heard');
     game = true;
     await until(() => threadsTold(it.made[0]) === 1, 'the preflop solve is told of the game');
     assert.deepEqual([it.made[0].posted.at(-1), start.over], [{ type: 'threads', active: 1 }, false]);
+    // (told nothing more until it has said it heard: the timer's rule, while the admission is reckoned too)
+    game = false;
+    await sleep(40);
+    assert.equal(threadsTold(it.made[0]), 1);
+    heard();
+    await until(() => threadsTold(it.made[0]) === 2, 'then it is told that the game is over');
+    game = true;
     it.held[1].finish();
     await until(() => start.over, 'the start is answered');
     // (and the solve it makes begins on one thread, as the game is there)
@@ -1545,10 +1569,18 @@ test('#614: a game that starts while an admission is reckoned is heard of by the
   game = true;
   await until(() => threadsTold(child) === 1, 'the flop solve is told of the game');
   assert.equal(start.over, false);
-  held[0].die();
+  outOfMemory(held[0]);
   await until(() => start.over, 'the start is answered');
+  assert.equal(start.error?.code, 'LAB_FAILED');
   release();
   assert.equal((await it.service.status(flopId)).state, 'running');
+});
+
+test('#614: a start whose thread cannot be had (files of another version on the disk) is reckoned by the service itself, as before', async (t) => {
+  const it = lab(t, { solver: { preflopJob: stalled }, makeAdmission: (question) => startAdmission(question, { makeThread: () => { const thread = Object.assign(new EventEmitter(), { unref() {}, terminate: async () => 1 });
+    setImmediate(() => { thread.emit('error', Object.assign(new Error('Cannot find module'), { code: 'ERR_MODULE_NOT_FOUND' })); thread.emit('exit', 1); }); return thread; } }) });
+  await it.service.preflopSolve(HU, () => {});
+  assert.deepEqual([it.made[0].posted[0].workers, it.made[0].posted[0].maxBytes], [2, allowanceOf(HU, 2)]);
 });
 
 test('#614: a start that names a flop passes the gate once its admission is over: a run open by then is all that is said, admitted or not', async (t) => {
@@ -1616,9 +1648,11 @@ const decomposing = (says = ({ key }) => [{ key, bytes: madeOf(key) }]) => (post
 };
 const CHIP_FACTORS = 8 * (3 * 169 * 169 * 16 + 2 * 169 * 16);
 const madeOf = (key, length = CHIP_FACTORS) => new Uint8Array(length).fill(parseInt(key.slice(0, 2), 16));
+const pins = new Map(); // (what stands for the pinned factors of a key here)
+const factorsPin = (key) => { if (!pins.has(key)) pins.set(key, createHash('sha256').update(madeOf(key)).digest('hex')); return pins.get(key); };
 /** A lab that solves four seats or more on stand-in tables (the three-seat one does not come with the repository). */
 const factorsLab = (t, preflopJob, options = {}) => lab(t, { solver: { preflopJob }, preflopTableStatus: () => ({ pair: 'present', triple: 'present' }),
-  loadPreflopTables: () => ({ pair: { bytes: Uint8Array.of(2), sha256: PINS.pair }, triple: { bytes: Uint8Array.of(3), sha256: PINS.triple } }), ...options });
+  loadPreflopTables: () => ({ pair: { bytes: Uint8Array.of(2), sha256: PINS.pair }, triple: { bytes: Uint8Array.of(3), sha256: PINS.triple } }), factorsPin, ...options });
 const factorsFiles = (it) => cacheFiles(it.cache).filter((name) => String(name).includes('factors'));
 async function startedOn(it, body, replace = undefined) {
   const at = it.made.length;
@@ -1663,10 +1697,11 @@ test('#614: factors kept in a broken file are not given to a solve: it is asked 
   await until(() => fs.existsSync(file) && fs.readFileSync(file).equals(whole), 'they are kept again');
 });
 
-test('#614: what is said of the factors is kept only as it was asked: under that key, of that length, once, by the solve in the place', async (t) => {
+test('#614: what is said of the factors is kept only as it was asked: under that key, the pinned bytes, once, by the solve in the place', async (t) => {
   const says = {
     'another key': ({ key }) => [{ key: 'f'.repeat(64), bytes: madeOf(key) }],
     'another length': ({ key }) => [{ key, bytes: madeOf(key, CHIP_FACTORS - 8) }],
+    'one byte other': ({ key }) => { const bytes = madeOf(key); bytes[CHIP_FACTORS - 1] ^= 1; return [{ key, bytes }]; },
     'no bytes': ({ key }) => [{ key, bytes: 'factors' }],
     nothing: () => [], // a child of before
   };
@@ -1691,6 +1726,20 @@ test('#614: what is said of the factors is kept only as it was asked: under that
   release({ late: true });
   await ticks(8);
   assert.deepEqual(factorsFiles(stopped), []);
+});
+
+test('#614: whole factors that are not the pinned ones are not given to a solve, and nothing is asked of a child for a key without a pin', async (t) => {
+  const it = factorsLab(t, decomposing());
+  const first = await startedOn(it, FOUR);
+  await until(() => factorsFiles(it).length === 1, 'they are kept');
+  // (as an earlier program, or this one with other rules under the same versions, might have left them)
+  const other = factorsLab(t, decomposing(), { preflopCacheDir: it.cache, factorsPin: () => 'e'.repeat(64) });
+  assert.equal((await startedOn(other, FOUR)).message.factors.bytes, null);
+  await ticks(8);
+  assert.deepEqual(factorsFiles(it), []);
+  const none = factorsLab(t, decomposing(), { factorsPin: () => undefined });
+  assert.equal(Object.hasOwn((await startedOn(none, FOUR)).message, 'factors'), false);
+  assert.match(first.message.factors.key, /^[0-9a-f]{64}$/);
 });
 
 test('#614: a cache that cannot be written leaves the solve as it is, its factors asked for again by the next', async (t) => {

@@ -95,40 +95,45 @@ export function createPreflopJob({
     return failed;
   }
 
+  // Opens the tables and prepares the solve. (What the start brought is held by this call alone: the tables' and the factors' bytes are
+  // parts of one message, and any of them held on would keep it all for as long as the solve.)
+  function prepared({ request, tables, factors, deadlineMs, workers, maxBytes }) {
+    let pairTable;
+    let tripleTable = null;
+    try {
+      pairTable = openAllin2(tables.pair.bytes, tables.pair.sha256);
+      if (tables.triple) tripleTable = openAllin3(tables.triple.bytes, tables.triple.sha256);
+    } catch (error) { throw coded('PFLAB_TABLE_MISMATCH', error.message); }
+    const pins = { pair: tables.pair.sha256, ...(tables.triple ? { triple: tables.triple.sha256 } : {}) };
+    const kind = labModelKind(request.seats);
+    if (kind !== 'joint2' && tripleTable === null) throw coded('PFLAB_TABLE_MISMATCH', 'a solve of three seats or more reads the triple table');
+    const { spec, tables: resolved } = resolveSpec({
+      schema: SPEC_SCHEMA, seats: request.seats, stacks: request.stacks, ante: request.ante, gainTarget: request.gainTarget,
+      ...(request.utility === undefined ? {} : { utility: request.utility }),
+    });
+    state.maxIterations = spec.maxIterations;
+    const icm = spec.utility?.kind === 'icm';
+    const descriptor = labDescriptor(request.seats, { pair: tables.pair.bytes.length, triple: tables.triple ? tables.triple.bytes.length : 0 }, { icm });
+    return start({
+      spec, tables: resolved, descriptor, maxBytes, threads: workers, ...(active !== null ? { active } : {}),
+      roundTripMs: deadlineMs, loadModel: () => modelOf(request.seats, { pairTable, tripleTable, pins }, workers > 0, icm),
+      ...(factors === undefined ? {} : { factors }), ...(createWorker ? { createWorker } : {}),
+    });
+  }
+
   async function run(body, answer, refuse, receivedAt) {
-    const { request, specHash, tables, deadlineMs, workers, maxBytes } = body;
-    // (Held no longer than the runner reads them: a start's bytes would stay as long as the solve otherwise.)
-    let { factors } = body;
-    body.factors = undefined;
-    const keeps = factors !== undefined;
+    const { specHash, deadlineMs } = body;
+    const keeps = body.factors !== undefined;
     state.startedAt = Number.isFinite(receivedAt) ? receivedAt : now();
     state.phase = 'preparing';
     const deadlineAt = state.startedAt + deadlineMs;
     const inTime = () => { if (now() > deadlineAt) throw coded('LAB_TIMEOUT', 'the solve ran out of time'); };
     let answered = false;
     try {
-      let pairTable;
-      let tripleTable = null;
-      try {
-        pairTable = openAllin2(tables.pair.bytes, tables.pair.sha256);
-        if (tables.triple) tripleTable = openAllin3(tables.triple.bytes, tables.triple.sha256);
-      } catch (error) { throw coded('PFLAB_TABLE_MISMATCH', error.message); }
-      const pins = { pair: tables.pair.sha256, ...(tables.triple ? { triple: tables.triple.sha256 } : {}) };
-      const kind = labModelKind(request.seats);
-      if (kind !== 'joint2' && tripleTable === null) throw coded('PFLAB_TABLE_MISMATCH', 'a solve of three seats or more reads the triple table');
-      const { spec, tables: resolved } = resolveSpec({
-        schema: SPEC_SCHEMA, seats: request.seats, stacks: request.stacks, ante: request.ante, gainTarget: request.gainTarget,
-        ...(request.utility === undefined ? {} : { utility: request.utility }),
-      });
-      state.maxIterations = spec.maxIterations;
-      const icm = spec.utility?.kind === 'icm';
-      const descriptor = labDescriptor(request.seats, { pair: tables.pair.bytes.length, triple: tables.triple ? tables.triple.bytes.length : 0 }, { icm });
-      const made = await start({
-        spec, tables: resolved, descriptor, maxBytes, threads: workers, ...(active !== null ? { active } : {}),
-        roundTripMs: deadlineMs, loadModel: () => modelOf(request.seats, { pairTable, tripleTable, pins }, workers > 0, icm),
-        ...(keeps ? { factors } : {}), ...(createWorker ? { createWorker } : {}),
-      });
-      factors = undefined;
+      const preparing = prepared(body);
+      body.tables = undefined;
+      body.factors = undefined;
+      const made = await preparing;
       solver = made;
       workersUsed = made.threads;
       times.prepMs = now() - state.startedAt;

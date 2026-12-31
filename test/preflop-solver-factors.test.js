@@ -3,7 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { decodeFactors, decomposed, encodeFactors, factorsBytes, factorsKey, factorsWanted } from '../training/preflop-solver/factors.js';
+import fs from 'node:fs';
+import { decodeFactors, decomposed, encodeFactors, FACTORS_PINS, factorsBytes, factorsKey, factorsWanted } from '../training/preflop-solver/factors.js';
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
 import { independentModel, orderRowsOf, tableModelIdentity } from '../training/preflop-solver/model.js';
@@ -91,6 +92,19 @@ test('the key: another for each thing the factors depend on; the same whatever t
   const chipKeys = [game(4, 15, 100, null), game(6, 40, 10, null), game(9, 100, 100, null), named({ seats: 4, stacksBb: [40, 25, 40, 40], anteBbPercent: 0, payouts: null })];
   const icmKeys = [game(4, 15, 0, [5000, 3000, 2000]), game(6, 40, 100, [5000, 3000, 2000]), game(6, 40, 100, [4000, 3000, 2000, 1000])];
   assert.deepEqual([evenKeys, chipKeys, icmKeys, [...evenKeys, ...chipKeys, ...icmKeys]].map((keys) => new Set(keys).size), [1, 1, 1, 3]);
+});
+
+test('every game of the lab that decomposes anything has the pinned bytes of its key, and no pin is left over', () => {
+  // (the tables' own pins, and the versions of the rules as they are: a version raised without new pins shows here)
+  const pin = (name) => fs.readFileSync(new URL(`../training/data/${name}`, import.meta.url), 'utf8').split(/\s+/)[0];
+  const committed = tableModelIdentity({ kind: 'independent', classes: 169, pins: { pair: pin('allin2-v1.sha256'), triple: pin('allin3-v1.sha256') } });
+  const wanted = new Set();
+  for (const seats of [4, 6, 9]) for (const stack of [15, 40]) for (const uneven of [false, true]) for (const anteBbPercent of [0, 100]) for (const payouts of [null, [5000, 3000, 2000]]) {
+    const { spec, tables } = labSpecOf(preflopLabRequest({ seats, stacksBb: Array.from({ length: seats }, (_, i) => stack + (uneven ? i : 0)), anteBbPercent, payouts }), { pins: PINS, gainTarget: 0.009 });
+    wanted.add(factorsKey(preflopEstimator(spec, tables, labDescriptor(seats, { pair: 1000, triple: 2000 }, { icm: payouts !== null })).factors, committed));
+  }
+  assert.deepEqual([...wanted].sort(), Object.keys(FACTORS_PINS).sort(), 'find the new pins with test/preflop-solver-factors-real.test.js (PF_ALLIN3_FILE) and put them in training/preflop-solver/factors.js');
+  for (const sha256 of Object.values(FACTORS_PINS)) assert.match(sha256, /^[0-9a-f]{64}$/);
 });
 
 test('what the estimate of a start names is what its solve decomposes', () => {

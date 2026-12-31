@@ -58,6 +58,7 @@ import { ANALYSIS_LIMITS, ANALYSIS_RULES, counts, leaksOf, mergeRows, postflopAn
 import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from './lab-analysis-store.js';
 import { analysisHands, planRows, runAnalysis, startAnalysisWorker, toSolve } from './lab-analysis.js';
 import { startAdmission } from './lab-preflop-admission.js';
+import { FACTORS_PINS } from '../training/preflop-solver/factors.js';
 
 
 // The id of a flop spot, and of its solve, says that it is one: which way a request about it goes is known from the request
@@ -433,7 +434,8 @@ function sameRange(a, b) {
  * another), `preflopCacheDir` the folder of the preflop result cache (tools/preflop-cache.js; tests give their own),
  * `monotonic()` the clock a preflop solve's deadline is counted on and `preflopTableStatus(options)` what a preflop start reads of
  * the all-in tables before it reckons what it is let have (tools/pushfold-tables.js pushFoldTablesStatus), `makeAdmission(question)`
- * the thread that reckons it (tools/lab-preflop-admission.js) and `loadPreflopTables(options)` its reading of them. `current()` is the
+ * the thread that reckons it (tools/lab-preflop-admission.js), `loadPreflopTables(options)` its reading of them and `factorsPin(key)` the
+ * SHA-256 of the factors of that key (training/preflop-solver/factors.js FACTORS_PINS). `current()` is the
  * store's current game, as engine/session-catalog.js resolveCurrentSession says it.
  *
  * Every method that returns content takes `send(payload)`: it is called once, inside the drill lock, after the
@@ -449,7 +451,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   now = Date.now, limits = LAB_LIMITS, dealSeed = () => null, preset = presetSpot, digestOf = specDigest,
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), trainerLimits = TRAINER_LIMITS,
   gainTarget = DEFAULT_GAIN_TARGET, preflopCacheDir = undefined, monotonic = () => performance.now(), preflopTableStatus = pushFoldTablesStatus,
-  makeAnalysisThread = startAnalysisWorker, makeAdmission = startAdmission, loadPreflopTables = loadVerifiedPushFoldTables, current = () => resolveCurrentSession(storeDir) } = {}) {
+  makeAnalysisThread = startAnalysisWorker, makeAdmission = startAdmission, loadPreflopTables = loadVerifiedPushFoldTables, factorsPin = (key) => FACTORS_PINS[key], current = () => resolveCurrentSession(storeDir) } = {}) {
   const spots = new Map();      // spotId -> { spec, digest, context, hero, spotKeys, defaults }, frozen copies
   const seen = new Map();       // spotKey -> { ledgerAt, fileAt, session } of this service's last chart-view record
   let solve = null;             // the one live solve
@@ -2008,6 +2010,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       try { await earlier.end(); } catch { throw coded('LAB_STUCK', 'the thread of an earlier start could not be stopped'); }
       admissions.delete(earlier);
     }
+    open(); // (the lab may have closed meanwhile, and waits only for the threads it knew of then)
     // (the model of an ICM solve holds more: the estimate counts it, as the child's does — #498 PR-B2b)
     const descriptor = labDescriptor(parsed.request.seats, { pair: tableFileBytes(2), triple: tableFileBytes(3) }, { icm: parsed.utility !== undefined });
     const limit = memory();
@@ -2049,11 +2052,12 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     // Last: a listener added after unref() would hold the event loop again, and with it the study service.
     entry.worker.unref?.();
   }
-  // The factors a solve decomposed, for the next that wants them (#614): what its child was asked for, once. A write that fails is let be.
+  // The factors a solve decomposed, for the next that wants them (#614): what its child was asked for, once, and only the pinned bytes. A
+  // write that fails is let be.
   function keepFactors(entry, { key, bytes }) {
     const { wanted } = entry;
     entry.wanted = null;
-    if (wanted !== null && key === wanted.key && bytes instanceof Uint8Array && bytes.length === wanted.length) writeCachedFactors(key, bytes, cacheOptions());
+    if (wanted !== null && key === wanted) writeCachedFactors(key, bytes, factorsPin(key), cacheOptions());
   }
   // Owns a solver child for the solve and starts it. Nothing waits for the child: what becomes of the solve is told by its state.
   function startPreflop(parsed, admitted, tables, factors) {
@@ -2064,7 +2068,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       bounds: { replyMs: deadlineMs + preLimits.graceMs }, limitMs: deadlineMs, graceMs: preLimits.graceMs, startedAt: monotonic(),
       workers: admitted.threads, active: playing() ? 1 : admitted.threads, notices: 0, heard: 0, lookedAt: performance.now(),
       // (the factors its child is asked for, until it says them)
-      wanted: factors !== null && factors.bytes === null ? admitted.factors : null };
+      wanted: factors !== null && factors.bytes === null ? factors.key : null };
     owned.add(entry);
     attachPreflop(entry);
     pre = entry;
@@ -2832,8 +2836,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         const since = finishedRecord(parsed);
         if (since !== null) return since;
         const tables = loadPreflopTables({ seats: parsed.request.seats, ...tablesOptions(), fsApi: tablesRead });
-        // (What an earlier solve decomposed of these tables, #614: none is no trouble, the child decomposes them then.)
-        const factors = admitted.factors === null ? null : { key: admitted.factors.key, bytes: readCachedFactors(admitted.factors.key, admitted.factors.length, cacheOptions()) };
+        // (What an earlier solve decomposed of these tables, #614: none is no trouble, the child decomposes them then. Those that are not
+        // the pinned bytes are none; for a key without a pin nothing is asked of the child.)
+        const pin = admitted.factors === null ? undefined : factorsPin(admitted.factors);
+        const factors = pin === undefined ? null : { key: admitted.factors, bytes: readCachedFactors(admitted.factors, pin, cacheOptions()) };
         await clearPlace(replace, send);
         // (The flop's solver took its time to be gone.)
         if (forFlop) await passes(send, () => {});

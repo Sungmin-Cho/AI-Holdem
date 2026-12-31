@@ -41,6 +41,18 @@ function layout({ S, Q, orders, rank: r, classes: C }) {
 }
 const arraysOf = (F, { S, Q, orders }) => [...(S ? [F.U, F.lam] : []), ...(Q ? [F.P, F.Qr, F.sig] : []), ...(orders ? [...F.icm.mats, ...F.icm.vals] : [])];
 
+/**
+ * The SHA-256 of the factors' bytes of the committed all-in tables, by key: what a solve of the lab decomposes, in chips without and
+ * with side pots and in prize money. Factors that are not these are neither kept nor given to a solve (tools/lab-service.js); a key
+ * that is not here (other tables, or a version raised since) is decomposed each time. Found by test/preflop-solver-factors-real.test.js.
+ */
+export const FACTORS_PINS = Object.freeze({
+  // chips, no side pot (S); chips (S, Q); prize money (S and the orderings)
+  '32c8e73fb25cdc76e936dd582022e225a95889929758ae3042d6b37e7f2ecf57': 'f5abef67f449347b73237e1f0617dae9bbbf8a246f75086945c930d93f34319c',
+  '7266f4f84546c9a243b16cdeff81ea3c1c8b3dc68f2e533b192f0ee338f0b482': '6df7c1a0e749f46d9a464643910966cc2c5d5673bc4a238e2905f5661b83e9ed',
+  'f89d7452fc7ea7d03dd31a7edf59b42a55f5c02cea3fafef660342e3c79633a9': '35e3c0bac4c3b3e81eb7517a267c8971c30b35630bd047c69e12737c6691d160',
+});
+
 /** How many bytes the factors `want` names are. */
 export const factorsBytes = (want) => 8 * layout(want).reduce((sum, [, length]) => sum + length, 0);
 
