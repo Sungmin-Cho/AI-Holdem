@@ -409,8 +409,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!state.stalled) state.readError = null;
   }
   function clearContent() {
-    // (What the views say may be a refusal with its numbers, or what their reads met, with no values: r8 check.)
-    const viewed = Boolean(state.more || state.feedbackMore || state.equityRefused) || viewMisses.size > 0;
+    // (What the views say may be a refusal with its numbers, or what their reads met, with no values: r8 check. A played decision's
+    // comparison is of the solve too.)
+    const viewed = Boolean(state.mine || state.more || state.feedbackMore || state.equityRefused) || viewMisses.size > 0;
     supersede();
     Object.assign(state, NO_CONTENT);
     viewMisses.clear();
@@ -2018,7 +2019,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     revokeEditor();
     clearHistory();
     // What the tab showed comes off the screen now, not with the next paint (which may fail).
-    if (saysFlop()) offScreen('flop'); else if (isPfMode() || mode === 'icm' || mode === 'pushfold' || state.mode === 'preflop' || mode === 'preflop' || state.mode === 'analysis' || mode === 'analysis') offScreen('tab');
+    offScreen(saysFlop() ? 'flop' : 'tab');
     clearPfContent();
     clearPreContent();
     clearAn();
@@ -3427,7 +3428,7 @@ export function mountLab({ doc = document, location = window.location, history =
   const emptied = (box) => { if (!emptyBox(box)) throw new Error('the box could not be emptied'); };
   // What a step that takes content down takes off the screen, at once and each part on its own: none depends on
   // another being found, hidden or emptied, nor on the next paint (which may fail).
-  // - `tab` (the push/fold or ICM tab is left): the view.
+  // - `tab` (a tab is left): the view.
   //   (Of every kind but `views`: the line that says how far an analysis got, too.)
   // - `cover` (the minute is over): the content — the editor's weights, the view, the trainer record's card. The solve's progress and a played
   //   hand's decisions are not content the gate lets through: they stay, as they always did.

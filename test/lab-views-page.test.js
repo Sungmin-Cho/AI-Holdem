@@ -1977,12 +1977,13 @@ test('a played decision\'s comparison goes once another tab\'s solve is found in
   }
 });
 
-test('a played decision\'s comparison is off the screen as another solve is heard of in its place, also when the paint after it fails (#596)', async (t) => {
-  for (const views of [true, false]) {
+test('a played decision\'s comparison is off the screen as another solve is heard of in its place, or takes it, also when the paint after it fails (#596)', async (t) => {
+  for (const views of [true, false]) for (const taken of [true, false]) {
     const svc = playedService('turn');
     svc.answers['/api/lab/presets'] = () => ({ ...PREFLOP_PRESETS, ...(views ? {} : { labViews: undefined }) });
     const page = await comparedPlayed(t, 'turn', svc);
-    svc.refusals['/api/lab/pushfold-solve'] = { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'solve-9', spotId: 'spot-9', street: 'river' } };
+    if (taken) svc.refusals['/api/lab/pushfold-solve'] = { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'solve-9', spotId: 'spot-9', street: 'river' } };
+    else svc.answers['/api/lab/pushfold-solve'] = () => ({ ok: true, pushfold: { id: 'pf-1', phase: 'running', iterations: 1, maxIterations: 100, converged: false, done: false } });
     await page.controller.setMode('pushfold');
     const start = svc.hold('/api/lab/pushfold-solve');
     const started = page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
@@ -1997,7 +1998,24 @@ test('a played decision\'s comparison is off the screen as another solve is hear
     mend();
     await back;
     await page.settled();
-    assert.doesNotMatch(left, /이 패의 행동별 값과 모델 빈도/, String(views));
+    assert.doesNotMatch(left, /이 패의 행동별 값과 모델 빈도/, `${views} ${taken}`);
+    if (!taken) assert.equal(page.controller.state.solve, null, 'its place is the new solve\'s');
+  }
+});
+
+test('a played decision\'s comparison goes with its tab also when the paint after it fails, on a service with the views and on one without (#596)', async (t) => {
+  for (const views of [true, false]) {
+    const svc = playedService('turn');
+    svc.answers['/api/lab/presets'] = () => ({ ...PREFLOP_PRESETS, ...(views ? {} : { labViews: undefined }) });
+    const page = await comparedPlayed(t, 'turn', svc);
+    assert.match(page.view(), /이 패의 행동별 값과 모델 빈도/, String(views));
+    const mend = page.breakPaint();
+    const gone = page.controller.setMode('spot');
+    const left = page.view();
+    mend();
+    await gone;
+    await page.settled();
+    assert.equal(left, '', String(views));
   }
 });
 
