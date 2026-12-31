@@ -764,7 +764,7 @@ export async function startAppServer({
           fs.readFileSync(path.join(current.sessionDir, "state.json")),
         );
         let gameToken = null;
-        try { gameToken = readPrivateJson(path.join(current.sessionDir, "loop-state.json"), 16 * 1024 * 1024).sessionToken; } catch { /* not proven */ }
+        try { gameToken = readPrivateJson(path.join(current.sessionDir, "loop-state.json"), 16 * 1024 * 1024, 1).sessionToken; } catch { /* not proven */ }
         json(
           res,
           200,

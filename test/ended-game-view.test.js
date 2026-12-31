@@ -179,6 +179,24 @@ test('#451 an engine state that is not proven to be this game\'s shows nobody a 
   }
 });
 
+test('#451 the loop\'s record is looked at once, and the saved view is given when it is replaced meanwhile', TIMEOUT, async (t) => {
+  const live = inHand1();
+  const h = await boot(t, live, abort(live));
+  const file = path.join(h.dir, 'loop-state.json'), open = fs.openSync;
+  let opens = 0;
+  const mock = t.mock.method(fs, 'openSync', (target, ...rest) => {
+    const fd = open.call(fs, target, ...rest);
+    if (target === file && (opens += 1) === 1) { // moved aside first: Windows cannot rename over an open file
+      fs.renameSync(file, `${file}.aside`);
+      fs.copyFileSync(`${file}.aside`, file);
+    }
+    return fd;
+  });
+  try { assert.deepEqual((await h.host()).body.view, plain(viewFor(live, 'user'))); } finally { mock.mock.restore(); }
+  assert.equal(opens, 1);
+  assert.equal((await h.host()).body.view.gameOver, true, 'the next request makes the terminal view');
+});
+
 test('#451 what is not that case is given as it was saved', TIMEOUT, async (t) => {
   const live = inHand1(), saved = plain(viewFor(live, 'user'));
   const unmatched = [
