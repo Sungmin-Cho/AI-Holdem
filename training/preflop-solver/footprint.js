@@ -65,8 +65,6 @@ export function partBytes(fp, C, r) {
   b += 3 * f8 * fp.nodes * C; // ownReach, cfMass, classValue
   b += 2 * 4 * C + 2 * f8 * C + f8; // supA, supB, tmpV, tmpB, tmpS
   b += fp.proj * f8 * C * r + fp.cross * (f8 * C * r + C) + fp.pool * f8 * C * C;
-  // (an additive table, chips) both seats' part of the pot at an end and what it is of, and the two floor figures
-  if (fp.floor === true) b += 4 * f8 * C + 2 * f8;
   // (ICM) the end states' V - B rows, the pass's scratch (six vectors of C, two of the seats, two of the 13 orderings
   // and nine numbers) and the three clipping figures
   if (fp.icm !== undefined) b += f8 * fp.icm.coef + f8 * (6 * C + 2 * fp.n + 2 * TRIPLE_ORDERINGS + 9) + 3 * f8;
@@ -79,7 +77,6 @@ export function sharedBytes(fp, C) {
   if (fp.weight2) b += 2 * 8 * C * C;
   b += fp.matrices * 2 * 8 * C * C + fp.pairShare3 * 8 * C * C;
   if (fp.ownSsym) b += 8 * C * C * C;
-  if (fp.added !== undefined) b += fp.added * 2 * 8 * C; // (an additive table) the corrections of its flop ends
   // (ICM) the value table (V and the baselines of every end), the two-seat win and tie matrices, a list made here
   if (fp.icm !== undefined) {
     b += 8 * fp.icm.seats * (fp.icm.outcomes + fp.icm.ends) + (fp.icm.pairs ? 4 * 8 * C * C : 0) + 8 * CLIP_WIDTH * fp.icm.clipCells;

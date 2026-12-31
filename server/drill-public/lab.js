@@ -959,9 +959,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     }
     ownSolveId = started.solve.solveId;
     if (going === null) flopSettings = asked;
-    // (a push/fold solve this page held was replaced by this start: its poll, its content and its id go with it)
-    if (pfHeld !== null || state.pf.solve) clearPf();
-    pfHeld = null;
+    // (a push/fold solve this page held was replaced by this start: its poll, its content and its id go with it, and what the user asked
+    // of its tab since keeps its turn, #535)
+    if (pfHeld !== null || state.pf.solve) pfReplaced();
     // (and a preflop one likewise)
     if (preHeld !== null || state.pre.solve) preReplaced();
     noOffers();
@@ -2452,10 +2452,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state.pf, { solve: null, result: null, grid: null, nodeKey: null, question: null, graded: null, stalled: false, starting: false,
       solveError: code });
   }
-  // The push/fold solve this page held was replaced by a preflop start: its poll, its content and its id go, as when the service let
+  // The push/fold solve this page held was replaced by a start of another kind: its poll, its content and its id go, as when the service let
   // it go (`pfDropSolve`, with no notice). What the user asked of the tab since is not the solve's and keeps its turn: a calculation
   // (its ticket, `pfGen`, does not move) and a push/fold start on its way behind that one, which names the solve it meant to replace
-  // and is answered by the service (the place is the preflop solve's now: LAB_OCCUPIED, said with the solve to replace by name).
+  // and is answered by the service (the place is the other solve's now: LAB_OCCUPIED, said with the solve to replace by name).
   function pfReplaced() {
     pfHeld = null;
     if (!state.pf.starting) pfDropSolve(null);
