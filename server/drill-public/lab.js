@@ -4,14 +4,23 @@
 // it without a document does nothing.
 import { renderCard } from '../public/card-render.js';
 import { startReplayHeartbeat } from './replay-library-state.js';
-import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_KO, LAB_HAND_PRIZES_KO, LAB_PRIZE_SPOT_KO, ICM_UNIT_KO, accuracyLine, playedAnte, prizesLine, spotUnit, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
+// The words and view models, all through the module's namespace (#590): this file and lab-format.js may come from two versions, while files are
+// being replaced under a running service or where only some were put back. A name imported that is not there keeps the whole page from
+// loading, in silence; one read off the namespace is only undefined.
+import * as labFormat from './lab-format.js';
+
+// What the page cannot do without, each name written here and nowhere else: one that is not there is noted as it is read, and the page
+// then says so and starts nothing (mountLab). What #498 PR-C3 reads as `labFormat.<name>` is left out on purpose: the page is whole
+// without it, and asks for none of it.
+const missingWords = [];
+const { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_KO, LAB_HAND_PRIZES_KO, LAB_PRIZE_SPOT_KO, ICM_UNIT_KO, accuracyLine, playedAnte, prizesLine, spotUnit, LAB_EDIT_EXPIRED_KO, LAB_EDITED_BADGE_KO, LAB_EDITED_NOTE_KO, LAB_FOCUS_MENU_KO, LAB_HONESTY_KO,
   LAB_FLOP_ELSEWHERE_KO, LAB_FLOP_ESTIMATE_AGAIN_KO, LAB_FLOP_LOCKED_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_STALLED_KO, LAB_FLOP_STREET_NOTE_KO, LAB_FLOP_UNSOLVED_KO, flopEstimateLines, limitLabel, parseSizes,
   LAB_NOTHING_SOLVED_KO, LAB_RECORD_UNCONFIRMED_KO, LAB_SAMPLING_KO, LAB_STALLED_KO, actionLabel, actionRows, bb, cellBackground, decisionRow, editorCells, evText, gradeView, hidesContent, historyLine,
   handEquityLine, labError, lineLabel, matrixModel, normalizeDraft, parseBoard, pct, potTypeLabel, rangeSize, readLabEntry, reasonText, retryable, sameDraft, serviceLost,
   sessionSummary, solveLine, spotLines, stepLabel, streetLabel, treeLabel, weightLabel,
   LAB_NOT_RECORDED_KO, LAB_SESSION_ONLY_KO, LAB_TRAINER_HISTORY_NOTE_KO, LAB_TRAINER_SAVED_KO, LAB_WINDOW_ONLY_KO, TRAINER_PERIOD_LABELS, trainerHistoryView,
-  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, preflopPositions, pfProgressLine, pfQuestion, pfRequestLabel, pfSetupKey, pfSetupLabel, icmPayoutLabel,
-  FGS_NOTE_KO, FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm,
+  ICM_NOTE_KO, PF_HONESTY_KO, PF_QUEUE_NOTE_KO, icmBubbleRows, icmRows, pfCellLabel, pfCellSegments, pfClaimView, pfError, pfGrade, pfNodeLabel, pfPositions, preflopPositions, pfProgressLine, pfQuestion, pfSetupKey, pfSetupLabel, icmPayoutLabel,
+  FIELD_ICM_NOTE_KO, computeError, fgsView, fieldIcmView, readFgsForm, readFieldIcmForm,
   LAB_BOT_HONESTY_KO, LAB_BOT_SPOT_KO, LAB_BOT_UNREAD_KO, botLabel, botNodeLine, botPhaseLine, botSummaryLines,
   LAB_RARE_VIEWS_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_EXPLOIT_SHARES_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_ELSEWHERE_VIEWS_KO, LAB_FLOP_ROW_WAIT_KO, LAB_ICM_SPOT_KO,
   LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_UNREAD_KO, LAB_HAND_READING_KO, LAB_HAND_MISSED_KO, LAB_HAND_UNREAD_KO, LAB_READ_AGAIN_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel,
@@ -21,11 +30,8 @@ import { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_K
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
   LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows,
   LAB_THREE_ALLIN_KO, LAB_THREE_ELSEWHERE_KO, LAB_THREE_GAIN_NOTE_KO, LAB_THREE_HONESTY_KO, LAB_THREE_LOCKED_KO, LAB_THREE_NO_COMBO_KO, LAB_THREE_NO_TRAINER_KO, LAB_THREE_STREET_NOTE_KO,
-  gainTable, seatRange, threeEstimateLines, threeFoldedText, threeLineLabel, threeSpotLines, threeTakesText, threeTreeLabel, threeTreeName, threeTrioLabel } from './lab-format.js';
-// (#498 PR-C3: the sentences of ranges that come from a finished preflop solve are read by their names at run time, not imported by them. While files
-// are put back to an earlier version this file and lab-format.js may come from two versions; one that has no such names leaves the page whole, and
-// none of it is asked for.)
-import * as labFormat from './lab-format.js';
+  gainTable, seatRange, threeEstimateLines, threeFoldedText, threeLineLabel, threeSpotLines, threeTakesText, threeTreeLabel, threeTreeName, threeTrioLabel } = new Proxy({}, { get(_none, name) { if (!Object.hasOwn(labFormat, name)) missingWords.push(name); return labFormat[name]; } });
+const LAB_FILES_APART_KO = '연구실 파일의 짝이 맞지 않습니다. 파일이 바뀌는 중일 수 있으니 새로 고쳐 주세요. 새로 고쳐도 같으면 학습 서비스를 다시 시작하세요.';
 
 const POLL_MS = 1000;
 const POLL_TRIES = 5;
@@ -3351,6 +3357,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
 
 // ---- the page ------------------------------------------------------------------------------------------------
 
+// The page whose words are of another version: the one sentence, beside the title, and nothing to press that would do nothing. Nothing is
+// asked of the service, and the address keeps its token, so that reading the page again can work.
+function sayFilesApart(status) {
+  for (let at = status; at.parentNode && at !== status.ownerDocument.body; at = at.parentNode)
+    for (const node of at.parentNode.children) if (node !== at && node.id !== 'lab-title' && node.localName !== 'header') node.hidden = true;
+  status.textContent = LAB_FILES_APART_KO;
+}
+
 /**
  * Puts the page on `doc` and starts it; returns its controller. The options other than the document's own are
  * seams for the page's DOM tests: the controller's timers, the repeat of the gate check and the keepalive.
@@ -3358,6 +3372,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
 export function mountLab({ doc = document, location = window.location, history = window.history, fetcher = fetch,
   controllerOptions = {}, every = (fn, ms) => setInterval(fn, ms), stopEvery = (id) => clearInterval(id), heartbeat = startReplayHeartbeat } = {}) {
   const $ = (id) => doc.getElementById(id);
+  if (missingWords.length > 0) { sayFilesApart($('lab-status')); return null; }
   // The boxes that hold what the service gave, looked up once: taking it off the page never depends on finding them
   // again.
   const editorBox = $('range-editor');
