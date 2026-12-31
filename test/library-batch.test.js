@@ -456,8 +456,10 @@ test('how long is left counts what each item is by the reference machine, not ho
 test('what was gone through is not left, from the very step it is counted in: there already, passed over, or failed', async () => {
   const left = ({ batch }) => batch.status().leftMs;
   const there = bench({ count: 4, have: [0] });
+  await turns(1);
   assert.deepEqual([there.batch.status().done, left(there)], [1, 30_000]);
   const large = bench({ count: 4, look: { fits: (k) => k > 0 } });
+  await turns(1);
   assert.deepEqual([large.batch.status().skipped[0].items, left(large)], [1, 30_000]);
   const both = bench({ count: 5, look: { fits: (k) => k > 2 } });
   await turns();
@@ -469,9 +471,20 @@ test('what was gone through is not left, from the very step it is counted in: th
   for (const b of [there, large, both]) await b.batch.stop();
 });
 
+test('stopped in the very step it was started in, it looks through no folder and waits for nothing', async () => {
+  for (const look of [{ game: true }, {}]) {
+    const b = bench({ look });
+    let last = null;
+    b.batch.stop().then((said) => { last = said; });
+    assert.deepEqual(b.did('room', 'read'), [], 'nor before that');
+    await turns();
+    assert.deepEqual([last?.state, last?.code, b.did('room', 'read', 'admit')], ['stopped', 'USER', []], JSON.stringify(look));
+  }
+});
+
 test('stopped between two items, nothing is left of the one before', async () => {
   const b = bench({ count: 2, have: [0, 1] });
-  while (b.batch.status().done < 1) await Promise.resolve();
+  await turns(1);
   const { state, done, leftMs } = await b.batch.stop();
   assert.deepEqual([state, done, leftMs], ['stopped', 1, 10_000]);
 });
