@@ -860,6 +860,33 @@ test('why a lock was refused goes with a cover also when the paint after it fail
     await page.settled();
     mend();
   }
+  // What else the status says stays: a refused authorization written over it since, by a paint or by what took the content down alone,
+  // and another failure said beside it.
+  for (const after of ['authorization painted', 'authorization not painted', 'beside it']) {
+    const refusal = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-unreached' };
+    const page = await open(t, { svc: lockService() });
+    await riverSolved(page);
+    lockButton(page).click();
+    await page.settled();
+    write(page, ['100', '0']);
+    page.svc.refusals['/api/lab/solve'] = refusal;
+    page.press('고정하고 다시 풀기');
+    await page.settled();
+    const line = page.$('lab-status');
+    let mend = after === 'authorization not painted' ? page.breakPaint('lab-status') : null;
+    if (after === 'beside it') {
+      page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+      await page.controller.select('AA');
+    } else page.controller.heard('UNAUTHORIZED');
+    await page.settled();
+    const stays = labError(after === 'beside it' ? 'LAB_FAILED' : 'UNAUTHORIZED');
+    assert.equal(line.textContent, after === 'beside it' ? `${labError(refusal.code, refusal)} ${stays}` : stays, after);
+    mend ??= page.breakPaint('lab-status');
+    page.hide();
+    await page.settled();
+    assert.equal(line.textContent, stays, `${after}: still said under the cover`);
+    mend();
+  }
   // A refusal that stays under a cover stays where it is, whatever the paint does.
   const page = await open(t, { svc: lockService() });
   await riverSolved(page);

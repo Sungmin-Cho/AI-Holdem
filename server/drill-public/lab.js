@@ -3431,8 +3431,8 @@ export function mountLab({ doc = document, location = window.location, history =
   // - `tab` (a tab is left): the view.
   //   (Of every kind but `views`: the line that says how far an analysis got, too.)
   // - `cover` (the minute is over): the content — the editor's weights, the view, the trainer record's card. The solve's progress and a played
-  //   hand's decisions are not content the gate lets through: they stay, as they always did. (The status goes if it says why a lock was
-  //   refused, which is of the solve's ranges: `reachesSaid`, of what is painted there, whatever the state holds by now.)
+  //   hand's decisions are not content the gate lets through: they stay, as they always did. (Why a lock was refused, which is of the
+  //   solve's ranges, goes from the status: `reachesSaid`, what was painted there with it and what of that stays, whatever the state holds by now.)
   // - `flop` (a flop is covered, or its tab is left): that, and what the solve's progress and a refusal say (they passed
   //   the gate like content). The panel stays, with the way to stop the solve.
   // - `lost` (the flop solve on screen, or its spot, is gone: `flopLost`): that, and the solve's panel, the notice of another
@@ -3445,7 +3445,7 @@ export function mountLab({ doc = document, location = window.location, history =
   //   view and the flop decisions, nothing else (#445 PR-D design 10).
   // - `retry` (a tab's own read that failed is no longer to be made again: `dropTabRetry`): its button, nothing else.
   const SCRUB_RANK = { retry: -2, views: -1, tab: 0, cover: 1, flop: 2, lost: 3, lock: 4, withdraw: 5, leave: 6 };
-  let reachesSaid = false;
+  let reachesSaid = null;
   function scrub(kind = 'leave', code = null) {
     const rank = SCRUB_RANK[kind] ?? SCRUB_RANK.leave;
     if (rendering && (!scrubbedDuring || rank > SCRUB_RANK[scrubbedDuring.kind])) scrubbedDuring = { kind, code };
@@ -3473,7 +3473,8 @@ export function mountLab({ doc = document, location = window.location, history =
       () => emptyBox(anBoxes.line),
       deadRetry,
     ];
-    if (rank === SCRUB_RANK.cover && reachesSaid) steps.push(() => emptyBox(controlBoxes.status));
+    // (Not when something else was written there since: a refused authorization, by a scrub.)
+    if (rank === SCRUB_RANK.cover) steps.push(() => { if (reachesSaid?.text === controlBoxes.status.textContent) writeText(controlBoxes.status, reachesSaid.rest); });
     if (rank >= SCRUB_RANK.flop) steps.push(() => emptyBox(solveBoxes.line), () => emptyBox(solveBoxes.note), () => emptyBox(controlBoxes.status));
     // (What is lost has no solve, no other solve in its place and nothing waiting to be retried: none of that is offered.)
     if (rank >= SCRUB_RANK.lost) steps.push(() => hideNode(solveBoxes.panel), () => hideNode(solveBoxes.occupied), () => hideNode(controlBoxes.retry), () => hideNode(controlBoxes.retryChange));
@@ -5535,8 +5536,10 @@ export function mountLab({ doc = document, location = window.location, history =
     const asking = !controller.authLost();
     syncSubmit();
     const said = [controller.refusal(), state.error, state.readError, state.progressError].filter(Boolean).map((code) => labError(code, state.refused ?? state.spotRefused));
-    status.textContent = said.length ? [...new Set(said)].join(' ') : state.starting ? '풀이를 시작합니다.' : state.notice;
-    reachesSaid = controller.reachRefused();
+    const words = [...new Set(said)];
+    status.textContent = said.length ? words.join(' ') : state.starting ? '풀이를 시작합니다.' : state.notice;
+    const reaches = controller.reachRefused() ? labError(state.spotRefused.code, state.spotRefused) : null;
+    reachesSaid = words.includes(reaches) ? { text: words.join(' '), rest: words.filter((text) => text !== reaches).join(' ') } : null;
     $('lab-retry').hidden = !state.retryContent || state.busy || state.veiled;
     $('lab-retry-change').hidden = !state.retry || state.busy || !state.retry.valid();
     $('lab-retry-change').textContent = state.retry?.about === 'hand' ? '핸드 요청 다시 시도' : '스팟 만들기·풀이 시작 다시 시도';
