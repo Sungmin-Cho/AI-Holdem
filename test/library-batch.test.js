@@ -206,9 +206,10 @@ test('what comes while the place is made sure of keeps the child from being made
 
 test('a request that comes in the very step after the place was looked at finds nothing of its own ended', async () => {
   // As it is started, and as it comes back from waiting: the place is free as it is looked at, and taken before anything waited for goes on.
-  for (const game of [false, true]) {
+  // (Started with nothing in the way, it looks at the place once to say so, and again before it goes on: the request comes at that look.)
+  for (const [game, last] of [[false, 2], [true, 1]]) {
     let looks = 0;
-    const world = { game, get free() { looks += 1; if (looks === 1) queueMicrotask(() => { this.taken = true; }); return !this.taken; } };
+    const world = { game, get free() { looks += 1; if (looks === last) queueMicrotask(() => { this.taken = true; }); return !this.taken; } };
     const settled = [];
     const b = startLibraryBatch({ items: itemsOf(1), clock: { now: () => 0, after: (ms, run) => { setImmediate(run); return () => {}; } }, playing: () => world.game, measuring: () => 'clear', codeSame: () => true,
       store: { read: () => null, makeRoom: () => true, write: () => true }, solve: async () => ({ content: CONTENT }),
