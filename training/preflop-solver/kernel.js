@@ -23,8 +23,6 @@
 import { internal } from './errors.js';
 import { endState } from './endstate.js';
 import { twoShare } from './eqr.js';
-import { NEAR_FLOOR, offsetShares, offsetsOf } from './eqr-offset.js';
-import { lastRaiser } from './flop-ends.js';
 import { SLOT_EDGE, SLOT_ROOT_SCALAR, SLOT_ROOT_VECTOR } from './tree.js';
 import { usageOfEnds } from './labels.js';
 import { valueTable } from './icm-ends.js';
@@ -139,39 +137,12 @@ export function prepareShared({
   };
   const E = model.pairE;
   const allInPair = () => pairMatrices('allin', (a, b) => E[a * C + b]);
-  const isIcmTree = tree.utility?.kind === 'icm';
-  // The additive rule, here and in every branch below: only the calibration tool uses it (tools/calibrate-eqr.js). The product's table is v1.
-  /** What the flop end `t` of two seats is to its table: endState's { potType, band, rels }, with `side` and `key` where the table adds (eqr-offset.js). */
-  const flopOf = (t, flop) => {
-    if (eqr === null || eqr.effects === undefined || t.inSeats.length !== 2) return flop;
-    const raiser = lastRaiser(t.history);
-    const side = raiser === null ? 0 : flop.rels[t.inSeats.indexOf(raiser)] === 0 ? -1 : 1;
-    return Object.freeze({ ...flop, side, key: `${flop.potType}:${flop.band}:${side}:${flop.rels[0]}` });
+  const flopPair = (potType, band, relLo, relHi) => {
+    if (eqr === null) return allInPair();
+    const Rlo = rowOfR(2, potType, band, relLo);
+    const Rhi = rowOfR(2, potType, band, relHi);
+    return pairMatrices(`flop:${potType}:${band}:${relLo}:${relHi}`, (a, b) => twoShare(E[a * C + b], Rlo[a], Rhi[b]));
   };
-  // (an additive table) the corrections of an end by its key: { offsets: [lower seat, higher seat], first: which of the two acts first on the flop }
-  const added = new Map();
-  const offsetOf = (flop) => {
-    let held = added.get(flop.key);
-    if (held === undefined) {
-      const [oop, ip] = offsetsOf(eqr, { potType: flop.potType, band: flop.band, side: flop.side, seats: n });
-      held = flop.rels[0] === 0 ? { offsets: [oop, ip], first: 0 } : { offsets: [ip, oop], first: 1 };
-      added.set(flop.key, held);
-    }
-    return held;
-  };
-  /** The lower seat's share of a deal at a flop end. (In prize money a share is a chance to win the pot: an additive one is cut to 0 and 1 at every deal.) */
-  const flopShareOf = (flop) => {
-    if (flop.key === undefined) {
-      const Rlo = rowOfR(2, flop.potType, flop.band, flop.rels[0]);
-      const Rhi = rowOfR(2, flop.potType, flop.band, flop.rels[1]);
-      return (a, b) => twoShare(E[a * C + b], Rlo[a], Rhi[b]);
-    }
-    const { offsets: [lower, higher] } = offsetOf(flop);
-    if (isIcmTree) return (a, b) => Math.min(1, Math.max(0, E[a * C + b] + lower[a] - higher[b]));
-    return (a, b) => E[a * C + b] + lower[a] - higher[b];
-  };
-  const flopKeyOf = ({ potType, band, rels, key }) => key ?? `${potType}:${band}:${rels[0]}:${rels[1]}`;
-  const flopPair = (flop) => (eqr === null ? allInPair() : pairMatrices(`flop:${flopKeyOf(flop)}`, flopShareOf(flop)));
   // The weight matrices of joint2 ([other][own], joint weight; the constant terms of a seat) and of the independent
   // model (the marginal of the own class).
   let weight2 = null;
@@ -188,15 +159,16 @@ export function prepareShared({
   }
   // joint3: the pair equity and flop share of two seats left after a fold (the pair source's equity)
   const pairShare3 = new Map();
-  const flopShare3 = (flop) => {
-    const key = flopKeyOf(flop);
+  const flopShare3 = (potType, band, relLo, relHi) => {
+    const key = `${potType}:${band}:${relLo}:${relHi}`;
     let held = pairShare3.get(key);
     if (held !== undefined) return held;
     held = new Float64Array(C * C); // [lo class][hi class]: the lower seat's share
     if (eqr === null) held.set(E);
     else {
-      const share = flopShareOf(flop);
-      for (let a = 0; a < C; a += 1) for (let b = 0; b < C; b += 1) held[a * C + b] = share(a, b);
+      const Rlo = rowOfR(2, potType, band, relLo);
+      const Rhi = rowOfR(2, potType, band, relHi);
+      for (let a = 0; a < C; a += 1) for (let b = 0; b < C; b += 1) held[a * C + b] = twoShare(E[a * C + b], Rlo[a], Rhi[b]);
     }
     pairShare3.set(key, held);
     return held;
@@ -237,7 +209,6 @@ export function prepareShared({
     matrices: matrices.size,
     pairShare3: pairShare3.size,
     ownSsym: Ssym !== null && Ssym !== givenSsym,
-    ...(added.size === 0 ? {} : { added: added.size }),
     ...(icm === null ? {} : { icm: icm.footprint(givenClip) }),
   });
   /** The bytes of every typed array allocated here (the model's and the factors' are the caller's). */
@@ -246,16 +217,13 @@ export function prepareShared({
     if (weight2 !== null) b += weight2.lo.byteLength + weight2.hi.byteLength;
     for (const x of matrices.values()) b += x.lo.byteLength + x.hi.byteLength;
     for (const x of pairShare3.values()) b += x.byteLength;
-    for (const { offsets } of added.values()) for (const x of offsets) b += x.byteLength;
     if (Ssym !== null && Ssym !== givenSsym) b += Ssym.byteLength;
     if (icm !== null) b += icm.bytes(givenClip);
     return b;
   };
   return {
     tree, tables, model, exact, factors, C, n, mode, mu, ones, ends, rowOfR, allInPair, flopPair, weight2, flopShare3, Ssym, depth, maxDepth,
-    icm, footprint, bytes, flopOf, flopKeyOf,
-    // (an additive table, chips) what the floor under a share reads of a flop end; null where there is no floor
-    floorOf: eqr !== null && eqr.effects !== undefined && !isIcmTree ? offsetOf : null,
+    icm, footprint, bytes,
   };
 }
 
@@ -501,8 +469,8 @@ export function createPart(shared, unitIndex) {
     let R3 = null;
     let flopKey = null;
     if (end.flop !== null) {
-      flopKey = shared.flopOf(t, end.flop);
-      if (shared.tables.eqr !== null && flopKey.key === undefined) R3 = end.flop.rels.map((rel) => shared.rowOfR(k, end.flop.potType, end.flop.band, rel));
+      flopKey = end.flop;
+      if (shared.tables.eqr !== null) R3 = end.flop.rels.map((rel) => shared.rowOfR(k, end.flop.potType, end.flop.band, rel));
     }
     const prepared = {
       t, kind: t.kind, inSeats, k, rowsOf, dests, folded, solo, main, pairs: shared2, debits: end.debits, flop: flopKey, R: R3,
@@ -896,30 +864,6 @@ export function createPart(shared, unitIndex) {
     }
   }
 
-  // ---- the flop ends of two seats by an additive table (the calibration tool's only, the product is v1's; eqr-offset.js, DESIGN §14.5.2). Their shares are taken by themselves, before a pot, a debit or a
-  // folded seat's reach is multiplied in: a class whose share is below nothing gives the pot up. Both seats' values are of the same reaches, so the rule
-  // reads what is there. `floorStats`: what of this pass came to such an end, and at how much of it a class gave up.
-  const floorStats = shared.floorOf === null ? null : new Float64Array(2);
-  const wonOf = floorStats === null ? null : [new Float64Array(C), new Float64Array(C)];
-  const metOf = floorStats === null ? null : [new Float64Array(C), new Float64Array(C)];
-  /**
-   * The two seats' part of the pot at such an end into `wonOf`, by class (what it wins of the weight it meets, which is in `metOf`): `W` the weight of each deal
-   * (lower seat first; null where the rows hold the weights), `rows`, `at` the two reaches. `weigh` is what the end's mass is worth in this pass.
-   */
-  function floorEnd(p, W, rows, at, weigh) {
-    let near = false;
-    let all = 0;
-    for (const i of [0, 1]) for (let c = 0; c < C; c += 1) if (metOf[i][c] > 0 && wonOf[i][c] < NEAR_FLOOR * metOf[i][c]) near = true;
-    for (let c = 0; c < C; c += 1) all += rows[at[0] + c] * metOf[0][c];
-    floorStats[0] += weigh * all;
-    if (!near) return;
-    const { offsets, first } = shared.floorOf(p.flop);
-    const { shares, marks, floor } = offsetShares({ classes: C, W, E: model.pairE, reach: at.map((o) => rows.subarray(o, o + C)), offsets, first });
-    if (!marks.some((row) => row.includes(1))) return;
-    for (const i of [0, 1]) for (let c = 0; c < C; c += 1) wonOf[i][c] = shares[i][c] * metOf[i][c];
-    floorStats[1] += weigh * all * floor;
-  }
-
   // ---- end states
   function termIndependent(p) {
     const { inSeats, k, rowsOf } = p;
@@ -934,27 +878,9 @@ export function createPart(shared, unitIndex) {
     }
     if (k === 2) {
       const [lo, hi] = inSeats;
-      const M = p.kind === 'flop' ? shared.flopPair(p.flop) : shared.allInPair();
+      const M = p.kind === 'flop' ? shared.flopPair(p.flop.potType, p.flop.band, p.flop.rels[0], p.flop.rels[1]) : shared.allInPair();
       const rLo = rowsOf[lo];
       const rHi = rowsOf[hi];
-      if (p.kind === 'flop' && floorStats !== null) {
-        for (const [i, r, m] of [[0, rHi, M.lo], [1, rLo, M.hi]]) {
-          wonOf[i].fill(0);
-          metOf[i].fill(mass[r]);
-          if (mass[r] !== 0) axpyRows(wonOf[i], 0, C, m, 0, wv, r * C, supA, supportOf(wv, r * C, C, supA), 1);
-          for (let c = 0; c < C; c += 1) wonOf[i][c] = mu[c] === 0 ? 0 : wonOf[i][c] / mu[c]; // (the matrices hold the own class's marginal)
-        }
-        floorEnd(p, null, wv, [rLo * C, rHi * C], q);
-        for (const [i, r] of [[0, rHi], [1, rLo]]) {
-          target(p.dests[i]);
-          if (mass[r] !== 0) {
-            for (let c = 0; c < C; c += 1) tg.v[tg.vo + c] += q * p.main * mu[c] * wonOf[i][c];
-            tg.s[tg.so] += q * (p.solo[i] - p.debits[inSeats[i]]) * mass[r];
-          }
-          settle();
-        }
-        return;
-      }
       // the lower seat
       target(p.dests[0]);
       if (mass[rHi] !== 0) {
@@ -1117,22 +1043,8 @@ export function createPart(shared, unitIndex) {
       settle();
       return;
     }
-    const M = p.kind === 'flop' ? shared.flopPair(p.flop) : shared.allInPair();
+    const M = p.kind === 'flop' ? shared.flopPair(p.flop.potType, p.flop.band, p.flop.rels[0], p.flop.rels[1]) : shared.allInPair();
     const W2 = shared.weight2;
-    if (p.kind === 'flop' && floorStats !== null) {
-      const at = inSeats.map((seat) => rowsOf[seat] * C);
-      for (const i of [0, 1]) {
-        const ns = supportOf(own, at[1 - i], C, supA);
-        for (const [into, from] of [[wonOf[i], i === 0 ? M.lo : M.hi], [metOf[i], i === 0 ? W2.lo : W2.hi]]) { into.fill(0); axpyRows(into, 0, C, from, 0, own, at[1 - i], supA, ns, 1); }
-      }
-      floorEnd(p, model.pairW, own, at, 1);
-      for (const i of [0, 1]) {
-        target(p.dests[i]);
-        for (let c = 0; c < C; c += 1) tg.v[tg.vo + c] += p.main * wonOf[i][c] + (p.solo[i] - p.debits[inSeats[i]]) * metOf[i][c];
-        settle();
-      }
-      return;
-    }
     for (let i = 0; i < 2; i += 1) {
       const o = rowsOf[inSeats[1 - i]];
       target(p.dests[i]);
@@ -1156,28 +1068,7 @@ export function createPart(shared, unitIndex) {
       const z = p.folded[0];
       const XW = contract('W', z, rowsOf[z], null, '');
       if (p.kind === 'flop') {
-        const Fm = shared.flopShare3(p.flop);
-        if (floorStats !== null) {
-          const at = inSeats.map((seat) => rowsOf[seat] * C);
-          for (const i of [0, 1]) { wonOf[i].fill(0); metOf[i].fill(0); }
-          for (let a = 0; a < C; a += 1) {
-            for (let b = 0; b < C; b += 1) {
-              const w = XW[a * C + b];
-              const share = Fm[a * C + b];
-              wonOf[0][a] += w * share * own[at[1] + b];
-              metOf[0][a] += w * own[at[1] + b];
-              wonOf[1][b] += w * (1 - share) * own[at[0] + a];
-              metOf[1][b] += w * own[at[0] + a];
-            }
-          }
-          floorEnd(p, XW, own, at, 1);
-          for (const i of [0, 1]) {
-            target(p.dests[i]);
-            for (let c = 0; c < C; c += 1) tg.v[tg.vo + c] += p.main * wonOf[i][c] + (p.solo[i] - p.debits[inSeats[i]]) * metOf[i][c];
-            settle();
-          }
-          return;
-        }
+        const Fm = shared.flopShare3(p.flop.potType, p.flop.band, p.flop.rels[0], p.flop.rels[1]);
         target(p.dests[0]);
         applyShare(XW, lo, hi, rowsOf[hi], p.main, Fm, false);
         apply(XW, lo, hi, rowsOf[hi], p.solo[0] - p.debits[lo], null, null);
@@ -1251,7 +1142,6 @@ export function createPart(shared, unitIndex) {
     outB.fill(0);
     projGen += 1;
     if (clipStats !== null) clipStats.fill(0);
-    if (floorStats !== null) floorStats.fill(0);
     foldsAndForced();
     const term = icmTerms !== null ? icmTerms.term : mode === 'independent' ? termIndependent : mode === 'joint2' ? termJoint2 : termJoint3;
     for (const p of preparedTerms) term(p);
@@ -1392,7 +1282,6 @@ export function createPart(shared, unitIndex) {
     proj: projCache.size,
     cross: crossCache.size,
     pool: pool.length + contracted.size,
-    ...(floorStats === null ? {} : { floor: true }),
     // (ICM) the numbers of the end states' V - B rows (C-independent); the pass's scratch is sized by C and the seats
     ...(icmTerms === null ? {} : { icm: { coef: preparedTerms.reduce((x, p) => x + p.icm.coef.length, 0) } }),
   });
@@ -1402,7 +1291,6 @@ export function createPart(shared, unitIndex) {
     for (const x of [localOf, inputRow, slotOfRootVector, slotOfRootScalar, R, S, sigma, average, own, mass, T, Ts, B, out, outB,
       nodeOutputs.ownReach, nodeOutputs.cfMass, nodeOutputs.classValue, supA, supB, tmpV, tmpS, tmpB]) b += x.byteLength;
     if (icmTerms !== null) b += clipStats.byteLength + icmTerms.scratchBytes() + preparedTerms.reduce((x, p) => x + p.icm.coef.byteLength, 0);
-    if (floorStats !== null) b += floorStats.byteLength + 4 * C * 8;
     if (wv !== own) b += wv.byteLength;
     for (const slot of projCache.values()) b += slot.Y.byteLength;
     for (const slot of crossCache.values()) b += slot.Z.byteLength + slot.hit.byteLength;
@@ -1414,7 +1302,7 @@ export function createPart(shared, unitIndex) {
   return {
     unitIndex, isRoot, L, I, edgeList, nodeList, preparedNodes, outSize, usage,
     R, S, sigma, average, own, mass, T, Ts, B, out, outB, nodeOutputs,
-    forward, inputsFor, leaves, update, refreshAverage, measure, addSlots, footprint, bytes, clipStats, floorStats,
+    forward, inputsFor, leaves, update, refreshAverage, measure, addSlots, footprint, bytes, clipStats,
     // (tests, O16) the ICM contraction of a two-seat flop end after a fold, with its cache
     contractShare,
   };
