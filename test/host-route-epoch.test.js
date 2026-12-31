@@ -120,6 +120,9 @@ test('#499 every one-shot host route answers an unread epoch 503 and another gam
   }
   assert.deepEqual(live.calls, { skip: [], interrupt: [] });
   assert.deepEqual(live.relay.seen.requests, []);
+  // Without its loop the same game has no wait to skip and no decision to cancel.
+  live.manager.session = null;
+  for (const route of [SKIP, INTERRUPT]) assert.deepEqual(await live.call(route), STALE, `${route.name}: no session`);
 });
 
 test('#499 the checks after the work answer the same way, and say nothing of the result', TIMEOUT, async (t) => {
@@ -225,6 +228,13 @@ test('#499 the relay read behind the quiz keeps the reason of its refusal', TIME
     h.world.epoch = null;
     return capability;
   };
+  assert.deepEqual(await h.call(QUIZ), STALE);
+  // And before a failure of the relay itself, which may have stopped with that game.
+  h.world.epoch = h.epoch;
+  h.manager.session.loop.captureRelayAccess = () => ({ use: async () => {
+    h.manager.current = { ...h.manager.current, selectionVersion: 3 };
+    throw new Error('the relay is gone');
+  } });
   assert.deepEqual(await h.call(QUIZ), STALE);
 });
 
