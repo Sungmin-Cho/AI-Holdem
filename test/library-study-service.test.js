@@ -50,7 +50,8 @@ test('a batch is solved by the service’s own solver child, item after item; a 
 test('a service nobody asks anything stays while its batch waits for a game, and ends by itself once there is no batch; looking makes no folder', { timeout: studyBudget({ coldStarts: 1, warmCalls: 20, extraMs: 60_000 }) }, async (t) => {
   const libraryDir = path.join(createOwnedTempDir('library-study-idle'), 'library');
   const idleTimeoutMs = 3000;
-  const service = await launch(t, { testOptions: { libraryDir, idleTimeoutMs, checkpointMs: 100 } });
+  // (The bound on a solve nobody watches is not the batch's: with one of a moment it stays all the same.)
+  const service = await launch(t, { testOptions: { libraryDir, idleTimeoutMs, checkpointMs: 100, unwatchedWorkMs: 100 } });
   const call = asked(service);
   const lock = path.join(service.storeDir, 'loop.lock.d');
   fs.mkdirSync(lock);

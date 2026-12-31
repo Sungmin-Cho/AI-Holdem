@@ -130,7 +130,7 @@ export function createIcmTerms(env) {
     // the anchor outcome: the higher seat wins (all-in outcome 2, flop outcome 1)
     const last = flop ? 1 : 2;
     const at = (o, s) => V[o * n + s];
-    const mats = flop ? shared.flopPair(p.flop) : icm.pair();
+    const mats = flop ? shared.flopPair(p.flop.potType, p.flop.band, p.flop.rels[0], p.flop.rels[1]) : icm.pair();
     Me.fill(0, 0, 3);
     if (mHi !== 0) {
       const ns = supportOf(wv, rHi * C, C, supA);
@@ -451,7 +451,7 @@ export function createIcmTerms(env) {
     const flop = p.kind === 'flop';
     const at = (o, s) => x.V[o * n + s];
     const W2 = shared.weight2;
-    const mats = flop ? shared.flopPair(p.flop) : icm.pair();
+    const mats = flop ? shared.flopPair(p.flop.potType, p.flop.band, p.flop.rels[0], p.flop.rels[1]) : icm.pair();
     for (let i = 0; i < 2; i += 1) {
       const seat = inSeats[i];
       const o = rowsOf[inSeats[1 - i]];
@@ -484,7 +484,7 @@ export function createIcmTerms(env) {
       const z = p.folded[0];
       const XW = env.contract('W', z, rowsOf[z], null, '');
       if (p.kind === 'flop') {
-        const Fm = shared.flopShare3(p.flop);
+        const Fm = shared.flopShare3(p.flop.potType, p.flop.band, p.flop.rels[0], p.flop.rels[1]);
         // the seats in the pot: anchored at the other seat winning
         target(p.dests[0]);
         env.apply(XW, lo, hi, rowsOf[hi], at(1, lo), null, null);
@@ -496,7 +496,7 @@ export function createIcmTerms(env) {
         settle();
         // the folded seat: W over the seats in the pot, and W times the lower seat's share
         const Xlo = env.contract('W', lo, rowsOf[lo], null, '');
-        const Xs = env.contractShare(Fm, shared.flopKeyOf(p.flop), lo, rowsOf[lo], hi);
+        const Xs = env.contractShare(Fm, `${p.flop.potType}:${p.flop.band}:${p.flop.rels[0]}:${p.flop.rels[1]}`, lo, rowsOf[lo], hi);
         target(x.foldedDests[0]);
         env.apply(Xlo, z, hi, rowsOf[hi], at(1, z), null, null);
         env.apply(Xs, z, hi, rowsOf[hi], at(0, z) - at(1, z), null, null);

@@ -187,6 +187,17 @@ export function preflopDeadlineMs(preflopLimits, seats, utility) {
   const chip = seats === 2 ? preflopLimits.deadlineMs.headsUp : preflopLimits.deadlineMs.more;
   return utility === undefined ? chip : PREFLOP_ICM_DEADLINE_FACTOR * chip;
 }
+/** The longest any one solve of the lab may take by its own limits, its grace included (ms): a flop's, as they are. (Of three players the
+ * deadline alone: the grace is each spot's own, and an analysis has none of them.) */
+export const LONGEST_SOLVE_MS = Math.max(LAB_LIMITS.deadlineMs + LAB_LIMITS.runGraceMs, LAB_LIMITS.flop.deadlineMs + LAB_LIMITS.flop.runGraceMs,
+  ...Object.values(THREEWAY_DEADLINES), ...[2, 9].map((seats) => preflopDeadlineMs(LAB_LIMITS.preflop, seats, {}) + LAB_LIMITS.preflop.graceMs));
+/**
+ * How long after the last request or live game what the lab has under way still keeps a study service from ending as idle (ms; #613,
+ * tools/study-idle.js). A solve ends by its own limits well before; an analysis is as many solves as its tournament has decisions, and
+ * is to take 20 minutes on five threads: this is room for that on one, or for four solves that each take all they may. One that is cut
+ * by it loses the decision it was at: what is settled is on record, and a new start goes on from there.
+ */
+export const UNWATCHED_WORK_MS = 4 * LONGEST_SOLVE_MS;
 /** The memory a preflop solve is let have: 1.7 times what is estimated (DESIGN §11.9, §12.5). It is checked against the limit before
  * the start, and it is an estimate, not a bound on the child's RSS. The estimate counts what building the model let go of as still
  * held after the build (#498 PR-B2a: measured on macOS); with it B1's 57 runs through the service and the child and 20 more measured
@@ -3006,6 +3017,17 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       open();
       const { kind, request } = fgsRequest(body);
       return computed(kind, request, send, 'fgs');
+    },
+
+    /**
+     * Whether a solve of any kind or an analysis is under way: what keeps a study service nobody asks anything of from ending as idle
+     * (#613). Told to that service and to no client. A solve that stands, failed or is being ended is not under way; one told to go on
+     * is, though it says it stands until its solver has answered (`moving`). (A push/fold thread that has not answered its start is not
+     * in its place yet: at most half a minute, and the start is a request.)
+     */
+    working() {
+      const solving = solve !== null && !solve.failed && (solve.moving || solve.state === 'starting' || solve.state === 'running');
+      return solving || pf.live()?.state === 'running' || pre !== null || run !== null;
     },
 
     // ---- The precomputed library (#577) ---------------------------------------------------------------------

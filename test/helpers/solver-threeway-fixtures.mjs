@@ -84,7 +84,7 @@ export const moneyOf = ({ pot, stack, utility }) => (utility ? utility.starts.re
  *   ROUNDING  what the sums that take out shared cards may err by where the least share is left, as a share of the product of the
  *             reaches they are of. Set by what was measured (below); it is no bound. Ranges built for it go beyond: 720 hands of weight
  *             0.0001 next to 72 blocked ones of weight 1 left a mass 3.3e-14 of the product off. The bound, counted from the
- *             additions, is 5.6e-13 (threeway-terminals.js), and tests of such ranges are held to that one
+ *             additions, is 5.7e-13 (threeway-terminals.js), and tests of such ranges are held to that one
  *   share     how much of that product can be dealt. A value is such a sum divided by it, so the less is left the fewer digits
  *             the value has. The least that is taken: for the values and gains of a solve (`solve`) the least share of a spot's
  *             deals, for a value of a hand that is shown (`read`) the least a hand must meet

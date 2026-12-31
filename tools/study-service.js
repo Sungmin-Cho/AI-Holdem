@@ -16,6 +16,8 @@ import { lstatExact, fstatExact, plainIdOf } from '../shared/exact-stat.js';
 import { boundedNetworkCall } from './bounded-network-call.js';
 import { shellQuote } from './shell-quote.js';
 import { createSelfCheck, isMomentaryRefusal } from './study-self-check.js';
+import { createIdleRule } from './study-idle.js';
+import { UNWATCHED_WORK_MS } from './lab-service.js';
 
 const SELF = fileURLToPath(import.meta.url);
 const LOCK = 'study.lock.d';
@@ -887,7 +889,7 @@ function optionsForChild(options) {
   if (options.port !== undefined && options.port !== 0) throw new TypeError('study port must be 0');
   const testOptions = options.testOptions ?? {};
   if (!testOptions || typeof testOptions !== 'object' || Array.isArray(testOptions)
-    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents','lockDirectoryError','codeVersion','restartHoldFile','releaseHoldFile','disposeHoldFile','lockFault','settleReads','libraryDir'].includes(key))) throw new TypeError('invalid study test options');
+    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents','lockDirectoryError','codeVersion','restartHoldFile','releaseHoldFile','disposeHoldFile','lockFault','unwatchedWorkMs','settleReads','libraryDir'].includes(key))) throw new TypeError('invalid study test options');
   const idleTimeoutMs = testOptions.idleTimeoutMs ?? 10 * 60 * 1000;
   const checkpointMs = testOptions.checkpointMs ?? 1000;
   // #256 test seam: hold the first descriptor publish, so a client provably meets the new
@@ -930,6 +932,10 @@ function optionsForChild(options) {
   // child only when set.
   const { settleReads } = testOptions;
   if (settleReads !== undefined && settleReads !== true) throw new TypeError('invalid study test options');
+  // #613 test seam (`unwatchedWorkMs`): how long work under way keeps a service nobody asks anything of, in place of the product's
+  // bound. Carried to the child only when set.
+  const { unwatchedWorkMs } = testOptions;
+  if (unwatchedWorkMs !== undefined && (!Number.isSafeInteger(unwatchedWorkMs) || unwatchedWorkMs < 1 || unwatchedWorkMs > UNWATCHED_WORK_MS)) throw new TypeError('invalid study test options');
   if (noteParents !== undefined && noteParents !== false && noteParents !== true) throw new TypeError('invalid study test options');
   // #577 test seam (`libraryDir`): the folder of the precomputed library, instead of the user's. Carried to the child only when set.
   const { libraryDir } = testOptions;
@@ -941,7 +947,7 @@ function optionsForChild(options) {
     || (clearHoldFile !== undefined && (typeof clearHoldFile !== 'string' || !path.isAbsolute(clearHoldFile)))) throw new TypeError('invalid study lifetime');
   return { idleTimeoutMs, checkpointMs, ...(publishDelayMs && { publishDelayMs }), ...(reclaimHoldFile && { reclaimHoldFile }), ...(clearHoldFile && { clearHoldFile }),
     ...(closeFailure && { closeFailure }), ...(noteParents && { noteParents }), ...(lockDirectoryError && { lockDirectoryError }),
-    ...(codeVersion !== undefined && { codeVersion }), ...(restartHoldFile && { restartHoldFile }), ...(releaseHoldFile && { releaseHoldFile }), ...(disposeHoldFile && { disposeHoldFile }), ...(lockFault && { lockFault }), ...(settleReads && { settleReads }), ...(libraryDir && { libraryDir }) };
+    ...(codeVersion !== undefined && { codeVersion }), ...(restartHoldFile && { restartHoldFile }), ...(releaseHoldFile && { releaseHoldFile }), ...(disposeHoldFile && { disposeHoldFile }), ...(lockFault && { lockFault }), ...(settleReads && { settleReads }), ...(unwatchedWorkMs && { unwatchedWorkMs }), ...(libraryDir && { libraryDir }) };
 }
 
 // #306: on Windows a name deleted while another process reads it stays pending — before libuv 1.49
@@ -1518,7 +1524,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
       ? `STUDY_CHILD_PARENT_UNREAD pid=${process.pid} parent=${parent.pid} code=${typeof error?.code === 'string' ? error.code : 'none'} fs=${typeof error?.fsCode === 'string' ? error.fsCode : 'none'}\n`
       : `STUDY_CHILD_PARENT_READ pid=${process.pid} parent=${parent.pid}\n`),
   } : {};
-  let lastActivity = Date.now();
+  const idle = createIdleRule({ idleMs: config.idleTimeoutMs, workMs: config.unwatchedWorkMs });
   let hadLiveParent = false;
   // A service that ends on its own is invisible to its client, which can only
   // report that the lock stopped being alive. Say why, on the same stderr the
@@ -1603,6 +1609,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
       finally { setProofPhase(null); }
     },
     checkpoint({ waiting }) {
+      let due = false;
       setProofPhase('checkpoint');
       try {
         aclTransaction(ctx, () => {
@@ -1614,14 +1621,15 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
             catch (error) { if (momentsOf === 'win32' && ['EPERM', 'EBUSY'].includes(error?.code)) failFs(error); throw error; }
           }
           const liveParent = checkParents(parents, () => readLock(ctx, true), parentNotes);
-          if (liveParent || hadLiveParent) lastActivity = Date.now();
+          // (A bundle of the library that is being solved is a use of the service, though nobody asks it anything. It takes hours: the bound
+          // on work nobody watches would cut it short. What it waits for a game is bounded by the library itself.)
+          if (server.libraryNeeded()) idle.asked();
+          due = idle.due({ parent: liveParent || hadLiveParent, working: server.working() });
           hadLiveParent = liveParent;
         });
       } finally { setProofPhase(null); }
-      // (A bundle of the library that is being solved is a use of the service, though nobody asks it anything.)
-      if (server.libraryNeeded()) lastActivity = Date.now();
       // (Requests that waited for this very checkpoint are answered first: the next one may find the service idle.)
-      if (!waiting && Date.now() - lastActivity >= config.idleTimeoutMs) void stop('idle');
+      if (!waiting && due) void stop('idle');
     },
     momentary: (error) => isMomentaryRefusal(error, momentsOf),
     failed(who, error) { void stop(`${who} ${error?.code ?? error?.name ?? 'unknown'} ${String(error?.stack ?? '').split('\n').slice(0, 3).join(' / ')}`); },
@@ -1641,7 +1649,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
       startGuard() { if (restartCommitted) throw Object.assign(new Error('STUDY_RESTARTING'), { code: 'STUDY_RESTARTING' }); },
       beforeRequest: () => check.admit(),
       proof: () => { check.proveNow(); },
-      onActivity() { lastActivity = Date.now(); },
+      onActivity() { idle.asked(); },
       parentRegistry: { controlToken,
         // A stated boundary (#388 (1)): an attach whose body arrives after a stop began (past `beforeRequest`, while
         // the stop waits on the lab's cleanup) is still registered and answered 200; the service stops moments later.
@@ -1651,7 +1659,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
         // URL. Refusing it here would fail that game's boot instead.
         attach(identity) {
           const parent = validateParent(ctx, identity);
-          parents.set(`${parent.pid}:${parent.startTime}`, parent); lastActivity = Date.now(); hadLiveParent = true;
+          parents.set(`${parent.pid}:${parent.startTime}`, parent); idle.asked(); hadLiveParent = true;
         },
         async shutdown({ expectedInstanceId, guard }) {
           if (expectedInstanceId !== instanceId) fail('STUDY_IDENTITY_MISMATCH');
