@@ -1003,6 +1003,10 @@ test('the scripted solve of three stands as a real one can: measured where the s
   no(3, 'running', { measuredAt: 0 });
   no(20, 'running', { ...past, maxGainShare: 0.02 });
   no(20, 'running', { ...past, converged: true });
+  // A solve that runs has not stopped, one that is done has, and where it is is said once.
+  no(40, 'running', { ...within, stopped: 'goal' });
+  no(40, 'done', { ...past, stopped: null });
+  no(40, 'running', { ...past, iteration: 3 });
   page.svc.stand(20, 'running', past);
   no(24, 'running', { gains: [1, 1, 1], gainShares: [0.125, 0.125, 0.125], maxGainShare: 0.125 });
   page.svc.stand(24, 'running');

@@ -265,6 +265,7 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
   // (not the one as it ends) that finds the goal reached ends it there. What was recorded is within the goal for some spots: unless a
   // solve is said to have reached it, it stands at gains past it (`far`). `more` that no solve can say is refused.
   const GOAL = 0.003;
+  const SAID = new Set(['target', 'elapsedMs', 'gains', 'gainShares', 'maxGainShare', 'measuredAt', 'converged']);
   const NONE = { gains: null, gainShares: null, maxGainShare: null };
   const gainsOf = ({ gains, gainShares, maxGainShare }) => ({ gains, gainShares, maxGainShare });
   const far = ({ gains, gainShares, maxGainShare }) => {
@@ -289,7 +290,7 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
     const solve = { ...done, solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target, running, stopped, elapsedMs: iteration * 1000,
       ...(running ? { limitMs } : {}), ...rest, ...measured };
     const reached = measuredAt !== null && gains.maxGainShare <= GOAL;
-    const can = iteration >= before.iteration && iteration <= target && (stopped !== 'target' || iteration === target) && (stopped !== 'deadline' || solve.elapsedMs >= limitMs)
+    const can = ['running', 'done'].includes(state) && running === (stopped === null) && Object.keys(rest).every((name) => SAID.has(name)) && iteration >= before.iteration && iteration <= target && (stopped !== 'target' || iteration === target) && (stopped !== 'deadline' || solve.elapsedMs >= limitMs)
       && (stopped === 'goal' ? reached && onTheWay === iteration : !(reached && onTheWay !== null && onTheWay === measuredAt))
       && (measuredAt === null || gains.maxGainShare === Math.max(...gains.gainShares)) && Object.keys(measured).every((name) => rest[name] === undefined || isDeepStrictEqual(rest[name], measured[name]));
     assert.ok(can, `no solve stands like this: ${JSON.stringify({ iteration, state, stopped, target, said: rest, measured, elapsedMs: solve.elapsedMs, from, before })}`);

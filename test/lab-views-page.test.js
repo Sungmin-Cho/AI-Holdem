@@ -2010,6 +2010,35 @@ test('a turn or river solve started again that found the one before it still goi
     await page.settled();
     assert.deepEqual([state.error, page.status().includes(labError('LAB_STUCK'))], [null, false], name);
   }
+  // A request about something else that hears that the lab is gone says so, with that solve still on screen.
+  const other = await open(t, { svc: viewsService() });
+  await riverSolved(other);
+  other.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_STUCK' };
+  await other.controller.solve();
+  await other.settled();
+  other.$('tab-trainer').click();
+  await other.settled();
+  assert.deepEqual([other.controller.state.error, other.controller.state.solve === null], ['LAB_STUCK', false]);
+  other.svc.refusals['/api/lab/trainer-history'] = { ok: false, code: 'LAB_NOT_FOUND' };
+  await other.controller.loadHistory();
+  await other.settled();
+  assert.deepEqual([other.controller.state.error, other.controller.state.solve], ['LAB_NOT_FOUND', null]);
+  // A measurement run open by the time of that look: the page says that, as ever.
+  const shut = await open(t, { svc: viewsService() });
+  await riverSolved(shut);
+  shut.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_STUCK' };
+  shut.svc.refusals['/api/lab/node'] = { ok: false, code: 'GRID_LOCKED' };
+  await shut.controller.solve();
+  await shut.settled();
+  assert.deepEqual([shut.controller.state.locked, shut.controller.state.error, shut.status()], [true, 'GRID_LOCKED', labError('GRID_LOCKED')]);
+  // The look after it refused for good: nothing is on the page but why.
+  const out = await open(t, { svc: viewsService() });
+  await riverSolved(out);
+  out.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_STUCK' };
+  out.svc.refusals['/api/lab/node'] = { ok: false, code: 'UNAUTHORIZED' };
+  await out.controller.solve();
+  await out.settled();
+  assert.deepEqual([out.controller.state.error, out.controller.state.readError, out.controller.state.spot], [null, 'UNAUTHORIZED', null]);
   // Another start refused for another reason took that notice away: the solve gone after it is said to be gone.
   const page = await open(t, { svc: viewsService() });
   await riverSolved(page);

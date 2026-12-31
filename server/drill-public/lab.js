@@ -527,11 +527,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     flopWanted = null;
     offScreen('withdraw');
   }
-  // The solve on screen (its id) as a start was refused because the solve before it would not go down (LAB_STUCK). The service has let
-  // go of it by then, so whatever asks after it next hears that it is gone: what was said to do about it stays said (#601). Anything else
-  // that is gone later is said as ever.
-  let stuckOver = null;
-  const staysStuck = () => state.error === 'LAB_STUCK' && stuckOver !== null && state.solve?.solveId === stuckOver;
   function failure(code, slot = 'error') {
     if (code === 'DISPOSED') return;
     if (hidesContent(code)) { lockScreen(code); return; }
@@ -540,15 +535,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (code === 'UNAUTHORIZED' || code === 'FORBIDDEN') { lose(code); withdraw(); state[slot] = code; return; }
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
-    if (code === 'LAB_NOT_FOUND') {
-      const stuck = staysStuck();
-      unwatch();
-      state.stalled = false;
-      clearContent();
-      Object.assign(state, { solve: null, starting: false, progressError: null });
-      if (stuck) return;
-      slot = state.retry ? 'readError' : 'error';
-    }
+    if (code === 'LAB_NOT_FOUND') { unwatch(); state.stalled = false; clearContent(); Object.assign(state, { solve: null, starting: false, progressError: null }); slot = state.retry ? 'readError' : 'error'; }
     state[slot] = code;
     if (serviceLost(code)) lose(code);
   }
@@ -556,9 +543,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // the flop's place back to where a spot is made (`flopLost`); anything else is what `failure` says. (A request about the whole
   // lab, or about something else, is heard as `failure` hears it, as on main: what is left of a flop on screen goes when a request
   // about it hears so. It cannot start anything meanwhile: told to go on with a solve that is not live, the service starts nothing.)
+  // (A start that was refused because the solve before it would not go down, LAB_STUCK, says what to do about it. The service has let go
+  // of that solve by then, and the look after it hears that it is gone: the page takes the solve off, and what to do stays said, #601.
+  // With no solve on screen there was none to look after: what is gone then is something else, and is said to be.)
+  const staysStuck = () => state.error === 'LAB_STUCK' && state.solve !== null;
   function failureAbout(code, slot = 'error') {
     if (code === 'LAB_NOT_FOUND' && isFlop()) { flopLost(); return; }
+    const stuck = code === 'LAB_NOT_FOUND' && staysStuck();
     failure(code, slot);
+    if (stuck) state.error = 'LAB_STUCK';
   }
   // A change the service was too busy for keeps a way to make it again, for as long as its premise holds.
   function refuse(code, again, valid = () => true, about = 'spot') {
@@ -946,7 +939,6 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const again = () => (going !== null ? goOn(going, iterations) : locks ? change(() => state.spot?.spotId === spotId, () => begin({ iterations, replace, locks, basis }))
       : solve({ iterations, replace }));
     if (!started.ok) {
-      if (started.code === 'LAB_STUCK') stuckOver = state.solve?.solveId ?? null;
       if (started.code === 'LAB_OCCUPIED') {
         state.occupied = started.solve ?? {};
         // (Another solve holds the place: the one on screen was replaced, and what the views read of it goes — design 10.)
