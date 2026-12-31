@@ -196,7 +196,7 @@ test('a run holds the place for a solve: another start names it or is refused, a
 });
 
 test('while a measurement run is open nothing is said or started, whatever takes the run\'s place passes the gate, and a stop stops', async (t) => {
-  const { store, service, workers, start } = await lab(t, { solvers: [{ hold: true }] });
+  const { store, service, workers, start } = await lab(t, { preflopCacheDir: createOwnedTempDir('lab-analysis-cache'), solvers: [{ hold: true }] });
   const run = await start();
   await until(() => workers.length === 1, 'the solve begins');
   const kept = fs.readFileSync(path.join(store, FILE));

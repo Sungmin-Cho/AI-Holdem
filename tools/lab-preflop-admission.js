@@ -18,6 +18,8 @@ export const ADMISSION_LIMITS = Object.freeze({ deadlineMs: 60_000, terminateMs:
 const ROLE = 'preflop-admission';
 
 const failed = (message) => Object.assign(new Error(message), { code: 'LAB_FAILED' });
+// A thread that ran out of memory: at its heap's limit, or an array it could not have.
+const exhausted = (error) => error?.code === 'ERR_WORKER_OUT_OF_MEMORY' || error?.name === 'RangeError';
 
 /**
  * What the solve is let have (`share` times its estimate), on the most threads it fits on: from `most`, one at a time down
@@ -86,6 +88,7 @@ export function startAdmission(question, { makeThread = makeAdmissionThread, rec
     end().catch(() => {});
   }, deadlineMs);
   deadline.unref?.();
+  const fell = (error) => { if (exhausted(error)) trouble ??= failed('the reckoning ran out of memory'); };
   const over = () => {
     if (gone) return;
     gone = true;
@@ -98,11 +101,11 @@ export function startAdmission(question, { makeThread = makeAdmissionThread, rec
   try {
     thread = makeThread(question);
     thread.on('message', (message) => { said = message; });
-    thread.on('error', (error) => { if (error?.code === 'ERR_WORKER_OUT_OF_MEMORY') trouble ??= failed('the reckoning ran out of memory'); });
+    thread.on('error', fell);
     thread.on('exit', over);
     // Last: a listener added after unref() would hold the event loop again, and with it the study service.
     thread.unref?.();
-  } catch { over(); /* no thread to be had */ }
+  } catch (error) { fell(error); over(); /* no thread to be had */ }
   return { answer, end, get gone() { return gone; } };
 }
 

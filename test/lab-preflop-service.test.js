@@ -1534,6 +1534,30 @@ test('#614: the lab closes while a start waits for the thread of an earlier one 
   assert.deepEqual([start.error?.code, closing.error, threads.length, it.made.length], ['LAB_NOT_FOUND', undefined, 1, 0]);
 });
 
+test('#614: the lab closes while the live solve takes its time to end: an admission\'s thread that ends meanwhile without an answer has nothing reckoned by the closing service', async (t) => {
+  let reckoned = 0;
+  let thread = null;
+  let first = true;
+  const makeAdmission = (question) => {
+    if (first) { first = false; return admissionHere(question); }
+    return startAdmission(question, { reckon: () => { reckoned += 1; return { threads: 1, allowance: 1, factors: null }; }, makeThread: () => { thread = Object.assign(new EventEmitter(), { unref() {}, terminate: () => new Promise(() => {}) }); return thread; } });
+  };
+  const it = lab(t, { makeAdmission, solver: { preflopJob: stalled } });
+  const { solveId } = (await it.service.preflopSolve(HU, () => {})).preflop;
+  await until(async () => (await it.state(solveId)) === 'running', 'the live solve runs');
+  let gone = null;
+  it.made[0].terminate = () => new Promise((resolve) => { gone = () => { it.made[0].terminated = true; it.made[0].emit('exit', 1); resolve(1); }; });
+  const start = pendingOf(it.service.preflopSolve({ ...OTHER, replace: solveId }, () => {}));
+  await until(() => thread !== null, 'the admission is asked');
+  const closing = pendingOf(it.service.dispose());
+  await until(() => gone !== null, 'the live solve is asked to end');
+  thread.emit('exit', 1);
+  await ticks();
+  gone();
+  await until(() => start.over && closing.over, 'both are over');
+  assert.deepEqual([reckoned, start.error?.code, closing.error, it.made.length], [0, 'LAB_NOT_FOUND', undefined, 1]);
+});
+
 test('#614: a game that starts while an admission is reckoned is heard of by the live solve, a preflop\'s and a flop\'s, before the admission is over', async (t) => {
   let game = false;
   const limits = { ...LAB_LIMITS, gameEveryMs: 5 };

@@ -3041,6 +3041,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         // The large-field slot is closed in this step (a computation that waits for a stuck child must not start one after it) and
         // ends beside the retirement of the solves, whatever that takes; its failure is read with the others below.
         const icmEnded = Promise.allSettled([icmWork.dispose()]);
+        // (So is what a preflop start waits for, #614: one that ended without an answer would be reckoned here otherwise.)
+        const reckoned = Promise.allSettled([...admissions].map((one) => one.end()));
         lookup.abort();
         if (idle) clearTimeout(idle);
         solve = null;
@@ -3056,7 +3058,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         // once the lab is closed, and each is waited for once: the study service's end waits for this.
         const retired = await Promise.allSettled([...owned].map((entry) => retire(entry, 'closed')));
         // Independent owners: each is asked to end whatever the others say; the first failure is reported after all have tried.
-        const ended = [...retired, ...await Promise.allSettled([pf.dispose(), analysisPf?.dispose(), ...[...admissions].map((one) => one.end())]), ...await icmEnded];
+        const ended = [...retired, ...await Promise.allSettled([pf.dispose(), analysisPf?.dispose()]), ...await icmEnded, ...await reckoned];
         await chain;
         const failed = ended.find((result) => result.status === 'rejected');
         if (failed) throw failed.reason;

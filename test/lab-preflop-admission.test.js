@@ -65,7 +65,7 @@ test('a thread of its own says the same, and is gone by the time it is answered'
     const all = questionOf(body, { most: 4, limit: 2 ** 50 });
     const cases = [all, { ...all, limit: allowanceOf(all, 1) }, { ...all, limit: 1000 }];
     for (const question of cases) {
-      const admission = startAdmission(question);
+      const admission = startAdmission(question, { reckon: () => { throw new Error('reckoned here'); } });
       assert.deepEqual(await admission.answer, admitPreflop(question));
       assert.equal(admission.gone, true);
     }
@@ -84,13 +84,14 @@ test('an answer is given once the thread is gone, not as it comes', async () => 
 });
 
 test('a thread that runs out of memory: the start failed; one that dies otherwise, ends without a word or says what is no answer is answered here', async () => {
-  {
+  for (const error of [Object.assign(new Error('out of memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }), new RangeError('Array buffer allocation failed')]) {
     const { thread, admission } = held();
     const seen = settledOf(admission.answer);
-    thread.emit('error', Object.assign(new Error('out of memory'), { code: 'ERR_WORKER_OUT_OF_MEMORY' }));
+    thread.emit('error', error);
     thread.emit('exit', 1);
     await ticks();
-    assert.deepEqual(seen, FAILED);
+    assert.deepEqual(seen, FAILED, error.message);
+    await assert.rejects(startAdmission({ most: 4, limit: 1000 }, { makeThread: () => { throw error; }, reckon: () => HERE }).answer, { code: 'LAB_FAILED' });
   }
   // (what a service finds whose files on the disk are of another version by now: this module gone, or its answer another)
   const right = { threads: 2, allowance: 900, factors: 'a'.repeat(64) };

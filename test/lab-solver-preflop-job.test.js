@@ -4,12 +4,14 @@
 // one that failed, gives no value.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 
 import { createPreflopJob, PREFLOP_JOB_LIMITS } from '../tools/lab-solver-preflop-job.js';
 import {
   labDescriptor, labSpecOf, labUtilityOf, preflopLabRequest,
 } from '../training/preflop-solver/request.js';
+import { FACTORS_PINS } from '../training/preflop-solver/factors.js';
 import { tableModelIdentity } from '../training/preflop-solver/model.js';
 import { decodeResult, encodeResult } from '../training/preflop-solver/result.js';
 import { createPreflopSolver } from '../training/preflop-solver/solver.js';
@@ -32,13 +34,14 @@ const RESULT = (() => {
   return solver.result();
 })();
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const STATUS_KEYS = ['elapsedMs', 'iteration', 'maxIterations', 'phase'];
 
 /**
  * The job over a stand-in runner. `steps` how many steps the solve takes (25 iterations each); each waits for the test's
  * `release()`. `onPrepare`, `onStep(n)` and `onResult` run on the clock (`clock.ms`) or throw. `hash` the prepared solve's.
  */
-function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null, threads = 2, made = null } = {}) {
+function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null, threads = 2, made = null, factorsPins = undefined } = {}) {
   const clock = { ms: 1000 };
   const said = [];
   const calls = [];
@@ -80,7 +83,7 @@ function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = ()
     });
   };
   // (`sent` is called as soon as a message is taken: as the outbox does once it was written)
-  const job = createPreflopJob({ post: (message, sent) => { said.push(structuredClone(message)); sent?.(); }, now: () => clock.ms, start, rss: () => 4242 });
+  const job = createPreflopJob({ post: (message, sent) => { said.push(structuredClone(message)); sent?.(); }, now: () => clock.ms, start, rss: () => 4242, ...(factorsPins === undefined ? {} : { factorsPins }) });
   const begin = (over = {}, receivedAt = undefined) => job.handle({
     id: 1, type: 'preflopStart', request: { ...REQUEST, gainTarget: 0.009 }, specHash: LAB.hash,
     tables: { pair: { bytes: PAIR, sha256: PINS.pair } }, deadlineMs: 60_000, workers: 2, active: 2, maxBytes: 123_456, ...over,
@@ -171,7 +174,7 @@ test('a start is answered once the solve is prepared; it runs to the end and giv
 });
 
 test('#614 the factors of the solve: what the start brings goes to the runner as it is; what the runner decomposed is said once, after the start is answered', async () => {
-  const key = 'a'.repeat(64);
+  const [[key, sha256]] = Object.entries(FACTORS_PINS);
   const factorsSaid = (h) => h.said.filter((message) => message.event === 'factors');
   // asked for, and decomposed here
   const h = harness({ made: { key, bytes: Uint8Array.of(1, 2, 3) } });
@@ -181,12 +184,15 @@ test('#614 the factors of the solve: what the start brings goes to the runner as
   assert.deepEqual(h.calls[0].factors, { key, bytes: null });
   assert.deepEqual(factorsSaid(h), [{ event: 'factors', key, bytes: Uint8Array.of(1, 2, 3), notices: 0 }]);
   assert.ok(h.said.findIndex(({ id }) => id === 1) < h.said.findIndex(({ event }) => event === 'factors') && h.said.findIndex(({ event }) => event === 'factors') < h.said.findIndex(({ event }) => event === 'done'));
-  // brought, and used: the runner made none
-  const given = harness();
-  given.begin({ factors: { key, bytes: Uint8Array.of(9) } });
-  await given.prepare();
-  await given.runOut();
-  assert.deepEqual([given.calls[0].factors, factorsSaid(given)], [{ key, bytes: Uint8Array.of(9) }, []]);
+  // brought: the pinned ones go to the runner as they are; others, or any for a key without a pin, go as none
+  const right = Uint8Array.of(9);
+  for (const [bytes, pins, passed] of [[right, { [key]: sha(right) }, right], [right, { [key]: sha256 }, null], [right, {}, null], ['factors', { [key]: sha256 }, null], [null, { [key]: sha(right) }, null]]) {
+    const given = harness({ factorsPins: pins });
+    given.begin({ factors: { key, bytes } });
+    await given.prepare();
+    await given.runOut();
+    assert.deepEqual([given.calls[0].factors, factorsSaid(given)], [{ key, bytes: passed }, []]);
+  }
   // a service of before: it says nothing of them and hears nothing of them
   const before = harness({ made: { key, bytes: Uint8Array.of(1) } });
   before.begin();
