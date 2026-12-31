@@ -16,9 +16,9 @@ after(() => clearInterval(holdLoop));
 
 const MINUTE = 60_000;
 /** A service of ten minutes, looked at every minute: `run` says after how many minutes it ends, or null within `most`. */
-function service({ workMs = 120 * MINUTE, everyMs = MINUTE } = {}) {
+function service({ bound = { workMs: 120 * MINUTE }, everyMs = MINUTE } = {}) {
   const clock = { now: 5_000_000 };
-  const rule = createIdleRule({ idleMs: 10 * MINUTE, workMs, now: () => clock.now });
+  const rule = createIdleRule({ idleMs: 10 * MINUTE, ...bound, now: () => clock.now });
   const look = ({ parent = false, working = false } = {}, ms = everyMs) => { clock.now += ms; return rule.due({ parent, working }); };
   const run = (what, most = 1000) => { for (let k = 1; k <= most; k += 1) if (look(typeof what === 'function' ? what(k) : what)) return k; return null; };
   return { clock, rule, look, run };
@@ -55,7 +55,7 @@ test('work under way keeps it, and the ten minutes run from the last look that s
 test('work that never ends keeps it for no longer than the bound after the last request or live game: then the ten minutes run', () => {
   // (Under way at every look: the last one that counts is the one before the bound.)
   assert.equal(service().run({ working: true }), 129);
-  assert.equal(service({ workMs: 1 }).run({ working: true }), 10, 'a bound of nothing: as if nothing were under way');
+  assert.equal(service({ bound: { workMs: 1 } }).run({ working: true }), 10, 'a bound of nothing: as if nothing were under way');
   // asked for again within it: the bound starts again
   const it = service();
   assert.equal(it.run({ working: true }, 100), null);
@@ -87,13 +87,16 @@ test('a machine that slept: with work under way it goes on after less than the b
   assert.equal(service().look({}, 11 * MINUTE), true, 'with nothing under way, as ever');
 });
 
-test('the bound comes from the limits of the lab: four of the longest solve it lets be, which none of its kinds is longer than', () => {
+test('the bound comes from the limits of the lab: four of the longest solve it lets be, which none of its kinds is longer than; a service has it unless a test says another', () => {
   const { flop, preflop } = LAB_LIMITS;
   const kinds = { postflop: LAB_LIMITS.deadlineMs + LAB_LIMITS.runGraceMs, flop: flop.deadlineMs + flop.runGraceMs, threeway: Math.max(...Object.values(THREEWAY_DEADLINES)),
     preflop: preflopDeadlineMs(preflop, 9, {}) + preflop.graceMs, headsUp: preflopDeadlineMs(preflop, 2, {}) + preflop.graceMs };
   assert.equal(PREFLOP_ICM_DEADLINE_FACTOR > 1, true);
   assert.equal(LONGEST_SOLVE_MS, Math.max(...Object.values(kinds)));
   assert.equal(UNWATCHED_WORK_MS, 4 * LONGEST_SOLVE_MS);
+  // and it is the one a service has that is told of no other
+  const minutes = UNWATCHED_WORK_MS / MINUTE;
+  assert.equal(service({ bound: {} }).run({ working: true }), minutes + 9);
 });
 
 // ---- what is under way ------------------------------------------------------------------------------------------------

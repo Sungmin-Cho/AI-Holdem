@@ -1518,7 +1518,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
       ? `STUDY_CHILD_PARENT_UNREAD pid=${process.pid} parent=${parent.pid} code=${typeof error?.code === 'string' ? error.code : 'none'} fs=${typeof error?.fsCode === 'string' ? error.fsCode : 'none'}\n`
       : `STUDY_CHILD_PARENT_READ pid=${process.pid} parent=${parent.pid}\n`),
   } : {};
-  const idle = createIdleRule({ idleMs: config.idleTimeoutMs, workMs: config.unwatchedWorkMs ?? UNWATCHED_WORK_MS });
+  const idle = createIdleRule({ idleMs: config.idleTimeoutMs, workMs: config.unwatchedWorkMs });
   let hadLiveParent = false;
   // A service that ends on its own is invisible to its client, which can only
   // report that the lock stopped being alive. Say why, on the same stderr the

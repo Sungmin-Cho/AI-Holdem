@@ -185,7 +185,8 @@ export function preflopDeadlineMs(preflopLimits, seats, utility) {
   const chip = seats === 2 ? preflopLimits.deadlineMs.headsUp : preflopLimits.deadlineMs.more;
   return utility === undefined ? chip : PREFLOP_ICM_DEADLINE_FACTOR * chip;
 }
-/** The longest any one solve of the lab may take by its own limits, its grace included (ms): a flop's, as they are. */
+/** The longest any one solve of the lab may take by its own limits, its grace included (ms): a flop's, as they are. (Of three players the
+ * deadline alone: the grace is each spot's own, and an analysis has none of them.) */
 export const LONGEST_SOLVE_MS = Math.max(LAB_LIMITS.deadlineMs + LAB_LIMITS.runGraceMs, LAB_LIMITS.flop.deadlineMs + LAB_LIMITS.flop.runGraceMs,
   ...Object.values(THREEWAY_DEADLINES), ...[2, 9].map((seats) => preflopDeadlineMs(LAB_LIMITS.preflop, seats, {}) + LAB_LIMITS.preflop.graceMs));
 /**
