@@ -1938,6 +1938,89 @@ test('a class closed is closed, also when the opponent\'s view is picked before 
   }
 });
 
+test('a class closed while its node\'s values are read again is closed at once, and stays so whatever comes before that answer: another view, another tab, a cover, a refusal (#619)', async (t) => {
+  const ways = {
+    'the opponent\'s view and back': async (page, go) => { page.press('상대 레인지'); page.press('전략'); go(); },
+    'the opponent\'s view, read, and back': async (page, go) => { page.press('상대 레인지'); go(); await page.settled(); page.press('전략'); },
+    'the equity view': async (page, go) => { page.press('에퀴티'); go(); },
+    'another tab': async (page, go) => { page.$('tab-trainer').click(); go(); await page.settled(); page.$('tab-spot').click(); },
+    'a cover': async (page, go) => { page.hide(); go(); await page.settled(); page.back(); },
+    'its own read refused': async (page, go) => {
+      let refused = false;
+      const base = page.svc.answers['/api/lab/node'];
+      page.svc.answers['/api/lab/node'] = (body, query) => { if (refused) return base(body, query); refused = true; return { ok: false, code: 'LAB_BUSY' }; };
+      go();
+      await page.settled();
+      assert.ok(refused);
+      page.$('lab-retry').click();
+    },
+  };
+  for (const [what, then] of Object.entries(ways)) {
+    const page = await open(t, { svc: viewsService() });
+    await riverSolved(page);
+    const { state } = page.controller;
+    await page.controller.select('AA');
+    await page.settled();
+    page.svc.answers['/api/lab/pushfold-solve'] = () => ({ ok: false, code: 'PFLAB_INVALID' });
+    await page.controller.setMode('pushfold');
+    await page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+    await page.settled();
+    const held = page.svc.hold((route, body) => route === '/api/lab/node' && body?.detail === 'AA');
+    page.$('tab-spot').click();
+    await held.reached;
+    assert.deepEqual([state.more, state.detail], [null, 'AA'], `${what}: its values are being read again`);
+    void page.controller.select('AA');
+    assert.equal(state.detail, null, `${what}: closed as it is pressed`);
+    assert.doesNotMatch(page.view(), /AA 콤보별 전략과 값/, what);
+    const before = page.svc.sent('/api/lab/node').length;
+    await then(page, () => held.go());
+    await page.settled();
+    assert.deepEqual([state.detail, Boolean(state.more?.extra)], [null, true], what);
+    assert.doesNotMatch(page.view(), /AA 콤보별 전략과 값/, what);
+    assert.deepEqual(page.svc.sent('/api/lab/node').slice(before).filter(({ body }) => body.detail), [], `${what}: its combos are not asked for again`);
+  }
+});
+
+test('a turn or river solve started again that found the one before it still going down: that one goes, and what the page says is what to do about it (#601)', async (t) => {
+  for (const [name, make] of [['with the views', viewsService], ['without', service]]) {
+    const page = await open(t, { svc: make() });
+    await riverSolved(page);
+    const { state } = page.controller;
+    const spotId = state.spot.spotId;
+    page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_STUCK' };
+    page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_NOT_FOUND' };
+    await page.controller.solve();
+    await page.settled();
+    assert.equal(Object.hasOwn(page.svc.refusals, '/api/lab/node'), false, `${name}: heard that the solve is gone`);
+    assert.deepEqual([state.spot?.spotId, state.solve, state.node, state.error, state.readError], [spotId, null, null, 'LAB_STUCK', null], name);
+    assert.equal(page.status(), labError('LAB_STUCK'), name);
+    // Solved again once the place is free: nothing is said of that any more.
+    await page.controller.solve();
+    await page.settled();
+    assert.deepEqual([state.error, page.status().includes(labError('LAB_STUCK'))], [null, false], name);
+  }
+});
+
+test('a class of a played decision\'s comparison is closed as it is pressed, and the comparison is as it was (#619)', async (t) => {
+  const page = await comparedPlayed(t, 'turn');
+  const { state } = page.controller;
+  const compared = structuredClone(state.mine);
+  await page.controller.select('AA');
+  await page.settled();
+  const combos = () => page.view().includes('AA 콤보별 전략과 값');
+  assert.equal(combos(), true);
+  const held = page.svc.hold('/api/lab/node');
+  void page.controller.select('AA');
+  assert.deepEqual([state.detail, state.node.detail ?? null, combos()], [null, null, false], 'on the page too, before anything is read');
+  await held.reached;
+  page.press('상대 레인지');
+  held.go();
+  await page.settled();
+  page.press('전략');
+  await page.settled();
+  assert.deepEqual([state.detail, state.mine], [null, compared]);
+});
+
 test('a class open stays open when the opponent\'s read of its node is made later: its tab left and come back to, or the page covered meanwhile (#574)', async (t) => {
   for (const how of ['tab', 'cover']) {
     const page = await open(t, { svc: viewsService() });
