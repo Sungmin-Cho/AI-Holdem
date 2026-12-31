@@ -163,20 +163,23 @@ test('#499 an epoch that changes or cannot be read while the summary is built is
 });
 
 test('#499 an epoch that changes or cannot be read while the hud, report or reveal is built is refused without it', TIMEOUT, async (t) => {
-  const h = await boot(t);
-  writeRevealFiles(h.sessionDir);
-  const { sessionDir } = h;
   for (const route of READS.filter(({ name }) => name !== 'summary')) for (const [value, want] of [[null, RETRY], [OTHER_EPOCH, STALE]]) {
-    // The body is built from the game's folder, which nothing before it asks for.
-    let checks = null;
-    h.manager.current = { gameId: GAME, selectionVersion: 1, get sessionDir() {
-      if (checks === null) { checks = h.world.count; h.world.epoch = value; }
-      return sessionDir;
-    } };
-    h.world.count = 0;
-    assert.deepEqual(await h.call(route), want, route.name);
-    assert.deepEqual([checks, h.world.count], [1, 2], `${route.name}: one check before the build and one after`);
-    h.world.epoch = h.epoch;
+    const h = await boot(t); // its own game: nothing of the body is kept from the request before
+    writeRevealFiles(h.sessionDir);
+    // The change comes with the first of the game's files that is opened after the first check.
+    let built = false;
+    const inGame = (file) => String(file).includes(`${path.sep}session${path.sep}`);
+    const mocks = ['openSync', 'readFileSync'].map((name) => {
+      const real = fs[name];
+      return t.mock.method(fs, name, (...args) => {
+        if (!built && h.world.count > 0 && inGame(args[0])) { built = true; h.world.epoch = value; }
+        return real.apply(fs, args);
+      });
+    });
+    try {
+      assert.deepEqual(await h.call(route), want, route.name);
+      assert.equal(built, true, `${route.name}: the body was read before the check that refused`);
+    } finally { for (const mock of mocks) mock.mock.restore(); }
   }
 });
 

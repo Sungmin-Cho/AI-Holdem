@@ -78,12 +78,14 @@ function bytesOf(dir) {
   return Object.fromEntries(fs.readdirSync(dir).filter((name) => fs.statSync(path.join(dir, name)).isFile()).sort()
     .map((name) => [name, fs.readFileSync(path.join(dir, name), 'base64')]));
 }
-async function boot(t, live, engine, { state = engine.result === 'completed' ? 'completed' : 'ended', change } = {}) {
+async function boot(t, live, engine, { state = engine.result === 'completed' ? 'completed' : 'ended', change, loop = { sessionToken: TOKEN } } = {}) {
+  const gameEpoch = gameEpochOf(engine.sessionToken);
   const root = createOwnedTempDir('ended-game-view');
   const dir = path.join(root, 'session');
   fs.mkdirSync(dir);
   saveState(dir, structuredClone(engine)); // it numbers the state it is given
   if (live) writeSnapshot(dir, live, change);
+  if (loop) fs.writeFileSync(path.join(dir, 'loop-state.json'), JSON.stringify(loop));
   // An action the relay took and never settled: a relay started on this folder would settle it.
   createActionReceiptStore(dir, EPOCH).accept({ decisionId: 'd-1-preflop-1', requestId: 'r-451', action: 'call' }, 'd-1-preflop-1');
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'ui-action-receipt.json'), 'utf8')).phase, 'accepted');
@@ -96,12 +98,12 @@ async function boot(t, live, engine, { state = engine.result === 'completed' ? '
   room.bind(GAME, [{ participantId: guest.participantId, playerId: 'h1' }]);
   const watcher = room.join({ code: room.load().joinCode, name: 'Watcher', addr: '3', game: { state: 'playing', gameId: GAME } });
   const manager = { room, session: null, current: { gameId: GAME, sessionDir: dir, selectionVersion: 1 },
-    snapshot: () => ({ gameId: GAME, gameEpoch: EPOCH, state }) };
+    snapshot: () => ({ gameId: GAME, gameEpoch, state }) };
   const app = await startAppServer({ manager, token: 'host', storeDir: root, publicPort: 0 });
   registerOwnedServer(app.server, 'ended-game-view');
   t.after(() => app.close());
   const get = async (url, token) => {
-    const response = await fetch(url, { headers: { authorization: `Bearer ${token}`, 'x-game-epoch': EPOCH, connection: 'close' } });
+    const response = await fetch(url, { headers: { authorization: `Bearer ${token}`, 'x-game-epoch': gameEpoch, connection: 'close' } });
     const text = await response.text();
     return { status: response.status, text, body: JSON.parse(text) };
   };
@@ -157,6 +159,20 @@ test('#451 a participant without the seat any more is sent nothing of the ended 
   h.room.remove(h.guest.participantId);
   const removed = await h.as(h.guest);
   assert.deepEqual([removed.status, removed.text], [401, '{"code":"UNAUTHORIZED"}']);
+});
+
+test('#451 an engine state that is not proven to be this game\'s shows nobody a card of it', TIMEOUT, async (t) => {
+  const live = inHand1(), saved = plain(viewFor(live, 'user'));
+  // Another game's ended state restored into this one's folder; the seats have the same ids, not the same people.
+  const other = { ...abort(playOut(startHand(dealt(), { deck: newDeck().reverse() }).state)), sessionToken: 'another-game' };
+  const cards = Object.values(other.lastHand.holes).flat();
+  assert.ok(viewFor(other, 'h1').gameOver && cards.some((card) => shows(JSON.stringify(viewFor(other, 'h1')), card)), 'its view would show cards');
+  for (const [label, engine, options] of [['another game\'s', other, {}], ['no record of the loop', abort(live), { loop: null }]]) {
+    const h = await boot(t, live, engine, options);
+    const answers = [await h.host(), await h.as(h.guest), await h.as(h.watcher)];
+    assert.deepEqual(answers.map(({ status, body }) => [status, body.view]), [[200, saved], [200, null], [200, null]], label);
+    if (engine === other) for (const card of cards) for (const { text } of answers) assert.equal(shows(text, card), false, `${label}: ${card}`);
+  }
 });
 
 test('#451 what is not that case is given as it was saved', TIMEOUT, async (t) => {

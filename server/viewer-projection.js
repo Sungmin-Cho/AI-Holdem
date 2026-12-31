@@ -51,8 +51,11 @@ export function currentTerminalView(engine, view) {
  * makes: the views a publication would carry, held to the check a publication passes, and nothing of
  * the turn that will not come. In memory only, and only for the read of a game without a relay: a
  * relay that starts from such a state would settle its receipts on it. A game that is not over, a
- * snapshot that is already terminal and views that do not pass are given as they were restored. */
-export function endedGameState(state, engine) {
+ * snapshot that is already terminal and views that do not pass are given as they were restored, and
+ * so is an engine state that is not of the game its loop recorded (`gameToken`): its seats, and the
+ * cards in them, may be other people's. */
+export function endedGameState(state, engine, gameToken) {
+  if (engine?.sessionToken !== gameToken) return state;
   if (engine?.gameOver !== true || state.view?.gameOver === true) return state;
   try {
     validatePrivateEngineState(engine);

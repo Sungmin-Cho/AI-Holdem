@@ -762,11 +762,13 @@ export async function startAppServer({
         const engine = JSON.parse(
           fs.readFileSync(path.join(current.sessionDir, "state.json")),
         );
+        let gameToken = null;
+        try { gameToken = JSON.parse(fs.readFileSync(path.join(current.sessionDir, "loop-state.json"), "utf8")).sessionToken; } catch { /* not proven */ }
         json(
           res,
           200,
           publicSnapshot(
-            endedGameState(loadUiState(current.sessionDir, engine.sessionToken), engine),
+            endedGameState(loadUiState(current.sessionDir, engine.sessionToken), engine, gameToken),
             seat === HOST_ID ? null : null,
             seat,
           ),
