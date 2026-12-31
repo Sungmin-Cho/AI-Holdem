@@ -4,6 +4,7 @@
 // finds its cell of the 13x13 grid.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { PREFLOP_CLAIM_KO, PREFLOP_GONE_KO, PREFLOP_HONESTY_KO, PREFLOP_ICM_CLAIM_KO, PREFLOP_ICM_FLAT_KO, PREFLOP_UNSUPPORTED_KO, abstractionLine, preflopActionLabel, preflopCells,
   preflopDetail, preflopError, preflopHistoryLine, preflopPositions, preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView, preflopUnits } from '../server/drill-public/lab-format.js';
 import { PREFLOP_ORDERS_V3 } from '../shared/preflop-key.js';
@@ -114,6 +115,14 @@ test('every simplification label has its own sentence, and one the page does not
   assert.doesNotMatch(abstractionLine('three-way-rank-8'), /RMS/, 'the error measured for 16 terms is not said of another count');
   assert.match(abstractionLine('eqr-three-additive'), /최소는 −0\.057, .+분해한 몫의 최소는 −0\.0084/);
   assert.match(abstractionLine('eqr-v1-uncalibrated'), /표 v1.+보정 전/);
+  // (#498 PR-C2) and what that did to one range: the numbers of the record of the measurement, and of the reference chart
+  const { blinds } = JSON.parse(fs.readFileSync(new URL('../tools/eqr-v2/result.json', import.meta.url), 'utf8'));
+  const chart = JSON.parse(fs.readFileSync(new URL('../training/data/preflop-baseline-v3.json', import.meta.url), 'utf8'));
+  const { call } = chart.charts[chart.spots['6max-100bb-bb-vs-btn-open-v3']];
+  const chartCalls = chart.handOrder.reduce((sum, name, i) => sum + (name.length === 2 ? 6 : name.endsWith('s') ? 4 : 12) * parseInt(call.slice(3 * i, 3 * i + 3), 36), 0) / 1326 / 100;
+  const said = `(6인 100BB 버튼 오픈에 BB 콜 ${Math.round(blinds.v1.call[blinds.stacksBb.indexOf(100)])}%, 기준표 ${Math.round(chartCalls)}%)`;
+  assert.ok(abstractionLine('eqr-v1-uncalibrated').includes(said), said);
+  assert.ok(!abstractionLine('eqr-v2-calibrated').includes('BB 콜'), 'what was measured of v1 is said of v1 alone');
   assert.doesNotMatch(abstractionLine('eqr-v2-calibrated'), /보정 전/, 'a calibrated table is not said to be uncalibrated');
   assert.match(abstractionLine('eqr-three-additive'), /덧셈 정규화/);
   // (DESIGN §7) The sampled three-seat table: its three-seat showdowns, and at a three-seat table the all-in of two seats after a fold
