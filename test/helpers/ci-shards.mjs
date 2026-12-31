@@ -90,7 +90,13 @@ export const NAMED = {
   // (22.2/24.3 | 19.6/23.1).
   // #520 moved study-restart from loop-c, which was still at 35.2 with the pooled directories, to loop-b.
   'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'policy-v3-gates.test.js',
-    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js', 'study-restart.test.js'],
+    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js', 'study-restart.test.js',
+    // solver-threeway-reference (#521) came from recovery at #523: 0.78 / 0.81 min on Windows Node 20 / 22 in run 52988220392, and about
+    // twice that with the spots that have a side pot. Job minutes over fourteen green runs up to that one, 11 or 12 jobs each, Windows
+    // Node 20 | 22, median / max: recovery 29.5 / 37.2 | 29.2 / 35.9, study-c 30.5 / 34.8 | 27.0 / 34.2, loop-b 25.8 / 28.9 | 22.5 / 30.2.
+    // With 1.6 min more study-c would be at 32.1 / 36.4 | 28.6 / 35.8 and loop-b is at 27.4 / 30.5 | 24.1 / 31.8 (calibrate-eqr,
+    // which left loop-b at #611, is still in these). On Linux it is in mixed, 21.1 / 24.6 | 22.2 / 26.5 without it.
+    'solver-threeway-reference.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
@@ -120,7 +126,7 @@ export const NAMED = {
     // it is in services, which goes from 26.2 / 26.2 to 27.6 / 28.6. The hot loops' files above came the same day: with them and these
     // twelve recovery is about 31.5 / 33.3 | 27.9 / 35.4 (Windows Node 20 | 22, median / max) over the runs named at loop, and loop-b would
     // be about 28.9 / 34.2 | 29.9 / 35.7 with these in it.
-    // solver-threeway-reference left for study-c at #523.
+    // solver-threeway-reference left for loop-b at #523.
     'lab-solver-threeway.test.js', 'lab-threeway-job.test.js', 'lab-threeway-service.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
     'solver-threeway-presets.test.js', 'solver-threeway-properties.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
     'solver-threeway-terminals.test.js'],
@@ -138,10 +144,7 @@ export const NAMED = {
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'lab-solver-process.test.js',
     'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js',
     // study-version-service (#446): the numbers are at study-restart in loop-c.
-    'study-version-service.test.js',
-    // solver-threeway-reference (#521) came from recovery at #523: with the spots that have a side pot it takes about twice as long (37 s
-    // on the dev machine), and recovery has been over 35 min on Windows Node 22.
-    'solver-threeway-reference.test.js'],
+    'study-version-service.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;
