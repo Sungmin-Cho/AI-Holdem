@@ -72,6 +72,7 @@ export function evaluateProfile(spec, tables, model, strategy, { exact = false, 
     edgeValues,
     usage: joinUsage([root.usage, ...units.map((p) => p.usage)]),
     hash: prep.hash,
+    ...(root.floorStats === null ? {} : { floor: [...sumByUnit([{ unit: -1, values: root.floorStats }, ...units.map((part, u) => ({ unit: u, values: part.floorStats }))], 2)] }),
     ...(shared.icm === null ? {} : {
       clip: [...sumByUnit([{ unit: -1, values: root.clipStats }, ...units.map((part, u) => ({ unit: u, values: part.clipStats }))], 3)],
     }),
