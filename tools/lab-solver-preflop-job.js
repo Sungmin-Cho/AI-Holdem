@@ -108,7 +108,7 @@ export function createPreflopJob({
       if (tables.triple) tripleTable = openAllin3(tables.triple.bytes, tables.triple.sha256);
     } catch (error) { throw coded('PFLAB_TABLE_MISMATCH', error.message); }
     // (The factors by their hash, as the tables: of any other content nothing is read.)
-    const right = factors?.bytes instanceof Uint8Array && sha256Hex(factors.bytes) === factorsPins[factors.key];
+    const right = factors !== null && factors.bytes instanceof Uint8Array && sha256Hex(factors.bytes) === factorsPins[factors.key];
     const pins = { pair: tables.pair.sha256, ...(tables.triple ? { triple: tables.triple.sha256 } : {}) };
     const kind = labModelKind(request.seats);
     if (kind !== 'joint2' && tripleTable === null) throw coded('PFLAB_TABLE_MISMATCH', 'a solve of three seats or more reads the triple table');
@@ -122,13 +122,15 @@ export function createPreflopJob({
     return start({
       spec, tables: resolved, descriptor, maxBytes, threads: workers, ...(active !== null ? { active } : {}),
       roundTripMs: deadlineMs, loadModel: () => modelOf(request.seats, { pairTable, tripleTable, pins }, workers > 0, icm),
-      ...(factors === undefined ? {} : { factors: { key: factors.key, bytes: right ? factors.bytes : null } }), ...(createWorker ? { createWorker } : {}),
+      ...(factors === null ? {} : { factors: { key: factors.key, bytes: right ? factors.bytes : null } }), ...(createWorker ? { createWorker } : {}),
     });
   }
 
   async function run(body, answer, refuse, receivedAt) {
     const { specHash, deadlineMs } = body;
-    const keeps = body.factors !== undefined;
+    // (Factors without a key are none: a start of a service of before.)
+    body.factors = typeof body.factors?.key === 'string' ? body.factors : null;
+    const keeps = body.factors !== null;
     state.startedAt = Number.isFinite(receivedAt) ? receivedAt : now();
     state.phase = 'preparing';
     const deadlineAt = state.startedAt + deadlineMs;
@@ -137,7 +139,7 @@ export function createPreflopJob({
     try {
       const preparing = prepared(body);
       body.tables = undefined;
-      body.factors = undefined;
+      body.factors = null;
       const made = await preparing;
       solver = made;
       workersUsed = made.threads;

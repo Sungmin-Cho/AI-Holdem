@@ -199,6 +199,14 @@ test('#614 the factors of the solve: what the start brings goes to the runner as
   await before.prepare();
   await before.runOut();
   assert.deepEqual([Object.hasOwn(before.calls[0], 'factors'), factorsSaid(before)], [false, []]);
+  // what names no factors is as a start without any
+  for (const factors of [null, 'factors', {}, { key: 7, bytes: null }, { key: { toString: null }, bytes: right }]) {
+    const odd = harness({ made: { key, bytes: right } });
+    odd.begin({ factors });
+    await odd.prepare();
+    await odd.runOut();
+    assert.deepEqual([Object.hasOwn(odd.calls[0], 'factors'), factorsSaid(odd), odd.said.at(-1).event], [false, [], 'done']);
+  }
   // a solve that fails as it is prepared says none
   const fails = harness({ startError: new Error('no'), made: { key, bytes: Uint8Array.of(1) } });
   fails.begin({ factors: { key, bytes: null } });
