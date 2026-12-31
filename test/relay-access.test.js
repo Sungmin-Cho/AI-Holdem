@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { inspect } from 'node:util';
 import { spawnSync } from 'node:child_process';
+import { commitTmp } from '../engine/state.js';
 import { createRelayAccess, RelayDenied, RELAY_DENY_REASONS } from '../tools/relay-access.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import {
@@ -305,11 +306,11 @@ function watchReads(t, file, before = {}) {
   }
   return { steps, seen, clock, openFds: () => fds.size };
 }
-// The same bytes under a new inode, as an atomic writer leaves them.
+// The same bytes under a new inode, as the engine's own writer leaves them (it waits a Windows sharing violation out).
 function replaceSame(file) {
   const next = `${file}.next`;
   fs.writeFileSync(next, fs.readFileSync(file));
-  fs.renameSync(next, file);
+  commitTmp(next, file);
 }
 const FILES = ['lockPath', 'statePath'];
 // Windows refuses to replace a file this process holds open, so there only the first order exists.

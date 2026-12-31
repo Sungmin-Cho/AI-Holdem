@@ -78,7 +78,7 @@ function bytesOf(dir) {
   return Object.fromEntries(fs.readdirSync(dir).filter((name) => fs.statSync(path.join(dir, name)).isFile()).sort()
     .map((name) => [name, fs.readFileSync(path.join(dir, name), 'base64')]));
 }
-async function boot(t, live, engine, { state = 'ended', change } = {}) {
+async function boot(t, live, engine, { state = engine.result === 'completed' ? 'completed' : 'ended', change } = {}) {
   const root = createOwnedTempDir('ended-game-view');
   const dir = path.join(root, 'session');
   fs.mkdirSync(dir);

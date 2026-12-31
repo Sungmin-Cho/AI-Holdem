@@ -92,6 +92,11 @@ const SKIP = { name: 'skip-result', body: () => ({ handNo: 1 }) };
 const INTERRUPT = { name: 'interrupt-decision', app: true,
   body: ({ gameId, epoch }) => ({ expectedGameId: gameId, gameEpoch: epoch, decisionId: 'd-1-preflop-0', generation: 1 }) };
 
+function writeRevealFiles(sessionDir) {
+  fs.writeFileSync(path.join(sessionDir, 'loop-state.json'), JSON.stringify({ phase: 'done' }));
+  fs.writeFileSync(path.join(sessionDir, 'players.json'), JSON.stringify([{ playerId: 'p1', kind: 'ai', name: 'AI' }]));
+}
+
 test('#499 every one-shot host route answers an unread epoch 503 and another game or a malformed epoch 409', TIMEOUT, async (t) => {
   const over = await boot(t);
   const live = await bootLive(t);
@@ -119,8 +124,7 @@ test('#499 every one-shot host route answers an unread epoch 503 and another gam
 
 test('#499 the checks after the work answer the same way, and say nothing of the result', TIMEOUT, async (t) => {
   const h = await boot(t, { summaryCache: { get: async () => ({ ok: true, complete: true }), peek: () => null, clear() {} } });
-  fs.writeFileSync(path.join(h.sessionDir, 'loop-state.json'), JSON.stringify({ phase: 'done' }));
-  fs.writeFileSync(path.join(h.sessionDir, 'players.json'), JSON.stringify([{ playerId: 'p1', kind: 'ai', name: 'AI' }]));
+  writeRevealFiles(h.sessionDir);
   for (const route of [...READS, QUIZ]) {
     h.world.count = 0;
     const served = await h.call(route);
@@ -148,6 +152,28 @@ test('#499 an epoch that changes or cannot be read while the summary is built is
     let h = null;
     h = await boot(t, { summaryCache: { get: async () => { if (h) h.world.epoch = value; return { ok: true, complete: true }; }, peek: () => null, clear() {} } });
     assert.deepEqual(await h.call({ name: 'summary' }), want);
+  }
+  // The same game and epoch, but no longer over: another start was accepted meanwhile.
+  let h = null;
+  h = await boot(t, { summaryCache: { get: async () => { if (h) h.world.state = 'starting'; return { ok: true, complete: true }; }, peek: () => null, clear() {} } });
+  assert.deepEqual(await h.call({ name: 'summary' }), STALE);
+});
+
+test('#499 an epoch that changes or cannot be read while the hud, report or reveal is built is refused without it', TIMEOUT, async (t) => {
+  const h = await boot(t);
+  writeRevealFiles(h.sessionDir);
+  const { sessionDir } = h;
+  for (const route of READS.filter(({ name }) => name !== 'summary')) for (const [value, want] of [[null, RETRY], [OTHER_EPOCH, STALE]]) {
+    // The body is built from the game's folder, which nothing before it asks for.
+    let checks = null;
+    h.manager.current = { gameId: GAME, selectionVersion: 1, get sessionDir() {
+      if (checks === null) { checks = h.world.count; h.world.epoch = value; }
+      return sessionDir;
+    } };
+    h.world.count = 0;
+    assert.deepEqual(await h.call(route), want, route.name);
+    assert.deepEqual([checks, h.world.count], [1, 2], `${route.name}: one check before the build and one after`);
+    h.world.epoch = h.epoch;
   }
 });
 

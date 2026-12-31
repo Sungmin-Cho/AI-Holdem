@@ -123,7 +123,7 @@ const recordBlock=()=>{
   assert.match(block,/\nelse if \(appGameId && .*terminal/);
   return block;
 };
-function recordPage(answers,random=.5) {
+function recordPage(answers,random=.5,prepare=()=>{}) {
   const f=fixture(()=>{}),asked=[],shown=[],elements={};
   const context={ui:{},AbortController,URLSearchParams,token:'t',appGameId:'g',location:{search:'?terminal=1'},recoverFinalSnapshot:(options)=>f.context.recover({...options,schedule:f.context.setTimeout,cancel:f.context.clearTimeout,random:()=>random}),
     TERMINAL_CODES:new Set(['UNAUTHORIZED','STALE_GAME','SESSION_INACTIVE','NOT_SEATED']),
@@ -131,6 +131,7 @@ function recordPage(answers,random=.5) {
     getSnapshot:async({signal})=>{asked.push(signal);const answer=answers[Math.min(asked.length,answers.length)-1];if(answer instanceof Error)throw answer;return answer;},
     renderSnapshot:s=>shown.push(['render',s.revision]),paintEndedControls:()=>shown.push(['controls']),
     setConn:(on,text)=>shown.push(['conn',on,text]),showBootError:text=>shown.push(['error',text])};
+  prepare(context,f);
   vm.runInNewContext(`this.opened=(async()=>{${recordBlock()}\n})();`,context);
   return {f,context,asked,shown,elements};
 }
@@ -142,7 +143,9 @@ test('#499 the record page asks again after a retryable failure and then shows t
     const page=recordPage([failure,failure,RECORD]);
     await flush();assert.equal(page.asked.length,1);
     assert.equal(page.elements['action-status'].textContent,'기록을 불러오는 중…');
-    await page.f.advance(1499);assert.equal(page.asked.length,1);await page.f.advance(1);assert.equal(page.asked.length,2,'the stream waits 1.5 s first');
+    let over=false;page.context.opened.then(()=>{over=true;});
+    await page.f.advance(1499);assert.equal(page.asked.length,1);assert.equal(over,false,'the page waits for its record');
+    await page.f.advance(1);assert.equal(page.asked.length,2,'the stream waits 1.5 s first');
     await page.f.advance(2999);assert.equal(page.asked.length,2);await page.f.advance(1);assert.equal(page.asked.length,3,'then 3 s');
     await settled(page.context.opened);
     assert.deepEqual(page.shown.filter(([kind])=>kind!=='conn'),[['render',4],['controls']]);
@@ -174,6 +177,29 @@ test('#499 the record page stops at once at a refusal for good, and after five f
   // A record that cannot be drawn is not asked for again.
   const broken=recordPage([RECORD]);broken.context.renderSnapshot=()=>{throw Error('UI_RENDER_FAILED');};
   await flush();await settled(broken.context.opened);assert.equal(broken.asked.length,1);assert.deepEqual(broken.shown.at(-1),FAILED);
+});
+test('#499 a record request that hangs is cut after eight seconds before the next one starts',async()=>{
+  const app=fs.readFileSync(new URL('../server/public/app.js',import.meta.url),'utf8');
+  const start=app.indexOf('async function getSnapshot('),source=app.slice(start,app.indexOf('\n}\n',start)+3);
+  const page=recordPage([RECORD],.5,(context,f)=>{
+    const signals=context.signals=[];
+    Object.assign(context,{hintState:{capture:()=>0},hintRequests:new Map(),serverOffsetMs:0,serverClockOffset:()=>0,
+      appFetch:async(_path,{signal})=>{signals.push(signal);return signals.length===1?new Promise(()=>{}):{ok:true,headers:new Headers(),json:async()=>RECORD};}});
+    vm.runInNewContext(source,context);
+  });
+  await page.f.advance(7999);assert.deepEqual(page.context.signals.map(signal=>signal.aborted),[false]);
+  await page.f.advance(1);assert.deepEqual(page.context.signals.map(signal=>signal.aborted),[true]);
+  await page.f.advance(1499);assert.equal(page.context.signals.length,1);await page.f.advance(1);assert.equal(page.context.signals.length,2);
+  await settled(page.context.opened);assert.deepEqual(page.shown[0],['render',4]);
+});
+test('#499 a repaint while the record is still being asked for opens no final screen',async()=>{
+  const app=fs.readFileSync(new URL('../server/public/app.js',import.meta.url),'utf8');
+  const start=app.indexOf('function finalState(view)'),source=app.slice(start,app.indexOf('\n}\n',start)+3);
+  const {finalScreen}=await import('../server/public/final-summary.js');
+  const context={ui:{sessionEnded:false},terminalRecord:true,finalScreen,finalHolding:()=>false};
+  vm.runInNewContext(source,context);
+  assert.equal(context.finalState(null).open,false);
+  context.ui.sessionEnded=true;assert.equal(context.finalState(null).open,true,'the answer opens it, with or without a table');
 });
 test('#499 a record whose table cannot be restored is shown as before, with the log it carries',async()=>{
   // An old game's saved screen without a projection anchor: asking again would bring the same answer.

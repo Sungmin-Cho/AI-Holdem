@@ -1703,7 +1703,8 @@ function finalHolding(view) {
   return !terminalRecord && finalResultHolding({view,result:ui.handResult,hold:ui.resultHold,now:Date.now()+serverOffsetMs,revealedHandNo:finalRevealedHand});
 }
 function finalState(view) {
-  return finalScreen({view,sessionEnded:ui.sessionEnded,terminal:terminalRecord,review:ui.review,holding:finalHolding(view)});
+  // A record still being asked for has no result to show: a repaint meanwhile (the display unit) opens nothing.
+  return finalScreen({view,sessionEnded:ui.sessionEnded,terminal:terminalRecord&&!!ui.sessionEnded,review:ui.review,holding:finalHolding(view)});
 }
 // The hold running out opens the final screen without waiting for another frame.
 function settleFinalHold() {
