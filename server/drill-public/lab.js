@@ -527,6 +527,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     flopWanted = null;
     offScreen('withdraw');
   }
+  // The solve on screen (its id) as a start was refused because the solve before it would not go down (LAB_STUCK). The service has let
+  // go of it by then, so whatever asks after it next hears that it is gone: what was said to do about it stays said (#601). Anything else
+  // that is gone later is said as ever.
+  let stuckOver = null;
+  const staysStuck = () => state.error === 'LAB_STUCK' && stuckOver !== null && state.solve?.solveId === stuckOver;
   function failure(code, slot = 'error') {
     if (code === 'DISPOSED') return;
     if (hidesContent(code)) { lockScreen(code); return; }
@@ -536,12 +541,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // The solve is gone: what is left to say is about the spot, which has to be solved again.
     // (Unless that slot holds the notice of a change that is waiting to be retried: that one stays with its button.)
     if (code === 'LAB_NOT_FOUND') {
+      const stuck = staysStuck();
       unwatch();
       state.stalled = false;
       clearContent();
       Object.assign(state, { solve: null, starting: false, progressError: null });
-      // (A start refused because the solve before it would not go down says what to do: that stays said, as in `flopLost`, #601.)
-      if (state.error === 'LAB_STUCK') return;
+      if (stuck) return;
       slot = state.retry ? 'readError' : 'error';
     }
     state[slot] = code;
@@ -713,9 +718,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // made again from what it holds (a random board is drawn again; edited ranges are edited again). Whichever request heard of
   // it, this is what is done, and all of it. What this page holds of that solve goes with it — its id as the page's own, a
   // push/fold notice that names it — and nothing else: another solve of the page's, a turn's or a river's, is still its own.
-  // (A start refused because that solve would not go down, LAB_STUCK, says what to do about it. The service has let go of the
-  // solve by then, so the look that follows hears that it is gone: what to do stays said, #601.)
-  function flopLost(notice = state.error === 'LAB_STUCK' ? state.error : isThree() ? 'THREE_LOST' : 'FLOP_LOST') {
+  function flopLost(notice = staysStuck() ? 'LAB_STUCK' : isThree() ? 'THREE_LOST' : 'FLOP_LOST') {
     if (!isFlop()) return;
     const lost = state.solve?.solveId ?? null;
     if (lost !== null && ownSolveId === lost) ownSolveId = null;
@@ -943,6 +946,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const again = () => (going !== null ? goOn(going, iterations) : locks ? change(() => state.spot?.spotId === spotId, () => begin({ iterations, replace, locks, basis }))
       : solve({ iterations, replace }));
     if (!started.ok) {
+      if (started.code === 'LAB_STUCK') stuckOver = state.solve?.solveId ?? null;
       if (started.code === 'LAB_OCCUPIED') {
         state.occupied = started.solve ?? {};
         // (Another solve holds the place: the one on screen was replaced, and what the views read of it goes — design 10.)
@@ -1566,11 +1570,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const back = (length) => go(state.path.slice(0, length), state.steps.slice(0, length));
   // (The class that is open is closed as it is pressed, as one of a question's answer is: nothing has to be read for that, and
   // whatever reads the node next — another view, the tab come back to, a retry — reads it without the class, #619. The node is
-  // read as before.)
+  // read as before; that says nothing to the page by itself where the values of the view without the class are on their way already.)
   function pickClass(cls) {
     if (cls !== state.detail) return go(state.path, state.steps, cls);
     Object.assign(state, { detail: null, node: state.node && { ...state.node, detail: null } });
     if (flopWanted) flopWanted = { ...flopWanted, detail: null };
+    emit();
     return go(state.path, state.steps, null);
   }
   // (`seat`: of three players, whose range `opponent` shows. The view is the two of them: another seat's range is another view.)

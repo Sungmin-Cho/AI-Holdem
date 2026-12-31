@@ -1083,6 +1083,20 @@ test('a start that found the solve before it still going down: the spot goes wit
   assert.deepEqual([page.controller.state.spot, page.controller.state.error], [null, 'FLOP_LOST']);
 });
 
+test('a flop that is gone after its first start found another solve still going down: that it is gone is what the page says (#601)', async (t) => {
+  const page = await open(t);
+  await flopSpot(page);
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_STUCK' };
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.deepEqual([page.controller.state.spot === null, page.controller.state.solve, page.status()], [false, null, labError('LAB_STUCK')]);
+  page.svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_NOT_FOUND' };
+  page.pick('flop-threads', '2');
+  await page.settled();
+  assert.deepEqual([page.controller.state.spot, page.controller.state.error], [null, 'FLOP_LOST']);
+  assert.equal(page.status(), labError('FLOP_LOST'));
+});
+
 test('a class of a flop node closed while something else has its turn: closed as it is pressed, and not open again in another view (#619)', async (t) => {
   const page = await open(t);
   await stoppedFlop(page);

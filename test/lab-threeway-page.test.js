@@ -997,6 +997,20 @@ test('the scripted solve of three stands as a real one can: measured where the s
     await anew();
     no(...at);
   }
+  // What was measured is said as it was measured, and nothing is said before that: not other gains, nor others at the same place.
+  await anew();
+  no(3, 'running', past);
+  no(3, 'running', { measuredAt: 0 });
+  no(20, 'running', { ...past, maxGainShare: 0.02 });
+  no(20, 'running', { ...past, converged: true });
+  page.svc.stand(20, 'running', past);
+  no(24, 'running', { gains: [1, 1, 1], gainShares: [0.125, 0.125, 0.125], maxGainShare: 0.125 });
+  page.svc.stand(24, 'running');
+  assert.deepEqual([says(), page.svc.solve.gains], [[24, 'running', 20, 0.012, null], past.gains]);
+  no(19, 'running');
+  page.svc.stand(40, 'running', past);
+  page.svc.stand(40, 'done');
+  assert.deepEqual([says(), page.svc.solve.gains], [[40, 'done', 40, 0.012, false], past.gains]);
   // (As it ends it is measured once more, off the twentieths: found within the goal then, it was stopped all the same.)
   await anew();
   page.svc.stand(47, 'done', { ...within, stopped: 'stopped' });
@@ -1005,7 +1019,8 @@ test('the scripted solve of three stands as a real one can: measured where the s
   await anew();
   page.svc.stand(47, 'done', { ...past, stopped: 'stopped' });
   for (const [iteration, measuredAt] of [[47, 47], [48, 47], [59, 47], [60, 60], [61, 60]]) {
-    page.svc.stand(iteration, 'running', measuredAt === 47 ? {} : past);
+    if (iteration === 48) no(48, 'running', { gains: [0.012, 0.08, 0.004], gainShares: [0.0015, 0.01, 0.0005], maxGainShare: 0.01 });
+    page.svc.stand(iteration, 'running', iteration === 60 ? past : {});
     assert.deepEqual(says(), [iteration, 'running', measuredAt, 0.012, iteration === measuredAt ? false : null]);
   }
   // One that reached the goal and goes on has it still, until the next look.
