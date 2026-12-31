@@ -3,11 +3,13 @@
 // child is one that is told what to do.
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { childSpawnOptions } from '../shared/child-spawn-options.js';
 import { labChart } from '../tools/drill-cli.js';
 import { createDrillHandler, startDrillServer } from '../tools/drill-server.js';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
@@ -672,6 +674,26 @@ test('the routes there were answer as they did, whether a batch solves or there 
   }
   assert.deepEqual(answered[1], answered[0]);
   assert.ok(answered[0][0].every(([, status]) => status < 500));
+});
+
+test('a library on a drive that is not connected is none, and is not looked for for ever', () => {
+  // In a process of its own: a search without an end would keep this one, and every test after it, from ever ending.
+  const script = `
+    import fs from 'node:fs';
+    const [module, store, dir] = process.argv.slice(1);
+    const { serviceLibrary } = await import(module);
+    const real = fs.realpathSync;
+    let asked = 0;
+    fs.realpathSync = (at, ...rest) => {
+      if (at === store) return real(at, ...rest);
+      asked += 1;
+      throw Object.assign(new Error('not there'), { code: 'ENOENT' });
+    };
+    process.stdout.write(JSON.stringify([serviceLibrary({ storeDir: store, dir }), asked > 2]));
+  `;
+  const { status, signal, stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', script,
+    new URL('../tools/library-lab.js', import.meta.url).href, fresh('store'), path.join(stores, 'none', 'library')], childSpawnOptions({ encoding: 'utf8', timeout: 30_000 }));
+  assert.deepEqual([status, signal, stdout], [0, null, '[null,true]'], stderr);
 });
 
 test('a service has a library unless one of the two folders is in the other', (t) => {

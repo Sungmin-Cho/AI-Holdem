@@ -38,7 +38,8 @@ function overlaps(one, other) {
     let at = path.resolve(folder);
     let there = true;
     for (;;) {
-      try { at = fs.realpathSync(at); break; } catch (error) { if (error?.code !== 'ENOENT') throw error; there = false; at = path.dirname(at); }
+      // (Above the uppermost there is nothing more to look for: a drive or a share that is not connected is not there itself.)
+      try { at = fs.realpathSync(at); break; } catch (error) { if (error?.code !== 'ENOENT' || path.dirname(at) === at) throw error; there = false; at = path.dirname(at); }
     }
     const ids = [];
     for (let up = at; ; up = path.dirname(up)) {
