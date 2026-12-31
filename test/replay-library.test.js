@@ -1550,8 +1550,8 @@ test('#606 a file that is gone at the look after its read is a retry only if it 
       },
     };
   };
-  for (const [fileName, options] of [[STATE_FILE, {}], [STATE_FILE, { stale: true }], [STATE_FILE, { open: 'ENOENT' }], ['hand-0001.json', {}]]) {
-    const handNo = fileName === STATE_FILE ? 2 : 1;
+  for (const [fileName, options] of [[STATE_FILE, {}], [STATE_FILE, { stale: true }], [STATE_FILE, { open: 'ENOENT' }], ['hand-0001.json', {}], ['hand-0002.json', {}]]) {
+    const handNo = fileName === 'hand-0001.json' ? 1 : 2;
     await rejectCode(library(store, goneAfterSeen(fileName, 3, options)).lib.readHand(game.gameId, handNo), 'REPLAY_BUSY');
     const never = goneAfterSeen(fileName, Infinity, options);
     await rejectCode(library(store, never).lib.readHand(game.gameId, handNo), 'REPLAY_UNAVAILABLE');
@@ -1559,6 +1559,12 @@ test('#606 a file that is gone at the look after its read is a retry only if it 
   }
   const rows = (await library(store, goneAfterSeen('hand-0001.json', 3)).lib.listHands(game.gameId)).hands;
   assert.deepEqual(rows.map((hand) => hand.unavailableCode), ['REPLAY_BUSY', null]);
+  // One miss is enough: the very first recheck finds the file, without a wait.
+  const once = goneAfterSeen(STATE_FILE, 1);
+  await rejectCode(library(store, once).lib.readHand(game.gameId, 2), 'REPLAY_BUSY');
+  const first = fakeClock();
+  await rejectCode(library(store, { clock: first, lstat: stateLooks([missing]) }).lib.readHand(game.gameId, 2), 'REPLAY_BUSY');
+  assert.deepEqual([once.clock.waits, first.waits], [0, 0]);
   // The newest hand is in the state as well: an open that misses its archive is answered from there, without waiting.
   const newest = goneAfterSeen('hand-0002.json', 3, { open: 'ENOENT' });
   assert.equal((await library(store, newest).lib.readHand(game.gameId, 2)).handNo, 2);
@@ -1696,6 +1702,12 @@ test('#606 one request waits for its absent files one second in all, and stops w
     fs.writeFileSync(temp, '{}');
     fs.utimesSync(temp, new Date(WALL - 60_000), new Date(WALL - 60_000));
   }
+  // Nor is it listed at all when the looks have already spent the second.
+  const listing = t.mock.method(fs.promises, 'opendir');
+  clock = fakeClock();
+  const spent = stateLooks([missing, (file) => { clock.pass(1100); return missing(file); }], missing);
+  await rejectCode(library(crowd, { clock, lstat: spent }).lib.readHand(full.gameId, 1), 'REPLAY_UNAVAILABLE');
+  assert.equal(listing.mock.callCount(), 0);
   clock = fakeClock();
   const real = fs.lstatSync;
   let dated = 0;

@@ -115,8 +115,8 @@ const replacedLeaf = (current) => (current && (isSafeFile(current) || isUnlinked
 const ABSENT_RECHECK_MS = 1000;
 const ABSENT_POLL_MS = 10;
 const WRITER_TEMP_FRESH_MS = 10_000;
-// Only state.json is written over in place (a hand archive is written once), so only its absence at a first look
-// can be a live writer's.
+// state.json is written over at every step; a hand archive is written when its hand ends, and again only by a
+// `resume-check` repair running beside the game. So only state.json's absence at a first look is waited for.
 const WRITER_TEMP_RE = /^state\.json\.\d+\.tmp$/;
 // What one request has waited for absent files (`tally.waitedMs`); `signal` ends its waiting.
 const patienceFor = (signal = null, tally = {}) => ({ tally, signal });
@@ -585,7 +585,7 @@ export function createReplayLibrary(storeDir, options = {}) {
     const until = began + ABSENT_RECHECK_MS - (patience.tally.waitedMs ?? 0);
     let now = look();
     if (away(now) && began < until && sameDirs()) {
-      const coming = wasThere || (fileName === 'state.json' && await beingWritten(dir, until, patience.signal));
+      const coming = wasThere || (fileName === 'state.json' && clock.now() < until && await beingWritten(dir, until, patience.signal));
       if (patience.signal?.aborted) throw aborted();
       now = look(); // the rename may have finished while the directory was listed
       while (coming && away(now) && clock.now() < until) {
