@@ -14,7 +14,7 @@ import { makeThreeway } from '../training/solver/threeway-spot.js';
 import { createLocalThreeway } from '../training/solver/threeway-split.js';
 import { THREEWAY_TREES, buildThreewayTemplates } from '../training/solver/threeway-tree.js';
 import { spec } from './helpers/solver-kernel-fixtures.mjs';
-import { EMPTY_SEAT, boardOn, cellsOf, decisionsOf, farthest, handsOf, ints, random, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { even, EMPTY_SEAT, boardOn, cellsOf, decisionsOf, farthest, handsOf, ints, random, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 
 // (Sizes at which no hand's price is one of the equities that a few hands can have: at a pot of 6 and stacks of 17 one is, and
 // rounding then decides the sign of a regret of 1e-15.)
@@ -67,11 +67,11 @@ test('with an empty seat the menus are those of the heads-up tree, also where a 
     for (const stack of [round4(bet + 2.5 * (pot + 2 * bet)), round4(bet / 0.67), 17.5]) {
       const config = { bet: [...sizes.bet], raise: [...sizes.raise], maxRaises: sizes.maxRaises, allInThreshold: 0.67, allInMaxSpr: 2.5 };
       const expected = two(buildTree({ street: 'river', pot, stack, config, deck: [] }));
-      for (const alive of [3, 5, 6]) assert.deepEqual(three(buildThreewayTemplates({ street: 'river', pot, stack, sizes: { 3: sizes, 2: sizes }, deck, alive })), expected, `${name} ${pot} ${stack} ${alive}`);
+      for (const alive of [3, 5, 6]) assert.deepEqual(three(buildThreewayTemplates({ street: 'river', pot, stacks: even(stack), sizes: { 3: sizes, 2: sizes }, deck, alive })), expected, `${name} ${pot} ${stack} ${alive}`);
     }
   }
   // Three in, `large`: after a bet of 5.88 into 7.84 there are 49 left, 2.5 times 19.6; one more fold changes nothing.
-  const built = buildThreewayTemplates({ street: 'river', pot: 7.84, stack: 54.88, sizes: THREEWAY_TREES.large, deck });
+  const built = buildThreewayTemplates({ street: 'river', pot: 7.84, stacks: even(54.88), sizes: THREEWAY_TREES.large, deck });
   const menus = three(built);
   assert.ok(menus.includes('2 fold call5.88 raise17.64 allin54.88') && menus.includes('20 fold call5.88 raise17.64 allin54.88'), menus.slice(0, 12).join('; '));
 });
@@ -85,7 +85,7 @@ for (const [street, stack, iterations, all, cards] of [['river', 17.23, 200, SEA
       const board = boardOn(street);
       const hands = [EMPTY_SEAT, EMPTY_SEAT, EMPTY_SEAT];
       seats.forEach((s, p) => { hands[s] = rangeOn(RANGES[p], board); });
-      const three = makeThreeway({ street, board: ints(board), pot: POT, stack, hands, sizes: TREE, alive: (1 << seats[0]) | (1 << seats[1]), held: 4 });
+      const three = makeThreeway({ street, board: ints(board), pot: POT, stacks: even(stack), hands, sizes: TREE, alive: (1 << seats[0]) | (1 << seats[1]), held: 4 });
       const two = prepareKernelSpot(spec({ street, board, pot: POT, stack, ranges: RANGES, tree: HEADS_UP_TREE }));
       const ours = createLocalThreeway({ spot: three });
       const theirs = createLocalSolver({ spot: two });
@@ -127,7 +127,7 @@ for (const [street, stack, iterations, all, cards] of [['river', 17.23, 200, SEA
 
 test('what stands in the cells of a hand that holds a dealt card changes nothing', () => {
   const board = boardOn('turn');
-  const three = makeThreeway({ street: 'turn', board: ints(board), pot: POT, stack: 9.11, hands: [0, 1, 1].map((p) => rangeOn(RANGES[p], board)), sizes: TREE });
+  const three = makeThreeway({ street: 'turn', board: ints(board), pot: POT, stacks: even(9.11), hands: [0, 1, 1].map((p) => rangeOn(RANGES[p], board)), sizes: TREE });
   const [clean, other] = [0, 1].map(() => createLocalThreeway({ spot: three }));
   for (let it = 0; it < 3; it += 1) { clean.solver.iterate(); other.solver.iterate(); }
   const [mine, theirs] = [clean.pages(), other.pages()];
@@ -158,7 +158,7 @@ function passivePair(seats) {
   const ranges = [{ AA: 1, KQs: 1, T9s: 0.5, 99: 0.25, 77: 0.7 }, { QQ: 1, AKs: 1, '97s': 1, 55: 1, 44: 0.75 }];
   const hands = [LOSER, LOSER, LOSER];
   seats.forEach((s, p) => { hands[s] = rangeOn(ranges[p], board); });
-  const three = makeThreeway({ street: 'river', board: ints(board), pot: POT, stack: STACK, hands, sizes: TREE, passive: third });
+  const three = makeThreeway({ street: 'river', board: ints(board), pot: POT, stacks: even(STACK), hands, sizes: TREE, passive: third });
   const two = prepareKernelSpot(spec({ street: 'river', board, pot: POT, stack: STACK, ranges, tree: HEADS_UP_TREE }));
   return { three, two, third };
 }
@@ -208,7 +208,7 @@ test('the same game solved apart by the two solvers comes to the same values', (
 const KUHN_BOARD = ['2c', '7d', '9h', '3s', '5c'];
 const KUHN_HANDS = ['JsJh', 'QsQh', 'KsKh', 'AsAh'];
 const KUHN_SIZES = { 3: { bet: [1 / 3], raise: [], maxRaises: 0 }, 2: { bet: [1 / 3], raise: [], maxRaises: 0 } };
-const kuhnSpot = () => makeThreeway({ street: 'river', board: ints(KUHN_BOARD), pot: 3, stack: 1, hands: [0, 1, 2].map(() => handsOf(KUHN_HANDS)), sizes: KUHN_SIZES });
+const kuhnSpot = () => makeThreeway({ street: 'river', board: ints(KUHN_BOARD), pot: 3, stacks: even(1), hands: [0, 1, 2].map(() => handsOf(KUHN_HANDS)), sizes: KUHN_SIZES });
 // The paper's situations of each player by the betting before it (K check, B bet, F fold, C call).
 const SITUATIONS = [{ '': 1, KKB: 2, KBF: 3, KBC: 4 }, { K: 1, B: 2, KKBF: 3, KKBC: 4 }, { KK: 1, KB: 2, BF: 3, BC: 4 }];
 const LETTER = { check: 'K', fold: 'F', call: 'C', bet: 'B', allin: 'B' };

@@ -7,7 +7,7 @@ import { createLocalThreeway } from '../training/solver/threeway-split.js';
 import { makeThreeway, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES } from '../training/solver/threeway-tree.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
-import { cellsOf, decisionsOf, farthest, handsOf, ints, measuredSpec, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { even, cellsOf, decisionsOf, farthest, handsOf, ints, measuredSpec, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 import { slowThreeway } from './helpers/solver-threeway-reference.mjs';
 
 const LOW = ['8s', '3d', '4c', '7h', '2s'];
@@ -58,10 +58,18 @@ function fewOf(count, seed) {
 const CHANCE = { river: [1], turn: [1, 52 - 4 - 6], flop: [1, 52 - 3 - 6, (52 - 3 - 6) * (52 - 4 - 6)] };
 // On the flop everyone is all in with any bet: the smallest three-street game there is.
 for (const [name, street, tree, stack, iterations, utility, other = null] of [['river', 'river', 'large', 23.7, 5, null], ['river in prizes', 'river', 'medium', 6.1, 5, ICM], ['turn', 'turn', 'medium', 6.1, 4, null],
-  ['turn in prizes', 'turn', 'small', 6.1, 4, ICM], ['flop', 'flop', 'small', 2.63, 1, null], ['hands that hardly meet', 'turn', 'small', 17.5, 2, ICM, () => fewOf(7, 23)]]) {
+  ['turn in prizes', 'turn', 'small', 6.1, 4, ICM], ['flop', 'flop', 'small', 2.63, 1, null], ['hands that hardly meet', 'turn', 'small', 17.5, 2, ICM, () => fewOf(7, 23)],
+  // With a side pot, each player in turn the one with less. (A flop takes long and has every seat, but not every seat in both.)
+  ...[0, 1, 2].flatMap((short) => [['river', 'large', 2.2, 23.7, 4], ['river', 'medium', 3.3, 8.1, 5], ['turn', 'small', 2.4, 6.1, 2], ['flop', 'small', 1.2, 2.63, 1]].flatMap(([street, tree, less, more, iterations]) => (street !== 'flop' ? [false, true] : [short > 0]).map((icm) => {
+    const stacks = [0, 1, 2].map((p) => (p === short ? less : more));
+    // (Each has put in something else before, and one has more than anybody can call.)
+    const behind = [...stacks.map((x, p) => (p === (short + 1) % 3 ? x + 3.2 : x)), 14, 3];
+    const utility = { kind: 'icm', stacks: behind, starts: behind.map((x, seat) => Math.round((x + [2.5, 2.7, 2.23, 0.5, 0][seat]) * 1e4) / 1e4), payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
+    return [`${street}, ${tree}, a side pot over player ${short}${icm ? ' in prizes' : ''}`, street, tree, null, iterations, icm ? utility : null, () => ({ stacks })];
+  })))]) {
   test(`every regret, sum, value and gain is that of counting the deals one by one: ${name}`, () => {
     const board = LOW.slice(0, { flop: 3, turn: 4, river: 5 }[street]);
-    const spot = makeThreeway({ street, board: ints(board), pot: POT, stack, hands: HANDS[street], sizes: THREEWAY_TREES[tree], utility, ...other?.() });
+    const spot = makeThreeway({ street, board: ints(board), pot: POT, stacks: even(stack ?? 1), hands: HANDS[street], sizes: THREEWAY_TREES[tree], utility, ...other?.() });
     const slow = slowThreeway(spot);
     assert.ok(Math.abs(slow.weight - spot.triples) <= 1e-12);
     const { solver, pages } = createLocalThreeway({ spot });
@@ -109,7 +117,7 @@ test('in prizes a player gains what a better answer is worth', () => {
   // Three players of 5 BB with 2.5 in and prizes of 60 and 40: aces against kings and queens, everyone checks. The aces have
   // the pot (10 chips, the others 2.5) and would have more all in, if the kings call and the queens fold.
   const UTILITY = { kind: 'icm', stacks: [2.5, 2.5, 2.5], starts: [5, 5, 5], payouts: [6000, 4000], seats: [0, 1, 2] };
-  const spot = makeThreeway({ street: 'river', board: ints(LOW), pot: 7.5, stack: 2.5, hands: [handsOf(['AsAd']), handsOf(['KsKd']), handsOf(['QsQd'])], sizes: THREEWAY_TREES.small, utility: UTILITY });
+  const spot = makeThreeway({ street: 'river', board: ints(LOW), pot: 7.5, stacks: even(2.5), hands: [handsOf(['AsAd']), handsOf(['KsKd']), handsOf(['QsQd'])], sizes: THREEWAY_TREES.small, utility: UTILITY });
   const { solver, pages } = createLocalThreeway({ spot });
   for (const [key, { address, player, actions }] of decisionsOf(spot)) {
     const calls = player === 1 && key.includes('allin');
@@ -128,7 +136,7 @@ test('in prizes a player gains what a better answer is worth', () => {
 test('a hand that holds the card dealt brings nothing up from under it', () => {
   // The first player has one hand, and it holds the ace of spades: with that card dealt there is nothing below for it, whatever
   // stands in its cells there; with the others the pot is its by a bet that is called.
-  const spot = makeThreeway({ street: 'turn', board: ints(LOW.slice(0, 4)), pot: POT, stack: 6.1, hands: [handsOf(['AsAd']), handsOf(['KsKd', 'AhQh'], [1, 0.7]), handsOf(['QsQd', 'JhTh'])], sizes: THREEWAY_TREES.medium });
+  const spot = makeThreeway({ street: 'turn', board: ints(LOW.slice(0, 4)), pot: POT, stacks: even(6.1), hands: [handsOf(['AsAd']), handsOf(['KsKd', 'AhQh'], [1, 0.7]), handsOf(['QsQd', 'JhTh'])], sizes: THREEWAY_TREES.medium });
   const { solver, pages } = createLocalThreeway({ spot });
   for (let it = 0; it < 4; it += 1) solver.iterate();
   const before = solver.gains();
@@ -157,7 +165,7 @@ test('where all three always tie, a check and a bet that is called are worth the
   const lists = [[{ 22: 1 }, { A9s: 1 }, { '92o': 1 }], [{ 22: 1 }, { A9s: 0.7 }, { '92o': 0.3 }], [{ A2s: 1 }, { AA: 1 }, { 22: 1, K2s: 1, Q2s: 1 }], [{ A2s: 0.9 }, { AA: 0.37 }, { 22: 0.11, K2s: 1, Q2s: 0.6 }]];
   for (const utility of [null, ICM]) for (const ranges of lists) for (const turn of [0, 1, 2]) {
     const hands = [0, 1, 2].map((p) => rangeOn(ranges[(p + turn) % 3], royal));
-    const spot = makeThreeway({ street: 'river', board: ints(royal), pot: POT, stack: 6.1, hands, sizes: THREEWAY_TREES.small, utility });
+    const spot = makeThreeway({ street: 'river', board: ints(royal), pot: POT, stacks: even(6.1), hands, sizes: THREEWAY_TREES.small, utility });
     const { solver, pages } = createLocalThreeway({ spot });
     // The two others check, and call whatever is bet.
     for (const { address, player, actions } of decisionsOf(spot).values()) {
@@ -179,7 +187,7 @@ test('a hand that the others can hardly meet plays by the deals there are', () =
   const text = ['As', 'Ah', 'Ks', 'Kh', 'Qs'];
   const aces = Object.fromEntries(HAND_CLASSES.filter((cls) => cls[0] === 'A').map((cls) => [cls, 1]));
   const hands = [rangeOn({ AA: 1, 22: 0.0001 }, text), rangeOn({ ...aces, KJs: 0.0001 }, text), rangeOn({ ...aces, KTs: 0.0001 }, text)];
-  const spot = makeThreeway({ street: 'river', board: ints(text), pot: 9, stack: 1, hands, sizes: THREEWAY_TREES.small });
+  const spot = makeThreeway({ street: 'river', board: ints(text), pot: 9, stacks: even(1), hands, sizes: THREEWAY_TREES.small });
   const i = Array.from(hands[0].c1).findIndex((card) => cardStr(card)[0] === 'A');
   const { solver, pages } = createLocalThreeway({ spot });
   const slow = slowThreeway(spot);

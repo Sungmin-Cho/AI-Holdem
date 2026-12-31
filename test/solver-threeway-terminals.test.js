@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { HAND_CLASSES, cardInt, cardStr, scoreCards } from '../shared/poker-eval.js';
 import { atLeast, createTerminals, terminalBytes, tripleMass } from '../training/solver/threeway-terminals.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
-import { handsOf, ints, random, rangeOn } from './helpers/solver-threeway-fixtures.mjs';
+import { even, handsOf, ints, random, rangeOn } from './helpers/solver-threeway-fixtures.mjs';
+import { takenBack } from './helpers/solver-threeway-reference.mjs';
 
 const without = (board) => Array.from({ length: 52 }, (_, card) => card).filter((card) => !board.includes(card));
 
@@ -530,14 +531,14 @@ test('the arrays of the ends take the memory that is said, to the byte', () => {
   const hands = [12, 30, 7].map((count) => randomHands(rnd, without(ints(['Ks', '9d', '4c', '7h', '2s'])), count));
   const kinds = ['Float64Array', 'Int32Array', 'Uint8Array', 'Uint16Array'];
   const real = Object.fromEntries(kinds.map((kind) => [kind, globalThis[kind]]));
-  for (const general of [false, true]) {
+  for (const [general, sided] of [[false, false], [false, true], [true, false], [true, true]]) {
     let made = 0;
     let terminals;
     // Every typed array that is made meanwhile is counted.
     for (const kind of kinds) globalThis[kind] = class extends real[kind] { constructor(...given) { super(...given); made += this.byteLength; } };
-    try { terminals = createTerminals({ hands, board: ints(['Ks', '9d', '4c', '7h', '2s']), general }); } finally { Object.assign(globalThis, real); }
+    try { terminals = createTerminals({ hands, board: ints(['Ks', '9d', '4c', '7h', '2s']), general, sided }); } finally { Object.assign(globalThis, real); }
     assert.ok(made > 0);
-    assert.equal(terminalBytes(30, general), made, `${general}`);
+    assert.equal(terminalBytes(30, general, sided), made, `${general} ${sided}`);
     // A strength table is its columns and nothing else.
     const columns = terminals.tableFor([]).flatMap(({ order, strength, c1, c2, below, above }) => [order, strength, c1, c2, ...below, ...above].filter(Boolean));
     assert.equal(terminals.tableBytes, sum(columns.map(({ byteLength }) => byteLength)));
@@ -546,32 +547,50 @@ test('the arrays of the ends take the memory that is said, to the byte', () => {
 
 // ------------------------------------------------------------ values
 test('chips: what each has at an end, and nothing made or lost', () => {
-  const model = threewayModel({ pot: 9, stack: 20 });
+  const model = threewayModel({ pot: 9, stacks: even(20) });
   // Players 0 and 2 put in 5 each, player 1 folded with 2 in: 21 in the middle.
-  assert.deepEqual([0, 1, 2].map((p) => model.value(p, [5, 2, 5], 1)), [-3 - 5 + 21, -3 - 2, -3 - 5]);
-  assert.deepEqual([0, 1, 2].map((p) => model.value(p, [5, 2, 5], 5)), [-3 - 5 + 10.5, -5, -3 - 5 + 10.5]);
-  assert.deepEqual([0, 1, 2].map((p) => model.value(p, [5, 5, 5], 7)), [0, 0, 0]);
+  assert.deepEqual([0, 1, 2].map((p) => model.value(p, [5, 2, 5], 1, 1)), [-3 - 5 + 21, -3 - 2, -3 - 5]);
+  assert.deepEqual([0, 1, 2].map((p) => model.value(p, [5, 2, 5], 5, 5)), [-3 - 5 + 10.5, -5, -3 - 5 + 10.5]);
+  assert.deepEqual([0, 1, 2].map((p) => model.value(p, [5, 5, 5], 7, 7)), [0, 0, 0]);
   assert.deepEqual([0, 1, 2].map((p) => model.potValue(p)), [9, 9, 9]);
   assert.equal(model.bound, 69);
   // An empty seat: the two others start from half the pot, and it has nothing.
-  const two = threewayModel({ pot: 9, stack: 20, alive: 5 });
-  assert.deepEqual([0, 1, 2].map((p) => two.value(p, [5, 0, 5], 4)), [-9.5, 0, 9.5]);
+  const two = threewayModel({ pot: 9, stacks: even(20), alive: 5 });
+  assert.deepEqual([0, 1, 2].map((p) => two.value(p, [5, 0, 5], 4, 4)), [-9.5, 0, 9.5]);
 });
 
 // Prizes of 60 and 40 (per cent) for three players of 5 BB who are all in for 2.5 more after putting in 2.5 each. All the
 // chips are 15 BB and all the prizes 10000, so a prize of x is worth 15 x / 10000 BB, and the start (each a third) 5 BB.
 const UTILITY = { kind: 'icm', stacks: [2.5, 2.5, 2.5], starts: [5, 5, 5], payouts: [6000, 4000], seats: [0, 1, 2] };
 const near = (list, expected, what) => list.forEach((value, k) => assert.ok(Math.abs(value - expected[k]) <= 1e-12, `${what}: ${list} for ${expected}`));
-const valuesOf = (model, commit, W) => [0, 1, 2].map((p) => model.value(p, commit, W));
+const valuesOf = (model, commit, W) => [0, 1, 2].map((p) => model.value(p, commit, 7, W));
+/** Every way an end can be with these amounts put in: { alive, W, V, back }, by who is in and how strong each hand is (`back`: takenBack). */
+function outcomesOf(pot, commit) {
+  const found = [];
+  const levels = [-1, 0, 1, 2];
+  for (const a of levels) for (const b of levels) for (const c of levels) {
+    const strength = [a, b, c];
+    const seats = [0, 1, 2].filter((p) => strength[p] >= 0);
+    const most = Math.max(...commit);
+    // Whoever put in the most is still in, and where three are in the two who put in more than the third put in the same.
+    if (seats.length === 0 || !seats.some((p) => commit[p] === most)) continue;
+    const least = Math.min(...seats.map((p) => commit[p]));
+    const deep = seats.filter((p) => commit[p] > least);
+    if (deep.length === 2 && commit[deep[0]] !== commit[deep[1]]) continue;
+    const best = (among) => { const top = Math.max(...among.map((p) => strength[p])); return sum(among.filter((p) => strength[p] === top).map((p) => 1 << p)); };
+    found.push({ alive: sum(seats.map((p) => 1 << p)), W: best(seats), V: deep.length === 2 ? best(deep) : 0, back: takenBack(pot, commit, strength) });
+  }
+  return found;
+}
 
 test('prizes: two players who go out in one hand share the places below the winner by the stacks they began it with', () => {
   const pot = 7.5;
   const all = [2.5, 2.5, 2.5];
   // The same stacks: second and third share 40 and 0.
-  near(valuesOf(threewayModel({ pot, stack: 2.5, utility: UTILITY }), all, 1), [9 - 5, 3 - 5, 3 - 5], 'equal stacks');
+  near(valuesOf(threewayModel({ pot, stacks: even(2.5), utility: UTILITY }), all, 1), [9 - 5, 3 - 5, 3 - 5], 'equal stacks');
   // One began the hand with more, and has as much behind now (the others put in less before): it is second.
   const more = { ...UTILITY, starts: [4.5, 6, 4.5] };
-  const model = threewayModel({ pot, stack: 2.5, utility: more });
+  const model = threewayModel({ pot, stacks: even(2.5), utility: more });
   near(valuesOf(model, all, 1), [9 - 5, 6 - 5, 0 - 5], 'the larger stack is second');
   near(valuesOf(model, all, 2), [3 - 5, 9 - 5, 3 - 5], 'and the two others share its loss');
   // All three with the same hand have what they started the subgame with; two of them share 7.5 each with the third out.
@@ -580,7 +599,7 @@ test('prizes: two players who go out in one hand share the places below the winn
   // Nobody goes out: 5 and 2.5 and 7.5 of 15 chips; first by the chips, second behind each other winner by what is left.
   const ends = [5, 2.5, 7.5].map((chips) => chips / 15);
   const second = ends.map((x, p) => sum(ends.map((y, w) => (w === p ? 0 : (y * x) / (1 - y)))));
-  near(valuesOf(threewayModel({ pot: 5, stack: 2.5, utility: { ...UTILITY, stacks: [5, 2.5, 2.5] } }), [0, 0, 0], 4),
+  near(valuesOf(threewayModel({ pot: 5, stacks: even(2.5), utility: { ...UTILITY, stacks: [5, 2.5, 2.5] } }), [0, 0, 0], 4),
     ends.map((x, p) => 15 * (0.6 * x + 0.4 * second[p])).map((worth, p) => {
       const start = [5 + 5 / 3, 2.5 + 5 / 3, 2.5 + 5 / 3].map((chips) => chips / 15);
       return worth - 15 * (0.6 * start[p] + 0.4 * sum(start.map((y, w) => (w === p ? 0 : (y * start[p]) / (1 - y)))));
@@ -600,7 +619,7 @@ test('prizes: what the pot is worth is worked out for each player', () => {
   const starts = [7.5, 14.5, 5, 8, 30];
   const payouts = [5000, 3000, 2000];
   for (const seats of [[0, 1, 2], [2, 0, 1], [1, 2, 0]]) {
-    const model = threewayModel({ pot, stack: 2.5, utility: { kind: 'icm', stacks: behind, starts, payouts, seats } });
+    const model = threewayModel({ pot, stacks: even(2.5), utility: { kind: 'icm', stacks: behind, starts, payouts, seats } });
     // With all of it, less with the two others sharing it.
     const expected = seats.map((seat) => (sum(starts) / 10000) * (prizeOf(behind.map((chips, k) => chips + (k === seat ? pot : 0)), payouts, seat)
       - prizeOf(behind.map((chips, k) => chips + (seats.includes(k) && k !== seat ? pot / 2 : 0)), payouts, seat)));
@@ -619,7 +638,7 @@ test('prizes: a table of three splits the same money whatever happens; the pot i
     const starts = behind.map((stack, k) => Math.round((stack + put[k]) * 100) / 100);
     const order = [2, 0, 1];
     const stack = Math.min(behind[0], behind[1], behind[2]);
-    const model = threewayModel({ pot: sum(put), stack, utility: { kind: 'icm', stacks: behind, starts, payouts: seats > 4 ? [5000, 3000, 2000] : [6500, 3500], seats: order } });
+    const model = threewayModel({ pot: sum(put), stacks: even(stack), utility: { kind: 'icm', stacks: behind, starts, payouts: seats > 4 ? [5000, 3000, 2000] : [6500, 3500], seats: order } });
     assert.ok(Math.abs(model.bound - sum(starts)) <= 1e-9);
     for (const amount of [0, stack / 2, stack].map((bet) => Math.round(bet * 1e4) / 1e4)) {
       const commit = [amount, amount, amount];
@@ -628,7 +647,7 @@ test('prizes: a table of three splits the same money whatever happens; the pot i
         values.forEach((value) => assert.ok(Math.abs(value) <= model.bound));
         if (seats === 3) assert.ok(Math.abs(sum(values)) <= 1e-10, `${values}`);
       }
-      for (const p of [0, 1, 2]) for (const q of [0, 1, 2]) if (q !== p) assert.ok(model.value(p, commit, 1 << p) > model.value(p, commit, (1 << p) | (1 << q)));
+      for (const p of [0, 1, 2]) for (const q of [0, 1, 2]) if (q !== p) assert.ok(model.value(p, commit, 7, 1 << p) > model.value(p, commit, 7, (1 << p) | (1 << q)));
     }
     for (const p of [0, 1, 2]) assert.ok(model.potValue(p) > 0);
   }
@@ -645,16 +664,14 @@ test('prizes: two ends are no further apart than the largest stack there can be 
   ];
   const spread = spots.map(({ pot, stack, starts, behind, payouts }) => {
     assert.ok(Math.abs(sum(starts) - sum(behind) - pot) <= 1e-9, 'every chip of the pot came from a seat');
-    const model = threewayModel({ pot, stack, utility: { kind: 'icm', stacks: behind, starts, payouts, seats: [0, 1, 2] } });
+    const model = threewayModel({ pot, stacks: even(stack), utility: { kind: 'icm', stacks: behind, starts, payouts, seats: [0, 1, 2] } });
     const values = [[], [], []];
     let largest = 0;
     const amounts = [0, stack / 2, stack];
-    for (const a of amounts) for (const b of amounts) for (const c of amounts) for (let W = 1; W < 8; W += 1) {
+    for (const a of amounts) for (const b of amounts) for (const c of amounts) for (const { alive, W, V, back } of outcomesOf(pot, [a, b, c])) {
       const commit = [a, b, c];
-      const winners = [0, 1, 2].filter((p) => (W >> p) & 1);
-      const share = (pot + a + b + c) / winners.length;
-      largest = Math.max(largest, ...behind.map((chips, seat) => (seat > 2 ? chips : chips - commit[seat] + (winners.includes(seat) ? share : 0))));
-      for (const p of [0, 1, 2]) values[p].push(model.value(p, commit, W));
+      largest = Math.max(largest, ...behind.map((chips, seat) => (seat > 2 ? chips : chips - commit[seat] + back[seat])));
+      for (const p of [0, 1, 2]) values[p].push(model.value(p, commit, alive, W, V));
     }
     const apart = Math.max(...values.map((list) => Math.max(...list) - Math.min(...list)));
     assert.ok(apart <= largest * (1 + 1e-9), `${apart} apart, ${largest} at the most`);
@@ -665,15 +682,16 @@ test('prizes: two ends are no further apart than the largest stack there can be 
 
 test('prizes: an amount that is no whole unit is not rounded to one', () => {
   // A unit is 0.00005 big blinds: every amount of four decimals lies on one, a fiftieth of a unit more does not.
-  const model = threewayModel({ pot: 9, stack: 11, utility: { kind: 'icm', stacks: [11, 11.5, 30, 4], starts: [14, 14.5, 33, 4], payouts: [6500, 3500], seats: [0, 1, 2] } });
-  assert.ok(model.value(0, [3.0001, 3.0001, 0], 1) > model.value(0, [3, 3, 0], 1));
-  assert.throws(() => model.value(0, [3.000001, 3, 0], 1), { code: 'SOLVER_INTERNAL' });
+  const model = threewayModel({ pot: 9, stacks: even(11), utility: { kind: 'icm', stacks: [11, 11.5, 30, 4], starts: [14, 14.5, 33, 4], payouts: [6500, 3500], seats: [0, 1, 2] } });
+  assert.ok(model.value(0, [3.0001, 3.0001, 0], 3, 1) > model.value(0, [3, 3, 0], 3, 1));
+  assert.throws(() => model.value(0, [3.000001, 3, 0], 3, 1), { code: 'SOLVER_INTERNAL' });
 });
 
 test('prizes for first place alone are the chips', () => {
   const pot = 9;
-  const [icm, chips] = [threewayModel({ pot, stack: 11, utility: { kind: 'icm', stacks: [11, 11.5, 30, 4], starts: [14, 14.5, 33, 4], payouts: [10000], seats: [0, 1, 2] } }), threewayModel({ pot, stack: 11 })];
-  for (const commit of [[0, 0, 0], [3, 3, 1], [11, 11, 11]]) for (let W = 1; W < 8; W += 1) for (const p of [0, 1, 2]) {
-    assert.ok(Math.abs(icm.value(p, commit, W) - chips.value(p, commit, W)) <= 1e-11, `${commit} ${W} ${p}`);
+  const [icm, chips] = [threewayModel({ pot, stacks: even(11), utility: { kind: 'icm', stacks: [11, 11.5, 30, 4], starts: [14, 14.5, 33, 4], payouts: [10000], seats: [0, 1, 2] } }), threewayModel({ pot, stacks: even(11) })];
+  for (const commit of [[0, 0, 0], [3, 3, 1], [11, 11, 11], [2, 7, 7], [7, 2, 0]]) for (const { alive, W, V, back } of outcomesOf(pot, commit)) for (const p of [0, 1, 2]) {
+    assert.ok(Math.abs(icm.value(p, commit, alive, W, V) - chips.value(p, commit, alive, W, V)) <= 1e-11, `${commit} ${alive} ${W} ${V} ${p}`);
+    assert.ok(Math.abs(chips.value(p, commit, alive, W, V) - (back[p] - commit[p] - pot / 3)) <= 1e-11, `${commit} ${alive} ${W} ${V} ${p}`);
   }
 });

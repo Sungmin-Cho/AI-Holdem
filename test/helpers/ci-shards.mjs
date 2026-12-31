@@ -125,8 +125,9 @@ export const NAMED = {
     // it is in services, which goes from 26.2 / 26.2 to 27.6 / 28.6. The hot loops' files above came the same day: with them and these
     // twelve recovery is about 31.5 / 33.3 | 27.9 / 35.4 (Windows Node 20 | 22, median / max) over the runs named at loop, and loop-b would
     // be about 28.9 / 34.2 | 29.9 / 35.7 with these in it.
+    // solver-threeway-reference left for study-c at #523.
     'lab-solver-threeway.test.js', 'lab-threeway-job.test.js', 'lab-threeway-service.test.js', 'solver-threeway-headsup.test.js', 'solver-threeway-limits.test.js', 'solver-threeway-oracle.test.js',
-    'solver-threeway-presets.test.js', 'solver-threeway-properties.test.js', 'solver-threeway-reference.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
+    'solver-threeway-presets.test.js', 'solver-threeway-properties.test.js', 'solver-threeway-solution.test.js', 'solver-threeway-spot.test.js',
     'solver-threeway-terminals.test.js'],
   // The ninth Windows shard (#470), filled with room for the files that are about to land. lab-service was hashed into
   // study-b (2.5 min on Windows). lab-solver-process (#445): the solver child's relay and lifetime with real processes,
@@ -142,7 +143,10 @@ export const NAMED = {
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'lab-solver-process.test.js',
     'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js',
     // study-version-service (#446): the numbers are at study-restart in loop-c.
-    'study-version-service.test.js'],
+    'study-version-service.test.js',
+    // solver-threeway-reference (#521) came from recovery at #523: with the spots that have a side pot it takes about twice as long (37 s
+    // on the dev machine), and recovery has been over 35 min on Windows Node 22.
+    'solver-threeway-reference.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;

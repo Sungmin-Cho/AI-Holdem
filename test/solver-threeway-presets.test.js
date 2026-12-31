@@ -14,6 +14,7 @@ import { editedThreewayContext, threewayPresetKeys, threewayPresetOptions, three
 import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES, threewayShape } from '../training/solver/threeway-tree.js';
 import { chartOf } from './helpers/solver-kernel-fixtures.mjs';
+import { even } from './helpers/solver-threeway-fixtures.mjs';
 
 const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
 const CARDS = { flop: 3, turn: 4, river: 5 };
@@ -60,7 +61,7 @@ test('the pot has the three calls, a folded small blind and the ante, and the pl
   // 0.025 big blinds are left: still a spot.
   const { spec } = made({ opener: 'BTN', caller: 'SB', depth: 5, flopLine: 'bet33-call' });
   assert.deepEqual([spec.pot, spec.stacks], [14.925, [0.025, 0.025, 0.025]]);
-  assert.equal(prepareThreewaySpot(spec).stack, 0.025);
+  assert.deepEqual(prepareThreewaySpot(spec).stacks, even(0.025));
   // The big blind that paid an ante has a big blind less than the others: they leave that much betting out, and it is said.
   assert.deepEqual([{}, { ante: 'bb' }].map((change) => prepareThreewaySpot(made({ street: 'river', ...change }).spec).approximate), [{ sidePot: false }, { sidePot: true }]);
 });
@@ -201,7 +202,7 @@ const sized = new Map();
 function solvable(street, { pot, stacks }, tree) {
   const stack = Math.min(...stacks);
   const key = `${street} ${pot} ${stack} ${tree}`;
-  if (!sized.has(key)) sized.set(key, limits.threewayHands({ street, tree, ends: threewayShape({ street, pot, stack, tree }).ends }) > 0);
+  if (!sized.has(key)) sized.set(key, limits.threewayHands({ street, tree, ends: threewayShape({ street, pot, stacks: even(stack), tree }).ends }) > 0);
   return sized.get(key);
 }
 const round4 = (x) => Math.round(x * 10_000) / 10_000;
