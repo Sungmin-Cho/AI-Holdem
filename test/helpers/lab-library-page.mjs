@@ -31,7 +31,7 @@ export function libraryService({ presets = PRESETS, capabilities = { labLibrary:
   const no = (code, extra = {}) => ({ ok: false, code, ...extra });
   const kept = new Map();
   const at = { status: { ...STATUS }, holder: null, same: true, begun: [] };
-  const lab = createLibraryLab({ store: { read: (hash) => kept.get(hash) ?? null, stamp: (hash) => (kept.has(hash) ? 'there' : null) }, codeSame: () => at.same, chartOf: labChart,
+  let lab = createLibraryLab({ store: { read: (hash) => kept.get(hash) ?? null, stamp: (hash) => (kept.has(hash) ? 'there' : null) }, codeSame: () => at.same, chartOf: labChart,
     start: ({ items: given }) => { at.begun.push(given.length); at.status = { ...STATUS, total: given.length }; return { status: () => at.status, wanted() {}, stop: async () => { if (['running', 'waiting'].includes(at.status.state)) at.status = { ...at.status, state: 'stopped', code: 'USER', leftMs: 0 }; } }; } });
   // What it does, and what of that is said: a refusal by its code and what goes with it, and nothing while the gate is closed.
   const said = (act) => async (body, query, svc) => {
@@ -67,6 +67,8 @@ export function libraryService({ presets = PRESETS, capabilities = { labLibrary:
     return reply;
   };
   svc.lib = Object.assign(at, { lab,
+    // Let go of once a test is over: the runner keeps what a test hung its ends on, and the items a lab lists are some thirty megabytes.
+    done() { lab?.close(); lab = null; at.lab = null; },
     // Until every file was read.
     async known() { while (lab.overview().checking) await new Promise((resolve) => { setImmediate(resolve); }); },
     // A flop of a configuration whose file is gone.
@@ -80,6 +82,7 @@ export function libraryService({ presets = PRESETS, capabilities = { labLibrary:
 /** The page on the library's tab. */
 export async function libraryTab(t, options = {}) {
   const page = await open(t, { svc: options.svc ?? libraryService(options) });
+  t.after(() => page.svc.lib.done());
   const lib = () => page.controller.state.lib;
   const buttons = () => [...page.$('lab-view').querySelectorAll('button')];
   Object.assign(page, { lib, buttons, runLine: () => page.$('lib-line').textContent, notes: () => page.$('lib-notes').textContent,
