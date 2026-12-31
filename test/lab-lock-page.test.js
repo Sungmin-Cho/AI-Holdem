@@ -835,6 +835,31 @@ test('why a lock was refused goes with a cover also when the paint after it fail
     assert.equal(line.textContent.includes(words), false, `${refusal.reason}: gone though no paint got through`);
     mend();
   }
+  // So it does once another change let go of it, when no paint since has taken it off the screen: what is painted counts.
+  {
+    const refusal = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-unreached' };
+    const page = await open(t, { svc: lockService() });
+    await riverSolved(page);
+    lockButton(page).click();
+    await page.settled();
+    write(page, ['100', '0']);
+    page.svc.refusals['/api/lab/solve'] = refusal;
+    page.press('고정하고 다시 풀기');
+    await page.settled();
+    const line = page.$('lab-status');
+    const words = labError(refusal.code, refusal);
+    delete page.svc.refusals['/api/lab/solve'];
+    const held = page.svc.hold('/api/lab/solve');
+    const mend = page.breakPaint('lab-status');
+    page.$('solve-more').click();
+    await held.reached;
+    assert.deepEqual([page.controller.state.spotRefused, line.textContent.includes(words)], [null, true]);
+    page.hide();
+    assert.equal(line.textContent.includes(words), false, 'gone with the cover');
+    held.go();
+    await page.settled();
+    mend();
+  }
   // A refusal that stays under a cover stays where it is, whatever the paint does.
   const page = await open(t, { svc: lockService() });
   await riverSolved(page);

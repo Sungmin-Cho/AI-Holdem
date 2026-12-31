@@ -2098,6 +2098,43 @@ test('a service that says it has the views and leaves their values out of its an
   }
 });
 
+test('a service that leaves out the values of the open class\'s combos alone: the classes\' are shown, and beside them that the rest is not there, with the way to ask again (#596)', async (t) => {
+  const words = `${LAB_VIEWS_MISSED_KO} ${labError('NOT_FOUND')}`;
+  for (const [view, part] of [['EV', 'extra'], ['에퀴티', 'equity']]) for (const line of ['spot', 'played', 'rare']) {
+    if (line === 'rare' && part === 'extra') continue; // (of a line that rare the EV view has nothing)
+    const said = `${view} ${line}`;
+    const svc = line === 'played' ? playedService('turn') : viewsService();
+    const whole = svc.answers['/api/lab/node'];
+    let given = 0;
+    let least = 0; // (from this answer on it gives them after all)
+    svc.answers['/api/lab/node'] = (body, query) => {
+      const answer = whole(body, query);
+      if (line === 'rare' && answer.node?.kind === 'decision') answer.node = { ...answer.node, reached: false, lineShare: 0.0004, overall: null, classes: [], opponent: [], actions: answer.node.actions.map((action) => ({ ...action, supported: false })) };
+      given += 1;
+      if (given < least && answer[part]) answer[part] = { ...answer[part], detail: undefined };
+      return answer;
+    };
+    const page = line === 'played' ? await comparedPlayed(t, 'turn', svc) : await open(t, { svc });
+    if (line !== 'played') await riverSolved(page);
+    page.press(view);
+    await page.settled();
+    assert.equal(page.view().includes(words), false, `${said}: all there`);
+    const before = given;
+    least = before + 3;
+    await page.controller.select('AA');
+    await page.settled();
+    assert.equal(given, before + 1, `${said}: asked once`);
+    assert.ok(page.$('lab-view').querySelector(`[data-lab-cell$=":${view === 'EV' ? 'ev' : 'equity'}:AA"]`), `${said}: the classes`);
+    assert.ok(page.view().includes(words), `${said}: ${page.view()}`);
+    page.press(LAB_READ_AGAIN_KO);
+    await page.settled();
+    assert.deepEqual([given, page.view().includes(words)], [before + 2, true], `${said}: asked again, once`);
+    page.press(LAB_READ_AGAIN_KO);
+    await page.settled();
+    assert.deepEqual([given, page.view().includes(words), Boolean(page.controller.state.more?.[part]?.detail)], [before + 3, false, true], `${said}: given`);
+  }
+});
+
 test('a view picked while its node is on its way still has what it asks for read after it (#596)', async (t) => {
   const page = await open(t, { svc: viewsService() });
   await riverSolved(page);
@@ -2108,7 +2145,7 @@ test('a view picked while its node is on its way still has what it asks for read
   const held = page.svc.hold('/api/lab/node');
   const go = page.controller.select('AA');
   await held.reached;
-  page.controller.state.view = 'equity';
+  page.press('에퀴티');
   held.go();
   await go;
   await page.settled();

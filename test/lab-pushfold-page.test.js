@@ -549,6 +549,33 @@ test('a missed hand whose node could not be read is asked again once it can (#59
   assert.deepEqual([state.pf.question?.key, state.pf.question?.cls, state.pf.error], [miss.key, miss.cls, null]);
 });
 
+test('a missed hand picked while the read made again waits its turn is asked: that read is no longer the one wanted (#596)', async (t) => {
+  let refused = false;
+  const page = await open(t, { script: {
+    '/api/lab/pushfold-solve': (path, init) => (init.method === 'POST' ? { ok: true, pushfold: { id: 'abc', phase: 'running', iterations: 1, maxIterations: 100, converged: false, done: false } }
+      : { ok: true, pushfold: { phase: 'done', iterations: 25, maxIterations: 100, converged: true, done: true }, result: result() }),
+    '/api/lab/pushfold-node': (path, init) => { if (refused) { refused = false; return { ok: false, code: 'LOCKED' }; } return { ok: true, grid: grid(JSON.parse(init.body).key, 0.02) }; },
+  } });
+  const { state } = page.controller;
+  const nodes = () => page.posts('/api/lab/pushfold-node').map((r) => r.body.key);
+  page.$('tab-pushfold').click();
+  page.$('pf-form').dispatch('submit');
+  await until(() => page.cells().length === 169, 'the grid');
+  for (let round = 0; round < 50 && state.pf.misses.length === 0; round += 1) { page.controller.pfAsk(); page.controller.pfAnswer(state.pf.question.p < 0.5 ? 'go' : 'fold'); }
+  const [miss] = state.pf.misses;
+  assert.ok(miss);
+  const other = ['0:', '1:1'].find((key) => key !== miss.key);
+  refused = true;
+  await page.controller.pfPick(other);
+  assert.deepEqual([state.pf.error, page.$('lab-retry').hidden], ['LOCKED', false]);
+  const before = nodes().length;
+  page.$('lab-retry').click();
+  await page.controller.pfReview(0);
+  await page.controller.settled();
+  assert.deepEqual([state.pf.question?.key, state.pf.question?.cls, state.pf.grid?.key, state.pf.error], [miss.key, miss.cls, miss.key, null]);
+  assert.deepEqual(nodes().slice(before), [miss.key], 'and its node is read once');
+});
+
 test('a read of the finished solve that failed waits for the user, however often its tab was opened meanwhile (#596)', async (t) => {
   let refused = 0;
   const page = await open(t, { script: {

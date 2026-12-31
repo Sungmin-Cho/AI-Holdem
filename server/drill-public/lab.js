@@ -1028,12 +1028,10 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // decision's equities would take): content, as a refusal of the views is (`dropViews`). It goes with a cover or a lock, and
   // one heard while the page is covered or locked is not put on the screen (c2).
   const reachRefusal = (answer) => answer?.reason === 'lock-unreached' || answer?.reason === 'equity-cost';
-  // (Told whether there was one: the caller takes it off the screen in the same step.)
   function dropReachRefusal() {
-    if (!reachRefusal(state.spotRefused)) return false;
+    if (!reachRefusal(state.spotRefused)) return;
     if (state.error === state.spotRefused.code) state.error = null;
     state.spotRefused = null;
-    return true;
   }
   // The lock being written, while it is of the node on screen, of the solve and revision it was opened on.
   const lockDraft = () => (state.lockDraft && state.lockDraft.at === lockKey() ? state.lockDraft : null);
@@ -2225,7 +2223,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** Asks whether content may still be shown; another tab may have opened a measurement run. */
   function cover() {
     revokeEditor();
-    const refused = dropReachRefusal();
+    dropReachRefusal();
     clearHistory();
     clearPfContent();
     clearPreContent();
@@ -2235,7 +2233,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const flop = saysFlop();
     dropFlopHand();
     unseeFlop();
-    offScreen(flop ? 'flop' : refused ? 'said' : 'cover');
+    offScreen(flop ? 'flop' : 'cover');
     follow();
     emit();
   }
@@ -2587,10 +2585,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (first !== undefined && !state.pf.grid && pick === pfPickSeq) await pfGrid(first, gen, pick);
   }
   // A read of the finished solve failed: what the tab lacks is read again when the user says so, unless the page looks elsewhere by then.
-  function pfReadFail(code, gen, pick, again = () => enqueue(pfShow)) {
+  function pfReadFail(code, gen, pick, again = null) {
     pfFail(code, gen, pick === pfPickSeq);
     const valid = () => gen === pfGen && pick === pfPickSeq && state.mode === 'pushfold';
-    if (state.pf.error === code && valid()) tabRetry('pf', again, valid);
+    // (Looked at again in its turn: a missed hand picked while it waited is asked with a read of its own, which this one would void.)
+    const anew = () => enqueue(async () => { if (valid()) await pfShow(); });
+    if (state.pf.error === code && valid()) tabRetry('pf', again ?? anew, valid);
   }
   async function pfGrid(key, gen, pick, again) {
     const id = state.pf.solve?.id;
@@ -3329,7 +3329,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // The refused authorization, while it holds (the status line says so whatever else was cleared since).
   const refusal = () => (authLost() ? lostBy : null);
   return { state, start, build, solve, go, descend, dealCard, back, select: pickClass, setView, deal, answer, selectFeedback, retryChange, retryRead, recheck, openHand, pick, authLost,
-    readViews, readHand, viewWait, viewsMissing,
+    readViews, readHand, viewWait, viewsMissing, reachRefused: () => reachRefusal(state.spotRefused),
     lockable, heldLocks, heldAt, lockedFrom, lockDraft, openLock, closeLock, setLockPercent, fillLock, lockNode, unlockNode, tendencyGames, tendencyGame, pickTendencySeat,
     dropTendencySeat, readTendency,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab, forPrizes, accuracy,
@@ -3431,8 +3431,8 @@ export function mountLab({ doc = document, location = window.location, history =
   // - `tab` (a tab is left): the view.
   //   (Of every kind but `views`: the line that says how far an analysis got, too.)
   // - `cover` (the minute is over): the content — the editor's weights, the view, the trainer record's card. The solve's progress and a played
-  //   hand's decisions are not content the gate lets through: they stay, as they always did.
-  // - `said` (a page is covered whose status says why a lock was refused, which is of the solve's ranges): that, and the status.
+  //   hand's decisions are not content the gate lets through: they stay, as they always did. (The status goes if it says why a lock was
+  //   refused, which is of the solve's ranges: `reachesSaid`, of what is painted there, whatever the state holds by now.)
   // - `flop` (a flop is covered, or its tab is left): that, and what the solve's progress and a refusal say (they passed
   //   the gate like content). The panel stays, with the way to stop the solve.
   // - `lost` (the flop solve on screen, or its spot, is gone: `flopLost`): that, and the solve's panel, the notice of another
@@ -3444,7 +3444,8 @@ export function mountLab({ doc = document, location = window.location, history =
   // - `views` (what the lab's views said of a solve is over: it failed, was replaced, or a played hand's flop decisions went): the
   //   view and the flop decisions, nothing else (#445 PR-D design 10).
   // - `retry` (a tab's own read that failed is no longer to be made again: `dropTabRetry`): its button, nothing else.
-  const SCRUB_RANK = { retry: -2, views: -1, tab: 0, cover: 1, said: 2, flop: 3, lost: 4, lock: 5, withdraw: 6, leave: 7 };
+  const SCRUB_RANK = { retry: -2, views: -1, tab: 0, cover: 1, flop: 2, lost: 3, lock: 4, withdraw: 5, leave: 6 };
+  let reachesSaid = false;
   function scrub(kind = 'leave', code = null) {
     const rank = SCRUB_RANK[kind] ?? SCRUB_RANK.leave;
     if (rendering && (!scrubbedDuring || rank > SCRUB_RANK[scrubbedDuring.kind])) scrubbedDuring = { kind, code };
@@ -3472,8 +3473,8 @@ export function mountLab({ doc = document, location = window.location, history =
       () => emptyBox(anBoxes.line),
       deadRetry,
     ];
-    if (rank >= SCRUB_RANK.said) steps.push(() => emptyBox(controlBoxes.status));
-    if (rank >= SCRUB_RANK.flop) steps.push(() => emptyBox(solveBoxes.line), () => emptyBox(solveBoxes.note));
+    if (rank === SCRUB_RANK.cover && reachesSaid) steps.push(() => emptyBox(controlBoxes.status));
+    if (rank >= SCRUB_RANK.flop) steps.push(() => emptyBox(solveBoxes.line), () => emptyBox(solveBoxes.note), () => emptyBox(controlBoxes.status));
     // (What is lost has no solve, no other solve in its place and nothing waiting to be retried: none of that is offered.)
     if (rank >= SCRUB_RANK.lost) steps.push(() => hideNode(solveBoxes.panel), () => hideNode(solveBoxes.occupied), () => hideNode(controlBoxes.retry), () => hideNode(controlBoxes.retryChange));
     if (rank >= SCRUB_RANK.lock) {
@@ -4369,7 +4370,8 @@ export function mountLab({ doc = document, location = window.location, history =
       const values = new Map((source ?? []).map((row) => [row.cls, row.value]));
       // (Values not read yet are not values of none: the view says they are on their way, or why they are not there.)
       if (source) renderMatrix(box, node, view, { picked, select, key, values, unit, kept });
-      else if (!refused) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
+      // (Nor are those of the open class's combos, which a service may leave out of an answer that has the classes'.)
+      if (!refused && (!source || controller.viewsMissing())) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       box.append(el('p', view === 'ev' ? LAB_EV_NOTE_KO : LAB_EQUITY_NOTE_KO, 'ui-caption'));
       renderDetail(box, node, picked, { more, unit, filter: state.filter });
       return;
@@ -4588,7 +4590,7 @@ export function mountLab({ doc = document, location = window.location, history =
       if (refused) box.append(el('p', labError(refused.code, refused), 'ui-banner ui-banner--warn'));
       const source = more?.equity?.classes;
       if (source) renderMatrix(box, node, 'equity', { picked, select, key, values: new Map(source.map((row) => [row.cls, row.value])), kept: keptBy(more?.extra) });
-      else if (!refused) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
+      if (!refused && (!source || controller.viewsMissing())) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       box.append(el('p', LAB_EQUITY_NOTE_KO, 'ui-caption'));
     } else {
       box.append(el('p', LAB_RARE_VIEWS_KO, 'ui-caption'));
@@ -5534,6 +5536,7 @@ export function mountLab({ doc = document, location = window.location, history =
     syncSubmit();
     const said = [controller.refusal(), state.error, state.readError, state.progressError].filter(Boolean).map((code) => labError(code, state.refused ?? state.spotRefused));
     status.textContent = said.length ? [...new Set(said)].join(' ') : state.starting ? '풀이를 시작합니다.' : state.notice;
+    reachesSaid = controller.reachRefused();
     $('lab-retry').hidden = !state.retryContent || state.busy || state.veiled;
     $('lab-retry-change').hidden = !state.retry || state.busy || !state.retry.valid();
     $('lab-retry-change').textContent = state.retry?.about === 'hand' ? '핸드 요청 다시 시도' : '스팟 만들기·풀이 시작 다시 시도';
