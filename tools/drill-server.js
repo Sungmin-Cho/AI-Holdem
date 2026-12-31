@@ -678,6 +678,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       sendError(res, error);
     }
   };
+  /** Whether the lab has a solve or an analysis under way (#613); a lab that was never asked for is not made for it. */
+  handler.working = () => lab?.working() === true;
   /** Ends what the handler started on its own: the lab's worker and timers. */
   handler.dispose = async () => { disposed = true; await lab?.dispose(); };
   return handler;
@@ -704,7 +706,7 @@ export async function startDrillServer({ port = 0, ...options } = {}) {
   };
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve({ server, port: server.address().port, token: options.token, close, closeListener }));
+    server.listen(port, '127.0.0.1', () => resolve({ server, port: server.address().port, token: options.token, close, closeListener, working: handler.working }));
   });
 }
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -5,15 +5,9 @@
 // Table v1 is uncalibrated (coordinator ruling Q2: position coefficient 0.10). It is versioned pure data; its hash
 // covers the definition and every R value it builds, so two tables that differ only in a number have different hashes.
 // Only + - * / are used to build R (no pow, exp or log, whose results may differ between engines).
-//
-// v1 is the product's only table. A table calibrated on heads-up flop solves of the lab was made and not adopted (#498 PR-C2; tools/eqr-v2/result.json says
-// why, and how far v1 was from those solves). Its rule stays for the tool that makes such tables (tools/calibrate-eqr.js), which hands one to resolveSpec by
-// itself: `rule: 'offset'` does not scale an equity of two seats at the flop, it adds to it (eqr-offset.js, which also has the floor under a share). Three
-// seats are v1's, rule and numbers.
 import { HAND_CLASSES } from '../../shared/poker-eval.js';
 import { canonicalJson, float64Le, sha256Hex } from './identity.js';
 import { invalid } from './errors.js';
-import { largestOffset, readEffects } from './eqr-offset.js';
 
 const RANKS = '23456789TJQKA';
 export const SPR_BOUNDS = Object.freeze([0.5, 1, 2, 4, 7, 12]); // seven bands; a boundary value is in the upper band
@@ -55,8 +49,7 @@ const gridIndex = (players, potType, band, rel, cls, classes) => ((((players - 2
 /**
  * Build a resolved table from a definition: { id, status, ..., classes: 'holdem-169' } for the 169 classes, or
  * { ..., classes: C, playByClass: [C numbers] } for a synthetic model of C classes. Returns
- * { id, status, definition, classes, R (Float64Array over the axes), minThreeShare, hash }. A definition of `rule: 'offset'` has `effects` besides
- * (eqr-offset.js): the table gives them too, and `most`, the largest correction of any end; its R is of three seats alone (0 for two: nothing reads it).
+ * { id, status, definition, classes, R (Float64Array over the axes), minThreeShare, hash }.
  */
 export function buildEqrTable(definition) {
   if (definition === null || typeof definition !== 'object') throw invalid('an EQR definition is an object');
@@ -92,15 +85,9 @@ export function buildEqrTable(definition) {
       }
     }
   }
-  let offset = {};
-  if (definition.rule === 'offset') {
-    const effects = readEffects(definition.effects, classes);
-    R.fill(0, 0, R.length / PLAYERS.length);
-    offset = { effects, most: largestOffset({ effects }) };
-  }
   const hash = sha256Hex(canonicalJson(definition), float64Le(R));
   return Object.freeze({
-    id, status, definition, classes, R, minThreeShare: (1 - rMax) / 3, hash, ...offset,
+    id, status, definition, classes, R, minThreeShare: (1 - rMax) / 3, hash,
   });
 }
 
@@ -115,10 +102,6 @@ export const PRODUCT_EQR = Object.freeze({
     return held;
   },
 });
-/** The definition of a table of the calibration from its effects and where they come from (the tool's; no product table is one). */
-export function offsetDefinition({ id, status, effects, source }) {
-  return { ...DEFINITION_V1, id, status, rule: 'offset', normalize: { two: 'offset', three: DEFINITION_V1.normalize.three }, effects, source };
-}
 export const EQR_DEFINITION_V1 = DEFINITION_V1;
 
 /**
