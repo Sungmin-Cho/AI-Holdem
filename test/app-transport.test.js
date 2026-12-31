@@ -149,13 +149,14 @@ test('#499 the record page asks again after a retryable failure and then shows t
   }
 });
 test('#499 the record page and the stream spread their waits by a fifth either way',async()=>{
+  // 1500 * (.8 + .4) is a hair over 1800 in floating point, so the far side is looked at 1 ms later.
   for(const [random,wait] of [[0,1200],[1,1800]]) {
     const page=recordPage([refusal('RELAY_UNAVAILABLE'),RECORD],random);
-    await page.f.advance(wait-1);assert.equal(page.asked.length,1,`record ${random}`);await page.f.advance(1);assert.equal(page.asked.length,2,`record ${random}`);
+    await page.f.advance(wait-1);assert.equal(page.asked.length,1,`record ${random}`);await page.f.advance(2);assert.equal(page.asked.length,2,`record ${random}`);
     await settled(page.context.opened);
     let calls=0;const request=async()=>{calls++;return failed(503);},f=fixture(request);
     const stream=f.context.start('events',{request,schedule:f.context.setTimeout,cancel:f.context.clearTimeout,random:()=>random});
-    await f.advance(wait-1);assert.equal(calls,1,`stream ${random}`);await f.advance(1);assert.equal(calls,2,`stream ${random}`);stream.close();
+    await f.advance(wait-1);assert.equal(calls,1,`stream ${random}`);await f.advance(2);assert.equal(calls,2,`stream ${random}`);stream.close();
   }
 });
 test('#499 the record page stops at once at a refusal for good, and after five failures otherwise',async()=>{
