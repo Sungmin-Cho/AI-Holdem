@@ -8,7 +8,7 @@ import { THREEWAY_CLASSES, THREEWAY_DEADLINES, THREEWAY_FASTEST, THREEWAY_ICM_FA
 import { estimateThreewayBytes } from '../training/solver/threeway-split.js';
 import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES, threewayShape } from '../training/solver/threeway-tree.js';
-import { measuredSpec } from './helpers/solver-threeway-fixtures.mjs';
+import { even, measuredSpec } from './helpers/solver-threeway-fixtures.mjs';
 
 const GIB = 1024 ** 3;
 const NAMES = Object.keys(THREEWAY_TREES);
@@ -16,7 +16,7 @@ const BOARD = ['Ks', '9d', '4c', '7h', '2s'];
 const CARDS = { flop: 3, turn: 4, river: 5 };
 const spotOf = ({ street, tree = 'small', pot = 9, stack, utility, ranges = [{ AA: 1, QJs: 0.3 }, { JTs: 0.2, KQs: 1 }, { 88: 1, A9s: 0.6 }] }) => prepareThreewaySpot({ schemaVersion: 1, kind: 'threeway', street,
   board: BOARD.slice(0, CARDS[street]), pot, stacks: [stack, stack, stack], ranges, tree, line: null, observed: null, ...(utility ? { utility } : {}) });
-const ends = (street, tree, pot, stack) => threewayShape({ street, pot, stack, tree }).ends;
+const ends = (street, tree, pot, stack) => threewayShape({ street, pot, stacks: even(stack), tree }).ends;
 const range = (street, tree) => THREEWAY_CLASSES[street][tree];
 const handsIn = (spot) => spot.hands.reduce((sum, h) => sum + h.c1.length, 0);
 const treeTaken = (shape, classes) => threewayHands(shape, classes) > 0;
@@ -39,7 +39,7 @@ test('the trees of the presets have the sizes the limits were set for', () => {
   };
   for (const [street, trees] of Object.entries(table)) for (const [tree, depths] of Object.entries(trees)) for (const [depth, expected] of Object.entries(depths)) assert.deepEqual(sizes(street, tree, Number(depth)), expected, `${street} ${tree} ${depth}`);
   // At 5 BB the names stand for one tree: one solve measured all three.
-  for (const [pot, less] of POTS) assert.equal(new Set(NAMES.map((tree) => JSON.stringify(threewayShape({ street: 'flop', pot, stack: 2.5 - less, tree })))).size, 1);
+  for (const [pot, less] of POTS) assert.equal(new Set(NAMES.map((tree) => JSON.stringify(threewayShape({ street: 'flop', pot, stacks: even(2.5 - less), tree })))).size, 1);
   // The same starting stack is taken or not by its pot: one more bet can be all in when the stack is about twice the pot.
   assert.deepEqual([ends('flop', 'small', 9, 17.5), ends('flop', 'small', 8.5, 17.5)], [547143, 943455]);
 });

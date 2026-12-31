@@ -53,6 +53,9 @@ const EXACT_BELOW = 1e-3;
  *   pairs of which r has the stronger: all, less those two                                                           11,162
  *   what one of them is more than it was before                                                                     22,325
  * A showdown takes one or two of these from another; with those subtractions that is up to 11,733. The largest, 22,325, is 2.5e-12.
+ * Where there is a side pot (sideParts) the pairs of the one hand that is contended with alone, 5,866, less what is in them of the pairs
+ * so far, 4,540, less what q has grown by, 9,041: 19,449 with the two subtractions; and that taken from two of the first kinds again, 29,857,
+ * which is 3.3e-12.
  */
 const NOTHING = 4e-12;
 /**
@@ -73,16 +76,16 @@ const LOOKS = 16384;
 const SHARE_ROUNDING = 1e-8;
 export const atLeast = (share, least) => share >= least * (1 - SHARE_ROUNDING);
 
-/** Fixed bytes of the arrays createTerminals makes for hands of at most `maxN` a player (`general`: with `orders`). */
-export const terminalBytes = (maxN, general) => 8 * (6 * D + 4 * D * D + (4 + 4) * maxN) + 2 * (D + D * ROW) + 3 * (6 * maxN + 2)
-  + (general ? 8 * (7 * D + 6 * D * D + (3 + 6) * maxN) + D : 0);
+/** Fixed bytes of the arrays createTerminals makes for hands of at most `maxN` a player (`general`: with `orders`; `sided`: with its three more). */
+export const terminalBytes = (maxN, general, sided = false) => 8 * (6 * D + 4 * D * D + (4 + 4) * maxN) + 2 * (D + D * ROW) + 3 * (6 * maxN + 2)
+  + (general ? 8 * (7 * D + 6 * D * D + (3 + 6) * maxN) + D + (sided ? 8 * (3 + 3) * maxN : 0) : 0);
 
 /**
  * The arithmetic of the ends for the hands of a spot. `rq` and `rr` are always the reaches of pl + 1 and pl + 2, vectors
  * over their hands; `table` is tableFor of the cards dealt, and a hand that holds a dealt card must have no reach. Results
- * go into `out`, over pl's hands. `looks`: LOOKS, for tests.
+ * go into `out`, over pl's hands. `sided`: some end has a side pot (it matters under a general utility alone). `looks`: LOOKS, for tests.
  */
-export function createTerminals({ hands, board, general = false, looks = LOOKS }) {
+export function createTerminals({ hands, board, general = false, sided = false, looks = LOOKS }) {
   const size = hands.map((h) => h.c1.length);
   const maxN = Math.max(...size);
 
@@ -228,7 +231,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
   // It is the nothing that is made exact, not the little: a mass of some pair goes in as it was read, and one that is below what rounding
   // leaves may have been read as 0 or with the wrong sign. Whoever divides by it asks for exactMass.
   const hold = [0, 1, 2].map(() => ({ count: 0, c1: new Uint8Array(maxN), c2: new Uint8Array(maxN), at: new Uint16Array(maxN), before: new Uint16Array(maxN + 1) }));
-  const PARTS = general ? 10 : 4;
+  const PARTS = general ? (sided ? 13 : 10) : 4;
   const MASS = 0;
   const waiting = new Float64Array(PARTS * maxN);
   const ones = [new Float64Array(maxN), new Float64Array(maxN)];
@@ -268,12 +271,12 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
     return 0;
   }
   // The same of the hands of X and those of Y that are weaker (`below`: how many places of Y's order are), or as strong (from
-  // `below` to `above`).
-  function meetInOrder(c, d, X, fromX, toX, Y, below, above) {
+  // `below` to `above`). `floor`: of the weaker ones, only those from this place on.
+  function meetInOrder(c, d, X, fromX, toX, Y, below, above, floor = 0) {
     for (let i = fromX; i < toX; i += 1) {
       if ((steps -= 1) < 0) return -1;
       const place = X.at[i];
-      const found = above === null ? meet(c, d, X, i, i + 1, Y, 0, Y.before[below[place]]) : meet(c, d, X, i, i + 1, Y, Y.before[below[place]], Y.before[above[place]]);
+      const found = above === null ? meet(c, d, X, i, i + 1, Y, Y.before[floor], Y.before[below[place]]) : meet(c, d, X, i, i + 1, Y, Y.before[below[place]], Y.before[above[place]]);
       if (found !== 0) return found;
     }
     return 0;
@@ -600,16 +603,43 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
    *   v[6] q alone the best   v[7] r alone the best   v[8] q = r > h
    * Each has a mass of its own, read below h, up to h, and at the end; the pairs of which r is the stronger are what the others leave.
    * `compared`: false for one who has folded, whose value does not hang on its own hand: only the end is read. `mass`: where pairMass
-   * of these reaches goes, or null.
+   * of these reaches goes, or null. `split`: q alone the best is three orders, by how h stands to r (sideParts): v[6] h > r, v[9] h = r
+   * and v[10] h < r. Then q can be either of the two others, and rq is its reach.
    */
-  function orders(pl, v, compared, rq, rr, table, mass, out) {
-    const [q, r] = [(pl + 1) % 3, (pl + 2) % 3];
+  function orders(pl, v, compared, rq, rr, table, mass, out, q = (pl + 1) % 3, split = false) {
+    const r = 3 - pl - q;
     listHands(q, table[q], rq);
     listHands(r, table[r], rr);
     for (let i = 0; i < size[pl]; i += 1) out[i] = 0;
-    settled(q, r, rq, rr, (a, b) => sumOrders(pl, q, r, v, compared, a, b, table, mass, out));
+    settled(q, r, rq, rr, (a, b) => {
+      if (split) sumAgainst(pl, q, r, a, b, table);
+      sumOrders(pl, q, r, v, compared, a, b, table, mass, out, split);
+    });
   }
-  function sumOrders(pl, q, r, v, compared, rq, rr, table, mass, out) {
+  // For each hand h the pairs, whatever q holds, of which r's hand is weaker than h, and of which it is not stronger.
+  const [weakerR, upToR, wonQ] = [0, 1, 2].map(() => new Float64Array(general && sided ? maxN : 0));
+  function sumAgainst(pl, q, r, rq, rr, table) {
+    const n = size[pl];
+    const { c1, c2, strength, first, below: weaker, above: notStronger } = table[pl];
+    const [Q, R] = [hold[q], hold[r]];
+    const [orderQ, orderR] = [table[q].order, table[r].order];
+    reset();
+    for (let j = 0; j < Q.count; j += 1) firstA(Q.c1[j], Q.c2[j], rq[orderQ[Q.at[j]]]);
+    let k = 0;
+    const addR = (to) => { for (; k < to; k += 1) addB(R.c1[k], R.c2[k], rr[orderR[R.at[k]]]); };
+    for (let from = first; from < n;) {
+      let end = from + 1;
+      while (end < n && strength[end] === strength[from]) end += 1;
+      addR(R.before[weaker[r][from]]);
+      for (let g = from; g < end; g += 1) { weakerR[g] = k > 0 ? read(c1[g], c2[g]) : 0; upToR[g] = weakerR[g]; }
+      if (notStronger[r][from] > weaker[r][from]) {
+        addR(R.before[notStronger[r][from]]);
+        for (let g = from; g < end; g += 1) upToR[g] = read(c1[g], c2[g]);
+      }
+      from = end;
+    }
+  }
+  function sumOrders(pl, q, r, v, compared, rq, rr, table, mass, out, split) {
     const n = size[pl];
     const { order, c1, c2, strength, first, below: weaker, above: notStronger } = table[pl];
     const [tableQ, tableR] = [table[q], table[r]];
@@ -672,7 +702,31 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
       else out[order[g]] += part(id, valueR, rest - lastR[g], g, R, Q, lowR, highR, weakerOfQ, null)
         + part(id + 1, valueX, equal - lastX[g], g, Q, R, lowQ, highQ, weakerOfR, upToOfR)
         + part(id + 2, valueG, stronger - lastG[g], g, Q, R, lowQ, highQ, weakerOfR, null);
+      if (split) {
+        if (id === 1) { below[g] = all; upTo[g] = all; wonQ[g] = 0; }
+        else if (id === 4) { upTo[g] = all; wonQ[g] = stronger - lastG[g]; }
+        else sideParts(g, stronger - lastG[g], lowQ, highQ, lowR);
+      }
       lastR[g] = rest; lastX[g] = equal; lastG[g] = stronger;
+    };
+    // q alone the best (`alone`), by how h stands to r. The pairs with a weaker hand of r are all there are of those, whatever q holds, less
+    // the ones in which q is weaker than h or as strong; so with the ones as strong; and the rest have a hand of r between h and q.
+    const sideParts = (g, alone, lowQ, highQ, lowR) => {
+      const c = c1[g];
+      const d = c2[g];
+      const beats = weakerR[g] - below[g] - wonQ[g];
+      const upToNow = upToR[g] - upTo[g];
+      const place = weaker[r][g];
+      const one = (id, value, m, look) => {
+        if (value === 0) return 0;
+        if (counting) return waits(id, g) ? release(id, g, m) : 0;
+        if (m > nothing) return value * m;
+        return m === 0 ? 0 : settle(look(), id, g, value * m);
+      };
+      const [fromQ, toQ] = [Q.before[lowQ], Q.before[highQ]];
+      out[order[g]] += one(10, v[6], beats, () => meet(c, d, Q, fromQ, toQ, R, 0, R.before[place]))
+        + one(11, v[9], upToNow - beats, () => meet(c, d, Q, fromQ, toQ, R, R.before[place], R.before[lowR]))
+        + one(12, v[10], alone - upToNow, () => meetInOrder(c, d, Q, fromQ, toQ, R, weakerOfR, null, lowR));
     };
     for (let from = compared ? first : n; from < n;) {
       let end = from + 1;
@@ -688,7 +742,7 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
     }
     addUpTo(Number.MAX_SAFE_INTEGER);
     for (let g = first; g < n; g += 1) {
-      readParts(7, g, v[7], v[8], v[6], compared ? notStronger[q][g] : tableQ.first, size[q], compared ? notStronger[r][g] : tableR.first, size[r]);
+      readParts(7, g, v[7], v[8], split ? 0 : v[6], compared ? notStronger[q][g] : tableQ.first, size[q], compared ? notStronger[r][g] : tableR.first, size[r]);
     }
     if (mass !== null) readMass(pl, q, r, mass);
   }
@@ -715,8 +769,18 @@ export function createTerminals({ hands, board, general = false, looks = LOOKS }
     }
   }
 
+  /**
+   * The same of a showdown of all three with a side pot. `values`: what the end is worth to pl, order by order (threeway-utility.js
+   * sideOrders), and `short` the player who has put in less than the two who contend for it.
+   */
+  function sideOutcomes(pl, short, values, rq, rr, mass, table, out, ready = true) {
+    const q = pl === short ? (pl + 1) % 3 : short;
+    const [a, b] = q === (pl + 1) % 3 ? [rq, rr] : [rr, rq];
+    orders(pl, values, true, a, b, table, ready ? null : mass, out, q, pl !== short);
+  }
+
   return {
-    tableFor, pairMass, exactMass, outcomes,
+    tableFor, pairMass, exactMass, outcomes, sideOutcomes,
     /** What each hand has of a pot over an equal part of it, against `rival` alone and against both. `mass`, `ready`: as in showdown. */
     share2: (pl, rival, rq, rr, table, mass, ready, out) => showdown(pl, rival, rq, rr, table, 1 / 2, 0, 1 / 2, mass, ready, out),
     share3: (pl, rq, rr, table, mass, ready, out) => showdown(pl, -1, rq, rr, table, 2 / 3, 1 / 6, 1 / 3, mass, ready, out),
