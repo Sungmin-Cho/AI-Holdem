@@ -1,12 +1,13 @@
 // What a preflop solve of the lab is let have (#614): the most threads it fits on in the memory it may take, reckoned on a thread of
 // its own, so that the study service answers whatever else it is asked meanwhile, and its timers run (a nine-seat solve in prize money
 // takes more than a second to reckon). The service asks (tools/lab-service.js `preflopAdmit`) and this file answers from what it is
-// given alone: the resolved spec and tables, the model's shape, how many times its estimate a solve is let have (`share`), the threads
+// given alone: the resolved spec and tables, the model's shape and identity, how many times its estimate a solve is let have (`share`), the threads
 // there are and the memory limit. It reads no file and no clock.
 //
 // One thread for each question. It says its answer and ends by itself; the service is answered once it is gone, so that nothing of it
 // is left beside the solve it admitted. This module is both ends: the thread's when it is started with the mark below.
 import { parentPort, Worker, workerData } from 'node:worker_threads';
+import { factorsBytes, factorsKey } from '../training/preflop-solver/factors.js';
 import { preflopEstimator } from '../training/preflop-solver/footprint.js';
 
 // (deadlineMs) many times what the slowest took; (heapMb) the largest tree finishes in 192 MB, not in 128.
@@ -17,15 +18,20 @@ const failed = (message) => Object.assign(new Error(message), { code: 'LAB_FAILE
 
 /**
  * What the solve is let have (`share` times its estimate), on the most threads it fits on: from `most`, one at a time down
- * to one. `{ threads, allowance }`, or `{ needed }`, what it needs on one thread, when that is above `limit`.
+ * to one. `{ threads, allowance, factors }`, or `{ needed }`, what it needs on one thread, when that is above `limit`. `factors`: the
+ * key and the length in bytes of the factors it decomposes (training/preflop-solver/factors.js), null when it decomposes none; they
+ * are told here since only the game's tree says which, and it is made here.
  */
-export function admitPreflop({ spec, tables, descriptor, share, most, limit }) {
+export function admitPreflop({ spec, tables, descriptor, identity, share, most, limit }) {
   // (one estimator for every count: an ICM solve's end-state values are made once — #498 PR-B2b implementation review r2)
   const estimate = preflopEstimator(spec, tables, descriptor);
   let needed = null;
   for (let threads = most; threads >= 1; threads -= 1) {
     const allowance = Math.ceil(share * estimate({ threads }).total);
-    if (allowance <= limit) return { threads, allowance };
+    if (allowance <= limit) {
+      const want = estimate.factors;
+      return { threads, allowance, factors: want === null ? null : { key: factorsKey(want, identity), length: factorsBytes(want) } };
+    }
     needed = allowance;
   }
   return { needed };
@@ -40,8 +46,9 @@ const makeAdmissionThread = (question) => new Worker(new URL(import.meta.url), {
 function answers(said, { most, limit }) {
   const keys = said !== null && typeof said === 'object' ? Object.keys(said).sort().join() : '';
   if (keys === 'needed') return Number.isSafeInteger(said.needed) && said.needed > limit;
-  return keys === 'allowance,threads' && Number.isSafeInteger(said.threads) && said.threads >= 1 && said.threads <= most
-    && Number.isSafeInteger(said.allowance) && said.allowance > 0 && said.allowance <= limit;
+  return keys === 'allowance,factors,threads' && Number.isSafeInteger(said.threads) && said.threads >= 1 && said.threads <= most
+    && Number.isSafeInteger(said.allowance) && said.allowance > 0 && said.allowance <= limit
+    && (said.factors === null || (/^[0-9a-f]{64}$/.test(said.factors?.key) && Number.isSafeInteger(said.factors.length) && said.factors.length > 0));
 }
 
 /**

@@ -4,15 +4,18 @@
 // loads it. Like the postflop job it reads and writes no file and answers only what the service asks:
 //
 //   preflopStart { request: { seats, stacks, ante, gainTarget, utility? }, specHash, tables: { pair: { bytes, sha256 },
-//                  triple? }, deadlineMs, workers, active, maxBytes }
+//                  triple? }, deadlineMs, workers, active, maxBytes, factors?: { key, bytes | null } }
 //                  (utility: the ICM spec utility of a request with prizes, #498 PR-B2b; none for chip EV)
+//                  (factors, #614: what an earlier solve decomposed, or null when the service has none and would keep them; a
+//                  service of before says nothing of them. They are looked at before any is used: solver.js prepareSolve)
 //                → { status } once the solve is prepared; a second one: LAB_BUSY
 //   result       → { bytes } (the result's encoding) once the solve is done; before: LAB_NOT_READY. Once that answer
 //                  was written, `measured` (below) is said once
 //   status       → { status, maxRssBytes }
 //   threads      { active }: a notice (no answer but `heard`), from the runner's next batch of requests to its workers on
 // and says, unasked: progress { status } (at most every PROGRESS_MS), done { status } (converged or out of iterations),
-// failed { code, status }, heard { notices } (a threads notice heard). A status is { phase, iteration, maxIterations,
+// failed { code, status }, heard { notices } (a threads notice heard), factors { key, bytes } (once, after the start is answered, when
+// the start asked for them and they were decomposed here; a service of before that hears it lets it be). A status is { phase, iteration, maxIterations,
 // elapsedMs }: no gain, no value. And a diagnostic the service ignores (the acceptance runs read it from the worker they
 // made): measured { maxRssBytes, threads, active, prepMs, iterateMs, maxStepMs, encodeMs }, after the result's answer was
 // written, so what the transfer took is in the high-water mark.
@@ -94,6 +97,10 @@ export function createPreflopJob({
 
   async function run(body, answer, refuse, receivedAt) {
     const { request, specHash, tables, deadlineMs, workers, maxBytes } = body;
+    // (Held no longer than the runner reads them: a start's bytes would stay as long as the solve otherwise.)
+    let { factors } = body;
+    body.factors = undefined;
+    const keeps = factors !== undefined;
     state.startedAt = Number.isFinite(receivedAt) ? receivedAt : now();
     state.phase = 'preparing';
     const deadlineAt = state.startedAt + deadlineMs;
@@ -119,8 +126,9 @@ export function createPreflopJob({
       const made = await start({
         spec, tables: resolved, descriptor, maxBytes, threads: workers, ...(active !== null ? { active } : {}),
         roundTripMs: deadlineMs, loadModel: () => modelOf(request.seats, { pairTable, tripleTable, pins }, workers > 0, icm),
-        ...(createWorker ? { createWorker } : {}),
+        ...(keeps ? { factors } : {}), ...(createWorker ? { createWorker } : {}),
       });
+      factors = undefined;
       solver = made;
       workersUsed = made.threads;
       times.prepMs = now() - state.startedAt;
@@ -131,6 +139,11 @@ export function createPreflopJob({
       state.phase = 'iterating';
       answered = true;
       answer({ status: status() });
+      // (Whatever keeps them from being said is no failure of the solve's.)
+      try {
+        const decomposed = keeps ? solver.factors() : null;
+        if (decomposed !== null) post({ event: 'factors', ...decomposed, notices });
+      } catch { /* the next solve decomposes them again */ }
       const iterating = now();
       for (;;) {
         const stepAt = now();

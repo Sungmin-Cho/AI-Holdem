@@ -5,8 +5,8 @@ import { BB, checkTables } from './spec.js';
 import { buildTree } from './tree.js';
 import { endState } from './endstate.js';
 import { prepareShared, symmetrizeS } from './kernel.js';
-import { decompose } from './lowrank.js';
-import { CLIP_WIDTH, clipLists, decomposeIcm, icmEndsOf } from './icm-prep.js';
+import { decodeFactors, decomposed, encodeFactors, factorsKey, factorsWanted } from './factors.js';
+import { CLIP_WIDTH, clipLists, icmEndsOf } from './icm-prep.js';
 import { orderRowsOf } from './model.js';
 import { PreflopError, internal, invalid } from './errors.js';
 import { specHash } from './identity.js';
@@ -87,22 +87,25 @@ function sharedCopy(array, Type) {
  * Everything a solve reads before its first iteration: the tree, the decomposition (independent model, not exact, with
  * three-seat ends; once, here, whatever the number of workers: DESIGN §4.9), the shared arrays, the spec hash and the
  * label descriptor. `shared`: the factors and the symmetrized S on shared memory, which every worker reads in place.
+ * `factors` (#614): { key, bytes }, factors an earlier solve decomposed (factors.js). They are read in place of the decomposition
+ * when they are the ones this solve wants; otherwise, and with `bytes` null, it decomposes as ever, and `madeFactors()` gives
+ * { key, bytes } of what it made (null when it was not asked for them under their key, or was given them).
  */
 export function prepareSolve(spec, tables, model, {
-  exact = false, rank: rankInput = null, shared = false,
+  exact = false, rank: rankInput = null, shared = false, factors: kept = null,
 } = {}) {
   const {
     tree, families, rank, lowrank,
   } = decompositionOf(spec, tables, model, { exact, rank: rankInput });
   const icm = isIcm(spec);
-  let F = null;
-  if (lowrank) {
-    F = icm
-      ? decomposeIcm(model, orderRowsOf(model), {
-        rank, S: families.S, orders: families.orders, shared,
-      })
-      : decompose(model, { rank, families, shared });
-  }
+  const want = lowrank ? factorsWanted({ kind: model.kind, icm, families, rank, classes: model.classes }) : null;
+  const orders = icm ? orderRowsOf(model) : null;
+  const key = want === null || kept === null ? null : factorsKey(want, model.identity);
+  const given = key !== null && kept.key === key ? decodeFactors(kept.bytes, want, model, orders, { shared }) : null;
+  const F = want === null ? null : given ?? decomposed(want, model, orders, { shared });
+  // (`kept` is in no closure: its bytes go with the caller's)
+  const made = key !== null && kept.key === key && given === null;
+  const madeFactors = () => (made ? { key, bytes: encodeFactors(F, want) } : null);
   // the symmetrized S of the exact mode, once, here (on shared memory for every worker of a threaded solve), so that
   // no holder allocates its own (none when no end has three seats: nothing would read it)
   const C = model.classes;
@@ -131,7 +134,7 @@ export function prepareSolve(spec, tables, model, {
   const usage = usageOfEnds(tree.terminals.map((t) => ({ kind: t.kind, k: t.inSeats.length })), model.kind);
   return {
     spec, tables, model, tree, shared: sharedArrays, families, lowrank, hash, descriptor, usage, exact: exact === true, rank, factors: F, Ssym,
-    clip, orderRows,
+    clip, orderRows, madeFactors,
   };
 }
 
@@ -197,8 +200,8 @@ export function buildResult(prep, core, partUsages) {
  * part's backward pass has carried up the values of a seat's own later decisions, so they are the action values only
  * on trees where no seat decides twice on a path: the pushfold shape that B1 compares with P2.
  */
-export function createPreflopSolver(spec, tables, model, { exact = false, rank = null, trace = null } = {}) {
-  const prep = prepareSolve(spec, tables, model, { exact, rank });
+export function createPreflopSolver(spec, tables, model, { exact = false, rank = null, trace = null, factors = null } = {}) {
+  const prep = prepareSolve(spec, tables, model, { exact, rank, factors });
   const plan = planSplit(prep.tree, { threads: 0 });
   const transport = sameThreadTransport(prep.shared, plan, { bb: BB });
   const observe = trace === null ? null : traceCollector(prep, trace);
@@ -242,6 +245,7 @@ export function createPreflopSolver(spec, tables, model, { exact = false, rank =
     },
     hash: prep.hash,
     tree: prep.tree,
+    factors: prep.madeFactors,
   };
 }
 

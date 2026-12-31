@@ -6,6 +6,8 @@ import { EventEmitter } from 'node:events';
 import { ADMISSION_LIMITS, admitPreflop, startAdmission } from '../tools/lab-preflop-admission.js';
 import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
 import { labDescriptor, labSpecOf, preflopLabRequest } from '../training/preflop-solver/request.js';
+import { factorsBytes, factorsKey } from '../training/preflop-solver/factors.js';
+import { tableModelIdentity } from '../training/preflop-solver/model.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
 
 // (Its timers and its thread do not hold the process: the tests do.)
@@ -17,10 +19,13 @@ const tableBytes = (table) => HEADER_BYTES + tableSpec(table).cells * tableSpec(
 const HU = { seats: 2, stacksBb: [15, 20], anteBbPercent: 100, payouts: null };
 const SIX_ICM = { seats: 6, stacksBb: [40, 15, 25, 40, 30, 20], anteBbPercent: 100, payouts: 'sng-50-30-20' };
 function questionOf(body, { most, limit }) {
-  const { spec, tables } = labSpecOf(preflopLabRequest(body), { pins: PINS, gainTarget: 0.009 });
-  return { spec, tables, descriptor: labDescriptor(body.seats, { pair: tableBytes(2), triple: tableBytes(3) }, { icm: body.payouts !== null }), share: 1.7, most, limit };
+  const { spec, tables, identity } = labSpecOf(preflopLabRequest(body), { pins: PINS, gainTarget: 0.009 });
+  return { spec, tables, identity, descriptor: labDescriptor(body.seats, { pair: tableBytes(2), triple: tableBytes(3) }, { icm: body.payouts !== null }), share: 1.7, most, limit };
 }
 const allowanceOf = ({ spec, tables, descriptor }, threads) => Math.ceil(1.7 * estimatePreflopBytes(spec, tables, descriptor, { threads }).total);
+// (what each decomposes: two seats nothing; six in prize money the three-way share and the orderings, 16 terms of 169 classes)
+const WANT = { icm: true, S: true, Q: false, orders: true, rank: 16, classes: 169 };
+const FACTORS = new Map([[HU, null], [SIX_ICM, { key: factorsKey(WANT, tableModelIdentity({ kind: 'independent', classes: 169, pins: PINS })), length: factorsBytes(WANT) }]]);
 const ticks = async (n = 4) => { for (let k = 0; k < n; k += 1) await new Promise((resolve) => { setImmediate(resolve); }); };
 const settledOf = (promise) => { const seen = { state: 'pending' }; promise.then((value) => { Object.assign(seen, { state: 'answered', value }); }, (error) => { Object.assign(seen, { state: 'refused', code: error.code }); }); return seen; };
 const FAILED = { state: 'refused', code: 'LAB_FAILED' };
@@ -46,7 +51,7 @@ test('the most threads the estimate fits on, from those there are down to one, o
       const allowance = allowances[threads - 1];
       // (a small tree has fewer units than threads: a count above them needs no more than they do, and the most that fits is taken)
       const fits = [3, 2, 1].find((count) => allowances[count - 1] <= allowance);
-      assert.deepEqual(admitPreflop({ ...question, limit: allowance }), { threads: fits, allowance: allowances[fits - 1] }, `${body.seats} seats, the memory of ${threads}`);
+      assert.deepEqual(admitPreflop({ ...question, limit: allowance }), { threads: fits, allowance: allowances[fits - 1], factors: FACTORS.get(body) }, `${body.seats} seats, the memory of ${threads}`);
     }
     const least = Math.min(...allowances);
     assert.deepEqual(admitPreflop({ ...question, limit: least - 1 }), { needed: allowances[0] });
@@ -68,12 +73,12 @@ test('a thread of its own says the same, and is gone by the time it is answered'
 test('an answer is given once the thread is gone, not as it comes', async () => {
   const { thread, admission } = held();
   const seen = settledOf(admission.answer);
-  thread.emit('message', { threads: 2, allowance: 900 });
+  thread.emit('message', { threads: 2, allowance: 900, factors: null });
   await ticks();
   assert.deepEqual([seen.state, admission.gone], ['pending', false]);
   thread.emit('exit', 0);
   await ticks();
-  assert.deepEqual([seen.state, seen.value, admission.gone, thread.asked], ['answered', { threads: 2, allowance: 900 }, true, 0]);
+  assert.deepEqual([seen.state, seen.value, admission.gone, thread.asked], ['answered', { threads: 2, allowance: 900, factors: null }, true, 0]);
 });
 
 test('a thread that dies, or ends without a word, or says what is no answer: the start failed', async () => {
@@ -85,8 +90,10 @@ test('a thread that dies, or ends without a word, or says what is no answer: the
     await ticks();
     assert.deepEqual(seen, FAILED);
   }
-  const wrong = [undefined, null, {}, 7, { threads: 5, allowance: 900 }, { threads: 0, allowance: 900 }, { threads: 1.5, allowance: 900 }, { threads: 2, allowance: 1001 },
-    { threads: 2 }, { threads: 2, allowance: Number.NaN }, { needed: 1000 }, { needed: '2000' }, { needed: 2000, threads: 2 }];
+  const right = { threads: 2, allowance: 900, factors: { key: 'a'.repeat(64), length: 800 } };
+  const wrong = [undefined, null, {}, 7, { ...right, threads: 5 }, { ...right, threads: 0 }, { ...right, threads: 1.5 }, { ...right, allowance: 1001 },
+    { threads: 2 }, { threads: 2, allowance: 900 }, { ...right, allowance: Number.NaN }, { ...right, factors: 'a'.repeat(64) }, { ...right, factors: { key: 'a', length: 800 } },
+    { ...right, factors: { key: 'a'.repeat(64), length: -8 } }, { needed: 1000 }, { needed: '2000' }, { needed: 2000, threads: 2 }];
   for (const said of wrong) {
     const { thread, admission } = held();
     const seen = settledOf(admission.answer);
@@ -95,12 +102,14 @@ test('a thread that dies, or ends without a word, or says what is no answer: the
     await ticks();
     assert.deepEqual(seen, FAILED, JSON.stringify(said));
   }
-  const { thread, admission } = held();
-  const seen = settledOf(admission.answer);
-  thread.emit('message', { needed: 1001 });
-  thread.emit('exit', 0);
-  await ticks();
-  assert.deepEqual(seen, { state: 'answered', value: { needed: 1001 } });
+  for (const said of [right, { ...right, factors: null }, { needed: 1001 }]) {
+    const { thread, admission } = held();
+    const seen = settledOf(admission.answer);
+    thread.emit('message', said);
+    thread.emit('exit', 0);
+    await ticks();
+    assert.deepEqual(seen, { state: 'answered', value: said });
+  }
 });
 
 test('a thread that cannot be made: the start failed, and nothing is left', async () => {
@@ -127,7 +136,7 @@ test('a thread that does not answer in time is ended, and the start failed; one 
 });
 
 test('ended while it reckons: the start is refused once the thread is gone, whatever it had said', async () => {
-  for (const said of [null, { threads: 2, allowance: 900 }]) {
+  for (const said of [null, { threads: 2, allowance: 900, factors: null }]) {
     const { thread, admission } = held();
     const seen = settledOf(admission.answer);
     if (said) thread.emit('message', said);

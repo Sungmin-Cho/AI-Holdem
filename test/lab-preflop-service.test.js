@@ -1512,7 +1512,7 @@ test('#614: an admission\'s thread that was not seen to end keeps the next prefl
   threads[0].emit('exit', 1);
   const start = pendingOf(it.service.preflopSolve(HU, () => {}));
   await until(() => threads.length === 2, 'once it has gone, the next is asked');
-  threads[1].emit('message', { threads: 1, allowance: 1000 });
+  threads[1].emit('message', { threads: 1, allowance: 1000, factors: null });
   threads[1].emit('exit', 0);
   await until(() => start.over, 'the start is answered');
   assert.deepEqual([start.value?.preflop.state, it.made.length], ['starting', 1]);
@@ -1604,6 +1604,105 @@ test('#614: a nine-seat admission in prize money on its own thread: the lab answ
   assert.ok(waits.length >= 5 && start.value.looks >= 5, `${waits.length} answers, ${start.value.looks} looks`);
   assert.ok(Math.max(...waits) < Math.max(1000, ms / 2), 'each in a second');
 });
+// ---------------------------------------------------------------- the factors an earlier solve decomposed (#614)
+const FOUR = { seats: 4, stacksBb: [15, 15, 15, 15], anteBbPercent: 100, payouts: null };
+/** A preflop job that runs until it is ended, and says the factors it is asked for (`says(asked)` its events, or those it made). */
+const decomposing = (says = ({ key }) => [{ key, bytes: madeOf(key) }]) => (post) => {
+  const job = stalled(post);
+  return { handle(message) {
+    job.handle(message);
+    if (message.type === 'preflopStart' && message.factors?.bytes === null) for (const said of says(message.factors)) post({ event: 'factors', ...said, notices: 0 });
+  } };
+};
+const CHIP_FACTORS = 8 * (3 * 169 * 169 * 16 + 2 * 169 * 16);
+const madeOf = (key, length = CHIP_FACTORS) => new Uint8Array(length).fill(parseInt(key.slice(0, 2), 16));
+/** A lab that solves four seats or more on stand-in tables (the three-seat one does not come with the repository). */
+const factorsLab = (t, preflopJob, options = {}) => lab(t, { solver: { preflopJob }, preflopTableStatus: () => ({ pair: 'present', triple: 'present' }),
+  loadPreflopTables: () => ({ pair: { bytes: Uint8Array.of(2), sha256: PINS.pair }, triple: { bytes: Uint8Array.of(3), sha256: PINS.triple } }), ...options });
+const factorsFiles = (it) => cacheFiles(it.cache).filter((name) => String(name).includes('factors'));
+async function startedOn(it, body, replace = undefined) {
+  const at = it.made.length;
+  const { solveId } = (await it.service.preflopSolve({ ...body, ...(replace ? { replace } : {}) }, () => {})).preflop;
+  await until(() => it.made[at]?.posted.length > 0, 'the start is posted');
+  await until(async () => (await it.state(solveId)) === 'running', 'the solve runs');
+  return { solveId, message: it.made[at].posted[0], child: it.made[at] };
+}
+
+test('#614: the factors a solve decomposed are kept, and every later solve that wants the same ones is given them, whatever its stacks, ante and seats', async (t) => {
+  const it = factorsLab(t, decomposing());
+  const first = await startedOn(it, FOUR);
+  assert.match(first.message.factors.key, /^[0-9a-f]{64}$/);
+  assert.equal(first.message.factors.bytes, null);
+  await until(() => factorsFiles(it).length === 1, 'they are kept');
+  const second = await startedOn(it, { seats: 6, stacksBb: [100, 40, 40, 25, 60, 15], anteBbPercent: 10, payouts: null }, first.solveId);
+  assert.deepEqual([second.message.factors.key, Buffer.compare(second.message.factors.bytes, madeOf(first.message.factors.key))], [first.message.factors.key, 0]);
+  await ticks(8);
+  assert.deepEqual(second.child.said.filter(({ event }) => event === 'factors'), []);
+  // another service, on the same folder
+  const other = factorsLab(t, decomposing(), { preflopCacheDir: it.cache });
+  assert.equal(Buffer.compare((await startedOn(other, FOUR)).message.factors.bytes, madeOf(first.message.factors.key)), 0);
+  // prize money wants others; two seats decompose nothing, and their start is the message it was
+  const icm = await startedOn(it, { ...FOUR, payouts: 'sng-50-30-20' }, second.solveId);
+  assert.notEqual(icm.message.factors.key, first.message.factors.key);
+  assert.equal(icm.message.factors.bytes, null);
+  const two = await startedOn(it, HU, icm.solveId);
+  assert.deepEqual(Object.keys(two.message).sort(), ['active', 'deadlineMs', 'id', 'maxBytes', 'request', 'specHash', 'tables', 'type', 'workers']);
+});
+
+test('#614: factors kept in a broken file are not given to a solve: it is asked for its own, which take their place', async (t) => {
+  const it = factorsLab(t, decomposing());
+  const first = await startedOn(it, FOUR);
+  await until(() => factorsFiles(it).length === 1, 'they are kept');
+  const file = path.join(it.cache, factorsFiles(it)[0]);
+  const whole = fs.readFileSync(file);
+  const broken = Buffer.from(whole);
+  broken[5000] ^= 1;
+  fs.writeFileSync(file, broken);
+  const second = await startedOn(it, { ...FOUR, stacksBb: [20, 20, 20, 20] }, first.solveId);
+  assert.equal(second.message.factors.bytes, null);
+  await until(() => fs.existsSync(file) && fs.readFileSync(file).equals(whole), 'they are kept again');
+});
+
+test('#614: what is said of the factors is kept only as it was asked: under that key, of that length, once, by the solve in the place', async (t) => {
+  const says = {
+    'another key': ({ key }) => [{ key: 'f'.repeat(64), bytes: madeOf(key) }],
+    'another length': ({ key }) => [{ key, bytes: madeOf(key, CHIP_FACTORS - 8) }],
+    'no bytes': ({ key }) => [{ key, bytes: 'factors' }],
+    nothing: () => [], // a child of before
+  };
+  for (const [what, said] of Object.entries(says)) {
+    const it = factorsLab(t, decomposing(said));
+    const { solveId, child } = await startedOn(it, FOUR);
+    await until(() => child.said.filter(({ event }) => event === 'factors').length === said({ key: 'a' }).length, 'it says what it says');
+    assert.deepEqual([factorsFiles(it), await it.state(solveId)], [[], 'running'], what);
+  }
+  // said twice: the first is kept
+  const twice = factorsLab(t, decomposing(({ key }) => [{ key, bytes: madeOf(key) }, { key, bytes: madeOf('00') }]));
+  const { message, child } = await startedOn(twice, FOUR);
+  await until(() => child.said.filter(({ event }) => event === 'factors').length === 2, 'both are said');
+  const [name] = factorsFiles(twice);
+  assert.equal(fs.readFileSync(path.join(twice.cache, name)).at(-1), parseInt(message.factors.key.slice(0, 2), 16));
+  // by a solve that was stopped meanwhile: let be
+  const stopped = factorsLab(t, decomposing());
+  const { solveId } = (await stopped.service.preflopSolve(FOUR, () => {})).preflop;
+  const release = stopped.made[0].hold((said) => said.event === 'factors');
+  await until(() => stopped.made[0].holding() === 1, 'it is about to say them');
+  await stopped.service.preflopStop(solveId);
+  release({ late: true });
+  await ticks(8);
+  assert.deepEqual(factorsFiles(stopped), []);
+});
+
+test('#614: a cache that cannot be written leaves the solve as it is, its factors asked for again by the next', async (t) => {
+  const it = factorsLab(t, decomposing());
+  fs.mkdirSync(path.join(it.cache, 'preflop'), { recursive: true });
+  fs.writeFileSync(path.join(it.cache, 'preflop', 'factors'), 'in the way');
+  const { solveId, child } = await startedOn(it, FOUR);
+  await until(() => child.said.some(({ event }) => event === 'factors'), 'they are said');
+  assert.deepEqual([factorsFiles(it), await it.state(solveId)], [[], 'running']);
+  assert.equal((await startedOn(it, { ...FOUR, stacksBb: [20, 20, 20, 20] }, solveId)).message.factors.bytes, null);
+});
+
 test('B2b: an admission leaves alone a live solve with no game watch (a turn or river solve): its child is told nothing', async (t) => {
   // a game under way, the watch always due: were a river solve taken for a watched one, its child would be told to go on one thread
   const it = lab(t, { playing: () => true, limits: { ...LAB_LIMITS, gameEveryMs: 0 }, memory: () => 2 ** 50 });

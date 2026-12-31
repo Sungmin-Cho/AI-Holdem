@@ -38,7 +38,7 @@ const STATUS_KEYS = ['elapsedMs', 'iteration', 'maxIterations', 'phase'];
  * The job over a stand-in runner. `steps` how many steps the solve takes (25 iterations each); each waits for the test's
  * `release()`. `onPrepare`, `onStep(n)` and `onResult` run on the clock (`clock.ms`) or throw. `hash` the prepared solve's.
  */
-function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null, threads = 2 } = {}) {
+function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null, threads = 2, made = null } = {}) {
   const clock = { ms: 1000 };
   const said = [];
   const calls = [];
@@ -62,6 +62,8 @@ function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = ()
     async result() { onResult(); return RESULT; },
     setActive(count) { solver.set.push(count); },
     async close() { solver.closed += 1; },
+    // (what the solve decomposed, as the runner says it to whoever asked)
+    factors: () => made,
   };
   let prepared = null;
   const start = (options) => {
@@ -166,6 +168,37 @@ test('a start is answered once the solve is prepared; it runs to the end and giv
   assert.deepEqual([...new Set(h.said.filter((m) => m.event && !m.status).map((m) => m.event))], ['measured']);
   for (const message of h.said.filter((m) => m.status)) assert.deepEqual(Object.keys(message.status).sort(), STATUS_KEYS, JSON.stringify(message));
   assert.doesNotMatch(JSON.stringify(h.said.filter((m) => m.id !== 3 && m.id !== 5)), /gains|"ev"|strategy|classValue/);
+});
+
+test('#614 the factors of the solve: what the start brings goes to the runner as it is; what the runner decomposed is said once, after the start is answered', async () => {
+  const key = 'a'.repeat(64);
+  const factorsSaid = (h) => h.said.filter((message) => message.event === 'factors');
+  // asked for, and decomposed here
+  const h = harness({ made: { key, bytes: Uint8Array.of(1, 2, 3) } });
+  h.begin({ factors: { key, bytes: null } });
+  await h.prepare();
+  await h.runOut();
+  assert.deepEqual(h.calls[0].factors, { key, bytes: null });
+  assert.deepEqual(factorsSaid(h), [{ event: 'factors', key, bytes: Uint8Array.of(1, 2, 3), notices: 0 }]);
+  assert.ok(h.said.findIndex(({ id }) => id === 1) < h.said.findIndex(({ event }) => event === 'factors') && h.said.findIndex(({ event }) => event === 'factors') < h.said.findIndex(({ event }) => event === 'done'));
+  // brought, and used: the runner made none
+  const given = harness();
+  given.begin({ factors: { key, bytes: Uint8Array.of(9) } });
+  await given.prepare();
+  await given.runOut();
+  assert.deepEqual([given.calls[0].factors, factorsSaid(given)], [{ key, bytes: Uint8Array.of(9) }, []]);
+  // a service of before: it says nothing of them and hears nothing of them
+  const before = harness({ made: { key, bytes: Uint8Array.of(1) } });
+  before.begin();
+  await before.prepare();
+  await before.runOut();
+  assert.deepEqual([Object.hasOwn(before.calls[0], 'factors'), factorsSaid(before)], [false, []]);
+  // a solve that fails as it is prepared says none
+  const fails = harness({ startError: new Error('no'), made: { key, bytes: Uint8Array.of(1) } });
+  fails.begin({ factors: { key, bytes: null } });
+  await fails.prepare();
+  await fails.until((message) => message.event === 'failed');
+  assert.deepEqual(factorsSaid(fails), []);
 });
 
 test('a solve of three seats or more has its own deadline: the runner is given it as its round trip, and a preparation and steps past two minutes within it are not cut', async () => {
