@@ -1620,14 +1620,14 @@ test('how long the page waits: for what the solver answers, longer than any solv
   const heard = await waits(HEADSUP_FORM);
   assert.deepEqual({ ...heard, 'GET health': undefined }, { ...two, 'POST solve': [presets.limits.streets.river.replyMs + 10_000 + REPLY_MS], 'POST stop': [undefined], 'POST node': [undefined], 'GET health': undefined });
   // The longest a request about a solve may take (six iterations of work on one thread and a minute), of every size that is taken, in prize money.
-  const round = Object.values(limits.THREEWAY_CLASSES).flatMap((trees) => Object.values(trees).flat()).filter(({ measured }) => measured).map(({ maxWork, nanos }) => (maxWork * nanos) / 1e6 * limits.THREEWAY_ICM_FACTOR * 6 + 60_000);
+  const round = Object.entries(limits.THREEWAY_CLASSES).flatMap(([street, trees]) => Object.values(trees).flat().filter(({ measured }) => measured).map(({ maxWork, nanos }) => (maxWork * nanos) / 1e6 * limits.THREEWAY_ICM_FACTOR[street] * 6 + 60_000));
   assert.ok(round.length > 15 && Math.max(...round) > 400_000);
   for (const ms of round) assert.ok(2 * ms <= long && REPLY_MS + ms <= long, `${ms}`);
   const { spec } = threewayPresetSpot(ICM, labChart);
   const spot = prepareThreewaySpot(spec);
   const { ends, hands, perIterationMs } = limits.threewayEstimate(spot, { threads: 1 });
   const { nanos } = limits.threewayClass({ street: 'river', tree: 'small', ends, hands });
-  assert.equal(perIterationMs, ends * hands * nanos / 1e6 * 2, 'the same sum as above');
+  assert.equal(perIterationMs, ends * hands * nanos / 1e6 * limits.THREEWAY_ICM_FACTOR.river, 'the same sum as above');
   assert.equal(threewayRoundTripMs(spot), Math.ceil(perIterationMs * 6 + 60_000));
 });
 

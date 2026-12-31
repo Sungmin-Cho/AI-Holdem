@@ -34,21 +34,23 @@ export const THREEWAY_VIEW = Object.freeze({
   // A hand that meets less than a ten-thousandth of the others' reaches has no value.
   //
   // A value is a sum over the ends below, divided by that mass. The sum is off by a part of P, however little the hand meets, so the
-  // value is off by that part over this share. Counted from the additions like the error of a mass (threeway-terminals.js EXACT_BELOW:
-  // u, n), in u x P x D. Two outcomes of a player are at most D apart:
-  //   in chips, D is the pot and the three stacks. One who does not win is down a third of the pot and what was put in, at most a third
-  //   of D: that is the third of a mass
+  // value is off by that part over this share. Counted from the additions like the error of a mass (threeway-terminals.js EXACT_BELOW,
+  // NOTHING: u, P and the errors of the masses, for the most hands), in u x P x D. Two outcomes of a player are at most D apart:
+  //   in chips, D is the pot and the three stacks. What a showdown adds to or takes from an equal part of the pot is never more than the
+  //   pot; where two are left, an equal part is at most a third of D away from the start: that is the third of a mass
   //   in prize money, D is the largest stack that any seat can have when the hand is over, a seat that is out of the hand too: no seat's
   //   prize money is worth more than the largest stack has in chips, and none less than nothing
   // The parts, in that unit:
-  //   chips         a third of a mass, (3 n + 1,514) / 3, and a showdown of three, 7.34 n + 1,833          8.34 n + 2,341
-  //   prize money   that showdown, 9 n + 2,017; who wins when the player does not, twice 8 n + 964;
-  //                 and a mass                                                                             28 n + 5,459
+  //   chips         three left: 2/3 x 4,540 + 1/6 x 11,182 + 1/3 x 10,407 = 8,360. Two left, which is more:
+  //                 1/2 x (5,866 + 11,733) and a third of a mass of 5,866; and 250 for the last products          11,006
+  //   prize money   each of the nine orders is what a sum is more than it was at the reading before, and no two outcomes are more
+  //                 than D apart: three readings of all pairs, of the equal ones twice and of those of which q has the stronger
+  //                 twice, 3 x (4,540 + 2 x 2,100 + 2 x 4,520). (Two left: 3 x 5,866, which is less)              53,340
   // and 500 for the sums over actions and cards on the way up. All of it x 1.31 for cards to come: the chance of one is 1 / 43 and
-  // 1 / 42, and 49 and 48 are gone through. For the most hands: 1.9e-12 and 5.7e-12. Over 1e-4, with the error of the mass that is
-  // divided by (so small a one is summed again: 1.5e-10 of itself), a value is off by at most 1.9e-8 D and 5.7e-8 D. Either D is at most
+  // 1 / 42, and 49 and 48 are gone through. That is 1.7e-12 and 7.9e-12. Over 1e-4, with the error of the mass that is
+  // divided by (so small a one is summed again: 1.5e-10 of itself), a value is off by at most 1.7e-8 D and 7.9e-8 D. Either D is at most
   // 8,000 BB: a pot and three stacks of 2,000 are the largest there can be, who wins has no more than those, and a seat that is out of
-  // the hand has at most 2,000. So 0.00016 BB and 0.00046 BB. Values are shown to 0.001.
+  // the hand has at most 2,000. So 0.00014 BB and 0.00063 BB. Values are shown to 0.001.
   facingShare: 1e-4,
 });
 
