@@ -1334,7 +1334,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // A node kept on screen whose views are not all there (their read was left with the tab, or they went with a failure):
     // read now, with what the view asks of it (design 3.2, 10).
     if (state.node) {
-      if (viewsMissing()) await goNow(state.path, state.steps, state.view !== 'opponent' ? state.detail : null, latest);
+      if (viewsMissing()) await goNow(state.path, state.steps, state.view !== 'opponent' ? state.detail : null, latest, null, state.view === 'opponent');
       return;
     }
     const at = isFlop() && flopWanted?.solveId === state.solve.solveId ? flopWanted : { path: [], steps: [], detail: null };
@@ -1491,8 +1491,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const asksMore = (key, equity) => state.view === 'equity' && !equity && state.equityRefused?.at !== key;
   const LEFT_OUT = { code: 'NOT_FOUND' };
   // (`refused`: an equity refused at this node for what it would take, read without them now: put on screen with the node this read
-  // brings, not before — a read that fails leaves what is on screen as it was, r7.)
-  async function goNow(path, steps, detail, latest = () => true, refused = null) {
+  // brings, not before — a read that fails leaves what is on screen as it was, r7. `keep`: the node on screen read again for the opponent's
+  // view, which is asked without the class open there: it stays open, with its combos, for the views that have it.)
+  async function goNow(path, steps, detail, latest = () => true, refused = null, keep = false) {
     if (state.spot.hero ? state.mode !== 'mine' : state.mode !== 'spot') return;
     // The combos of a class are read for the views of the acting range only: not asked for, and not shown, on the opponent's.
     if (detail && state.view === 'opponent') return;
@@ -1509,16 +1510,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     let put = false;
     if (views) readOut(key);
     try {
-      await content('/api/lab/node', body, () => go(path, steps, detail), wanted,
+      await content('/api/lab/node', body, () => go(path, steps, detail, keep), wanted,
         (answer) => {
           const kept = refused?.at === key ? refused : state.equityRefused?.at === key ? state.equityRefused : null;
-          // (The opponent's view is read without the class open at this node: it stays open, with its combos, for the views
-          // that have it. Of a hand with its decision locked by hand it closes, as it did.)
-          const open = state.view === 'opponent' && !heldHero() && state.detail !== null && JSON.stringify(path) === JSON.stringify(state.path);
-          Object.assign(state, { node: open ? { ...answer.node, detail: state.node?.detail ?? null } : answer.node, path, steps, detail: open ? state.detail : detail, more: views ? { extra: answer.extra ?? null, equity: answer.equity ?? null } : null, equityRefused: kept });
+          Object.assign(state, { node: keep ? { ...answer.node, detail: state.node?.detail ?? null } : answer.node, path, steps, detail: keep ? state.detail : detail, more: views ? { extra: answer.extra ?? null, equity: answer.equity ?? null } : null, equityRefused: kept });
           put = true;
         },
-        { detail: Boolean(detail), redo: () => goNow(path, steps, detail, latest, refused), own: equity ? ['LAB_SPEC_INVALID'] : [],
+        { detail: Boolean(detail), redo: () => goNow(path, steps, detail, latest, refused, keep), own: equity ? ['LAB_SPEC_INVALID'] : [],
           refuse: (code, answer) => { costly = answer; }, missed: (answer) => { if (views) viewMissed(key, answer); }, about: views ? key : null });
       // The view may have changed while the node was on its way (the equity view picked over the node that was on screen then,
       // which had them): what it asks of this node is read now (design 3.2, 10).
@@ -1541,7 +1539,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     }
   }
   /** Opens a node of the solution. `steps` are the labels of the path, for the breadcrumb. */
-  const go = (path, steps, detail = null) => selection((latest) => goNow(path, steps, detail, latest), refusalKey(path, detail));
+  const go = (path, steps, detail = null, keep = false) => selection((latest) => goNow(path, steps, detail, latest, null, keep), refusalKey(path, detail));
   // A click on a node that has just left the screen goes nowhere.
   // (Of three players a step says whose it is: the action alone does not.)
   const stepTaken = (index) => `${isThree() ? `${state.spot.context.positions[state.node.player]} ` : ''}${actionLabel(state.node.actions[index], state.node)}`;
@@ -1573,9 +1571,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!viewsMissing()) return Promise.resolve();
     // (A played hand's comparison has its views read beside it. A hand without one — its decision locked by hand, or its hand
     // outside the range — has its nodes read again, as a spot's are. The opponent's view has none of the class open: asked with
-    // it, nothing is read; sol c4.)
+    // it, nothing is read; sol c4. It stays open but of a hand locked by hand, whose class closes as it did.)
     const detail = state.view !== 'opponent' ? state.detail : null;
-    return state.spot?.hero && state.mine ? selection((latest) => moreNow(state.path, latest), refusalKey(state.path, detail)) : go(state.path, state.steps, detail);
+    return state.spot?.hero && state.mine ? selection((latest) => moreNow(state.path, latest), refusalKey(state.path, detail)) : go(state.path, state.steps, detail, state.view === 'opponent' && !heldHero());
   }
   // What a `show` waiting in the queue reads of the views on screen: those of the spot tab's node, or of a played decision's
   // compared node, when they are not all there — under the conditions `show` reads them under, as the page stands: not on a page

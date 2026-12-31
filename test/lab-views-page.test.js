@@ -1916,6 +1916,52 @@ test('the spot tab, a class open, whose views went with a failure: the opponent\
   assert.deepEqual([state.path, state.detail], [[0], null]);
 });
 
+test('a class closed is closed, also when the opponent\'s view is picked before the answer: it is not open again after it, nor asked for (#574)', async (t) => {
+  for (const [views, svc] of [['without', service()], ['with', viewsService()]]) {
+    const page = await open(t, { svc });
+    await riverSolved(page);
+    await page.controller.select('AA');
+    await page.settled();
+    assert.equal(page.controller.state.detail, 'AA');
+    const held = page.svc.hold('/api/lab/node');
+    const closed = page.controller.select('AA');
+    await held.reached;
+    page.press('상대 레인지');
+    held.go();
+    await closed;
+    await page.settled();
+    const before = page.svc.sent('/api/lab/node').length;
+    page.press('전략');
+    await page.settled();
+    assert.deepEqual([page.controller.state.detail, page.svc.sent('/api/lab/node').length - before], [null, 0], `${views} the views`);
+    assert.doesNotMatch(page.view(), /AA 콤보별 전략과 값/);
+  }
+});
+
+test('a class open stays open when the opponent\'s read of its node is made later: its tab left and come back to, or the page covered meanwhile (#574)', async (t) => {
+  for (const how of ['tab', 'cover']) {
+    const page = await open(t, { svc: viewsService() });
+    await riverSolved(page);
+    const { state } = page.controller;
+    await page.controller.select('AA');
+    await page.settled();
+    page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+    page.press('에퀴티');
+    await page.settled();
+    assert.deepEqual([state.more, state.detail], [null, 'AA'], how);
+    const held = page.svc.hold('/api/lab/node');
+    page.press('상대 레인지');
+    await held.reached;
+    if (how === 'tab') page.$('tab-trainer').click(); else page.hide();
+    held.go();
+    await page.settled();
+    assert.equal(state.more, null, `${how}: not put on the page`);
+    if (how === 'tab') page.$('tab-spot').click(); else page.back();
+    await page.settled();
+    assert.deepEqual([Boolean(state.more?.extra), state.detail, state.node?.detail?.length > 0], [true, 'AA', true], how);
+  }
+});
+
 test('a played decision\'s comparison, a class open, whose views went with a failure: the opponent\'s view reads them without the class, and puts them on the page (#574)', async (t) => {
   const page = await comparedPlayed(t, 'turn');
   const { state } = page.controller;
