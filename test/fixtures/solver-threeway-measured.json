@@ -80,11 +80,11 @@
     {"trio":"btn","street":"flop","tree":"small","depth":"20","icm":true,"threads":5,"ends":547143,"hands":1388,"perIterationMs":18158.144}
   ],
   "prizes": [
-    {"trio":"co","street":"turn","tree":"small","depth":"20","chipsBeforeMs":453.0,"prizesMs":647.6},
-    {"trio":"btn","street":"turn","tree":"small","depth":"20","chipsBeforeMs":541.0,"prizesMs":791.6},
-    {"trio":"co@AsAhAdKh","street":"turn","tree":"small","depth":"20","chipsBeforeMs":338.4,"prizesMs":736.9},
-    {"trio":"co@AsAhAdKcQs","street":"river","tree":"medium","depth":"20","chipsBeforeMs":3.5,"prizesMs":7.6},
-    {"trio":"all","street":"river","tree":"medium","depth":"20","chipsBeforeMs":20.6,"prizesMs":22.0},
-    {"trio":"btn","street":"flop","tree":"small","depth":"5","chipsBeforeMs":8023.9,"prizesMs":14894.0}
+    {"trio":"co","street":"turn","tree":"small","depth":"20","chipsBeforeMs":446,"chipsMs":292.9,"prizesMs":598.1},
+    {"trio":"btn","street":"turn","tree":"small","depth":"20","chipsBeforeMs":533.7,"chipsMs":332.8,"prizesMs":748},
+    {"trio":"co@AsAhAdKh","street":"turn","tree":"small","depth":"20","chipsBeforeMs":334.8,"chipsMs":266.8,"prizesMs":723.1},
+    {"trio":"co@AsAhAdKcQs","street":"river","tree":"medium","depth":"20","chipsBeforeMs":3.4,"chipsMs":3,"prizesMs":7.1},
+    {"trio":"all","street":"river","tree":"medium","depth":"20","chipsBeforeMs":20.4,"chipsMs":10.1,"prizesMs":19.7},
+    {"trio":"btn","street":"flop","tree":"small","depth":"5","chipsBeforeMs":9541,"chipsMs":6719.2,"prizesMs":17856.5}
   ]
 }

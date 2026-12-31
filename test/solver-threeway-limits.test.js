@@ -294,10 +294,13 @@ test('the workers and the prize money are worth what was measured', () => {
     assert.equal(said.solveBound, 'about', label(row));
     assert.ok(said.perIterationMs >= row.prizesMs, `${label(row)}: ${said.perIterationMs} for ${row.prizesMs}`);
   }
-  // The least that is said of a refused spot starts from half of what the fastest end took before the sums of issue 548.
+  // The least that is said of a refused spot starts from a part of what the fastest end took before the sums of issue 548, and no
+  // spot measured with those sums took less than that part of its time before.
+  const part = 0.4;
+  for (const row of measured.prizes) assert.ok(row.chipsMs / row.chipsBeforeMs > part, `${label(row)}: ${row.chipsMs} of ${row.chipsBeforeMs}`);
   for (const street of Object.keys(CARDS)) {
     const fastest = Math.min(...rows.filter((row) => row.street === street && !row.icm).map((row) => (row.perIterationMs * 1e6 / row.ends / row.hands) * (THREEWAY_SPEEDUP[street][row.threads - 1] ?? 1)));
-    assert.equal(THREEWAY_FASTEST[street], Math.floor(fastest / 2), street);
+    assert.equal(THREEWAY_FASTEST[street], Math.floor(fastest * part), street);
   }
   // How many times faster the workers are: one spot of the street on one to five of them.
   for (const [street, tree, depth] of [['flop', 'small', '5'], ['turn', 'medium', '100']]) {

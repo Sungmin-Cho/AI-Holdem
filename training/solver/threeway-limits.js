@@ -15,11 +15,11 @@ import { estimateThreewayBytes } from './threeway-split.js';
 export const THREEWAY_DEADLINES = Object.freeze({ flop: 1_800_000, turn: 300_000, river: 300_000 });
 
 /**
- * The least an end takes one thread, per hand of the three ranges together: ns, by street. Half of the least there was in any solve
- * measured before the sums of issue 548, which never took less than 0.52 of the time of those before; to be measured again with the
- * sizes. It decides nothing about what is taken: only the least time that is said of a size that is not.
+ * The least an end takes one thread, per hand of the three ranges together: ns, by street. Two fifths of the least there was in any
+ * solve measured before the sums of issue 548, which took 0.49 of the time of those before where they gained most (a river of three full
+ * ranges); to be measured again with the sizes. It decides nothing about what is taken: only the least time that is said of a size that is not.
  */
-export const THREEWAY_FASTEST = Object.freeze({ flop: 32, turn: 25, river: 31 });
+export const THREEWAY_FASTEST = Object.freeze({ flop: 25, turn: 20, river: 25 });
 const size = (maxEnds, hands, nanos, iterations, measured = true) => Object.freeze({ maxEnds, maxWork: maxEnds * hands, nanos, iterations, measured });
 /**
  * By street and tree, the sizes in rising order; a spot belongs to the first with room for its ends and its hands.
@@ -54,8 +54,8 @@ export const THREEWAY_SPEEDUP = Object.freeze({ flop: Object.freeze([1, 1.78, 2.
 /**
  * How much longer an iteration is in a tournament spot than the chip times above say, on the boards measured: what is below a fold counts too, and
  * who wins it. Those times are of the sums before issue 548. Since then chip spots take less on most boards; a tournament spot on a
- * board with three aces takes up to 2.18 times what the chip spot took before. A river that everybody ties on takes 3 times that; such a
- * solve is one of seconds, and the deadline holds for it as for all.
+ * board with three aces takes up to 2.16 times what the chip spot took before. On a river that everybody ties on it is 3 times the chip
+ * spot of before; such a solve is one of seconds, and the deadline holds for it as for all.
  */
 export const THREEWAY_ICM_FACTOR = 2.2;
 /** The gains are looked at every twentieth iteration: six traversals, and one iteration's work again. */
