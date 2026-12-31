@@ -204,8 +204,28 @@ concurrency:
 #   mixed-b 22.4/30.6 | 22.1/27.8
 #   rest 28.1/32.7 | 23.0/26.9
 # Moves: study-restart loop-c -> loop-b and study-lock-permission study-b -> learning-a (on Linux study-restart goes from services
-# to mixed). The next heavy file goes to study-c (29.1 max, the most room; Linux loops, 25.0 max), then loop (30.0; Linux
-# mixed-b, 30.6). The job minus test minutes on Windows was 0.6 median / 2.6 max over 197 jobs of these runs.
+# to mixed). The job minus test minutes on Windows was 0.6 median / 2.6 max over 197 jobs of these runs.
+# #498 pinned calibrate-eqr (4.6 / 4.7 min on Windows Node 20 / 22; the hash had it in study-b, 34.9 / 34.0 there) in loop-b. The
+# layout with it, over the three runs that have the batches (52448781718, 52461962019, 52485491031; in the last the two study-b jobs
+# failed on one assertion of that file, ran all their files, and are counted):
+#   study-a 29.0/31.4 | 21.0/25.9
+#   study-b 24.4/30.4 | 28.1/29.3
+#   learning-a 22.6/23.3 | 32.3/33.7
+#   learning-b 28.6/32.1 | 27.0/30.1
+#   loop 28.1/29.1 | 20.8/26.2
+#   loop-b 29.8/32.5 | 25.8/28.3
+#   loop-c 25.4/31.4 | 28.9/30.2
+#   recovery 25.0/29.0 | 27.3/29.1
+#   study-c 26.6/27.0 | 25.3/26.0
+#   rest 27.4/29.1 | 23.8/28.1
+# Linux:
+#   services 23.0/33.5 | 32.4/34.1
+#   loops 24.4/24.8 | 23.4/23.5
+#   mixed 26.2/28.7 | 22.6/25.8
+#   mixed-b 24.3/30.3 | 19.7/25.4
+#   rest 24.9/28.9 | 24.0/25.6
+# The next heavy file goes to study-c (27.0 max, the most room; Linux loops, 24.8 max), then loop (29.1; Linux mixed-b, 30.3);
+# recovery has as much room on Windows (29.1), but its Linux partition, services, has none (34.1).
 # Re-plan: `node scripts/ci-shard-timing.mjs collect <run>... --out <dir>` (gh, first attempts; push runs; --allow-pr also takes
 # pull request runs, with the head commit's tree, so only from a branch that had main in it), then
 # `node scripts/ci-shard-timing.mjs table <dir> --header [--assume <file>=<minutes>]` prints the lines above for the tree's layout and
