@@ -503,6 +503,10 @@ test('that a batch was told to go is said of the lock it was told in: behind the
   page.$('lib-stop').click();
   await page.settled();
   assert.equal(page.runLine(), LIBRARY_STOP_SENT_KO);
+  // The gate is looked at again, and is closed as it was: this is the same lock.
+  page.checkGate();
+  await page.settled();
+  assert.deepEqual([page.controller.state.locked, page.runLine(), page.$('lib-stop').hidden], [true, LIBRARY_STOP_SENT_KO, true]);
   // The run ends while another tab is on, another page begins a batch, and another run is opened.
   page.$('tab-trainer').click();
   svc.locked = null;
