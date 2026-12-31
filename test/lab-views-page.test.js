@@ -2124,7 +2124,7 @@ test('a service that leaves out the values of the open class\'s combos alone: th
     await page.controller.select('AA');
     await page.settled();
     assert.equal(given, before + 1, `${said}: asked once`);
-    assert.ok(page.$('lab-view').querySelector(`[data-lab-cell$=":${view === 'EV' ? 'ev' : 'equity'}:AA"]`), `${said}: the classes`);
+    assert.ok(page.$('lab-view').querySelector(`[data-lab-cell="node:${view === 'EV' ? 'ev' : 'equity'}:AA"]`), `${said}: the classes`);
     assert.ok(page.view().includes(words), `${said}: ${page.view()}`);
     page.press(LAB_READ_AGAIN_KO);
     await page.settled();
@@ -2133,6 +2133,21 @@ test('a service that leaves out the values of the open class\'s combos alone: th
     await page.settled();
     assert.deepEqual([given, page.view().includes(words), Boolean(page.controller.state.more?.[part]?.detail)], [before + 3, false, true], `${said}: given`);
   }
+  // With no class open there is nothing beside the classes' equities to miss, of a rare line either.
+  const svc = viewsService();
+  const whole = svc.answers['/api/lab/node'];
+  svc.answers['/api/lab/node'] = (body, query) => {
+    const answer = whole(body, query);
+    if (answer.node?.kind === 'decision') answer.node = { ...answer.node, reached: false, lineShare: 0.0004, overall: null, classes: [], opponent: [], actions: answer.node.actions.map((action) => ({ ...action, supported: false })) };
+    delete answer.extra;
+    return answer;
+  };
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(page.$('lab-view').querySelector('[data-lab-cell="node:equity:AA"]'));
+  assert.equal(page.view().includes(words), false, page.view());
 });
 
 test('a view picked while its node is on its way still has what it asks for read after it (#596)', async (t) => {

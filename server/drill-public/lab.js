@@ -4371,7 +4371,7 @@ export function mountLab({ doc = document, location = window.location, history =
       // (Values not read yet are not values of none: the view says they are on their way, or why they are not there.)
       if (source) renderMatrix(box, node, view, { picked, select, key, values, unit, kept });
       // (Nor are those of the open class's combos, which a service may leave out of an answer that has the classes'.)
-      if (!refused && (!source || controller.viewsMissing())) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
+      if (!refused && (!source || (state.detail !== null && controller.viewsMissing()))) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       box.append(el('p', view === 'ev' ? LAB_EV_NOTE_KO : LAB_EQUITY_NOTE_KO, 'ui-caption'));
       renderDetail(box, node, picked, { more, unit, filter: state.filter });
       return;
@@ -4590,7 +4590,7 @@ export function mountLab({ doc = document, location = window.location, history =
       if (refused) box.append(el('p', labError(refused.code, refused), 'ui-banner ui-banner--warn'));
       const source = more?.equity?.classes;
       if (source) renderMatrix(box, node, 'equity', { picked, select, key, values: new Map(source.map((row) => [row.cls, row.value])), kept: keptBy(more?.extra) });
-      if (!refused && (!source || controller.viewsMissing())) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
+      if (!refused && (!source || (state.detail !== null && controller.viewsMissing()))) renderViewsWait(box, refusalKeyOf(state.path, state.detail));
       box.append(el('p', LAB_EQUITY_NOTE_KO, 'ui-caption'));
     } else {
       box.append(el('p', LAB_RARE_VIEWS_KO, 'ui-caption'));
