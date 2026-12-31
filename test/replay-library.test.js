@@ -1448,13 +1448,34 @@ function writerSuffix(t, game) {
   assert.equal(suffix, `.${process.pid}.tmp`);
   return `.${process.pid + 1}.tmp`;
 }
+const WALL = Date.parse('2026-01-01T00:00:00Z');
 function fakeClock(onWait = () => {}) {
   let at = 0;
-  const clock = { waits: 0, now: () => at, sleep: async (ms) => { at += ms; clock.waits += 1; onWait(clock.waits); } };
+  // `broke`: a fixture step that failed inside a wait, which the reader would answer as a refusal of its own.
+  const clock = { waits: 0, broke: null, now: () => at, wall: () => WALL, pass: (ms) => { at += ms; },
+    sleep: async (ms) => {
+      at += ms;
+      clock.waits += 1;
+      try { onWait(clock.waits); } catch (error) { clock.broke = error; throw error; }
+    } };
   return clock;
 }
+const enoent = () => Object.assign(new Error('gone'), { code: 'ENOENT' });
+// An lstat whose first looks at state.json say `first`, and every later one `then`.
+function stateLooks(first, then = (file) => fs.lstatSync(file)) {
+  let at = 0;
+  return (file) => {
+    if (!file.endsWith(STATE_FILE)) return fs.lstatSync(file);
+    const step = first[at];
+    at += 1;
+    return (step ?? then)(file);
+  };
+}
+const missing = () => { throw enoent(); };
+const unlinked = (file) => { const stat = fs.lstatSync(file); return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { nlink: 0 }); };
+const scanBudget = () => ({ used: 0, limit: 64 * 1024 * 1024 });
 // `file` under its writer's temporary name, as fresh as a live writer's.
-function takeAway(file, suffix, at = new Date()) {
+function takeAway(file, suffix, at = new Date(WALL)) {
   fs.renameSync(file, file + suffix);
   fs.utimesSync(file + suffix, at, at);
 }
@@ -1474,6 +1495,11 @@ test('#606 a file missing while its writer renames over it is a retry once it is
   await rejectCode(read(gap(state, suffix)).readHand(game.gameId, 2), 'REPLAY_BUSY');
   await rejectCode(read(gap(state, suffix)).listHands(game.gameId), 'REPLAY_BUSY');
   await rejectCode(read(gap(state, suffix)).readTournamentTerms(game.gameId), 'REPLAY_BUSY');
+  await rejectCode(read(gap(state, suffix)).readReportGame(game.gameId, { budget: scanBudget() }), 'REPLAY_BUSY');
+  // Back by the time the directory is listed: found without a wait, though no temporary is seen.
+  const quick = fakeClock();
+  await rejectCode(read(quick, { lstat: stateLooks([missing, missing]) }).readHand(game.gameId, 2), 'REPLAY_BUSY');
+  assert.equal(quick.waits, 0);
   let row = (await read(gap(state, suffix)).listGames()).games[0];
   assert.deepEqual([row.status, row.unavailableCode], ['unavailable', 'REPLAY_BUSY']);
   // The gap opens after the catalogue saw the file, at the page's own read of it.
@@ -1500,7 +1526,6 @@ test('#606 a file that is gone at the look after its read is a retry only if it 
   const goneAfterSeen = (fileName, misses, { stale = false, open = null } = {}) => {
     let opened = false;
     let left = misses;
-    const enoent = () => Object.assign(new Error('gone'), { code: 'ENOENT' });
     return {
       clock: fakeClock(),
       lstat: (file) => {
@@ -1510,6 +1535,7 @@ test('#606 a file that is gone at the look after its read is a retry only if it 
         }
         return fs.lstatSync(file);
       },
+      opened: () => { opened = true; },
       openFile: (root, segments, limits) => {
         if (segments.at(-1) !== fileName) return openContained(root, segments, limits);
         const first = !opened;
@@ -1526,6 +1552,23 @@ test('#606 a file that is gone at the look after its read is a retry only if it 
     await rejectCode(library(store, never).lib.readHand(game.gameId, handNo), 'REPLAY_UNAVAILABLE');
     assert.equal(never.clock.waits, MOST_WAITS);
   }
+  // A file the opener refused as unsafe stays refused, though its name is then missing and comes back.
+  const refused = goneAfterSeen(STATE_FILE, 3);
+  refused.openFile = (root, segments, limits) => {
+    refused.opened();
+    throw Object.assign(new Error('unsafe'), { code: 'UNSAFE_PATH' });
+  };
+  await rejectCode(library(store, refused).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+  assert.equal(refused.clock.waits, 0);
+  // Time the looks themselves took counts: with the second gone there is no sleep left to take.
+  const slow = goneAfterSeen(STATE_FILE, Infinity);
+  const gone = slow.lstat;
+  slow.lstat = (file) => { try { return gone(file); } catch (error) { slow.clock.pass(2000); throw error; } };
+  await rejectCode(library(store, slow).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+  assert.equal(slow.clock.waits, 0);
+  // A name that then shows only an inode with no link has not come back.
+  const clock = fakeClock();
+  await rejectCode(library(store, { clock, lstat: stateLooks([missing], unlinked) }).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
 });
 
 test('#606 a missing file stays a refusal: none coming, a dead writer\'s temporary, something else at its name, another directory', async (t) => {
@@ -1537,13 +1580,13 @@ test('#606 a missing file stays a refusal: none coming, a dead writer\'s tempora
   const restore = () => { fs.rmSync(state, { recursive: true, force: true }); fs.rmSync(state + suffix, { force: true }); fs.writeFileSync(state, kept); };
   const refused = async (clock, waits) => {
     await rejectCode(library(store, { clock }).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
-    assert.equal(clock.waits, waits);
+    assert.deepEqual([clock.waits, clock.broke], [waits, null]);
     restore();
   };
   // No writer's temporary beside it, or one too old to be a live writer's: answered at once.
   fs.rmSync(state);
   await refused(fakeClock(), 0);
-  takeAway(state, suffix, new Date(Date.now() - 60_000));
+  takeAway(state, suffix, new Date(WALL - 60_000));
   await refused(fakeClock(), 0);
   // A fresh temporary and no file: waited for, then refused.
   takeAway(state, suffix);
@@ -1552,7 +1595,7 @@ test('#606 a missing file stays a refusal: none coming, a dead writer\'s tempora
   await refused(gap(state, suffix, () => fs.mkdirSync(state)), 3);
   const other = path.join(game.dir, 'other.json');
   fs.writeFileSync(other, kept);
-  await refused(gap(state, suffix, () => fs.linkSync(other, state)), 3);
+  if (HARDLINKS) await refused(gap(state, suffix, () => fs.linkSync(other, state)), 3);
   // The file that appears is in another directory than the one the read started in.
   const aside = `${game.dir}-aside`;
   await refused(gap(state, suffix, () => {
@@ -1578,14 +1621,33 @@ test('#606 one request waits for its absent files one second in all, and stops w
   clock = fakeClock(() => controller.abort());
   await rejectCode(library(store, { clock }).lib.readReportGame(game.gameId, { budget: { used: 0, limit: 64 * 1024 * 1024 }, signal: controller.signal }), 'REPLAY_ABORTED');
   assert.equal(clock.waits, 1);
+  // A scan of several games shares the second through the byte budget it shares.
+  const other = buildGame(store, { hands: 2, seed: 611 });
+  takeAway(handPath(other.dir, 1), suffix);
+  clock = fakeClock();
+  const scan = library(store, { clock }).lib;
+  const budget = scanBudget();
+  for (const gameId of [game.gameId, other.gameId]) await scan.readReportGame(gameId, { budget });
+  assert.equal(clock.waits, MOST_WAITS);
+  // An abort that arrives before the first wait, while there is nothing to wait for.
+  const early = new AbortController();
+  const lstat = stateLooks([(file) => { early.abort(); return missing(file); }, missing], missing);
+  clock = fakeClock();
+  await rejectCode(library(store, { clock, lstat }).lib.readReportGame(game.gameId, { budget: scanBudget(), signal: early.signal }), 'REPLAY_ABORTED');
+  assert.equal(clock.waits, 0);
   // The catalogue's sessions share the second too.
   const two = buildGame(store, { hands: 1, seed: 610 });
   takeAway(statePath(two.dir), suffix);
   takeAway(statePath(game.dir), suffix);
   clock = fakeClock();
   const games = (await library(store, { clock }).lib.listGames()).games;
-  assert.deepEqual(games.map((row) => row.unavailableCode), ['REPLAY_UNAVAILABLE', 'REPLAY_UNAVAILABLE']);
+  assert.deepEqual(games.map((row) => row.unavailableCode).sort(), ['REPLAY_UNAVAILABLE', 'REPLAY_UNAVAILABLE', null]);
   assert.equal(clock.waits, MOST_WAITS);
+  // The report's catalogue is part of its scan: it stops when the scan is aborted.
+  const stop = new AbortController();
+  clock = fakeClock(() => stop.abort());
+  await rejectCode(library(store, { clock }).lib.listReportGames({ budget: scanBudget(), signal: stop.signal }), 'REPLAY_ABORTED');
+  assert.equal(clock.waits, 1);
 });
 
 test('an inaccessible session is one unavailable row, not a failed catalog', async () => {

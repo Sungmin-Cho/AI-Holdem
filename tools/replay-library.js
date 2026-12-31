@@ -110,13 +110,14 @@ const replacedLeaf = (current) => (current && (isSafeFile(current) || isUnlinked
 // #606: on Windows a name that is being renamed over is missing for a moment (35-200 ms measured on CI), with the
 // writer's temporary file (engine/state.js writeJsonAtomic, `<name>.<pid>.tmp`) beside it. A file that comes back
 // is a retry; one that does not is refused as before. One request spends at most ABSENT_RECHECK_MS on this over
-// all its files, and a temporary older than WRITER_TEMP_FRESH_MS is a dead writer's: nothing is waited for.
+// all its files (a scan of many games counts it on the byte budget they share), and a temporary older than
+// WRITER_TEMP_FRESH_MS is a dead writer's: nothing is waited for.
 const ABSENT_RECHECK_MS = 1000;
 const ABSENT_POLL_MS = 10;
 const WRITER_TEMP_FRESH_MS = 10_000;
 const WRITER_TEMP_RE = /^(.+)\.\d+\.tmp$/;
-// What one request still has for absent files; `signal` ends its waiting.
-const patienceFor = (signal = null) => ({ spent: 0, writing: new Map(), signal });
+// What one request has waited for absent files (`tally.waitedMs`); `signal` ends its waiting.
+const patienceFor = (signal = null, tally = {}) => ({ tally, writing: new Map(), signal });
 
 function takeBudget(budget, bytes) {
   if (!budget) return;
@@ -479,7 +480,8 @@ export function createReplayLibrary(storeDir, options = {}) {
     handsRead: tighten('handsReadBytes', HANDS_READ_BYTES),
     response: tighten('responseBytes', RESPONSE_BYTES),
   };
-  const clock = options.clock ?? { now: () => performance.now(), sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) };
+  // `now` times the waiting; `wall` dates a writer's temporary file against its modification time.
+  const clock = options.clock ?? { now: () => performance.now(), wall: Date.now, sleep: (ms) => new Promise((resolve) => { setTimeout(resolve, ms); }) };
   // Exact identities by default (#308): a Number-valued ino past 2^53 (Windows) can match a replacement.
   const { lstatOrNull, inspectChain } = inspectors(options.lstat ?? lstatExact);
   const inflight = new Map();
@@ -540,7 +542,8 @@ export function createReplayLibrary(storeDir, options = {}) {
       // only after the current leaf and its original ancestors passed inspection.
       if (failure.code === 'UNSAFE_PATH' && now && isSafeFile(now)) throw now.size > maxBytes ? overLimit() : busy();
       if (now && isSafeFile(now) && !sameLeaf(before, now)) throw now.size > maxBytes ? overLimit() : busy();
-      throw failure.code === 'TOO_LARGE' ? overLimit() : now ? unavailable() : gone();
+      // A file the opener refused as unsafe stays refused, whatever the name answers now.
+      throw failure.code === 'TOO_LARGE' ? overLimit() : now || failure.code === 'UNSAFE_PATH' ? unavailable() : gone();
     }
     if (!now) throw gone();
     if (!isSafeFile(now)) throw unavailable();
@@ -557,11 +560,11 @@ export function createReplayLibrary(storeDir, options = {}) {
     try {
       let seen = 0;
       for await (const entry of await fs.promises.opendir(dir)) {
-        if ((seen += 1) > MAX_ENTRIES) break;
+        if ((seen += 1) > MAX_ENTRIES || patience.signal?.aborted) break;
         const target = WRITER_TEMP_RE.exec(entry.name)?.[1];
         if (!target) continue;
         try {
-          if (Math.abs(Date.now() - fs.lstatSync(path.join(dir, entry.name)).mtimeMs) < WRITER_TEMP_FRESH_MS) names.add(target);
+          if (Math.abs(clock.wall() - fs.lstatSync(path.join(dir, entry.name)).mtimeMs) < WRITER_TEMP_FRESH_MS) names.add(target);
         } catch { /* renamed away since it was listed: the look after this finds the file */ }
       }
     } catch { /* no listing: nothing is known to be coming */ }
@@ -575,20 +578,23 @@ export function createReplayLibrary(storeDir, options = {}) {
     const sameDirs = () => { const now = inspectChain(root, dirNames); return !now.missing && sameChain(chain, now); };
     // A look the replace itself refuses is one more look without the file.
     const look = () => { try { return lstatOrNull(path.join(dir, fileName)); } catch { return null; } };
+    // An inode with no link left is a replace still going on, not the file back.
+    const away = (stat) => !stat || isUnlinked(stat);
     const began = clock.now();
-    const until = began + ABSENT_RECHECK_MS - patience.spent;
+    const until = began + ABSENT_RECHECK_MS - (patience.tally.waitedMs ?? 0);
     let now = look();
-    if (!now && began < until && sameDirs()) {
-      if (wasThere || (await beingWritten(dir, patience)).has(fileName)) {
-        do {
-          await clock.sleep(ABSENT_POLL_MS);
-          if (patience.signal?.aborted) throw aborted();
-          now = look();
-        } while (!now && clock.now() < until);
-      } else now = look(); // the rename may have finished between the look and the listing
+    if (away(now) && began < until && sameDirs()) {
+      const coming = wasThere || (await beingWritten(dir, patience)).has(fileName);
+      if (patience.signal?.aborted) throw aborted();
+      now = look(); // the rename may have finished while the directory was listed
+      while (coming && away(now) && clock.now() < until) {
+        await clock.sleep(Math.min(ABSENT_POLL_MS, until - clock.now()));
+        if (patience.signal?.aborted) throw aborted();
+        now = look();
+      }
     }
-    patience.spent += clock.now() - began;
-    return Boolean(now) && (isSafeFile(now) || isUnlinked(now)) && sameDirs();
+    patience.tally.waitedMs = (patience.tally.waitedMs ?? 0) + clock.now() - began;
+    return !away(now) && isSafeFile(now) && sameDirs();
   }
 
   // readLeaf, with an absent answer looked at again (#606): a file that comes back is REPLAY_BUSY. An `optional`
@@ -677,6 +683,7 @@ export function createReplayLibrary(storeDir, options = {}) {
         else if (state.size > STATE_BYTES) found.push({ gameId, savedAtMs: state.mtimeMs, code: 'REPLAY_LIMIT_EXCEEDED' });
         else found.push({ gameId, savedAtMs: state.mtimeMs, code: null });
       } catch (error) {
+        if (error?.fatal) throw error;
         // A private/corrupt session costs one row; the catalog chain itself is
         // still rechecked outside this catch and fails the entire request.
         found.push({ gameId, savedAtMs: null, code: normalizeError(error).code });
@@ -831,9 +838,9 @@ export function createReplayLibrary(storeDir, options = {}) {
   // own validated decision snapshots: a participant's hidden cards are in neither.
   // The caller owns the byte budget across games and reduces each game at once.
 
-  async function listReportGames() {
+  async function listReportGames({ budget, signal = null } = {}) {
     const root = rootDir();
-    return root ? enumerateSessions(root, patienceFor()) : [];
+    return root ? enumerateSessions(root, patienceFor(signal, budget)) : [];
   }
 
   /** identity names the state file read; `known` equal to it skips the hands. */
@@ -846,7 +853,7 @@ export function createReplayLibrary(storeDir, options = {}) {
       if (chain.missing) throw notFound();
       await yieldTurn();
       if (signal?.aborted) throw aborted();
-      const patience = patienceFor(signal);
+      const patience = patienceFor(signal, budget);
       const read = await readSettled(root, [CATALOG, SESSIONS, gameId], 'state.json', { maxBytes: STATE_BYTES, budget, patience });
       if (!read) throw unavailable();
       const info = parseState(parseJson(read.bytes));
