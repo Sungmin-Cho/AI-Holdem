@@ -110,7 +110,8 @@ const BESIDE = [['7sThJd', '4s9hAd'], ['6s8hTh', '2s2h7s']];
 const STARTED = { message: 'the preflop solver was started' };
 const refused = (promise, why) => assert.rejects(promise, (error) => { assert.match(error.message, why); assert.equal(error.exitCode, 2, error.stack); return true; });
 /** Every file of a folder and what is in it. */
-const contents = (dir) => fs.readdirSync(dir, { recursive: true }).filter((name) => fs.statSync(path.join(dir, name)).isFile()).sort().map((name) => `${name} ${digest(dir, name)}`);
+// (named with a slash on every platform: Windows lists them with backslashes)
+const contents = (dir) => fs.readdirSync(dir, { recursive: true }).map((name) => name.replaceAll('\\', '/')).filter((name) => fs.statSync(path.join(dir, name)).isFile()).sort().map((name) => `${name} ${digest(dir, name)}`);
 
 test('the frozen plan: its hash, its situations, and the flops each is solved on', () => {
   const plan = loadPlan();

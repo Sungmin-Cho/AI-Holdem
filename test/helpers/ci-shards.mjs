@@ -89,8 +89,13 @@ export const NAMED = {
   // 34.9/38.5 with both. On Linux loop-c is in services (27.8/32.4 | 26.4/30.8 with the three-player files) and study-c in loops
   // (22.2/24.3 | 19.6/23.1).
   // #520 moved study-restart from loop-c, which was still at 35.2 with the pooled directories, to loop-b.
+  // calibrate-eqr (#498: the tool of the EQR calibration, on stand-in solves): 4.6 / 4.7 min on Windows Node 20 / 22 in its PR's first
+  // run (52485491031), where the hash had it in study-b. Over that run and 52448781718 and 52461962019 (all with #520's batches),
+  // median/max test minutes, Node 20 | Node 22: study-b 29.0/34.9 | 32.9/34.0 with it and 24.4/30.4 | 28.1/29.3 without, loop-b
+  // 25.2/27.9 | 21.0/23.6 without it and 29.8/32.5 | 25.8/28.3 with it. study-c, with as much room, is left for the next heavy file.
+  // On Linux it stays in mixed.
   'loop-b': ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'policy-v3-gates.test.js',
-    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js', 'study-restart.test.js'],
+    'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js', 'study-restart.test.js', 'calibrate-eqr.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
