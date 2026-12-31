@@ -3357,11 +3357,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
 
 // ---- the page ------------------------------------------------------------------------------------------------
 
-// The page whose words are of another version: the one sentence, beside the title, and nothing to press that would do nothing. Nothing is
-// asked of the service, and the address keeps its token, so that reading the page again can work.
+// The page whose words are of another version: the one sentence, beside the title, and nothing to press. (The header's links have no token
+// yet, and would lead to a page that says so.) Nothing is asked of the service, and the address keeps its token, so that reading the page
+// again can work.
 function sayFilesApart(status) {
   for (let at = status; at.parentNode && at !== status.ownerDocument.body; at = at.parentNode)
-    for (const node of at.parentNode.children) if (node !== at && node.id !== 'lab-title' && node.localName !== 'header') node.hidden = true;
+    for (const node of at.parentNode.children) if (node !== at && node.id !== 'lab-title') node.hidden = true;
   status.textContent = LAB_FILES_APART_KO;
 }
 

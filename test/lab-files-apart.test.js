@@ -30,7 +30,7 @@ function mounted({ mountLab }) {
   const doc = buildPage();
   // (As the page is built: the title and the status deep in it, the panels beside them, the help in a box of its own.)
   const [header, main, setup, panels, foot] = ['header', 'main', 'section', 'div', 'footer'].map((tag) => doc.createElement(tag));
-  for (const node of [...doc.body.children]) (['lab-title', 'lab-status', 'spot-form'].includes(node.id) ? setup : node.id === 'lab-honesty' ? foot : panels).append(node);
+  for (const node of [...doc.body.children]) (['lab-title', 'lab-status', 'spot-form'].includes(node.id) ? setup : node.id === 'back-study' ? header : node.id === 'lab-honesty' ? foot : panels).append(node);
   main.append(setup, panels);
   doc.body.append(header, main, foot);
   const asked = [];
@@ -50,7 +50,8 @@ test('a page whose words lack a name it needs says so in one sentence, asks the 
     assert.deepEqual([page.asked, page.did], [[], []], what);
     // Nothing is left to press, and the title and the sentence are all there is to read.
     assert.deepEqual([...page.boxes.setup.children].filter((node) => !node.hidden).map((node) => node.id).sort(), ['lab-status', 'lab-title'], what);
-    assert.deepEqual(Object.entries(page.boxes).filter(([, box]) => !box.hidden).map(([name]) => name), ['header', 'main', 'setup'], what);
+    assert.deepEqual(Object.entries(page.boxes).filter(([, box]) => !box.hidden).map(([name]) => name), ['main', 'setup'], what);
+    assert.ok(page.boxes.header.children.some((node) => node.id === 'back-study'), 'the link to the study page is in the header, as on the page');
   }
 });
 
@@ -79,9 +80,9 @@ test('the names the page says it needs are the ones it uses, and what it can do 
   const names = listed.split(',').map((name) => name.trim());
   assert.equal(new Set(names).size, names.length);
   assert.deepEqual(names.filter((name) => !Object.hasOwn(labFormat, name)), []);
-  // (The page without that list and without its comments: a word standing by itself, or spread, is a use; a property is not.)
+  // (The page without that list and without its comments: a word standing by itself, or spread, is a use; a property is not, nor is a string.)
   const page = source.replace(listed, '').replace(/^\s*(\/\/|\/?\*).*$/gm, '').replace(/\s\/\/ .*$/gm, '');
-  const used = Object.keys(labFormat).filter((name) => new RegExp(`(?<![\\w$]|(?<!\\.\\.)\\.)${name}(?![\\w$])`).test(page));
+  const used = Object.keys(labFormat).filter((name) => new RegExp(`(?<![\\w$']|(?<!\\.\\.)\\.)${name}(?![\\w$'])`).test(page));
   assert.deepEqual([...names].sort(), used.sort(), 'the list, and the words used by their bare names');
   assert.deepEqual([...new Set([...page.matchAll(/labFormat\.(\w+)/g)].map(([, name]) => name))].sort(), [...OPTIONAL].sort());
 });
