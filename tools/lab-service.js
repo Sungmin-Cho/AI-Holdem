@@ -3004,7 +3004,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
      * in its place yet: at most half a minute, and the start is a request.)
      */
     working() {
-      const solving = solve !== null && !solve.retired && !solve.failed && (solve.moving || solve.state === 'starting' || solve.state === 'running');
+      const solving = solve !== null && !solve.failed && (solve.moving || solve.state === 'starting' || solve.state === 'running');
       return solving || pf.live()?.state === 'running' || pre !== null || run !== null;
     },
 

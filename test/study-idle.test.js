@@ -36,6 +36,14 @@ test('a request, or a live game, starts the ten minutes again', () => {
   assert.equal(it.look(), true);
   const other = service();
   assert.equal(other.run((k) => ({ parent: k <= 400 })), 410, 'a game that is played keeps it for as long as it is');
+  assert.equal(service().run((k) => ({ parent: k === 6 })), 16, 'and one seen once, after a while of nothing, from then on');
+  // a request between two looks counts from when it came, not from the look before it
+  const between = service();
+  assert.equal(between.look({}, MINUTE), false);
+  between.clock.now += MINUTE - 1;
+  between.rule.asked();
+  assert.equal(between.look({}, 10 * MINUTE - 1), false);
+  assert.equal(between.look({}, 1), true);
 });
 
 test('work under way keeps it, and the ten minutes run from the last look that saw it', () => {
@@ -89,6 +97,7 @@ test('the bound comes from the limits of the lab: four of the longest solve it l
 });
 
 // ---- what is under way ------------------------------------------------------------------------------------------------
+const FLOP = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'flop', board: ['Ks', '9d', '4c'], tree: 'minimal', depth: 5 };
 const RIVER = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: ['Qs', '8d', '3c', '7h', '2s'], tree: 'light' };
 test('a postflop solve is under way as it starts and runs and while it is told to go on; one that stands, failed, was lost or was replaced is not', async (t) => {
   const { service: it, workers } = await lab(t, { solvers: [{ hold: true }] });
@@ -111,6 +120,19 @@ test('a postflop solve is under way as it starts and runs and while it is told t
   assert.equal(it.working(), true);
   workers[1].emit('exit', 1);
   assert.equal(it.working(), false, 'its solver was lost');
+});
+
+test('a flop solve is under way before its solver has answered the start', async (t) => {
+  const { service: it, workers } = await lab(t, { solvers: [{ hold: true, quiet: 'start' }] });
+  const spot = (await it.spot(FLOP, () => {})).spotId;
+  const started = it.solve({ spotId: spot, iterations: 100 }, () => {});
+  await until(() => workers[0]?.answer, 'its solver is asked to start');
+  assert.equal(it.working(), true);
+  workers[0].answer();
+  await started;
+  assert.equal(it.working(), true);
+  workers[0].finish();
+  assert.equal(it.working(), false);
 });
 
 test('a preflop solve is under way until its result is in, or it is stopped; a push/fold one until it is done', async (t) => {
