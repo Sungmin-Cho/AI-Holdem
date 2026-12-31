@@ -196,10 +196,13 @@ test('#499 a repaint while the record is still being asked for opens no final sc
   const app=fs.readFileSync(new URL('../server/public/app.js',import.meta.url),'utf8');
   const start=app.indexOf('function finalState(view)'),source=app.slice(start,app.indexOf('\n}\n',start)+3);
   const {finalScreen}=await import('../server/public/final-summary.js');
-  const context={ui:{sessionEnded:false},terminalRecord:true,finalScreen,finalHolding:()=>false};
+  const context={ui:{sessionEnded:false},appGameId:'g',terminalRecord:true,finalScreen,finalHolding:()=>false};
   vm.runInNewContext(source,context);
   assert.equal(context.finalState(null).open,false);
-  context.ui.sessionEnded=true;assert.equal(context.finalState(null).open,true,'the answer opens it, with or without a table');
+  context.ui.sessionEnded=true;assert.deepEqual({...context.finalState(null)},{open:true,review:'absent'},'the answer opens it, with or without a table');
+  // A record opened at the relay itself has no such answer to wait for, and no review on its way.
+  Object.assign(context,{appGameId:null,ui:{sessionEnded:false}});
+  assert.deepEqual({...context.finalState({gameOver:true})},{open:true,review:'absent'});
 });
 test('#499 a record whose table cannot be restored is shown as before, with the log it carries',async()=>{
   // An old game's saved screen without a projection anchor: asking again would bring the same answer.
