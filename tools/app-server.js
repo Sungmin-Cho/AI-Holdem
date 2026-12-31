@@ -11,6 +11,7 @@ import { endedGameState } from "../server/viewer-projection.js";
 import { ensureStudyService, inspectStudyService, stopStudyService } from "./study-service.js";
 import { studyVersionState } from "./study-code-version.js";
 import { createRoomManager } from "./room-manager.js";
+import { readPrivateJson } from "./app-files.js";
 import { createSessionSummaryCache } from "./session-summary.js";
 import { RelayDenied } from "./relay-access.js";
 import { readHud, readReport, readReveal } from "./host-insights.js";
@@ -763,7 +764,7 @@ export async function startAppServer({
           fs.readFileSync(path.join(current.sessionDir, "state.json")),
         );
         let gameToken = null;
-        try { gameToken = JSON.parse(fs.readFileSync(path.join(current.sessionDir, "loop-state.json"), "utf8")).sessionToken; } catch { /* not proven */ }
+        try { gameToken = readPrivateJson(path.join(current.sessionDir, "loop-state.json"), 16 * 1024 * 1024).sessionToken; } catch { /* not proven */ }
         json(
           res,
           200,

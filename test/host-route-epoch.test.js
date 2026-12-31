@@ -168,11 +168,12 @@ test('#499 an epoch that changes or cannot be read while the hud, report or reve
     writeRevealFiles(h.sessionDir);
     // The change comes with the first of the game's files that is opened after the first check.
     let built = false;
+    const before = h.world.count;
     const inGame = (file) => String(file).includes(`${path.sep}session${path.sep}`);
     const mocks = ['openSync', 'readFileSync'].map((name) => {
       const real = fs[name];
       return t.mock.method(fs, name, (...args) => {
-        if (!built && h.world.count > 0 && inGame(args[0])) { built = true; h.world.epoch = value; }
+        if (!built && h.world.count > before && inGame(args[0])) { built = true; h.world.epoch = value; }
         return real.apply(fs, args);
       });
     });

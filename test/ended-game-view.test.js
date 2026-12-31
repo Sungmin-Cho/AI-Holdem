@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createOwnedTempDir, registerOwnedServer } from './helpers/owned-fixtures.mjs';
 import { startAppServer } from '../tools/app-server.js';
 import { createRoomManager } from '../tools/room-manager.js';
@@ -85,7 +86,8 @@ async function boot(t, live, engine, { state = engine.result === 'completed' ? '
   fs.mkdirSync(dir);
   saveState(dir, structuredClone(engine)); // it numbers the state it is given
   if (live) writeSnapshot(dir, live, change);
-  if (loop) fs.writeFileSync(path.join(dir, 'loop-state.json'), JSON.stringify(loop));
+  if (loop === 'fifo') assert.equal(spawnSync('mkfifo', [path.join(dir, 'loop-state.json')]).status, 0);
+  else if (loop) fs.writeFileSync(path.join(dir, 'loop-state.json'), JSON.stringify(loop));
   // An action the relay took and never settled: a relay started on this folder would settle it.
   createActionReceiptStore(dir, EPOCH).accept({ decisionId: 'd-1-preflop-1', requestId: 'r-451', action: 'call' }, 'd-1-preflop-1');
   assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'ui-action-receipt.json'), 'utf8')).phase, 'accepted');
@@ -167,10 +169,12 @@ test('#451 an engine state that is not proven to be this game\'s shows nobody a 
   const other = { ...abort(playOut(startHand(dealt(), { deck: newDeck().reverse() }).state)), sessionToken: 'another-game' };
   const cards = Object.values(other.lastHand.holes).flat();
   assert.ok(viewFor(other, 'h1').gameOver && cards.some((card) => shows(JSON.stringify(viewFor(other, 'h1')), card)), 'its view would show cards');
-  for (const [label, engine, options] of [['another game\'s', other, {}], ['no record of the loop', abort(live), { loop: null }]]) {
-    const h = await boot(t, live, engine, options);
+  for (const [label, last, engine, options] of [['another game\'s', live, other, {}], ['no record of the loop', live, abort(live), { loop: null }],
+    // One nobody writes to must not hold the app's only thread.
+    ...(process.platform === 'win32' ? [] : [['a FIFO for that record', null, abort(live), { loop: 'fifo' }]])]) {
+    const h = await boot(t, last, engine, options);
     const answers = [await h.host(), await h.as(h.guest), await h.as(h.watcher)];
-    assert.deepEqual(answers.map(({ status, body }) => [status, body.view]), [[200, saved], [200, null], [200, null]], label);
+    assert.deepEqual(answers.map(({ status, body }) => [status, body.view]), [[200, last && saved], [200, null], [200, null]], label);
     if (engine === other) for (const card of cards) for (const { text } of answers) assert.equal(shows(text, card), false, `${label}: ${card}`);
   }
 });
