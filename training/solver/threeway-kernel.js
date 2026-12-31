@@ -149,11 +149,14 @@ export function createThreewayPart({ spot, utility, role, entries = [] }) {
     const T = templates[t];
     const n = size[pl];
     const alive = T.aliveAt[node];
-    const v = massOf(mass, pl, rq, rr);
+    // A showdown that pl is in ends with every hand added: it leaves the mass of these reaches where nothing has made it yet.
+    const ready = mass.ready || T.kind[node] !== SHOWDOWN || !((alive >> pl) & 1);
+    const v = ready ? massOf(mass, pl, rq, rr) : mass.vector;
+    mass.ready = true;
     if (general) {
       const table = U[t];
       for (let W = 1; W < 8; W += 1) worth[W] = table[24 * node + 3 * W + pl];
-      terminals.outcomes(pl, alive, worth, rq, rr, v, T.kind[node] === SHOWDOWN ? terminals.tableFor(dealt) : null, out);
+      terminals.outcomes(pl, alive, worth, rq, rr, v, T.kind[node] === SHOWDOWN ? terminals.tableFor(dealt) : null, out, ready);
       return;
     }
     const at = 3 * node;
@@ -162,9 +165,15 @@ export function createThreewayPart({ spot, utility, role, entries = [] }) {
     const all = pot + T.commitAt[at] + T.commitAt[at + 1] + T.commitAt[at + 2];
     if (T.kind[node] === FOLD) { const win = lose + all; for (let i = 0; i < n; i += 1) out[i] = win * v[i]; return; }
     const table = terminals.tableFor(dealt);
-    if (alive === 7) terminals.share3(pl, rq, rr, table, share);
-    else terminals.share2(pl, (alive >> ((pl + 1) % 3)) & 1 ? (pl + 1) % 3 : (pl + 2) % 3, rq, rr, table, share);
-    for (let i = 0; i < n; i += 1) out[i] = lose * v[i] + all * share[i];
+    if (alive === 7) {
+      // All three have put in the same, so that an equal part of the pot is what each began with: 0.
+      terminals.share3(pl, rq, rr, table, v, ready, share);
+      for (let i = 0; i < n; i += 1) out[i] = all * share[i];
+      return;
+    }
+    terminals.share2(pl, (alive >> ((pl + 1) % 3)) & 1 ? (pl + 1) % 3 : (pl + 2) % 3, rq, rr, table, v, ready, share);
+    const even = lose + all / 2;
+    for (let i = 0; i < n; i += 1) out[i] = even * v[i] + all * share[i];
   }
 
   // The chance of each card when `dealt.length` are out: every card is as likely, for hands that do not hold it.

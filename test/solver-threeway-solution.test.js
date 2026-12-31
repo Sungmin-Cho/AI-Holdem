@@ -582,7 +582,8 @@ test('in a large pot a hand that meets little more than the least is read right'
   // Two aces of the third player's just above the least share: a check behind wins the whole pot from kings.
   const pot = 800;
   const stack = 1600;
-  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot, stack, ranges: [{ AA: 0.9947, KK: 0.0065 }, { AA: 0.9947, KK: 0.0065 }, { AA: 1, 22: 0.2 }] });
+  const spotOf = (KK) => ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot, stack, ranges: [{ AA: 0.9947, KK }, { AA: 0.9947, KK }, { AA: 1, 22: 0.2 }] });
+  const spot = spotOf(0.0085);
   const solution = createThreewaySolution({ spot, solver: solveOf(spot, 20).solver });
   const { valued, facing, reach, ev } = await solution.numbers([0, 0]);
   const aces = [...spot.hands[2].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[2].c2[i]) === 'Ad');
@@ -590,4 +591,8 @@ test('in a large pot a hand that meets little more than the least is read right'
   assert.ok(valued[aces] && share < 1.2e-4, `${share}`);
   near(ev[0][aces], pot, within.read(spot), 'a check behind');
   assert.equal((await solution.node([0, 0], { side: 2, hand: ['Ah', 'Ad'] })).hand.ev[0], pot);
+  // With fewer kings they meet less than the least, and are given no value.
+  const fewer = await createThreewaySolution({ spot: spotOf(0.0065), solver: solveOf(spotOf(0.0065), 20).solver }).numbers([0, 0]);
+  const less = fewer.facing[aces] / (sum([...fewer.reach[0]]) * sum([...fewer.reach[1]]));
+  assert.ok(!fewer.valued[aces] && less > 5e-5 && less < 1e-4, `${less}`);
 });
