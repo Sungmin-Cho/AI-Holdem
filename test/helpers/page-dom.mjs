@@ -367,6 +367,8 @@ function pageClock(start) {
   return {
     now: () => now,
     globals: {
+      // The page's monotonic clock is this one too (server/public/shell-embed.js spaces its messages by it).
+      performance: { now: () => now - start },
       setTimeout: (run, ms, ...args) => add(() => run(...args), ms, null),
       setInterval: (run, ms, ...args) => add(() => run(...args), ms, Math.max(1, Number(ms) || 0)),
       clearTimeout: clear, clearInterval: clear,

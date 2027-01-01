@@ -899,6 +899,10 @@ test('#397 the lobby\'s header says when the table has lost its connection, and 
   // The table tells the lobby at most four times a second.
   const told = async () => { page.advance(250); await settle(); };
   try {
+    // The spacing of those is counted on the page's own clock, not on the machine's.
+    const from = performance.now();
+    page.advance(100);
+    assert.equal(performance.now() - from, 100);
     attach(page);
     await toNextDecision(table, game, game.deal());
     await table.load(); await told();
