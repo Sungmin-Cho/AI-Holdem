@@ -175,6 +175,14 @@ test('the sampled bubble factor agrees with the exact one inside its interval; a
   assert.equal(estimateFieldIcm({ ...BASE, samples: 20000 }, { forceMonteCarlo: true }).seats[0].thin, false);
 });
 
+test('a bubble row says what its ratio is from: exact where it is computed or known in closed form, sampled otherwise (#536)', () => {
+  const sources = (answer) => [...new Set(answer.bubble.filter((b) => b.status === 'ok').map((b) => b.source))];
+  assert.deepEqual(sources(estimateFieldIcm(BASE)), ['exact'], 'the exact kernel');
+  assert.deepEqual(sources(estimateFieldIcm({ ...BASE, prizes: [1000] })), ['exact'], 'the closed form');
+  assert.deepEqual(sources(estimateFieldIcm({ ...BASE, prizes: [1000], samples: 1000 }, { forceMonteCarlo: true })), ['exact'], 'winner takes all through the sampler: the ratio is still the closed form');
+  assert.deepEqual(sources(estimateFieldIcm({ ...BASE, samples: 20000 }, { forceMonteCarlo: true })), ['sampled'], 'a sample');
+});
+
 test('validation: every bad request gets FIELD_ICM_INVALID and a work limit FIELD_ICM_LIMIT', () => {
   const bad = (mutate) => codeOf(() => { const r = JSON.parse(JSON.stringify(BASE)); mutate(r); estimateFieldIcm(r); });
   assert.equal(bad((r) => { r.players = 9; }), 'FIELD_ICM_INVALID');
