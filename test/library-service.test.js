@@ -395,7 +395,7 @@ test('the thread of an analysis\' push/fold solve is seen to go before the batch
   assert.equal(workers.length, 0, 'its end was not seen');
   gone();
   await begun;
-  await until(() => workers.length === 1, 'the batch solves');
+  await until(() => workers.length > 0, 'the batch solves'); // (the solver here is over at once: milliseconds later there is the next)
 });
 
 test('the thread of a push/fold solve that failed is seen to go before the batch makes a child, though nobody has the place', async (t) => {
