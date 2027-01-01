@@ -365,6 +365,10 @@ export async function runLobbyJourney(outDir) {
     assert.deepEqual({hidden:notice.hidden,styled:notice.styled,inFrame:notice.inFrame,frameInPage:notice.frameInPage,painted:notice.painted},{hidden:false,styled:true,inFrame:true,frameInPage:true,painted:true},`the notice is there to see: ${JSON.stringify(notice)}`);
     // Its words stand out from what is behind them by 4.5:1, WCAG's floor for small text.
     assert.ok(notice.contrast>=4.5,`the notice's words can be read: ${JSON.stringify(notice)}`);
+    // The ratio is of colours: the one background image behind the words is the stage's own faint glow.
+    assert.deepEqual(notice.images,['stage'],`no picture lies between the words and their colours: ${JSON.stringify(notice)}`);
+    const pictured=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.backgroundImage='linear-gradient(currentColor, currentColor)';try{return ${NOTICE_SCRIPT};}finally{n.style.backgroundImage='';}})()`));
+    assert.deepEqual(pictured.images,['action-notice','stage'],`a picture behind the words is told: ${JSON.stringify(pictured)}`);
     // The probe tells words drawn in no colour from words that can be read: for one evaluation, they cannot.
     for(const property of ['color','-webkit-text-fill-color']){
       const unseen=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.transition='none';n.style.setProperty('${property}','transparent');try{return ${NOTICE_SCRIPT};}finally{n.style.removeProperty('${property}');n.style.transition='';}})()`));
@@ -395,9 +399,11 @@ export async function runLobbyJourney(outDir) {
     // #479: the lobby around that table says when the table's stream is gone, and no longer once it is back, also
     // after it has painted its header again from its own read of the app (server/public/lobby.js paintShell).
     const headerStarted=Date.now();
-    // A read of the app counts once its body is read: the lobby paints what it decoded before anything else runs.
-    await evaluate("(()=>{window.__appReads=0;const original=window.fetch;window.fetch=async function(url,options){const response=await original.apply(this,arguments);if(String(url)==='/api/app'){const json=response.json.bind(response);response.json=async()=>{const body=await json();window.__appReads+=1;return body;};}return response;};})()");
-    const lobbyPainted=async()=>{const from=await evaluate("window.__appReads");await wait(async()=>await evaluate("window.__appReads")>=from+2);};
+    // The reads of the app by the order asked, each marked once its body is read: the lobby paints what it decoded
+    // before anything else runs, and drops only a read that a later one overtook.
+    await evaluate("(()=>{const app=window.__app={asked:0,read:0};const original=window.fetch;window.fetch=async function(url,options){if(String(url)!=='/api/app')return original.apply(this,arguments);const order=++app.asked;const response=await original.apply(this,arguments);const json=response.json.bind(response);response.json=async()=>{const body=await json();app.read=Math.max(app.read,order);return body;};return response;};})()");
+    // A read asked for from here on, and not overtaken by a later one, is one the lobby takes and paints.
+    const lobbyPainted=async()=>{const from=await evaluate("window.__app.asked");await wait(async()=>await evaluate("window.__app.read")>from);};
     const said=()=>evaluate("document.querySelector('#shell-context .shell-conn')?.textContent??''");
     await lobbyPainted();
     assert.equal(await said(),'','connected, the header says nothing of the connection');

@@ -844,6 +844,14 @@ test('#479 a change of unit rewrites the turn notice where the raise sheet repea
     ${app.slice(from, to + 2)}
     changeUnit('chips'); JSON.stringify([sheetStatusText, painted])`, { status });
   assert.deepEqual([status.textContent, ...JSON.parse(sheet)], ['내 차례 · chips', '내 차례 · chips · 알림', 1]);
+  // A notice with no amount in it, or the unit already chosen: the live region is not written again.
+  let writes = 0;
+  const silent = { get textContent() { return '내 차례 · 체크'; }, set textContent(value) { writes += 1; } };
+  vm.runInNewContext(`let displayUnit='bb', sheetStatusText='';
+    const ui={view:{}}, turnPrompt=()=>'내 차례 · 체크', $=()=>status, paintSheetStatus=()=>{};
+    ${app.slice(from, to + 2)}
+    changeUnit('chips'); changeUnit('chips');`, { status: silent });
+  assert.equal(writes, 0);
 });
 
 // --- A decision that closed elsewhere ----------------------------------------------------------------------

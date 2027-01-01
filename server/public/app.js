@@ -2259,13 +2259,14 @@ document.querySelector('.tabs').addEventListener('keydown',ev=>{
   else if(ev.key==='Home')index=0;else if(ev.key==='End')index=tabs.length-1;else return;
   ev.preventDefault();selectTab(tabs[index]);$(`tab-${tabs[index]}`).focus();
 });
-// The turn notice in the status line has its amounts in the display unit: a change of unit writes it again, and no
-// other words the line may show by then.
+// The turn notice in the status line has its amounts in the display unit: a change of unit writes it again where
+// that changes its words, and no other words the line may show by then. The line is a live region: the same words
+// written again would be said again.
 function changeUnit(unit){
   const shown=turnPrompt(ui.view);
   displayUnit=unit==='chips'?'chips':'bb';
-  if($('action-status').textContent!==shown)return;
   const prompt=turnPrompt(ui.view);
+  if(prompt===shown||$('action-status').textContent!==shown)return;
   $('action-status').textContent=prompt;
   // The lifted raise sheet repeats the line where the notice beside it is news.
   sheetStatusText=sheetStatusText.replace(shown,()=>prompt);paintSheetStatus();
