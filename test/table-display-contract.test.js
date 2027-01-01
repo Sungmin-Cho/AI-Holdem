@@ -55,6 +55,10 @@ const inChips = (chips) => `${won(chips)} 칩`;
 // An amount as the table writes it: the unit the host chose, then the other.
 const both = (chips, bb, unit) => (unit === 'bb' ? [inBb(chips, bb), inChips(chips)] : [inChips(chips), inBb(chips, bb)]);
 const line = (chips, bb, unit) => both(chips, bb, unit).join(' / ');
+// The unit's control by the words the host reads on it, not by the values behind them.
+const UNIT_NAME = { bb: 'BB 중심', chips: '칩 중심' };
+const UNIT_WORD = { bb: 'BB', chips: '칩' };
+const chosenUnit = (select) => named(select, 'option').filter((option) => option.value === select.value).map(textOf);
 const label = (word, chips, bb, unit) => `${word} ${both(chips, bb, unit).join('')}`;
 const RANK = (code) => (code[0] === 'T' ? '10' : code[0]);
 const SUIT = { s: '스페이드', h: '하트', d: '다이아몬드', c: '클럽' };
@@ -181,7 +185,10 @@ async function openTable({ game, unit = 'bb', parent = null }) {
   const table = {
     page, posts, log, errors, unknown, unit,
     // The host picks the other unit in the table's own control.
-    async showIn(next) { page.set(page.$('display-unit'), next); table.unit = next; await settle(); },
+    async showIn(next) {
+      const option = named(page.$('display-unit'), 'option').find((node) => textOf(node) === UNIT_NAME[next]);
+      page.set(page.$('display-unit'), option.value); table.unit = next; await settle();
+    },
     // Or in another tab of the same origin: this page hears of it wherever its focus is.
     async showInFromAnotherTab(next) { page.store('holdem.display-unit.v1', next); table.unit = next; await settle(); },
     get view() { return view; },
@@ -356,7 +363,11 @@ function seatsExpected({ unit }, view, log) {
     const at = (from + i) % seats.length, seat = seats[at], host = seat.playerId === HOST_ID, playing = view.handInProgress;
     const allIn = playing && seat.allIn, turn = playing && view.toAct === seat.playerId, action = acted[seat.playerId];
     const reveal = showdown?.reveals.find(({ playerId }) => playerId === seat.playerId);
+    const did = action ? `, 마지막 액션 ${action.word}${action.amount === null ? '' : ` ${line(action.amount, bb, unit)}`}` : '';
+    const word = seat.out ? '탈락' : allIn ? '올인' : seat.folded ? '폴드' : turn ? (host ? '내 차례' : '행동 중') : '플레이 중';
     return {
+      // What a screen reader says of the seat's button: the same facts as the plate, with the chips in both units.
+      said: `${seat.name}, ${positions[seat.playerId] ?? ''}, ${word}, 스택 ${line(seat.stack, bb, unit)}, 이번 스트리트 베팅 ${line(seat.bet, bb, unit)}. 좌석 상세${did}`,
       name: host ? '나' : seat.name,
       // A seat that is out keeps its place, its name and the word for it.
       stack: seat.out ? '' : both(seat.stack, bb, unit).join(''),
@@ -376,6 +387,7 @@ function seatsShown(page) {
   return [...page.$('seats').children].map((node) => {
     const of = (selector) => { const found = node.querySelector(selector); return found ? textOf(found) : ''; };
     return {
+      said: node.querySelector('.plate').getAttribute('aria-label'),
       name: of('.plate-name'), stack: of('.plate-stack'), status: of('.plate-status'), kind: ['is-out', 'is-allin', 'is-fold', 'is-turn', 'plate-action'].find((name) => node.querySelector(`.plate-status .${name}`)) ?? '', position: of('.dealer-btn'), bet: of('.bet-amount'), plateBet: of('.seat-bet'),
       turn: node.classList.contains('is-to-act'), folded: node.classList.contains('is-folded'), allIn: node.classList.contains('is-allin'), out: node.classList.contains('is-out'),
       cards: cardsIn(node), muck: named(node, '.seat-cards .plate-tag').some((tag) => textOf(tag) === '머크'),
@@ -397,7 +409,7 @@ function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view)
   const hero = view.seats.find(({ playerId }) => playerId === HOST_ID), pot = view.pots.reduce((sum, { amount }) => sum + amount, 0);
   assert.equal($('action-bar').hidden, false, `${where}: the dock is there`);
   // The unit's control says the unit the amounts are in, wherever it was chosen.
-  assert.equal($('display-unit').value, unit, `${where}: the unit's control`);
+  assert.deepEqual(chosenUnit($('display-unit')), [UNIT_NAME[unit]], `${where}: the unit's control`);
   assert.deepEqual({ fold: shown('btn-fold'), check: shown('btn-check'), call: shown('btn-call'), raise: shown('btn-raise'), allIn: shown('btn-allin-only') }, {
     fold: { text: armed ? '체크 가능 — 다시 누르면 폴드' : '폴드', disabled: !open },
     check: legal.canCheck && { text: '체크', disabled: !open },
@@ -413,8 +425,9 @@ function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view)
   assert.deepEqual([$('raise-amount').localName, $('raise-amount').type], ['input', 'text'], `${where}: a text field`);
   assert.equal(textOf($('raise-range')), `이번 스트리트 총액 · 최소 ${line(legal.minRaiseTo, bb, unit)} · 최대 ${line(legal.maxRaiseTo, bb, unit)}`, `${where}: the range`);
   assert.deepEqual(['min', 'max', 'value', 'disabled'].map((key) => $('raise-slider')[key]), [String(legal.minRaiseTo), String(legal.maxRaiseTo), String(raiseTo), !open || !legal.canRaise], `${where}: the slider`);
-  assert.deepEqual([$('raise-amount').value, $('raise-amount').disabled, textOf($('raise-amount-label'))],
-    [unit === 'bb' ? String(Math.round((raiseTo * 100) / bb) / 100) : won(raiseTo), !open || !legal.canRaise, unit === 'bb' ? '총액 (BB)' : '총액 (칩)'], `${where}: the amount's field`);
+  assert.deepEqual([$('raise-amount').value, $('raise-amount').disabled, textOf($('raise-amount-label')), $('raise-amount').getAttribute('aria-label')],
+    [unit === 'bb' ? String(Math.round((raiseTo * 100) / bb) / 100) : won(raiseTo), !open || !legal.canRaise, `총액 (${UNIT_WORD[unit]})`,
+      `이번 스트리트 레이즈 총액 직접 입력 (${UNIT_WORD[unit]})`], `${where}: the amount's field`);
   assert.deepEqual([stepButton($('raise-panel'), false).disabled, stepButton($('raise-panel'), true).disabled],
     [!open || !legal.canRaise || raiseTo <= legal.minRaiseTo, !open || !legal.canRaise || raiseTo >= legal.maxRaiseTo], `${where}: the steps`);
   assert.deepEqual(Object.fromEntries(named($('raise-panel'), '[data-preset]').filter((node) => !node.hidden).map((node) => [textOf(node), node.disabled])),
@@ -627,7 +640,7 @@ for (const unit of ['bb', 'chips']) {
         // A number typed in the unit shown: taken as it is typed, and one big blind up or down with the arrows.
         const write = (chips) => (unit === 'bb' ? String(chips / bb) : won(chips));
         const whole = clamp(least + bb, legal);
-        page.type($('raise-amount'), write(whole));
+        page.keys($('raise-amount'), write(whole), { each: (value, so) => assert.equal(value, so, `${where}: the field keeps what has been typed`) });
         shows(whole, 'a typed amount');
         page.key($('raise-amount'), 'ArrowUp'); at = clamp(whole + bb, legal);
         $('raise-amount').blur(); shows(at, 'ArrowUp in the field');
@@ -658,7 +671,7 @@ for (const unit of ['bb', 'chips']) {
         // What this decision ends with: an amount typed, the preset `choose` presses, or a check or call with text
         // that is no amount left in the field, which the next decision must not keep.
         const end = game.draw();
-        if (end < 0.3) { typed = clamp(least + bb, legal); page.type($('raise-amount'), write(typed)); }
+        if (end < 0.3) { typed = clamp(least + bb, legal); page.keys($('raise-amount'), write(typed)); }
         else if (end < 0.6) { left = true; page.type($('raise-amount'), '12x'); }
       },
       pick(table, game) {
@@ -669,6 +682,26 @@ for (const unit of ['bb', 'chips']) {
       },
     });
     assert.ok(decisions >= 8 && leftOver >= 2, `the panel was tried at ${decisions} decisions, ${leftOver} of them left with no amount in the field`);
+  });
+}
+
+// A host types an amount a key at a time, and each key is an input event of its own: the field is not rewritten
+// between two of them, or the last digit of 2.06 lands after the "2" the rewrite left and reads as 26.
+for (const how of ['keys', 'type']) {
+  test(`#479 an amount of big blinds with two decimals is sent as ${how === 'keys' ? 'typed a key at a time' : 'pasted whole'}`, { timeout: 240_000 }, async () => {
+    const game = newGame({ seed: 71, button: 2 }), table = await openTable({ game, unit: 'bb' }), { page } = table, { $ } = page;
+    try {
+      await toNextDecision(table, game, game.deal());
+      await table.load();
+      const { legal, blinds: [, bb] } = table.view, chips = 103;
+      assert.ok(bb === 50 && legal.canRaise && legal.minRaiseTo <= chips && chips <= legal.maxRaiseTo, `2.06 BB is a legal raise here: ${JSON.stringify(legal)}`);
+      if (how === 'keys') page.keys($('raise-amount'), '2.06', { all: true, each: (value, so) => assert.equal(value, so, 'the field keeps what has been typed') });
+      else page.type($('raise-amount'), '2.06', { all: true });
+      assertDock(table, table.view, { raiseTo: chips });
+      const sent = table.posts.length;
+      page.press($('btn-raise')); await settle();
+      assert.deepEqual([table.posts.length, table.posts.at(-1).action, table.posts.at(-1).amount], [sent + 1, 'raise', chips]);
+    } finally { table.close(); }
   });
 }
 

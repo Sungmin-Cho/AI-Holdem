@@ -438,6 +438,12 @@ export function openPage({ html, url, fetch, session = {}, local = {}, media = (
       node.value = value.slice(0, start) + text + value.slice(end);
       node.dispatchEvent(new PageEvent('input', { bubbles: true }));
     },
+    /** Types `text` a key at a time, each character with its own input event, as a host's keys do: a value the page
+     * writes back between two keys is where the next one goes. `all` is as in `type`; `each` sees the field after a
+     * key, with what has been typed so far. */
+    keys(node, text, { all = false, each = () => {} } = {}) {
+      [...text].forEach((key, index, typed) => { this.type(node, key, { all: all && index === 0 }); each(node.value, typed.slice(0, index + 1).join('')); });
+    },
     /** Picks `value` in a select, or drags a range input to it. */
     set(node, value, type = node.localName === 'select' ? 'change' : 'input') {
       assert.ok(node.rendered && !node.disabled, `${node.id} can be set`);
