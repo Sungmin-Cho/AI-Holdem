@@ -498,3 +498,15 @@ test('an action taken exactly as often as the least is compared where nearly all
     assert.deepEqual([view.overall[1], view.actions[1].supported], [0.005, supported], `${bet}`);
   }
 });
+
+test('an action share is held against sums made again on both sides of it', () => {
+  // The second player holds aces only, so its bet's share is how often those aces bet: 1 in 200 exactly, whatever they meet.
+  // What they meet is a king hand of very little weight, which left over from the whole range comes out far enough off that
+  // a sum made again on one side of the share and not on the other moves it across the least.
+  const aces = Object.fromEntries([...'KQJT98765432'].flatMap((rank) => [[`A${rank}s`, 0.9], [`A${rank}o`, 0.9]]));
+  const spot = oneBet(['Ac', 'Ad', 'Ks', 'Kc', '2d'], [{ ...aces, AA: 0.9, KK: 0.0001 }, { AA: 1 }]);
+  writeSums(spot, spot.tree.root, (cls) => (cls[0] === 'A' ? [1, 0] : [1, 995]));
+  writeSums(spot, spot.tree.root.children[0], () => [199, 1]);
+  const view = spot.solution.node([0]);
+  assert.deepEqual([view.overall[1], view.actions[1].supported, typeof view.classes[0].ev[1]], [0.005, true, 'number']);
+});
