@@ -2,9 +2,10 @@
 // best one, and which training questions are drawn.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cardInt, cardStr, combosOfClass, seedFrom, xorshift32 } from '../shared/poker-eval.js';
+import { HAND_CLASSES, cardInt, cardStr, combosOfClass, seedFrom, xorshift32 } from '../shared/poker-eval.js';
 import { handIndex } from '../training/solver/ranges.js';
 import { DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
+import { createKernelView } from '../training/solver/kernel-view.js';
 import { naiveFacing, naiveHandValue, naiveLocate, questionDistribution, solveSpot } from './helpers/solver-oracle.mjs';
 
 const RIVER = { street: 'river', board: ['Kd', 'Qh', '8c', '5s', '2d'], pot: 8, stack: 30,
@@ -430,4 +431,88 @@ test('#363: a grade keeps its unrounded share for the trainer record, and its ba
   assert.equal(edge.gapShare, 0.01);
   assert.ok(edge.exact.gapShare > DISPLAY_BANDS.close && edge.exact.gapShare < 0.0101, `${edge.exact.gapShare}`);
   assert.equal(edge.band, 'clear');
+});
+
+// Writes the strategy of a node as sums: sumsOf(class name of the hand) is the row of one hand.
+function writeSums(solved, node, sumsOf) {
+  const hands = solved.hands[node.player];
+  const rows = Array.from(hands.cls, (cls) => sumsOf(HAND_CLASSES[cls]));
+  node.sum.set(Float64Array.from({ length: rows.length * node.actions.length }, (_, x) => rows[x % rows.length][Math.floor(x / rows.length)]));
+}
+// Every order of the four suits, as a function of a card's text.
+const SUITS = ['s', 'h', 'd', 'c'];
+const ORDERS = SUITS.flatMap((a) => SUITS.flatMap((b) => SUITS.flatMap((c) => SUITS.map((d) => [a, b, c, d])))).filter((order) => new Set(order).size === 4).map((order) => (card) => card[0] + order[SUITS.indexOf(card[1])]);
+const oneBet = (board, ranges) => solveSpot({ street: 'river', board, pot: 7.5, stack: 2.5, ranges, tree: { bet: [1], raise: [], maxRaises: 0 } }, 0);
+
+test('a share that is exactly the least counts, under every name of the suits, and one a millionth of itself below it does not', () => {
+  assert.equal(ORDERS.length, 24);
+  const LOW = ['2c', '3d', '4h', '7d', '8c'];
+  for (const named of ORDERS) {
+    const board = LOW.map(named);
+    // A bet the whole range makes once in 200 times has a value; summed in doubles the share comes out just under 0.005.
+    const even = oneBet(board, [{ AKo: 0.25 }, { AKs: 1 }]);
+    for (const [sums, supported] of [[[199, 1], true], [[199 * (1 + 1e-6), 1], false]]) {
+      writeSums(even, even.tree.root, () => sums);
+      const view = even.solution.node([]);
+      assert.deepEqual([view.overall[1], view.actions[1].supported, typeof view.classes[0].ev[1]], [0.005, supported, supported ? 'number' : 'object'], `${sums}`);
+    }
+    // A check made once in a thousand times leads to a decision that is shown.
+    const line = oneBet(board, [{ KJs: 0.75 }, { AKo: 0.4 }]);
+    for (const [sums, reached] of [[[1, 999], true], [[1, 999 * (1 + 1e-6)], false]]) {
+      writeSums(line, line.tree.root, () => sums);
+      const view = line.solution.node([0]);
+      assert.deepEqual([view.lineShare, view.reached, view.classes.length > 0], [0.001, reached, reached], `${sums}`);
+    }
+  }
+});
+
+test('a share that is exactly the least counts where nearly all of a range is blocked: what is left is summed by itself', () => {
+  // The aces of the other player take away every hand of the first that holds one. What they can meet is what is left of the
+  // sums over the whole range, and came out far enough off to move the share of the line across its least: in the first spot
+  // in what reaches the line (9 light 32o hands), in the second in what the board deals (the kings there).
+  const BLOCKING = ['Ac', 'Ad', 'Ks', 'Kc', '2d'];
+  const withAce = (ranks, weight) => Object.fromEntries([...ranks].flatMap((rank) => [[`A${rank}s`, weight], [`A${rank}o`, weight]]));
+  for (const range of [{ ...withAce('QJT98765', 1), '32o': 0.0001 }, { ...withAce('KQJT98765432', 0.9), AA: 0.9, KK: 0.0001 }]) {
+    const spot = oneBet(BLOCKING, [range, { AA: 1 }]);
+    for (const [other, reached] of [[999, true], [999 * (1 + 1e-6), false]]) {
+      writeSums(spot, spot.tree.root, (cls) => (cls[0] === 'A' ? [1, 0] : [1, other]));
+      const view = spot.solution.node([0]);
+      assert.deepEqual([view.lineShare, view.reached], [0.001, reached], `${Object.keys(range).at(-1)} ${other}`);
+    }
+    // Only what is decided reads the sums made again: the weights shown, and those a lock is filled by, stay as they were.
+    const { p, weight, equity } = spot.solution.fillInput([0]);
+    const facing = () => spot.solver.compatibleExact(p, equity.reach[1 - p], new Float64Array(weight.length));
+    const plain = facing();
+    assert.deepEqual(weight, plain.map((met, i) => (met > 0 ? equity.reach[p][i] * met : 0)));
+    // The view of a flop solve (kernel-view.js) is asked the same way: what is asked to be summed again, it sums again.
+    const flop = createKernelView({ lazy: null, kernel: null, spot: { board: spot.board, hands: spot.hands, description: '{}' } }).view;
+    const everyHand = (solver) => solver.compatibleExact(p, equity.reach[1 - p], new Float64Array(weight.length), 1);
+    assert.deepEqual(everyHand(flop), everyHand(spot.solver));
+  }
+});
+
+test('an action taken exactly as often as the least is compared where nearly all of a range is blocked', () => {
+  // The first player checks every ace and 1 of 20 of its 32o. The second player's aces meet only those 32o, and are all that
+  // bets; its kings, which never bet, are most of its range. The bet is 0.005 of the range when the aces bet 1,432,081 times
+  // in 2,000,000 (whole sums: the store holds them exactly).
+  const aces = Object.fromEntries([...'QJT98765'].flatMap((rank) => [[`A${rank}s`, 0.9999], [`A${rank}o`, 0.9999]]));
+  const spot = oneBet(['Ac', 'Ad', 'Ks', 'Kc', '2d'], [{ ...aces, '32o': 0.0001 }, { AA: 1, KK: 0.0001 }]);
+  writeSums(spot, spot.tree.root, (cls) => (cls[0] === 'A' ? [1, 0] : [1, 19]));
+  for (const [bet, supported] of [[[567919, 1432081], true], [[567921, 1432079], false]]) {
+    writeSums(spot, spot.tree.root.children[0], (cls) => (cls === 'AA' ? bet : [1, 0]));
+    const view = spot.solution.node([0]);
+    assert.deepEqual([view.overall[1], view.actions[1].supported], [0.005, supported], `${bet}`);
+  }
+});
+
+test('an action share is held against sums made again on both sides of it', () => {
+  // The second player holds aces only, so its bet's share is how often those aces bet: 1 in 200 exactly, whatever they meet.
+  // What they meet is a king hand of very little weight, which left over from the whole range comes out far enough off that
+  // a sum made again on one side of the share and not on the other moves it across the least.
+  const aces = Object.fromEntries([...'KQJT98765432'].flatMap((rank) => [[`A${rank}s`, 0.9], [`A${rank}o`, 0.9]]));
+  const spot = oneBet(['Ac', 'Ad', 'Ks', 'Kc', '2d'], [{ ...aces, AA: 0.9, KK: 0.0001 }, { AA: 1 }]);
+  writeSums(spot, spot.tree.root, (cls) => (cls[0] === 'A' ? [1, 0] : [1, 995]));
+  writeSums(spot, spot.tree.root.children[0], () => [199, 1]);
+  const view = spot.solution.node([0]);
+  assert.deepEqual([view.overall[1], view.actions[1].supported, typeof view.classes[0].ev[1]], [0.005, true, 'number']);
 });

@@ -4,9 +4,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
-import { createPushFoldJob } from '../training/pushfold/pf-lab-job.js';
+import { createPushFoldJob, validatePushFoldRequest } from '../training/pushfold/pf-lab-job.js';
 import { analyzeProfile } from '../training/pushfold/pf-solver.js';
-import { pairSource } from '../training/pushfold/pf-source.js';
+import { pairSource, tripleSource } from '../training/pushfold/pf-source.js';
 import { createPushFoldAnalysisJob } from '../training/solver/analysis-pushfold.js';
 import { readPushFoldTables } from '../tools/pushfold-tables.js';
 
@@ -129,4 +129,49 @@ test('what is hardly ever played has no value, as in a grade of the lab, on both
   assert.deepEqual([said(rare, '0:', 0), said(rare, '1:1', 1), said(rare, '1:1', 0)], [2, 2, 2]);
   // The line to the big blind's decision needs a tenth of a per cent.
   for (const [push, call] of [[0.0009, 'line-not-reached'], [0.0011, 2]]) assert.equal(said(playing(push, 0.5), '1:1', 1), call, `${push}`);
+});
+
+// A job that is over, with strategies written by hand: one probability for every class at each decision. Its gains are those
+// the analysis' own evaluation comes to, as a job's must be.
+function written(source, probabilities) {
+  const acts = Object.fromEntries(Object.entries(probabilities).map(([key, p]) => [key, new Float64Array(169).fill(p)]));
+  return (request) => {
+    const { seats, stacks, ante, utility } = validatePushFoldRequest(request);
+    const said = analyzeProfile({ players: seats, sb: 50, bb: 100, ante: ante ? 100 : 0, stacks, utility }, source, acts);
+    const result = { phase: 'done', claim: true, request, gains: said.gains, maxGain: Math.max(...said.gains), iterations: 1, model: { maxIn: seats, tables: {} },
+      nodes: Object.keys(acts).map((key) => ({ key, seat: Number(key[0]) })) };
+    return { progress: () => ({ phase: 'done' }), advance: () => {}, stop: () => {}, result: () => structuredClone(result),
+      grid: (key) => ({ rows: [HAND_CLASSES.map((name, c) => ({ cls: name, p: acts[key][c] }))] }) };
+  };
+}
+// (Every deal but three of one class possible, and the outcome a fixed ordering: its numbers mean nothing, it runs three seats without the 19 MB table.)
+const syntheticTriple = () => ({
+  samples: 1_000_000,
+  lookup(a, b, c) {
+    const prob = new Array(13).fill(0);
+    prob[(a + 2 * b + 3 * c) % 13] = 1;
+    const possible = !(a === b && b === c);
+    return { possible, combos: possible ? 1 : 0, samples: 1_000_000, prob };
+  },
+});
+
+test('a line that is played exactly once in a thousand times is shown, and one a millionth of itself below it is not', () => {
+  const source = pairSource(openAllin2(pair.bytes, pair.sha256));
+  // The big blind's decision comes up as often as the small blind goes in: summed in doubles that is just under 0.001.
+  for (const [push, refused] of [[0.001, null], [0.001 * (1 - 1e-6), 'line-not-reached']]) {
+    const job = createPushFoldAnalysisJob(REQUEST, TABLES, { make: written(source, { '0:': push, '1:1': 0.5 }) });
+    assert.equal(job.grid({ node: '1:1', cls: cls('AA'), action: 1 }).refused, refused, `${push}`);
+  }
+});
+
+test('a fold that is made exactly once in two hundred times has a value, and one a millionth of itself rarer has none', () => {
+  const triple = { bytes: new Uint8Array(4), sha256: 'f'.repeat(64) };
+  const source = tripleSource(syntheticTriple());
+  const others = { '1:0': 0.5, '1:1': 0.5, '2:01': 0.5, '2:10': 0.5, '2:11': 0.5 };
+  // Folding is what is left of going in (1 - taken / line): at a push of 0.995 that comes out just under 0.005.
+  for (const [push, refused] of [[0.995, null], [1 - 0.005 * (1 - 1e-6), 'action-not-supported']]) {
+    const job = createPushFoldAnalysisJob({ seats: 3, stacksBb: [10, 10, 10], ante: false, payouts: null }, { ...TABLES, triple },
+      { open: { triple: syntheticTriple }, make: written(source, { '0:': push, ...others }) });
+    assert.equal(job.grid({ node: '0:', cls: cls('AA'), action: 0 }).refused, refused, `${push}`);
+  }
 });

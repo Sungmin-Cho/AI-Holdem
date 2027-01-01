@@ -34,6 +34,19 @@ export const SOLUTION_LIMITS = Object.freeze({
 export const DISPLAY_BANDS = Object.freeze({ close: 0.01, clear: 0.05 });
 // A solve further than this from equilibrium (share of the starting pot) is shown as unfinished, without bands.
 export const CONVERGED_SHARE = 0.005;
+/**
+ * A share that is exactly the least one (supportShare, reachShare) counts, on whichever side of it rounding leaves it. A share
+ * here is one sum of reach x (opponent reach a hand can meet) over another, over at most n = 1,326 hands a side. u = 2^-53.
+ * What a hand can meet is either summed hand by hand (off by (m - 1) u of itself, m the opponent's hands), or is what is left
+ * of the sum over the opponent's whole reach R after the hands that hold its two cards are taken out (cfr.js `compatible`),
+ * off by at most (m + 103) u R: the total, the two per-card sums of at most 51 hands, the twin and the three subtractions. The
+ * latter is taken only when it is more than SHARE_SUMMED_BELOW of R, so either is off by at most (m + 103) x 1,000 u = 1.6e-10
+ * of itself. The reach of a hand (a weight times the strategy entries of its path) and the n additions of a sum add about
+ * 2e-13. A share is one sum over another: 3.3e-10 at most, and SHARE_ROUNDING is allowed.
+ */
+const SHARE_ROUNDING = 1e-9;
+const SHARE_SUMMED_BELOW = 1e-3;
+export const atLeast = (share, least, rounding = SHARE_ROUNDING) => share >= least * (1 - rounding);
 
 function coded(code, message) {
   const error = new Error(message);
@@ -153,7 +166,6 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     // How often this line is played on this board: the deals that reach the node among the deals the board allows.
     const allowed = mass(p, dealtRange[p], solver.compatibleExact(p, dealtRange[1 - p], new Float64Array(n)));
     const lineShare = allowed > 0 ? total / allowed : 0;
-    const reached = lineShare >= SOLUTION_LIMITS.reachShare;
     const overall = new Float64Array(actions);
     if (total > 0) {
       for (let a = 0; a < actions; a += 1) {
@@ -162,10 +174,26 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
         overall[a] = sum / total;
       }
     }
+    // The two least shares (of the line, of an action) are held against the same sums, made again with what a hand meets
+    // summed by itself where little of the opponent's reach is left to it. Only what is decided is read from these: the
+    // shares and weights shown, and those a lock is filled by, are the ones above.
+    const meets = (opp) => solver.compatibleExact(p, opp, new Float64Array(n), SHARE_SUMMED_BELOW);
+    const meeting = meets(reach[1 - p]);
+    const taken = new Float64Array(actions);
+    let there = 0;
+    for (let i = 0; i < n; i += 1) {
+      if (!held(i)) continue;
+      const mine = reach[p][i] * meeting[i];
+      there += mine;
+      for (let a = 0; a < actions; a += 1) taken[a] += mine * average[a * n + i];
+    }
+    const dealable = mass(p, dealtRange[p], meets(dealtRange[1 - p]));
+    const reached = atLeast(dealable > 0 ? there / dealable : 0, SOLUTION_LIMITS.reachShare);
+    const often = (a) => there > 0 && atLeast(taken[a] / there, SOLUTION_LIMITS.supportShare);
     // An action is comparable when the range takes it often enough for the opponent's reply to have been trained,
     // or when the opponent has nothing left to decide below it (a fold, a call that ends the betting). Every action is
     // when that reply was given to the solve and the player's own play below is the best there is (`exact`).
-    const supported = node.children.map((child, a) => reached && (p === exact || overall[a] >= SOLUTION_LIMITS.supportShare || !opponentDecides(child, p)));
+    const supported = node.children.map((child, a) => reached && (p === exact || often(a) || !opponentDecides(child, p)));
     const values = node.children.map((child, a) => (supported[a] ? solver.valuesAt(child, p, reach[1 - p], dealt) : null));
     // Chips expected from here on: the zero-sum value is centred on half the starting pot and counts what the player
     // already put in as lost, so both are added back. Folding is exactly 0 at every node. With ICM, what folding now is
