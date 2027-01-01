@@ -529,6 +529,8 @@ export function queryTableBytes(spot) {
 
 // What a part keeps from its first query on: its arena, and its tables. The heaps of a shard share them.
 const keptBytes = (spot, choice, shard) => queryArenaVectors(spot, choice, shard) * 8 * Math.max(...spot.layout.counts) + queryTableBytes(spot);
+/** Those of an estimate that have a shard: its workers, or with none the coordinator. */
+const shardHolders = ({ coordinator, workers }) => (workers.length > 0 ? workers : [coordinator]);
 
 /**
  * What one solve holds at once, from preparation to the end of its last operation (the export of its storage included,
@@ -624,11 +626,8 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   const estimate = { total: coordinator.total + workers.reduce((sum, share) => sum + share.total, 0) + lockBytes, storage: spot.layout.cells * 8, coordinator, workers,
     ...(locks === null ? {} : { locks: lockBytes }) };
   if (heaped) {
-    // What the parts keep of queries: the upper part's, and each shard's. (Every worker has the same slots, so all of them
-    // have heaps or none does, and a shard holds more than the upper page: "larger than it" is then "has a shard". Should
-    // workers ever get different slots, count over the holders exportNeed counts over instead.)
-    estimate.kept = keptBytes(spot, choice, false) + [coordinator, ...workers].reduce((sum, share) => sum + (share.hot ? share.hot.kept : 0), 0)
-      + [coordinator, ...workers].filter((share) => share.storage > plan.pageCells.upper * 8 && !share.hot).length * keptBytes(spot, choice, true);
+    // What the parts keep of queries: the upper part's, and each shard's, in heaps or not.
+    estimate.kept = keptBytes(spot, choice, false) + shardHolders(estimate).reduce((sum, { hot }) => sum + (hot ? hot.kept : keptBytes(spot, choice, true)), 0);
     estimate.exportBytes = exportNeed(estimate, estimate.total, () => true);
   }
   return estimate;
@@ -640,8 +639,7 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
  * worker, or this thread) is in heaps after all.
  */
 export function exportNeed(estimate, total, wasm) {
-  const holders = estimate.workers.length > 0 ? estimate.workers : [estimate.coordinator];
-  return total + estimate.kept + holders.reduce((sum, { hot }, h) => sum + (hot && wasm(h) ? hot.storage : 0), 0);
+  return total + estimate.kept + shardHolders(estimate).reduce((sum, { hot }, h) => sum + (hot && wasm(h) ? hot.storage : 0), 0);
 }
 
 /**

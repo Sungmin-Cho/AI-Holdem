@@ -199,12 +199,13 @@ test('what a flop solve holds: its solver, what its queries hold on the main thr
 });
 
 test('the hot loops walk in lanes the blocks the ordinary ones do: what a shard in heaps keeps for its queries is no more (#568)', () => {
-  // flopQueryBytes counts one number for a shard, in heaps or not, on this.
+  // flopQueryBytes counts one number for a shard, in heaps or not, on this. (The two differ in whether folds are batched
+  // too, which takes no vector of a query.)
   let walked = 0;
   for (const [depth, tree] of [[5, 'minimal'], [10, 'light'], [20, 'big'], [40, 'standard'], [100, 'minimal']]) {
     const { templates } = spotOf({ depth, tree }).templateSet;
     const choice = laneChoice(templates, null, false);
-    assert.deepEqual(hotChoice(templates), choice, `${tree} at ${depth}BB`);
+    assert.deepEqual(hotChoice(templates).map(Boolean), choice.map(Boolean), `${tree} at ${depth}BB`);
     walked += choice.filter(Boolean).length;
   }
   assert.ok(walked > 0);
