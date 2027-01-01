@@ -2,6 +2,7 @@
 // page to talk to (`served`, `proxied`), and a scripted service that says what that one said of the same spots (`recorded`,
 // `scripted`), for the tests that need to choose when an answer comes and which state the solve is in.
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createLabService } from '../../tools/lab-service.js';
@@ -258,22 +259,42 @@ export async function scripted({ presets = (given) => given, answers: own = {} }
   svc.fetcher = async (pathname, init) => { count(pathname, init); return fetcher(pathname, init); };
   const headsUp = svc.at;
   // How far the solve is, in the fields a status of three has (tools/lab-service.js threewayStatus); of two, as the harness says it.
-  // (Told to go on, it is given the whole of its time once more: what it may take counts what it had taken as it stood. The gains are
-  // measured every twentieth iteration and as it ends: tools/lab-solver-job.js. `more` with a stop has to be one that stop has.)
-  let stood = 0;
+  // (Told to go on, it is given the whole of its time once more: what it may take counts what it had taken as it stood.)
+  // As the solver has it (tools/lab-solver-job.js advance, run, measure): the gains are measured every twentieth iteration, at the target
+  // and as it ends, once at an iteration; until then the measurement before stands, also after it was told to go on. A look on the way
+  // (not the one as it ends) that finds the goal reached ends it there. What was recorded is within the goal for some spots: unless a
+  // solve is said to have reached it, it stands at gains past it (`far`). `more` that no solve can say is refused.
+  const GOAL = 0.003;
+  const SAID = new Set(['target', 'elapsedMs', 'gains', 'gainShares', 'maxGainShare', 'measuredAt', 'converged']);
+  const NONE = { gains: null, gainShares: null, maxGainShare: null };
+  const gainsOf = ({ gains, gainShares, maxGainShare }) => ({ gains, gainShares, maxGainShare });
+  const far = ({ gains, gainShares, maxGainShare }) => {
+    const times = maxGainShare > GOAL ? 1 : 2 * GOAL / maxGainShare;
+    const shares = gainShares.map((share) => share * times);
+    return { gains: gains.map((gain) => gain * times), gainShares: shares, maxGainShare: Math.max(...shares) };
+  };
+  let from = null; // where this run began
   svc.stand = (iteration, state, more = {}) => {
     const { done } = kept.get(svc.solve.spotId);
     const running = state === 'running';
     const { stopped = running ? null : 'stopped', ...rest } = more;
-    if (running && svc.solve.state !== 'running') stood = svc.solve.elapsedMs ?? 0;
-    const limitMs = stood + (svc.streets[svc.solve.spotId] === 'flop' ? 1_800_000 : 300_000);
-    const measuredAt = (running ? iteration - (iteration % 20) : iteration) || null;
-    const measured = measuredAt === null ? { gains: null, gainShares: null, maxGainShare: null, converged: null } : { converged: measuredAt === iteration ? (rest.maxGainShare ?? done.maxGainShare) <= 0.005 : null };
-    svc.solve = { ...done, solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target: svc.solve.target ?? 300, running, stopped, measuredAt, ...measured, elapsedMs: iteration * 1000,
-      ...(running ? { limitMs } : {}), ...rest };
-    const { target, maxGainShare, elapsedMs } = svc.solve;
-    assert.ok(iteration <= target && (stopped !== 'target' || iteration === target) && (stopped !== 'goal' || maxGainShare <= 0.003) && (stopped !== 'deadline' || elapsedMs >= limitMs),
-      `no solve stands like this: ${JSON.stringify({ iteration, target, stopped, maxGainShare, elapsedMs })}`);
+    const before = { iteration: svc.solve.iteration ?? 0, elapsedMs: svc.solve.elapsedMs ?? 0, measuredAt: svc.solve.measuredAt ?? null };
+    if (svc.solve.state !== 'running') from = before;
+    const limitMs = from.elapsedMs + (svc.streets[svc.solve.spotId] === 'flop' ? 1_800_000 : 300_000);
+    const target = rest.target === undefined ? svc.solve.target ?? 300 : rest.target;
+    const look = iteration === target ? iteration : iteration - (iteration % 20);
+    const onTheWay = look > from.iteration ? look : null;
+    const measuredAt = (running ? onTheWay ?? from.measuredAt : iteration) || null;
+    const gains = measuredAt === null ? NONE : measuredAt === before.measuredAt ? gainsOf(svc.solve) : rest.gains ? gainsOf(rest) : stopped === 'goal' ? gainsOf(done) : far(done);
+    const measured = { ...gains, measuredAt, converged: measuredAt !== null && measuredAt === iteration ? gains.maxGainShare <= 0.005 : null };
+    const solve = { ...done, solveId: svc.solve.solveId, spotId: svc.solve.spotId, state, iteration, revision: iteration, target, running, stopped, elapsedMs: iteration * 1000,
+      ...(running ? { limitMs } : {}), ...rest, ...measured };
+    const reached = measuredAt !== null && gains.maxGainShare <= GOAL;
+    const can = ['running', 'done'].includes(state) && running === (stopped === null) && Object.entries(rest).every(([name, value]) => SAID.has(name) && value !== undefined) && iteration >= before.iteration && iteration <= target && (stopped !== 'target' || iteration === target) && (stopped !== 'stopped' || iteration < target) && (stopped !== 'deadline' || solve.elapsedMs >= limitMs)
+      && (stopped === 'goal' ? reached && onTheWay === iteration : !(reached && onTheWay !== null && onTheWay === measuredAt))
+      && (measuredAt === null || gains.maxGainShare === Math.max(...gains.gainShares)) && Object.keys(measured).every((name) => rest[name] === undefined || isDeepStrictEqual(rest[name], measured[name]));
+    assert.ok(can, `no solve stands like this: ${JSON.stringify({ iteration, state, stopped, target, said: rest, measured, elapsedMs: solve.elapsedMs, from, before })}`);
+    svc.solve = solve;
   };
   svc.at = (...args) => (ofSolve(svc) ? svc.stand(...args) : headsUp(...args));
   return svc;
