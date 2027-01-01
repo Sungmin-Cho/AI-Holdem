@@ -444,17 +444,19 @@ export function createSolver({ tree, board, hands, float64 = false, locks = null
 
   /**
    * `compatible`, exact where it matters: a result that is tiny next to the
-   * total is recomputed by direct summation, so that "no opponent hand is
-   * possible" is an exact zero and a small positive reach stays positive.
+   * total (`below` of it or less) is recomputed by direct summation, so that
+   * "no opponent hand is possible" is an exact zero and a small positive reach
+   * stays positive. A caller that holds a share of the result against a least
+   * one asks for a higher `below` (solution.js SHARE_SUMMED_BELOW).
    */
-  function compatibleExact(pl, opp, out) {
+  function compatibleExact(pl, opp, out, below = 1e-9) {
     compatible(pl, opp, out);
     const other = hands[1 - pl];
     const m = size[1 - pl];
     let total = 0;
     for (let j = 0; j < m; j += 1) total += opp[j];
     if (!(total > 0)) { out.fill(0, 0, size[pl]); return out; }
-    const floor = total * 1e-9;
+    const floor = total * below;
     for (let i = 0; i < size[pl]; i += 1) {
       if (out[i] > floor) continue;
       const a = hands[pl].c1[i];
