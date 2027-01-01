@@ -131,10 +131,12 @@ test('a thread whose loops are wrong anywhere they are looked at, or cannot be m
 const C20 = 20;
 const snapshot = modelSnapshot(p2IndependentModel(independentInput(C20, 7)));
 const model = (shared = false) => independentModel(snapshot, null, { shared, icm: true });
-// four seats, one short: main pots and side pots of three, three-seat flop ends that clip; and the same without a side pot
+// four seats, one short: main pots and side pots of three, three-seat flop ends that clip; the same without a side pot; and
+// every end with three seats an all-in one, where the solve has no factors of the three-seat share (factors.U is null)
 const GAMES = Object.entries({
   'a short stack': icmSpec({ stacks: [10000, 10000, 10000, 1500], prizes: [5000, 3000, 2000], eqr: syntheticEqr(C20, 4, { clip: true }), maxIterations: 27 }),
   'equal stacks, no ante': icmSpec({ stacks: [1500, 1500, 1500, 1500], ante: 0, prizes: [5000, 3000, 2000], eqr: syntheticEqr(C20, 4), maxIterations: 27 }),
+  'all-in or fold': icmSpec({ stacks: [1500, 1500, 1500, 1500], prizes: [5000, 3000, 2000], shape: 'pushfold', maxIterations: 27 }),
 });
 const inJavaScript = { room: () => null };
 function solved({ spec, tables }, options = {}) {
@@ -163,6 +165,8 @@ test('a solve in prize money runs the loops, and its bytes are those of the Java
     assert.deepEqual([here.loops, there.loops], [[false], [true]], name);
     assert.equal(there.sha, here.sha, name);
   }
+  const [, { spec, tables }] = GAMES.at(-1);
+  assert.equal(prepareSolve(spec, tables, model()).factors.U === null, true, 'the last game is the one without them');
 });
 
 /** `run` with every function of an instance going through `around(name, call, args)`. */
@@ -223,9 +227,13 @@ test('on worker threads too, each in its own area; and with threads that have no
   assert.deepEqual([none.loops, none.sha], [[false, false, false], expected]);
 });
 
-test('a solve on worker threads that is closed, or loses a worker, while the loops run gives no value, and its workers end', async () => {
+test('a solve on worker threads that is closed, or loses a worker, while the loops run gives no value, and its workers end', async (t) => {
   const [, { spec, tables }] = GAMES[0];
-  const open = (options) => createPreflopWorkerSolver({ spec, tables, model: model(true), threads: 2, ...options });
+  const open = async (options) => {
+    const solver = await createPreflopWorkerSolver({ spec, tables, model: model(true), threads: 2, ...options });
+    t.after(() => solver.close()); // (a worker left by an assertion that failed would keep this process from ending)
+    return solver;
+  };
   const closed = await open();
   assert.deepEqual(closed.loops(), [true, true, true]);
   const step = closed.step(spec.maxIterations);
@@ -276,7 +284,7 @@ test('kept factors are read into the same room; ones that are refused leave noth
   const key = factorsKey(want, model().identity);
   const bytes = encodeFactors(made.factors, want);
   const given = prepareSolve(spec, tables, model(), { factors: { key, bytes } });
-  assert.equal(given.madeFactors(), null, 'they were taken');
+  assert.equal(given.madeFactors() === null, true, 'they were taken');
   assert.ok(given.shared.loops !== null && given.factors.U.buffer === given.loopsArea(0).memory.buffer);
   assert.equal(shaOf(encodeFactors(given.factors, want)), shaOf(bytes));
   const other = Uint8Array.from(bytes);
