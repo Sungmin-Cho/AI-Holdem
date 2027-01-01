@@ -3354,7 +3354,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** The looks stopped (the connection dropped): look again. */
   function libRecheck() {
     if (!libOpen() || !state.lib.stalled) return;
-    state.lib.stalled = false;
+    Object.assign(state.lib, { stalled: false, error: null, errorAnswer: null });
     emit();
     const gen = libGen;
     void enqueue(() => libLook(gen));
@@ -3392,6 +3392,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         libFail(answer.code, answer);
         // (Another page has begun one since this page looked.)
         if (answer.code === 'LIBRARY_BUSY') libWatch();
+        // (Not heard: it may have begun all the same. What there is is looked at again when the user says so.)
+        if (serviceLost(answer.code)) { libUnwatch(); state.lib.stalled = true; }
       } finally { state.lib.starting = false; }
     });
   }
@@ -3456,20 +3458,21 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** The reports of the same situation at every depth there is one of, all over the largest set they all have. */
   function libCompare() {
     const { config, there } = state.lib;
-    const depths = there ? libraryDepths(there.configs, config) : [];
+    let depths = there ? libraryDepths(there.configs, config) : []; // those a report is to come of
     if (depths.length < 2) return Promise.resolve();
     return libReading({ compare: null, flop: null }, async (still) => {
       // Each over the largest set it has, and all again over the smallest of those where they are not the same.
-      for (let most = '';;) {
-        const reports = [];
-        for (const depth of libraryDepths(there.configs, config, { all: true })) {
+      // (One that was short of flops when they were counted may have them by now: another service writes to the library as well.)
+      for (let most = '', asked = libraryDepths(there.configs, config, { all: true });; asked = depths) {
+        const [reports, had] = [[], []];
+        for (const depth of asked) {
           const answer = await libAsk(`library-report?config=${encodeURIComponent(depth.id)}${most}`);
-          // (One that was short of flops when they were counted may have them by now: another service writes to the library as well.)
           const short = answer.code === 'LIBRARY_SET_MISSING' && !depths.includes(depth);
           if (!answer.ok && !short) return { answer };
           if (!still()) return {};
-          if (!short) reports.push(answer);
+          if (!short) { reports.push(answer); had.push(depth); }
         }
+        depths = had;
         const least = Math.min(...reports.map(({ report }) => report.flops));
         if (reports.every(({ report }) => report.flops === least)) return { put: { compare: reports } };
         most = `&most=${least}`;

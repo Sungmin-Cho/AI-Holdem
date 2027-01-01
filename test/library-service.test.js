@@ -30,6 +30,7 @@ import { openRun } from './helpers/lab-flop-worker.mjs';
 import { madeUpAnswers, madeUpItem } from './helpers/library-item.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { heldAdmissions } from './helpers/preflop-admissions.mjs';
+import { writeCrafted } from './helpers/preflop-crafted.mjs';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -213,41 +214,71 @@ test('a preflop solve that was stopped holds no place, but no child of the batch
   assert.equal((await status()).state, 'running');
 });
 
-test('while what a preflop start is let have is reckoned the batch keeps its item and begins no other; a start that is refused leaves it alone', async (t) => {
+test('as soon as what a preflop start is let have is reckoned the batch leaves the machine, and begins nothing until the start has its solve or is refused', async (t) => {
   const { held, makeAdmission } = heldAdmissions();
   let most = 2 ** 40;
-  const { service, files, made, log, begin, solving, status, waiting } = lab(t, { makeAdmission, memory: () => most });
+  const { service, made, log, begin, solving, status, waiting } = lab(t, { makeAdmission, memory: () => most, pushFoldTablesDir: fresh('tables') });
   const reckoned = (count) => until(() => held.length === count, `start ${count} is being reckoned`);
   await begin();
   await solving(1);
-  // One that does not fit: nothing was told to go for it.
+  // One there are no tables for is refused before that, and nothing is told to go for it.
+  assert.equal((await errorOf(service.preflopSolve({ ...PREFLOP, seats: 3, stacksBb: [15, 15, 15] }, () => {}))).code, 'PFLAB_TABLE_MISSING');
+  await sleep(LOOK * 4);
+  assert.deepEqual([held.length, log.includes('child 0 told to go'), (await status()).waiting], [0, false, null]);
+  // One that turns out not to fit: the batch goes for it all the same, and begins the item again once it is refused.
   most = 1000;
   const refused = errorOf(service.preflopSolve({ ...PREFLOP }, () => {}));
   await reckoned(1);
   most = 2 ** 40;
-  held[0].finish();
-  assert.equal((await refused).code, 'LAB_TOO_LARGE');
-  await sleep(LOOK * 4);
-  assert.deepEqual([made.length, log.includes('child 0 told to go'), (await status()).state, (await status()).waiting], [1, false, 'running', null]);
-  // Another: the item that is done meanwhile is kept, what there is is told, and no child is made before the start has its own.
-  const starting = service.preflopSolve({ ...PREFLOP }, () => {});
-  await reckoned(2);
-  assert.equal(log.includes('child 0 told to go'), false);
-  made[0].finish();
-  await until(() => files.read(ITEMS[0].hash) !== null, 'the item is kept');
+  await until(() => log.includes('child 0 gone'), 'the child has gone');
+  await waiting('place');
   await sleep(LOOK * 4);
   assert.equal(made.length, 1);
-  await waiting('place');
-  assert.equal((await status()).done, 1);
+  held[0].finish();
+  assert.equal((await refused).code, 'LAB_TOO_LARGE');
+  await solving(2);
+  assert.deepEqual([made[1].posted[0].spec, (await status()).state, (await status()).done], [ITEMS[0].spec.spot, 'running', 0]);
+  // Another: no child is made before the start has its own.
+  const starting = service.preflopSolve({ ...PREFLOP }, () => {});
+  await reckoned(2);
+  await until(() => log.includes('child 1 gone'), 'the child has gone');
+  await sleep(LOOK * 4);
+  assert.equal(made.length, 2);
   held[1].finish();
   const { preflop } = await starting;
-  await until(() => log.includes('child 1 preflopStart'), 'it is started');
+  await until(() => log.includes('child 2 preflopStart'), 'it is started');
   await sleep(LOOK * 4);
-  assert.deepEqual([made.length, (await status()).waiting], [2, 'place']);
+  assert.deepEqual([made.length, (await status()).waiting], [3, 'place']);
   // It goes, and the batch goes on.
   service.preflopStop(preflop.solveId);
-  await solving(3);
-  assert.deepEqual(made[2].posted[0].spec, ITEMS[1].spec.spot);
+  await solving(4);
+  assert.deepEqual(made[3].posted[0].spec, ITEMS[0].spec.spot);
+});
+
+test('a preflop start the batch left the machine for ends without a solve: the batch solves its item again, whichever way that was', async (t) => {
+  const { held, makeAdmission } = heldAdmissions();
+  const cache = fresh('results');
+  const { store, service, made, log, begin, solving } = lab(t, { makeAdmission, preflopCacheDir: cache });
+  const named = `flop-${'a'.repeat(24)}`;
+  // While it is reckoned: a run opens, which its second look at the gate meets; or its result comes from the service of another store.
+  const ways = [
+    ['the gate', { replace: named }, () => { run(store, true); held.at(-1).finish(); }, (code) => { assert.equal(code, 'GRID_LOCKED'); run(store, false); }],
+    ['there already', {}, () => { writeCrafted(cache, PREFLOP); held.at(-1).finish(); }, (code, answer) => assert.deepEqual([code, answer.preflop.state], [null, 'done'])],
+  ];
+  await begin();
+  await solving(1);
+  for (const [at, [name, more, over, told]] of ways.entries()) {
+    const starting = service.preflopSolve({ ...PREFLOP, ...more }, () => {}).then((answer) => [null, answer], ({ code }) => [code]);
+    await until(() => held.length === at + 1 && log.includes(`child ${at} gone`), `${name}: it is being reckoned, and the child has gone`);
+    over();
+    told(...await starting);
+    await solving(at + 2);
+    assert.deepEqual(made[at + 1].posted[0].spec, ITEMS[0].spec.spot, name);
+  }
+  // And for one whose result is there as it comes nothing goes.
+  assert.equal((await service.preflopSolve({ ...PREFLOP }, () => {})).preflop.state, 'done');
+  await sleep(LOOK * 4);
+  assert.deepEqual([held.length, made.length, log.includes('child 2 told to go')], [2, 3, false]);
 });
 
 test('a batch started, stopped, or closed with the lab while a preflop start is being reckoned', async (t) => {
@@ -336,6 +367,14 @@ test('an analysis has the place from its first solve to its last, and until its 
   gone();
   await until(() => other.started.length === 3, 'the batch goes on');
   assert.equal(other.whose()[2], 'batch');
+
+  // A batch that is started meanwhile is told that it is an analysis: the page asks otherwise whether that may be closed.
+  const third = await both({ held: true });
+  const its = await third.start();
+  await until(() => third.started.length === 2, 'the analysis solves');
+  await third.service.libraryStop(() => {});
+  const { code, solve } = await errorOf(third.service.libraryStart({ bundle: BUNDLE }, () => {}));
+  assert.deepEqual([code, solve], ['LAB_OCCUPIED', { solveId: its.id, kind: 'analysis' }]);
 });
 
 test('the thread of an analysis\' push/fold solve is seen to go before the batch makes a child, though nobody has the place', async (t) => {
@@ -724,7 +763,7 @@ test('what is there is counted in steps, and others are answered in between', as
 });
 
 test('over HTTP: what is there, a report, a flop, a start and a stop', async (t) => {
-  const { json, fill, solving, store, at, handle } = await served(t);
+  const { json, fill, files, solving, store, at, handle } = await served(t);
   assert.equal(handle.libraryNeeded(), false, 'before anything was asked');
   fill(30);
   assert.equal((await json('health')).capabilities.labLibrary, 1);
@@ -743,6 +782,12 @@ test('over HTTP: what is there, a report, a flop, a start and a stop', async (t)
   assert.equal(views(store), source.spotKeys.length, 'a report is a view of the charts its ranges come from');
   const flop = await json(`lab/library-flop?config=${CONFIG}&board=${ITEMS[3].flop}`);
   assert.deepEqual([flop.status, flop.nodes.length], [200, flopLines(ITEMS[3].spec.spot).length]);
+  // The same three cards of another configuration are another flop.
+  const other = bundleItems(bundleOf('base'), labChart).find(({ config, flop: cards }) => config === 'btn-bb-3bp-20-light' && cards === ITEMS[3].flop);
+  const absent = await codeOf(`lab/library-flop?config=${other.config}&board=${other.flop}`);
+  assert.ok(files.write(other.hash, madeUpItem(other)));
+  const { config: its, board } = await json(`lab/library-flop?config=${other.config}&board=${other.flop}`);
+  assert.deepEqual([absent, its.id, its.pot, board], ['404 LIBRARY_ITEM_MISSING', other.config, other.spec.spot.pot, other.spec.spot.board]);
   // The lab's own spot of a flop of the library, by the form it says: the very spot that was solved.
   const spot = await json('lab/spot', { ...there.configs.find(({ id }) => id === CONFIG).form, board: ITEMS[3].spec.spot.board });
   assert.match(spot.spotId, /^flop-/);

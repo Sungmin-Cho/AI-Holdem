@@ -55,6 +55,7 @@ test('the batch: how it stands, why it waits, how it ended, and what it passed o
   assert.deepEqual(libraryRunView({ ...run, bundle: 'wide', skipped: [{ config: 'one', items: 49, needGiB: 5.8, limitGiB: 3.2 }, { config: 'two', items: 7, needGiB: 9.1, limitGiB: 3.3 }] }, more),
     { line: '넓게 — 735개 가운데 3개 있음 · 푸는 중 · 남은 시간 약 2.5시간(참고 장비에서 잰 어림)',
       notes: ['하나: 메모리가 모자라 49개를 건너뛰었습니다(필요 5.8GiB, 이 장비의 한도 3.2GiB).', '둘: 메모리가 모자라 7개를 건너뛰었습니다(필요 9.1GiB, 이 장비의 한도 3.3GiB).'] });
+  for (const how of [{ state: 'waiting', waiting: 'game' }, { state: 'done' }, { state: 'stopped', code: 'USER' }]) assert.match(libraryRunView({ ...run, ...how, bundle: 'wide', done: 8, total: 95 }, more).line, /^넓게 — 95개 가운데 8개 있음 · /, how.state);
 });
 
 test('a configuration has a report of the largest set that is whole; depths of the same kind are put side by side', () => {
@@ -103,6 +104,7 @@ test('a report says what it is of, and every number with what it is a share of',
   assert.deepEqual([plainly.groups.heads.length, plainly.groups.rows], [5, [['J·T 하이', '7개', '1.2%', '1.2%', '10.5%']]], 'one size is no choice');
   const seldom = { rate: 0.5, reached: 0.1, sizes: [{ kind: 'bet', to: 1.815, rate: null, reached: 0 }, { kind: 'bet', to: 4.125, rate: 0.666, reached: 0.1 }] };
   assert.equal(libraryReportView({ ...TOLD, report: { ...REPORT, groups: [{ by: 'high', key: 'JT', flops: 7, ...sums({ checked: seldom }) }] } }).groups.rows[0][4], '33% — · 75% 67');
+  assert.equal(libraryReportView({ ...TOLD, report: { ...REPORT, all: sums({ checked: seldom }) } }).all.rows[1][3], '벳 1.82BB(팟의 33%) — · 벳 4.13BB(팟의 75%) 67%');
   assert.equal(view.flops.starred, true);
   // The star is of a value that is there and was read as if every hand took one action, in any row and of either player.
   const stars = (...evs) => { const { flops } = libraryReportView({ ...TOLD, report: { ...REPORT, rows: evs.map((ev) => ({ ...REPORT.rows[0], ev })) } }); return [flops.starred, flops.rows.map(({ cells }) => cells.slice(-3, -1))]; };
@@ -110,6 +112,7 @@ test('a report says what it is of, and every number with what it is a share of',
   assert.deepEqual(stars([plain, plain], [plain, plain]), [false, [['1.50', '1.50'], ['1.50', '1.50']]]);
   assert.deepEqual(stars([plain, plain], [plain, star]), [true, [['1.50', '1.50'], ['1.50', '2.00*']]]);
   assert.deepEqual(stars([plain, none]), [false, [['1.50', '—']]]);
+  assert.deepEqual(stars([star, none], [plain, plain]), [true, [['2.00*', '—'], ['1.50', '1.50']]]);
   // A size is told by its share of the pot, to the nearest.
   const sized = libraryReportView({ ...TOLD, report: { ...REPORT, all: sums({ first: { ...rate(0.5), sizes: [{ kind: 'bet', to: 3.66, rate: 1, reached: 0.5 }] } }) } });
   assert.equal(sized.all.rows[0].at(-1), '벳 3.66BB(팟의 67%) 100%');
@@ -125,6 +128,24 @@ test('a report says what it is of, and every number with what it is a share of',
     [`푼 정확도: ${own} 가장 큰 플랍 0.30%, 평균 0.28%.`, '균형까지의 거리']]);
   const end = { gapShare: 0.00281, iterations: 140 };
   assert.deepEqual([false, true].map((icm) => libraryFlopEnd({ config: { ...CONFIG, icm }, end })), ['착취 가능성(시작 팟 대비) 0.28% · 반복 140번', `${own} 0.28% · 반복 140번`]);
+});
+
+test('what is said of another configuration is its own: its tree, pot, sizes, accuracy, ranges and unit', () => {
+  const config = { id: 'sb-bb-srp-40-standard-icm', name: 'SB 대 BB 싱글레이즈 40BB standard 토너먼트(ICM)', depth: 40, tree: 'standard', icm: true, positions: ['SB', 'BB'], aggressor: 0, pot: 6, stack: 37 };
+  const first = { ...rate(0.5), sizes: [{ kind: 'bet', to: 2, rate: 0.25, reached: 0.125 }, { kind: 'allin', to: 37, rate: 0.75, reached: 0.375 }] };
+  const told = { config, source: { ...TOLD.source, id: 'another-baseline', version: '4.1.0' }, report: { ...REPORT, all: sums({ first }), accuracy: { most: 0.0067, mean: 0.0019, unconverged: 3 } } };
+  const view = libraryReportView(told);
+  const ranges = '레인지: 기준표 another-baseline@4.1.0과 공개 행동으로 추정한 것입니다(보정되지 않음). 100BB 기준표 그대로라 얕은 스택의 실제 레인지와 다릅니다.';
+  const tree = '벳 크기: 표준 · 벳 33/75%, 레이즈 2회. 스택이 얕으면 올인이 더해지거나 벳과 레이즈가 올인으로 바뀝니다. 실제로 고를 수 있던 벳의 크기는 표에 있습니다.';
+  const own = '균형까지의 거리(두 사람의 이득을 저마다 시작 팟의 자기 상금 가치로 나눈 것의 평균)';
+  for (const said of [`푼 정확도: ${own} 가장 큰 플랍 0.67%, 평균 0.19%. 덜 풀린 플랍이 3개 있습니다.`, ranges, `시작 팟 6BB, 남은 스택 37BB. ${tree}`]) assert.ok(view.lines.includes(said), said);
+  assert.deepEqual(view.all.rows[0], ['SB 컨티뉴에이션 벳(첫 행동)', '50.0%', '100.0%', '벳 2BB(팟의 33%) 25% · 올인 37BB 75%']);
+  const beside = libraryCompareView([told, { ...told, config: { ...config, depth: 20 } }]).lines;
+  assert.deepEqual([beside.includes(ranges), beside.includes(tree)], [true, true]);
+  assert.equal(libraryFlopEnd({ config, end: { gapShare: 0.0017, iterations: 60 } }), `${own} 0.17% · 반복 60번`);
+  assert.deepEqual([{ how: 'one', action: 0, value: -0.43 }, { how: 'mixed', value: 1.07 }].map((worth) => libraryNodeView({ ...NODES[0], worth }, config).value), ['모두가 체크만 한다고 쳤을 때의 값 -0.43 상금 등가 BB', '이 자리의 값 1.07 상금 등가 BB']);
+  const kings = { cls: 'KK', share: 0.03, value: 1.5, freq: [0.25, 0.75], ev: [1, 1.67] };
+  assert.deepEqual(libraryClassView({ ...NODES[0], classes: [kings] }, 'KK', config), { head: 'KK — 이 자리에 온 레인지의 3.0% · 값 1.50 상금 등가 BB', rows: [['체크', '25.0%', '1.00 상금 등가 BB'], ['벳 2.75', '75.0%', '1.67 상금 등가 BB']] });
 });
 
 test('how far a set may be from all flops is said of that very set, in a report and side by side', () => {
@@ -167,8 +188,9 @@ test('depths side by side, each value by its own pot', () => {
   // The flops that were not solved well are counted as soon as one depth has some.
   const mixed = libraryCompareView([{ ...TOLD, config: { ...CONFIG, depth: 100 }, report: exact }, { ...TOLD, config: { ...CONFIG, depth: 100 } }]);
   assert.deepEqual([mixed.rows.at(-1), /얕은 스택/.test(mixed.lines.join())], [['덜 풀린 플랍', '0개', '1개'], false]);
+  assert.deepEqual(libraryCompareView([TOLD, { ...TOLD, report: exact }]).rows.at(-1), ['덜 풀린 플랍', '1개', '0개']);
   // One shallow stack among them is enough for what is said of the ranges; and where no bet was made there are no sizes to tell.
-  const none = libraryCompareView([100, 40].map((depth) => ({ ...TOLD, config: { ...CONFIG, depth }, report: { ...REPORT, all: sums({ first: { ...rate(0), sizes: [] } }) } })));
+  const none = libraryCompareView([40, 100].map((depth) => ({ ...TOLD, config: { ...CONFIG, depth }, report: { ...REPORT, all: sums({ first: { ...rate(0), sizes: [] } }) } })));
   assert.match(none.lines.join(), /얕은 스택/);
   assert.deepEqual(none.rows[1].slice(1), ['—', '—']);
 });
@@ -176,13 +198,15 @@ test('depths side by side, each value by its own pot', () => {
 test('one flop: where a decision is, what the whole range does there, and one class of it', () => {
   assert.deepEqual([0, 1, 2].map((at) => libraryPlace(NODES, at, CONFIG)), ['BB의 차례', 'BB 체크 → BTN의 차례', 'BB 체크 → BTN 벳 2.75 → BB의 차례']);
   assert.deepEqual(libraryNodeView(NODES[0], CONFIG), { reached: '이 자리에 이르는 몫 100.0%', mix: [{ label: '체크', share: '99.5%' }, { label: '벳 2.75', share: '0.5%' }], value: '모두가 체크만 한다고 쳤을 때의 값 2.10BB' });
+  assert.equal(libraryNodeView({ ...NODES[0], worth: { ...NODES[0].worth, action: 1 } }, CONFIG).value, '모두가 벳 2.75만 한다고 쳤을 때의 값 2.10BB');
   assert.equal(libraryNodeView(NODES[1], CONFIG).value, '이 자리의 값 3.25BB');
   assert.equal(libraryNodeView({ ...NODES[1], worth: null }, CONFIG).value, '이 자리에서는 값을 내지 않습니다.');
   assert.deepEqual(libraryNodeView(NODES[2], CONFIG), { reached: '이 자리에 이르는 몫 0.0% — 거의 이르지 않아 전략을 싣지 않았습니다.', mix: [], value: '' });
   assert.deepEqual(libraryClassView(NODES[0], 'AA', CONFIG), { head: 'AA — 이 자리에 온 레인지의 2.0% · 패 전체의 값 없음', rows: [['체크', '100.0%', '4.50BB'], ['벳 2.75', '0.0%', '값 없음']] });
   assert.equal(libraryClassView(NODES[0], 'KK', CONFIG), null);
   const kings = { cls: 'KK', share: 0.03, value: 1.5, freq: [0.25, 0.75], ev: [1, 1.67] };
-  assert.deepEqual(libraryClassView({ ...NODES[0], classes: [...NODES[0].classes, kings] }, 'KK', CONFIG).head, libraryClassView({ ...NODES[0], classes: [kings] }, 'KK', CONFIG).head);
+  assert.deepEqual(libraryClassView({ ...NODES[0], classes: [...NODES[0].classes, kings] }, 'KK', CONFIG),
+    { head: 'KK — 이 자리에 온 레인지의 3.0% · 값 1.50BB', rows: [['체크', '25.0%', '1.00BB'], ['벳 2.75', '75.0%', '1.67BB']] });
 });
 
 test('a refusal in words: the library\'s own, how many flops are missing, and any other as the lab says it', () => {

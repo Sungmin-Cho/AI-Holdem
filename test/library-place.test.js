@@ -35,6 +35,10 @@ test('the place is free while nothing of the user\'s is in it or was asked for',
   const beside = { retired: false };
   at.owned.add(beside);
   assert.equal(place.free(), false, 'another that was not told to');
+  Object.assign(child, { retired: false });
+  Object.assign(beside, { retired: true });
+  assert.equal(place.free(), false, 'whichever of them it is');
+  child.retired = true;
   at.owned.delete(beside);
   const request = held();
   const answered = during(() => request.until);

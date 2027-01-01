@@ -68,6 +68,15 @@ test('how often a side bets is the mean over the flops, each by its place in the
   });
 });
 
+test('no share is more than all there is, however the reaches were rounded', () => {
+  // Two bets after a check, of 49.50005% and 50.49995%: each is rounded up, and the two come to a millionth more than every deal.
+  const contents = contentsOf('btn-bb-srp-20-standard', (i, line) => (line.path.length === 0 ? [1, 0, 0] : null));
+  const lines = flopLines(contents.get(FLOPS[0]).spec.spot);
+  for (const { nodes } of contents.values()) for (const [path, reach] of [['0', 1_000_000], ['0,1', 495_001], ['0,2', 505_000]]) nodes[lines.findIndex(at(path))][0] = reach;
+  const { all, rows } = libraryReport('fs1-25', contents);
+  for (const { checked, checkRaise } of [all, rows[0]]) assert.deepEqual([checked.reached, checked.rate, checked.sizes.map(({ reached }) => reached), checkRaise.reached], [1, 1, [1, 1], 1]);
+});
+
 test('the sizes are shares of the bets, and a raise of a check is counted where one can be made', () => {
   // standard: two bets; after a check and a bet of either size a raise can be made.
   const contents = contentsOf('btn-bb-srp-20-standard', (i, line) => (line.path.length === 0 ? [0.5, 0.2, 0.3] : at('0')(line) ? [0.4, 0.45, 0.15] : at('0,1')(line) ? [0.5, 0.4, 0.06, 0.04] : at('0,2')(line) ? [0.3, 0.3, 0.4] : null));
@@ -136,6 +145,7 @@ test('the value of a decision: what each hand gets with its own mix, or the one 
     ['an action that the first class has no value for has one for another', [row(0, 500_000, null, [3000, null]), row(1, 500_000, null, [1000, 2000])]],
     ['two actions have values', [row(0, 500_000, null, [3000, 2000, null]), row(1, 500_000, 100, [1000, 100, null])]],
     ['the only action that has one lacks it for a class', [row(0, 500_000, null, [3000, null]), row(1, 500_000, null, [null, null])]],
+    ['and when that is the first of them', [row(0, 500_000, null, [null, null]), row(1, 500_000, null, [3000, null])]],
     ['one has a value for all, another for some', [row(0, 500_000, null, [3000, 2000]), row(1, 500_000, null, [1000, null])]],
     ['none has any', [row(0, 500_000, null, [null, null])]],
     ['nobody is there', [row(0, 0, 100, [100, 100])]],
@@ -164,12 +174,19 @@ test('what the flops are worth together, with the weight that has no value said,
   near(all.ev[0].one, weights[0] / whole, 1e-12); near(all.ev[0].none, weights[1] / whole, 1e-12);
   near(all.ev[0].value, meanOf(FLOPS.slice(1).map((_, i) => (i === 0 ? 7 : 1 + (i + 1) / 10)), weights.filter((_, i) => i !== 1)), 1e-9);
   assert.deepEqual([rows[0].ev[0], rows[0].ev[1], rows[1].ev[0]], [{ value: 7, mixed: 0, one: 1, none: 0 }, { value: pot - 7, mixed: 0, one: 1, none: 0 }, { value: null, mixed: 0, one: 0, none: 1 }]);
+  assert.deepEqual(rows[2].ev.map(({ mixed, one, none }) => [mixed, one, none]), [[1, 0, 0], [1, 0, 0]], 'a flop by itself is all there is of it');
   // More of them without: no sum, but how much is missing is still said.
   let without = weights[1] / whole;
   for (let i = 2; without <= 1 - REPORT_LIMITS.valued; i += 1) { for (const row of contents.get(FLOPS[i]).nodes[0][2]) { row[2] = null; row[4] = row[4].map(() => null); } without += weights[i] / whole; }
   const less = libraryReport('fs1-25', contents).all.ev;
   assert.deepEqual([less[0].value, less[1].value], [null, null]);
   near(less[0].none, without, 1e-12);
+  // What the first player does not get is of the pot there is.
+  for (const [id, size] of [['btn-bb-3bp-20-light', 17.5], ['sb-bb-srp-20-light', 5]]) {
+    const others = contentsOf(id);
+    for (const content of others.values()) setValues(content, 0, () => 3000);
+    near(libraryReport('fs1-25', others).all.ev[1].value, size - 3, 1e-9, id);
+  }
 });
 
 test('in a tournament the second player\'s value is of the decisions after the first action, by how often each is reached', () => {
@@ -185,6 +202,13 @@ test('in a tournament the second player\'s value is of the decisions after the f
   // One of the two read of a single action: so is the whole. One without a value: none, whatever the first player's is.
   onlyAction(content, bet, 0, 0);
   assert.deepEqual(libraryReport('fs1-25', contents).rows[0].ev[1], { value: 2.25, mixed: 0, one: 1, none: 0 });
+  // (Whichever of the two it is: here the other one, on the second flop.)
+  onlyAction(contents.get(FLOPS[1]), check, 0, 3000);
+  setValues(contents.get(FLOPS[1]), bet, () => 0);
+  const both = libraryReport('fs1-25', contents);
+  assert.deepEqual(both.rows[1].ev[1], { value: 2.25, mixed: 0, one: 1, none: 0 });
+  const weights = weightsOf(contents);
+  near(both.all.ev[1].one, (weights[0] + weights[1]) / weights.reduce((sum, w) => sum + w, 0), 1e-12);
   for (const row of content.nodes[bet][2]) row[4] = row[4].map(() => null);
   const [row] = libraryReport('fs1-25', contents).rows;
   assert.deepEqual([row.ev[0].value, row.ev[1]], [2, { value: null, mixed: 0, one: 0, none: 1 }]);
@@ -240,8 +264,9 @@ test('what a report says of its own error is what was measured, and where it say
     [['fs1-25', 3.2, 5.4, 2.8, 10.1, 0.28], ['fs1-49', 1.4, 3.5, 1.8, 6.3, 0.23], ['fs1-95', 0.7, 1.6, 1.3, 7, 0.18]]);
   const contents = contentsOf('btn-bb-3bp-20-light', () => null, 'fs1-95');
   for (const [set, usual] of [['fs1-25', 3.2], ['fs1-49', 1.4], ['fs1-95', 0.7]]) {
-    const { errors, flops } = libraryReport(set, contents);
-    assert.deepEqual([errors, errors.all.usual, flops], [SET_ERRORS[set], usual, FLOP_SETS[set].length], `the errors of a report of ${set}`);
+    const { set: of, errors, flops, accuracy } = libraryReport(set, contents);
+    assert.deepEqual([of, errors, errors.all.usual, flops], [set, SET_ERRORS[set], usual, FLOP_SETS[set].length], `the errors of a report of ${set}`);
+    near(accuracy.mean, 0.0028, 1e-12, `all of them solved as well, in ${set}`);
   }
   assert.deepEqual(REPORT_LIMITS, { reached: 0.001, valued: 0.9, group: 3 });
 });

@@ -108,10 +108,10 @@ function sumValue(flops, player) {
 function summed(flops, lines, places) {
   const whole = flops.reduce((sum, { mass }) => sum + mass, 0);
   const reached = (list) => flops.reduce((sum, { mass, nodes }) => sum + mass * list.reduce((all, at) => all + nodes[at][0], 0) / UNITS.share, 0);
-  // (Every reach was rounded by itself, so that those after a decision may come to a little more than its own.)
+  // (Every reach was rounded by itself, so that those after a decision may come to a little more than its own, and than all there is.)
   // (One reached in just that share of the deals has a rate, whichever way the sum was rounded: the next below it is a millionth less.)
   const least = REPORT_LIMITS.reached * whole * (1 - 1e-9);
-  const rate = (to, of) => { const under = reached(of); return { rate: under < least || under === 0 ? null : Math.min(1, reached(to) / under), reached: under / whole }; };
+  const rate = (to, of) => { const under = reached(of); return { rate: under < least || under === 0 ? null : Math.min(1, reached(to) / under), reached: Math.min(1, under / whole) }; };
   const betting = (at) => {
     const bets = places.bets(at);
     return { ...rate(bets, [at]), sizes: bets.map((to) => ({ ...lines[at].actions[lines[to].by], ...rate([to], bets) })) };

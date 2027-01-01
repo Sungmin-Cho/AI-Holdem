@@ -8,7 +8,7 @@ import { createLibraryLab } from '../tools/library-lab.js';
 import { createLibraryStore } from '../tools/library-store.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
 import { BUNDLES, CONFIGS, bundleItems, bundleOf, bundleReference, configOf, configSpot } from '../training/solver/library/grid.js';
-import { flopLines } from '../training/solver/library/item.js';
+import { flopLines, itemHash, itemSpec } from '../training/solver/library/item.js';
 import { nodeValue } from '../training/solver/library/report.js';
 import { presetSpot } from '../training/solver/presets.js';
 import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
@@ -161,6 +161,8 @@ test('the batch: one at a time, of the code the service started with, by what th
   const [given] = at.begun;
   assert.deepEqual([given.items.map(({ hash }) => hash), given.place, given.playing, given.measuring], [ICM.map(({ hash }) => hash), 'the place', 'playing', 'measuring']);
   assert.deepEqual(one.ready('icm-20'), run, 'the same one again is that run');
+  at.status = { ...RUNNING, leftMs: 7, basis: 'measured' };
+  assert.deepEqual([one.overview().run, one.ready('icm-20')], Array(2).fill({ ...run, leftMs: 7, basis: 'measured' }), 'how long it will take, and what that is reckoned from');
   assert.throws(() => one.ready('base'), { code: 'LIBRARY_BUSY' });
   at.status = { ...RUNNING, state: 'waiting', waiting: 'game', solving: false };
   assert.throws(() => one.ready('base'), { code: 'LIBRARY_BUSY' });
@@ -251,6 +253,19 @@ test('a report is of the largest set that is whole, and says how many flops are 
   await assert.rejects(one.report(CONFIG, { most: 24 }), { code: 'LAB_SPEC_INVALID' }, 'no set is so small, and no flop is missing');
 });
 
+test('a configuration is said with who acts first and who raised last before the flop, and what is in the pot', (t) => {
+  const { lab: one, put } = lab(t);
+  const wanted = { 'btn-bb-srp-20-light': [['BB', 'BTN'], 1], 'btn-bb-srp-20-standard': [['BB', 'BTN'], 1], 'sb-bb-srp-20-light': [['SB', 'BB'], 0], 'btn-bb-3bp-20-light': [['BB', 'BTN'], 0], 'co-btn-3bp-20-light': [['CO', 'BTN'], 1] };
+  for (const [id, [positions, aggressor]] of Object.entries(wanted)) {
+    const config = configOf(id);
+    const [flop] = FLOP_SETS['fs1-25'][0];
+    const { spec, source } = configSpot(config, flop, labChart);
+    const item = { flop, spec: itemSpec({ spec, source }) };
+    put([{ ...item, hash: itemHash(item.spec) }]);
+    assert.deepEqual(one.flop(id, flop).config, { id, name: config.name, depth: 20, tree: config.tree, icm: false, positions, aggressor, pot: spec.pot, stack: spec.stack });
+  }
+});
+
 test('a flop of the library, by its cards in any order and suits, or why there is none', (t) => {
   const { lab: one, put, store } = lab(t);
   put(ICM.slice(0, 1));
@@ -272,13 +287,14 @@ test('a flop of the library, by its cards in any order and suits, or why there i
   assert.deepEqual(said.nodes.map(({ worth }) => worth), worths);
   assert.ok(worths[0] !== null && worths[0].value !== 0);
   // What an item has no number for is said to be none, and not nothing: a decision nobody comes to, and values that are missing.
-  const seldom = structuredClone(madeUpItem(ICM[2], { mix: (line, at) => (at === 0 ? line.actions.map((_, action) => (action === 0 ? 1 : 0)) : null) }));
+  const seldom = structuredClone(madeUpItem(ICM[2], { iterations: 80, gapShare: 0.0017, mix: (line, at) => (at === 0 ? line.actions.map((_, action) => (action === 0 ? 1 : 0)) : null) }));
   const [first] = seldom.nodes[0][2];
   first[2] = null;
   first[4][1] = null;
   seldom.nodes[0][2].forEach((row, at) => { row[1] = [500_000, 300_000, 200_000][at]; });
   assert.ok(store.write(ICM[2].hash, seldom));
-  const { nodes: shown } = one.flop(CONFIG, ICM[2].flop);
+  const { nodes: shown, end: its } = one.flop(CONFIG, ICM[2].flop);
+  assert.deepEqual(its, { iterations: 80, gapShare: 0.0017 });
   assert.deepEqual(shown[0].classes.map(({ share }) => share), [0.5, 0.3, 0.2]);
   assert.deepEqual([shown[0].classes[0].value, shown[0].classes[0].ev[1], shown[0].worth], [null, null, null]);
   const { overall, classes: nobody, worth } = shown.find(({ reach }) => reach === 0);

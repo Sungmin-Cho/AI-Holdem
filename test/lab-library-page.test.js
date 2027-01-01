@@ -3,7 +3,7 @@
 // library says (test/helpers/lab-library-page.mjs). The words by themselves are test/lab-library-format.test.js.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ANALYSIS_LIVE_KO, LAB_HONESTY_KO, LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STOP_SENT_KO, libraryBundleRows, libraryConfigLabel, libraryNodeView, libraryPlace, libraryReportView } from '../server/drill-public/lab-format.js';
+import { ANALYSIS_LIVE_KO, LAB_HONESTY_KO, LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STAR_KO, LIBRARY_STOP_SENT_KO, libraryBundleRows, libraryConfigLabel, libraryError, libraryNodeView, libraryPlace, libraryReportView } from '../server/drill-public/lab-format.js';
 import { CONFIG, libraryService, libraryTab, reported } from './helpers/lab-library-page.mjs';
 import { HTML, PRESETS, flopSpot, riverThenFlopForm, stoppedFlop } from './helpers/lab-page-harness.mjs';
 
@@ -27,8 +27,11 @@ test('the tab is there when the service says it has a library, and what there is
   assert.equal((await libraryTab(t, { tab: false, presets: { ...PRESETS, replay: false } })).$('tab-library').hidden, true);
   const page = await libraryTab(t, { tab: false });
   assert.deepEqual([page.$('tab-library').hidden, page.$('lib-panel').hidden, page.$('help-lib').hidden, page.svc.asked()], [false, true, true, []]);
+  const pressed = () => ['spot', 'trainer', 'mine', 'icm', 'pushfold', 'preflop', 'fieldIcm', 'analysis', 'library'].filter((mode) => page.$(`tab-${mode}`).getAttribute('aria-pressed') === 'true');
+  assert.deepEqual(pressed(), ['spot']);
   page.$('tab-library').click();
   await page.settled();
+  assert.deepEqual(pressed(), ['library'], 'one tab at a time');
   assert.deepEqual(page.svc.asked(), ['library']);
   assert.deepEqual([page.$('tab-library').getAttribute('aria-pressed'), page.$('help-lib').hidden, page.$('lab-honesty').textContent, page.$('lib-sleep').textContent, page.$('lib-exposure').textContent],
     ['true', false, LIBRARY_HONESTY_KO, LIBRARY_SLEEP_KO, LIBRARY_EXPOSURE_KO]);
@@ -41,6 +44,7 @@ test('the tab is there when the service says it has a library, and what there is
   assert.match(page.view(), /구성을 고르고 "리포트 보기"를 누르세요/);
   await page.controller.setMode('spot');
   assert.deepEqual([page.$('lib-panel').hidden, page.$('help-lib').hidden, page.$('lab-honesty').textContent, page.$('spot-form').hidden], [true, true, LAB_HONESTY_KO, false]);
+  assert.deepEqual(pressed(), ['spot']);
 });
 
 test('a bundle is started once and looked at as it goes; its stop is asked for once, and what is solved stays', async (t) => {
@@ -124,6 +128,10 @@ test('what the user picked stays picked when a report comes for another; what no
   const comes = async (id) => { svc.lib.fill(id, 25); await page.poll(); await svc.lib.known(); await page.poll(); return [page.lib().config, page.$('lib-config').value]; };
   assert.deepEqual(await comes(OTHER), [OTHER, OTHER]);
   assert.deepEqual(await comes(CONFIG), [OTHER, OTHER], 'it has a report: it stays, though one before it has one now');
+  const both = libraryService();
+  for (const id of [OTHER, 'btn-bb-srp-100-light']) both.lib.fill(id, 25);
+  await both.lib.known();
+  assert.equal((await libraryTab(t, { svc: both })).lib().config, OTHER, 'the first of those with one');
   const other = libraryService();
   const chosen = await libraryTab(t, { svc: other });
   chosen.pick('lib-config', 'btn-bb-srp-100-light');
@@ -349,7 +357,8 @@ test('depths are set side by side over the largest set every one of them has', a
   assert.equal(page.$('lib-compare').disabled, false);
   page.$('lib-compare').click();
   await page.settled();
-  assert.deepEqual(svc.values().slice(1), ['', '&most=25'].flatMap((most) => ['btn-bb-srp-10-light', CONFIG, OTHER, 'btn-bb-srp-100-light'].map((id) => `library-report?config=${id}${most}`)));
+  const three = [CONFIG, OTHER, 'btn-bb-srp-100-light'];
+  assert.deepEqual(svc.values().slice(1), [...['btn-bb-srp-10-light', ...three].map((id) => `library-report?config=${id}`), ...three.map((id) => `library-report?config=${id}&most=25`)]);
   assert.match(page.view(), /스택 깊이별 비교 · 플랍 25개/);
   assert.deepEqual(cells(page)[0], ['무엇', '20BB', '40BB', '100BB']);
   assert.ok(page.lib().report, 'the report stays under it');
@@ -431,6 +440,31 @@ test('a depth that got its last flop since they were counted is one of those set
   assert.deepEqual(cells(page)[0], ['무엇', '20BB', '40BB', '100BB']);
 });
 
+test('a depth that made the set smaller and is gone as it is read again: that is said, and the others are not shown over so few', async (t) => {
+  const svc = libraryService();
+  for (const id of [CONFIG, OTHER]) svc.lib.fill(id, 49);
+  svc.lib.fill('btn-bb-srp-100-light', 24);
+  const page = await libraryTab(t, { svc });
+  await svc.lib.known();
+  await page.poll();
+  page.pick('lib-config', CONFIG);
+  svc.lib.fill('btn-bb-srp-100-light', 25);
+  // (The fifth question is the first of those over twenty-five flops.)
+  let asked = 0;
+  const again = svc.hold((route) => route === '/api/lab/library-report' && (asked += 1) === 5);
+  page.$('lib-compare').click();
+  await again.reached;
+  svc.lib.lose('btn-bb-srp-100-light', 24);
+  again.go();
+  await page.settled();
+  assert.deepEqual([page.lib().compare, page.lib().error], [null, 'LIBRARY_SET_MISSING']);
+  assert.match(page.view(), /1개가 더 필요/);
+  // Asked for once more it is one that is short, and the two are shown over what they have.
+  page.$('lib-compare').click();
+  await page.settled();
+  assert.deepEqual(page.lib().compare.map(({ config, report }) => [config.id, report.set]), [CONFIG, OTHER].map((id) => [id, 'fs1-49']));
+});
+
 test('a depth that has lost a flop since they were counted: all of them are read over the set they still have', async (t) => {
   const svc = libraryService();
   for (const id of [CONFIG, OTHER, 'btn-bb-srp-100-light']) svc.lib.fill(id, 95);
@@ -442,7 +476,7 @@ test('a depth that has lost a flop since they were counted: all of them are read
   page.$('lib-compare').click();
   await page.settled();
   const ids = [CONFIG, OTHER, 'btn-bb-srp-100-light'];
-  assert.deepEqual(svc.values(), ['', '&most=49'].flatMap((most) => ['btn-bb-srp-10-light', ...ids].map((id) => `library-report?config=${id}${most}`)));
+  assert.deepEqual(svc.values(), [...['btn-bb-srp-10-light', ...ids].map((id) => `library-report?config=${id}`), ...ids.map((id) => `library-report?config=${id}&most=49`)]);
   assert.deepEqual(page.lib().compare.map(({ config, report }) => [config.id, report.set]), ids.map((id) => [id, 'fs1-49']));
   assert.match(page.view(), /스택 깊이별 비교 · 플랍 49개/);
   assert.match(page.view(), /보통 1\.4%p, 클 때 3\.5%p/);
@@ -489,6 +523,45 @@ test('one flop: its decisions, a class of one, and back to the report; nothing m
   page.cell(`lib:${flop}`).click();
   await page.settled();
   assert.match(page.view(), /이 플랍은 아직 풀지 않았거나.*질감별/s);
+});
+
+test('another configuration is set beside its own depths, and its flops are read, looked into and opened as its own', async (t) => {
+  const [it, deeper] = ['btn-bb-3bp-20-light', 'btn-bb-3bp-40-light'];
+  const svc = libraryService();
+  for (const id of [it, deeper]) svc.lib.fill(id, 25);
+  const page = await reported(t, { svc });
+  await page.read(it);
+  page.$('lib-compare').click();
+  await page.settled();
+  assert.deepEqual(svc.values().slice(2), [20, 40, 60, 100].map((depth) => `library-report?config=btn-bb-3bp-${depth}-light`));
+  assert.deepEqual(page.lib().compare.map(({ config }) => config.id), [it, deeper]);
+  const { rows } = page.lib().report.report;
+  const { flop } = rows[2];
+  assert.ok(!page.view().includes(LIBRARY_STAR_KO));
+  page.cell(`lib:${flop}`).click();
+  await page.settled();
+  assert.equal(svc.values().at(-1), `library-flop?config=${it}&board=${flop}`);
+  const { end, board } = page.lib().flop;
+  assert.ok(page.view().startsWith('BTN 대 BB 3벳 20BB light'), page.view().slice(0, 120));
+  // Any class can be picked, and is put back by picking it again; the next one takes its place.
+  const press = (cls) => page.buttons().find((b) => b.dataset.labCell?.startsWith('lib:0') && b.textContent.startsWith(cls)).click();
+  const picked = () => /(\S+) — 이 자리에 온 레인지의/.exec(page.view())?.[1] ?? null;
+  const seen = ['AKs', 'AKs', '72o', 'AA', 'AA'].map((cls) => { press(cls); return picked(); });
+  assert.deepEqual(seen.map((cls) => cls?.replace(/^.*(AKs|72o|AA)$/, '$1') ?? null), ['AKs', null, '72o', 'AA', null]);
+  assert.match(page.view(), /칸을 누르면/);
+  // How well a flop was solved is said of that flop; and what the star is, as soon as a row of the report has one.
+  Object.assign(end, { iterations: 80, gapShare: 0.0017 });
+  press('AKs');
+  assert.ok(page.view().includes('착취 가능성(시작 팟 대비) 0.17% · 반복 80번'));
+  rows[2].ev[1] = { ...rows[2].ev[1], value: 1, one: 0.5 };
+  page.press('리포트로 돌아가기');
+  await page.settled();
+  assert.ok(page.view().includes(LIBRARY_STAR_KO));
+  page.cell(`lib:${flop}`).click();
+  await page.settled();
+  page.press('이 플랍을 스팟 풀이에서 열기');
+  await page.settled();
+  assert.deepEqual(svc.sent('/api/lab/spot').map(({ body }) => body), [{ seated: 6, potType: '3bp', opener: 'BTN', defender: 'BB', street: 'flop', tree: 'light', depth: 20, board }]);
 });
 
 test('a flop is opened as the lab’s own spot, by the form of its configuration', async (t) => {
@@ -685,12 +758,54 @@ test('a connection that is gone: it stops looking and says so, and looks again w
   page.$('lib-stop').click();
   await page.settled();
   assert.deepEqual([page.lib().live, page.$('lib-stop').hidden], [true, false]);
+  // A start that was not heard: it may have begun, and what there is is looked at when asked.
+  const svc = libraryService();
+  svc.lib.fill(CONFIG, 3);
+  const three = await libraryTab(t, { svc });
+  assert.equal(three.live().length, 1, 'the files have not been read: another look is due');
+  const sent = svc.hold('/api/lab/library-start');
+  three.bundle('base').click();
+  await sent.reached; // (the service has done it)
+  svc.answerWith = LOST;
+  sent.go();
+  await three.settled();
+  assert.match(three.view(), new RegExp(libraryError('CONNECTION')));
+  assert.deepEqual([three.svc.lib.begun.length, three.lib().live, three.$('lib-stop').hidden, three.runLine(), three.$('lib-recheck').hidden, three.live().length], [1, false, true, LIBRARY_STALLED_KO, false, 0]);
+  three.$('lib-recheck').click();
+  await three.settled();
+  assert.match(three.runLine(), /푸는 중/);
+  assert.doesNotMatch(three.view(), new RegExp(libraryError('CONNECTION')));
+  assert.deepEqual([three.$('lib-stop').hidden, three.$('lib-recheck').hidden, three.live().length], [false, true, 1]);
   // A busy service is asked again by itself.
   const two = await libraryTab(t);
   await two.begin('base');
   two.svc.refusals['/api/lab/library'] = { ok: false, code: 'LAB_BUSY' };
   await two.poll();
   assert.equal(two.live().length, 1);
+});
+
+test('the tab opened again goes on looking as it did the first time; a reading that is refused to the whole page takes the tab’s content with it', async (t) => {
+  const page = await libraryTab(t);
+  await page.begin('base');
+  await page.controller.setMode('spot');
+  page.$('tab-library').click();
+  await page.settled();
+  for (const done of [7, 8]) {
+    page.svc.lib.to({ done });
+    await page.poll();
+    assert.match(page.runLine(), new RegExp(`735개 가운데 ${done}개 있음`));
+  }
+  page.svc.refusals['/api/lab/library'] = LOST;
+  await page.poll();
+  assert.equal(page.runLine(), LIBRARY_STALLED_KO);
+  page.svc.lib.to({ done: 9 });
+  page.$('lib-recheck').click();
+  await page.settled();
+  assert.match(page.runLine(), /735개 가운데 9개 있음/);
+  page.svc.refusals['/api/lab/library-report'] = { ok: false, code: 'UNAUTHORIZED' };
+  await page.read(CONFIG);
+  assert.equal(page.controller.state.readError, 'UNAUTHORIZED');
+  bare(page, 'no longer let in');
 });
 
 test('a paint that fails leaves nothing of the library on screen', async (t) => {
