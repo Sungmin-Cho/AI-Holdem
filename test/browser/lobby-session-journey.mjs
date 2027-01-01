@@ -395,7 +395,8 @@ export async function runLobbyJourney(outDir) {
     // #479: the lobby around that table says when the table's stream is gone, and no longer once it is back, also
     // after it has painted its header again from its own read of the app (server/public/lobby.js paintShell).
     const headerStarted=Date.now();
-    await evaluate("(()=>{window.__appReads=0;const original=window.fetch;window.fetch=async function(url,options){const response=await original.apply(this,arguments);if(String(url)==='/api/app')window.__appReads+=1;return response;};})()");
+    // A read of the app counts once its body is read: the lobby paints what it decoded before anything else runs.
+    await evaluate("(()=>{window.__appReads=0;const original=window.fetch;window.fetch=async function(url,options){const response=await original.apply(this,arguments);if(String(url)==='/api/app'){const json=response.json.bind(response);response.json=async()=>{const body=await json();window.__appReads+=1;return body;};}return response;};})()");
     const lobbyPainted=async()=>{const from=await evaluate("window.__appReads");await wait(async()=>await evaluate("window.__appReads")>=from+2);};
     const said=()=>evaluate("document.querySelector('#shell-context .shell-conn')?.textContent??''");
     await lobbyPainted();
