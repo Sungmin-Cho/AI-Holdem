@@ -1,6 +1,6 @@
 // The files of the user's solver cache folder (tools/solver-cache-dir.js) that hold one checked content each under a 64-character
-// key: the preflop results (tools/preflop-cache.js) and the preflop solver's factors (tools/preflop-factors-cache.js). A `kind` says
-// which: { root, magic, version, maxFiles, maxContentBytes }, `root` the path of its folder from the cache folder.
+// key: the preflop results (tools/preflop-cache.js), what the decisions of each lose (tools/preflop-node-loss-cache.js) and the preflop
+// solver's factors (tools/preflop-factors-cache.js). A `kind` says which: { root, magic, version, maxFiles, maxContentBytes }, `root` the path of its folder from the cache folder.
 //
 //   <dir>/<root>/<first two characters of the key>/<key>.bin
 //   magic (4 characters), version (u32 LE), the key (32 bytes), the SHA-256 of the content (32 bytes), the content's length
