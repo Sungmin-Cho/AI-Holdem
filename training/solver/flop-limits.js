@@ -85,11 +85,11 @@ export const FLOP_CHILD_BYTES = 256 * 1024 ** 2;
  * What the queries of a flop solve hold at most, on `threads` workers: an answer reads the strategies of a path's
  * decisions and one node's, the values of that node's actions, and the reach they were asked with (kernel-view.js
  * VIEW_LIMITS); the main thread keeps them, and a second set while they arrive. A part that answers has the vectors it
- * answers with, and what it keeps from its first query on: its arena and its tables. The heaps of a shard share
- * them (`shares`: the holders of a shard in kernel-split.js kernelBudget's `hot`, or null); one in heaps is never counted
- * for less than one on ordinary arrays.
+ * answers with, and what it keeps from its first query on: its arena and its tables. A shard in heaps keeps what one on
+ * ordinary arrays does: its heaps share them, and in chips both walk the same blocks in three passes (every river block
+ * with a decision shows down at least three ways, LANE_THRESHOLDS.showdown).
  */
-export function flopQueryBytes(kernelSpot, threads, shares = null) {
+export function flopQueryBytes(kernelSpot, threads) {
   const { templateSet, layout } = kernelSpot;
   const hands = Math.max(layout.counts[0], layout.counts[1]);
   let actions = 1;
@@ -101,12 +101,9 @@ export function flopQueryBytes(kernelSpot, threads, shares = null) {
   const part = (shard) => queryArenaVectors(kernelSpot, choice, shard) * reach + queryTableBytes(kernelSpot);
   const main = 2 * (VIEW_LIMITS.strategies + VIEW_LIMITS.valueDecisions) * answer + 3 * reach;
   const shard = part(true);
-  const kept = (h) => Math.max(shard, shares?.[h]?.hot?.kept ?? 0);
   // One worker has both parts; of more, each has a shard and the main thread the upper part.
-  if (threads <= 1) return main + answer + part(false) + kept(0) + 2 * reach;
-  let bytes = main + answer + part(false);
-  for (let h = 0; h < threads; h += 1) bytes += answer + kept(h) + 2 * reach;
-  return bytes;
+  if (threads <= 1) return main + answer + part(false) + shard + 2 * reach;
+  return main + answer + part(false) + threads * (answer + shard + 2 * reach);
 }
 
 /**
@@ -116,7 +113,7 @@ export function flopQueryBytes(kernelSpot, threads, shares = null) {
 export function flopBytes(kernelSpot, threads, hot = FLOP_HOT) {
   if (!hot || !flopHot(kernelSpot)) return estimateKernelBytes(kernelSpot, { threads }).total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads);
   const budget = kernelBudget(kernelSpot, { threads, hot });
-  return budget.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads, threads === 0 ? [budget.hot.coordinator] : budget.hot.workers);
+  return budget.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads);
 }
 /** Whether a flop solve of the spot can be hot at all: one in chips can, a tournament spot's cannot. */
 const flopHot = (kernelSpot) => hotEligible({ spot: kernelSpot, general: spotIcm(kernelSpot) !== null });
@@ -173,7 +170,7 @@ export const ICM_FACTOR = 2;
 /**
  * About how long one iteration over `cells` cells lasts on `threads` threads, in ms: an order of magnitude, not a promise.
  * `utility` 'icm' is a tournament spot's: the rounded number of the JavaScript kernel in chips, ICM_FACTOR times. In chips
- * it is said as `hot` solves are, whoever asks: one that then runs on the JavaScript kernel takes longer.
+ * `hot` says which kernel's number: what admitFlop said of the solve (false: the memory limit takes the JavaScript kernel alone).
  */
 export function perIterationMs(cells, threads, utility = 'chip', hot = FLOP_HOT) {
   const at = Math.min(threads, SPEEDUP.length) - 1;

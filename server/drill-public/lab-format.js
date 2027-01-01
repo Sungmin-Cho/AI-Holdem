@@ -1418,10 +1418,16 @@ function bubbleRows(result) {
     if (row.status === 'flat') { out.lines.push('모든 상금이 같거나 위험이 없어 정의되지 않습니다(숫자 없음).'); return out; }
     if (row.status === 'noisy') { out.lines.push('표본이 너무 적어 비율을 정할 수 없습니다(숫자 없음).'); return out; }
     if (row.status !== 'ok') { out.lines.push('수치 한계로 값을 내지 않았습니다(숫자 없음).'); return out; }
-    // analytic row: the result is a sampled run, but this ratio is the same for every sample
-    const analytic = !exact && row.se === 0 && Array.isArray(row.sampling95) && row.sampling95[0] === row.bf && row.sampling95[1] === row.bf;
-    if (exact || analytic) {
+    // A row of a sampled run says itself whether its ratio is exact (`source`). An older service's rows do not say: they are
+    // not called exact unless the whole result is.
+    if (exact || row.source === 'exact') {
       out.lines.push(`버블 팩터 ${sig(row.bf)} (정확) · 위험 프리미엄 ${sig(row.riskPremium)} (정확)`);
+      return out;
+    }
+    // (no observed variance is not an error of 0: neither ± 0 nor an interval of one point is shown)
+    if (row.se === 0) {
+      out.lines.push(`버블 팩터 ${sig(row.bf)} · 위험 프리미엄 ${sig(row.riskPremium)}`);
+      out.lines.push(`관측된 분산 0(표본 ${samples} 가운데 뒤 절반 ${effective(samples)}개): 값이 같을 뿐 정확하다는 뜻이 아닙니다`);
       return out;
     }
     out.lines.push(`버블 팩터 ${sig(row.bf)} ± ${sig(row.se)} · 위험 프리미엄 ${sig(row.riskPremium)} ± ${sig(row.riskPremiumSe)}`);

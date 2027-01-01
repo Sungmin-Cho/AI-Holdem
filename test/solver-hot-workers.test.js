@@ -11,12 +11,14 @@ import { NODE } from '../training/solver/kernel-base.js';
 import { forgetHotModule } from '../training/solver/kernel-hot.js';
 import { BASE_BYTES, estimateKernelBytes, exportNeed, kernelBudget, planSplit, queryArenaVectors, queryTableBytes } from '../training/solver/kernel-split.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { chipUtility } from '../training/solver/kernel-utility.js';
+import { createPart } from '../training/solver/kernel.js';
 import { packLocks } from '../training/solver/locks.js';
 import { normalizeSpec } from '../training/solver/spot.js';
 import { createLabSolve } from '../tools/lab-solver-job.js';
 import { CHECK, checkAnswer, forgetHotCheck, hotCheck, hotCheckBytes } from '../tools/solver-hot-check.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
-import { createWorkerSolver } from '../tools/solver-workers.js';
+import { createWorkerSolver, engineOf } from '../tools/solver-workers.js';
 import { fakeWorkers } from './helpers/fake-solver-worker.mjs';
 import { kernelBytes, spec } from './helpers/solver-kernel-fixtures.mjs';
 
@@ -210,6 +212,16 @@ test('a worker without memory for its heap solves on ordinary arrays beside one 
     await solver.iterate();
     assert.equal(await codeOf(() => solver.exportFinal()), null);
   });
+});
+
+test('a shard with no entries says nothing of how it runs, and what the shards are together passes it over (#568)', () => {
+  const kernelSpot = prepareKernelSpot(FLOP);
+  const { engine } = createPart({ spot: kernelSpot, utility: chipUtility(kernelSpot), role: 'shard', entries: [], hot: HOT });
+  assert.equal(engine, null);
+  const wasm = { name: 'wasm', reason: null };
+  assert.deepEqual(engineOf([engine, wasm]), wasm);
+  assert.deepEqual(engineOf([engine, { name: 'js', reason: 'shape' }], 'pin-stale'), { name: 'js', reason: 'shape' });
+  assert.equal(engineOf([engine], 'pin-stale'), null);
 });
 
 // ------------------------------------------------------------ the check
@@ -500,12 +512,29 @@ test('what queries leave in a shard is counted once, in however many heaps it is
     assert.equal(shards.length, Math.max(threads, 1));
     assert.equal(kept, upper + shards.length * each, `${threads} threads`);
   }
-  // (Never less than a shard on ordinary arrays keeps; on this spot the two are the same, and what is added is 0.)
+  // A shard on ordinary arrays keeps the same, so what is admitted counts one number for either (#568).
   const plain = queryArenaVectors(kernelSpot, laneChoice(kernelSpot.templateSet.templates, null, false), true) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
-  assert.equal(flopQueryBytes(kernelSpot, 1, several.hot.workers) - flopQueryBytes(kernelSpot, 1), Math.max(each, plain) - plain);
-  assert.equal(flopQueryBytes(kernelSpot, 1, one.hot.workers) - flopQueryBytes(kernelSpot, 1), Math.max(each, plain) - plain);
+  assert.equal(each, plain);
   assert.equal(flopBytes(kernelSpot, 0, { limit }) - flopBytes(kernelSpot, 0), kernelBudget(kernelSpot, { threads: 0, hot: { limit } }).total - kernelBudget(kernelSpot, { threads: 0, hot: HOT }).total, 'and with no worker');
-  assert.equal(flopBytes(kernelSpot, 1, { limit }), several.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, 1, several.hot.workers));
+  assert.equal(flopBytes(kernelSpot, 1, { limit }), several.total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, 1));
+});
+
+test('a shard is counted in what a solve keeps however little it stores, in heaps or not (#568)', () => {
+  // Nothing behind, so a shard's pages hold nothing, and with ranges this wide its arrays do not go into a heap of one page.
+  // (The lab builds no such spot.)
+  const classes = (names) => Object.fromEntries(names.split(' ').map((name) => [name, 1]));
+  const kernelSpot = prepareKernelSpot({ ...FLOP, stack: 0, ranges: [classes('AA KK QQ JJ TT 99 88 77 AKs AKo AQs AQo AJs AJo ATs KQs KQo KJs QJs JTs T9s 98s 87s 76s'),
+    classes('AA KK QQ JJ TT 99 88 77 66 55 AKs AKo AQs AQo AJs ATs A9s KQs KJs KTs QJs QTs JTs T9s 98s 87s')] });
+  const choice = laneChoice(kernelSpot.templateSet.templates, null, false);
+  const keptOf = (shard) => queryArenaVectors(kernelSpot, choice, shard) * 8 * Math.max(...kernelSpot.layout.counts) + queryTableBytes(kernelSpot);
+  for (const threads of [0, 1, 2]) {
+    const { hot: { kept, coordinator, workers } } = kernelBudget(kernelSpot, { threads, hot: { limit: PAGE } });
+    // (There is no decision to split at: one holds the shard, whatever the threads.)
+    assert.equal(workers.length, Math.min(threads, 1), `${threads} threads`);
+    const holder = workers[0] ?? coordinator;
+    assert.deepEqual([holder.storage, holder.hot], [0, undefined], 'a shard that stores nothing and has no heaps');
+    assert.equal(kept, keptOf(false) + keptOf(true), `${threads} threads`);
+  }
 });
 
 test('of workers with unequal numbers of heaps, what each keeps is counted once', () => {
@@ -516,10 +545,8 @@ test('of workers with unequal numbers of heaps, what each keeps is counted once'
     const limit = pages * PAGE;
     const { total, hot } = kernelBudget(kernelSpot, { threads, hot: { limit } });
     assert.deepEqual(hot.workers.map((worker) => worker.hot.heaps.length), heaps);
-    // (0 on this spot, where the two are the same: more would be a shard counted once for each of its heaps.)
-    const kept = heaps.length * (Math.max(each, plain) - plain);
-    assert.equal(flopQueryBytes(kernelSpot, threads, hot.workers), flopQueryBytes(kernelSpot, threads) + kept);
-    const bytes = total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads) + kept;
+    assert.equal(each, plain);
+    const bytes = total + FLOP_CHILD_BYTES + flopQueryBytes(kernelSpot, threads);
     assert.deepEqual([bytes, bytes - 1].map((at) => admitFlopAt(kernelSpot, { threads, limit: at, hot: { limit } }).hot), [true, false]);
   }
 });
