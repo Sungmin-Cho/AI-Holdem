@@ -123,11 +123,12 @@ function ownBuffers(reply) {
  *   roundTripMs           how long a worker may take to answer a request (Infinity: no timer)
  *   terminateMs           how long to wait for every worker's end when closing
  *   createWorker          () => a Worker, or what behaves as one (tests inject faults here)
+ *   room                  what gives the memory of the WebAssembly loops (loops.js loopsRoom; tests give others)
  * A start that fails ends the workers it started and rejects; the error carries `confirmed` and `close()`.
  */
 export async function createPreflopWorkerSolver({
   spec, tables, model, threads = 0, active = Infinity, exact = false, rank = null, factors = null, estimate = null, maxBytes = Infinity, signal = null,
-  roundTripMs = PREFLOP_WORKER_LIMITS.roundTripMs, terminateMs = PREFLOP_WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker,
+  roundTripMs = PREFLOP_WORKER_LIMITS.roundTripMs, terminateMs = PREFLOP_WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker, room,
 }) {
   if (!(maxBytes > 0)) throw coded('PREFLOP_SPEC_INVALID', 'maxBytes');
   if (!activeOk(active)) throw coded('PREFLOP_SPEC_INVALID', 'active');
@@ -148,7 +149,7 @@ export async function createPreflopWorkerSolver({
   if (threads > 0 && !modelOnSharedMemory(model)) throw coded('PREFLOP_SPEC_INVALID', 'a threaded solve reads the model from shared memory (shared: true)');
   let plan;
   try {
-    prep = prepareSolve(spec, tables, model, { exact, rank, shared: threads > 0, factors });
+    prep = prepareSolve(spec, tables, model, { exact, rank, shared: threads > 0, factors, threads, room });
     plan = planSplit(prep.tree, { threads });
   } catch (error) { throw asCoded(error); }
   return threads === 0
@@ -220,6 +221,7 @@ function localSolver({ prep, estimate, signal }) {
     hash: prep.hash,
     /** The factors this solve decomposed, for whoever gave their key (solver.js prepareSolve), or null. */
     factors: prep.madeFactors,
+    loops: () => [prep.shared.loops !== null],
     step(k) {
       if (!Number.isSafeInteger(k) || k < 1) return Promise.reject(coded('PREFLOP_SPEC_INVALID', 'step needs a whole number of iterations of at least 1'));
       return operate(() => {
@@ -440,17 +442,19 @@ async function workerSolver({
   };
 
   const sharedInputs = [];
+  const loops = [prep.shared.loops !== null];
   async function start() {
     const lists = plan.assignment;
     for (let h = 0; h < lists.length && !failure; h += 1) startWorker(h);
     if (ended()) throw refusal();
     const { model, factors, Ssym } = prep;
-    // (ICM) the clipping lists and the exact mode's ordering rows, on shared memory as the factors (solver.js prepareSolve)
-    const icm = prep.spec.utility?.kind === 'icm' ? { clip: prep.clip, orderRows: prep.orderRows } : {};
+    // (ICM) the clipping lists and the exact mode's ordering rows, on shared memory as the factors (solver.js prepareSolve); and
+    // each worker's area of the memory of the loops (loops.js)
+    const icmOf = (h) => (prep.spec.utility?.kind === 'icm' ? { clip: prep.clip, orderRows: prep.orderRows, loops: prep.loopsArea(h + 1) } : {});
     const answers = new Array(records.length);
     await inTurns(records.length, async (h) => {
       answers[h] = await request(records[h], 'init', 'ready', {
-        spec: prep.spec, tables: prep.tables, model, factors, Ssym, exact: prep.exact, units: lists[h], treeHash: tree.hash, ...icm,
+        spec: prep.spec, tables: prep.tables, model, factors, Ssym, exact: prep.exact, units: lists[h], treeHash: tree.hash, ...icmOf(h),
       });
     });
     answers.forEach(({ answer }, h) => {
@@ -463,6 +467,7 @@ async function workerSolver({
       }
       if (answer.sharedInputs !== true) throw coded('PREFLOP_INTERNAL', 'a worker copied the model instead of reading it in place');
       sharedInputs.push(answer.sharedInputs);
+      loops.push(answer.loops === true);
     });
   }
 
@@ -509,6 +514,8 @@ async function workerSolver({
     broken,
     hash: prep.hash,
     factors: prep.madeFactors,
+    /** Whether this thread and then each worker run the loops of loops.js in WebAssembly. */
+    loops: () => [...loops],
     /** What each worker reported at its start: whether it reads the model, factors and S in place (shared memory). */
     sharedInputs: () => [...sharedInputs],
     step(k) {

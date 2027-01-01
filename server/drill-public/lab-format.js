@@ -1418,10 +1418,16 @@ function bubbleRows(result) {
     if (row.status === 'flat') { out.lines.push('모든 상금이 같거나 위험이 없어 정의되지 않습니다(숫자 없음).'); return out; }
     if (row.status === 'noisy') { out.lines.push('표본이 너무 적어 비율을 정할 수 없습니다(숫자 없음).'); return out; }
     if (row.status !== 'ok') { out.lines.push('수치 한계로 값을 내지 않았습니다(숫자 없음).'); return out; }
-    // analytic row: the result is a sampled run, but this ratio is the same for every sample
-    const analytic = !exact && row.se === 0 && Array.isArray(row.sampling95) && row.sampling95[0] === row.bf && row.sampling95[1] === row.bf;
-    if (exact || analytic) {
+    // A row of a sampled run says itself whether its ratio is exact (`source`). An older service's rows do not say: they are
+    // not called exact unless the whole result is.
+    if (exact || row.source === 'exact') {
       out.lines.push(`버블 팩터 ${sig(row.bf)} (정확) · 위험 프리미엄 ${sig(row.riskPremium)} (정확)`);
+      return out;
+    }
+    // (no observed variance is not an error of 0: neither ± 0 nor an interval of one point is shown)
+    if (row.se === 0) {
+      out.lines.push(`버블 팩터 ${sig(row.bf)} · 위험 프리미엄 ${sig(row.riskPremium)}`);
+      out.lines.push(`관측된 분산 0(표본 ${samples} 가운데 뒤 절반 ${effective(samples)}개): 값이 같을 뿐 정확하다는 뜻이 아닙니다`);
       return out;
     }
     out.lines.push(`버블 팩터 ${sig(row.bf)} ± ${sig(row.se)} · 위험 프리미엄 ${sig(row.riskPremium)} ± ${sig(row.riskPremiumSe)}`);
@@ -1730,9 +1736,9 @@ function icmOutcomeLine(summary) {
   return `${ICM_LINEAR_KO} ${seats === 2 ? '그래서 값은 칩 EV의 상수배입니다.' : '다만 3인 플랍 끝의 음의 몫은 ICM에서만 0에서 잘라 다시 나누므로 값이 칩 EV의 상수배와 조금 다를 수 있습니다.'}`;
 }
 
-// (#498 PR-B2b, the coordinator's ruling on the B10 time targets) Six seats in prize money take the caps table icm-v1, where chip EV
-// keeps three seats at every level: the sentence names the first level that keeps two, from the result's own caps. Caps that keep
-// two at no level (a six-seat result in prize money of an earlier service, caps-3333) get no sentence (the closed check of PR-B2b).
+// (#498 PR-B2b until #583) Six seats in prize money took the caps table icm-v1, where chip EV keeps three seats at every level, and a
+// service from then may still give such a result: the sentence names the first level that keeps two, from the result's own caps. Caps
+// that keep two at no level (caps-3333, what six seats in prize money are solved on) get no sentence (the closed check of PR-B2b).
 const CAPS_LEVELS_KO = ['블라인드', '오픈', '3벳', '4벳'];
 function icmSixCapsLine(digits) {
   const from = CAPS_LEVELS_KO[[...digits].findIndex((cap) => cap === '2')];

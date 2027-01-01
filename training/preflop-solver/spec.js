@@ -6,7 +6,7 @@
 //   tables  what a solve reads besides the spec (the caps values, the sizes band, the EQR table or null), each bound
 //           to the spec by its content hash. The solver, the profile evaluator, the estimator and the worker take
 //           both and check the binding (checkTables), because a hash alone cannot bring a table back.
-import { CAPS_TABLES, capsFor, capsRowFor, capsTableHash, defaultCapsTable } from './caps.js';
+import { CAPS_TABLES, capsFor, capsRowFor, capsTableHash } from './caps.js';
 import { SIZE_TABLES, sizesFor, sizesTableHash } from './sizes.js';
 import { canonicalJson } from './identity.js';
 import { PRODUCT_EQR, eqrTableHash } from './eqr.js';
@@ -70,7 +70,7 @@ function resolveCaps(input, seats, capsTable) {
     checkCapsTable(injected);
     if (Object.hasOwn(CAPS_TABLES, injected.id)) throw invalid(`an injected caps table needs an id other than ${injected.id}`);
   }
-  // (a table without a row for the seats, as icm-v1 below six or above, is refused here, not thrown from capsFor)
+  // (a table without a row for the seats is refused here, not thrown from capsFor)
   const byId = (id) => {
     let table = null;
     if (Object.hasOwn(CAPS_TABLES, id)) table = CAPS_TABLES[id];
@@ -183,8 +183,7 @@ export function resolveSpec(input, { eqrTable, capsTable } = {}) {
   if (sizes !== 'v1') throw invalid('tree.sizes is v1');
   const shape = treeInput.shape === undefined ? 'full' : treeInput.shape;
   if (!SHAPES.includes(shape)) throw invalid('tree.shape is full or pushfold');
-  // (a spec that names no caps table takes the one of its utility: icm-v1 for six seats in prize money, v1 for anything else)
-  const caps = resolveCaps(treeInput.caps === undefined ? defaultCapsTable(utility.kind, seats) : treeInput.caps, seats, capsTable);
+  const caps = resolveCaps(treeInput.caps === undefined ? 'v1' : treeInput.caps, seats, capsTable);
   const eqrInput = input.eqr === undefined ? (shape === 'pushfold' ? 'none' : 'v1') : input.eqr;
   const eqr = resolveEqr(eqrInput, eqrTable);
   if (shape === 'pushfold') {

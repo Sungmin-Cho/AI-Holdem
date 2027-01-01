@@ -37,7 +37,7 @@ test('a ratio that cannot be told is words, not a number; an analytic bubble row
   assert.ok(sampled.bubble.some((row) => row.status === 'noisy'));
   for (const [i, row] of sampled.bubble.entries()) if (row.status !== 'ok') assert.match(view.sections[0].bubble[i].lines.join(' '), /숫자 없음/);
   // an analytic row: the same ratio for every sample
-  const analytic = { ...sampled, bubble: [{ villain: 1, status: 'ok', bf: 1.5, se: 0, sampling95: [1.5, 1.5], riskPremium: 0.1, riskPremiumSe: 0 }] };
+  const analytic = { ...sampled, bubble: [{ villain: 1, status: 'ok', source: 'exact', bf: 1.5, se: 0, sampling95: [1.5, 1.5], riskPremium: 0.1, riskPremiumSe: 0 }] };
   const row = fieldIcmView({ kind: 'field', ...analytic }).sections[0].bubble[0].lines.join(' ');
   assert.match(row, /정확/);
   assert.doesNotMatch(row, /±|95%|표본/);
@@ -47,6 +47,19 @@ test('a ratio that cannot be told is words, not a number; an analytic bubble row
   assert.match(shown, /95% 구간 \[1\.3, 1\.7\] \(표본 1000 가운데 뒤 절반 500개로 추정\)/);
   const odd = fieldIcmView({ kind: 'field', ...{ ...regular, sampling: { ...regular.sampling, samples: 1001 } } }).sections[0].bubble[0].lines.join(' ');
   assert.match(odd, /뒤 절반 501개/);
+});
+
+test('a sampled row is not called exact for having no observed variance: only what says it is exact is (#536)', () => {
+  const sampled = estimateFieldIcm({ ...FIELD, players: 200, totalChips: 20000, field: { model: 'spread', cv: 1 }, samples: 1000, seed: 1 });
+  const lines = (row, method = sampled.method) => fieldIcmView({ kind: 'field', ...sampled, method, bubble: [row] }).sections[0].bubble[0].lines.join(' ');
+  const row = { villain: 1, status: 'ok', bf: 1, se: 0, sampling95: [1, 1], riskPremium: 0, riskPremiumSe: 0 };
+  const same = lines({ ...row, source: 'sampled' });
+  assert.equal(same, '버블 팩터 1 · 위험 프리미엄 0 관측된 분산 0(표본 1000 가운데 뒤 절반 500개): 값이 같을 뿐 정확하다는 뜻이 아닙니다');
+  // a row of an older service has no source: nothing is guessed from its error of 0
+  assert.equal(lines(row), same);
+  assert.equal(lines({ ...row, source: 'exact' }), '버블 팩터 1 (정확) · 위험 프리미엄 0 (정확)');
+  // (where the whole result is exact, an older service's rows are too)
+  for (const method of ['exact', 'closed-form']) assert.equal(lines(row, method), '버블 팩터 1 (정확) · 위험 프리미엄 0 (정확)');
 });
 
 test('a guaranteed prize is split from the part above it; a total that cannot be given back exactly is not shown', () => {

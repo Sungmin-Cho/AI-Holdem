@@ -139,9 +139,12 @@ function sampledResult(request, villains, shifted) {
   });
 }
 
-const withRisk = (villain, bf, se, interval) => ({
+// `source` says what the ratio is from: 'exact' (computed, or known in closed form) or 'sampled'. A sample whose estimate
+// has no observed variance (se 0) is still 'sampled': its values agreed, which does not make them exact.
+const withRisk = (villain, bf, se, interval, source) => ({
   villain,
   status: 'ok',
+  source,
   bf,
   se,
   sampling95: interval,
@@ -158,7 +161,7 @@ function bubbleOf(villain, shifted, dLose, dWin, noise, exact) {
     villain, status, bf: null, se: null, sampling95: null, riskPremium: null, riskPremiumSe: null,
   });
   if (shifted.every((p) => p === 0)) return none('flat');
-  if (shifted.slice(1).every((p) => p === 0)) return withRisk(villain, 1, 0, [1, 1]);
+  if (shifted.slice(1).every((p) => p === 0)) return withRisk(villain, 1, 0, [1, 1], 'exact');
   if (noise === null) {
     const eps = exact.units * EPS * exact.pool;
     if (!(dWin > 2 * eps && dLose > 2 * eps)) return none('numerical-limit');
@@ -166,7 +169,7 @@ function bubbleOf(villain, shifted, dLose, dWin, noise, exact) {
     const hi = (dLose + 2 * eps) / (dWin - 2 * eps);
     if (!((hi - lo) / lo <= RELATIVE_WIDTH)) return none('numerical-limit');
     const bf = dLose / dWin;
-    return withRisk(villain, bf, 0, [bf, bf]);
+    return withRisk(villain, bf, 0, [bf, bf], 'exact');
   }
   const {
     n, varW, varL, cov, resolved,
@@ -176,11 +179,16 @@ function bubbleOf(villain, shifted, dLose, dWin, noise, exact) {
   // the ratio is only told when the PILOT found both differences to be tells of their own (each over three standard
   // errors, no rare crossing of a payout boundary left unseen: `resolved`); the estimating half only has to give a
   // defined ratio, so that what is published does not select the sample it is estimated from
+  // So the pilot decides what is resolved and the estimating half still checks the signs: it can find a difference at or
+  // under 0 where the pilot found it over three standard errors. The sign is then not determined, no ratio is published
+  // and the row is 'noisy' like any other. Rare by construction: for one difference under the normal approximation, the
+  // chance of both (the pilot finding it, the estimating half not) is at most about 0.45% whatever its true mean (the
+  // worst is a mean of 1.5 standard errors, where both halves have to miss by 1.5), so at most about 0.9% for the two.
   if (!(resolved && dWin > 0 && dLose > 0 && Number.isFinite(seW) && Number.isFinite(seL))) return none('noisy');
   const bf = dLose / dWin;
   const variance = (varL - 2 * bf * cov + bf * bf * varW) / (n * dWin * dWin);
   const se = Math.sqrt(Math.max(0, variance));
-  return withRisk(villain, bf, se, [bf - 1.96 * se, bf + 1.96 * se]);
+  return withRisk(villain, bf, se, [bf - 1.96 * se, bf + 1.96 * se], 'sampled');
 }
 
 /**
@@ -191,7 +199,8 @@ function bubbleOf(villain, shifted, dLose, dWin, noise, exact) {
  *   `fieldEquity` what all the players behind the table get together, counted on its own
  *   `bubble`      for the hero against each other table seat: `{ villain, status, bf, se, sampling95, riskPremium,
  *                 riskPremiumSe }`; status 'ok', 'flat', 'noisy' (a sample too thin to tell the ratio) or
- *                 'numerical-limit' (the exact arithmetic cannot tell it to 1e-6)
+ *                 'numerical-limit' (the exact arithmetic cannot tell it to 1e-6); an 'ok' row also has `source`,
+ *                 'exact' or 'sampled' (not the same as `se` 0: a sample may observe no variance)
  *   `method`      'closed-form' (winner takes all: the chip share, `se` 0), 'exact' (field of equal stacks, `se` 0) or
  *                 'monte-carlo'
  * `options` is the seam of tests and of the error table, not of the public input: `minPlayers` (a smaller field than

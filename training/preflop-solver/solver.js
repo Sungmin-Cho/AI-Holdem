@@ -5,8 +5,10 @@ import { BB, checkTables } from './spec.js';
 import { buildTree } from './tree.js';
 import { endState } from './endstate.js';
 import { prepareShared, symmetrizeS } from './kernel.js';
-import { decodeFactors, decomposed, encodeFactors, factorsKey, factorsWanted } from './factors.js';
+import { decodeFactors, decomposed, encodeFactors, factorsBytes, factorsKey, factorsWanted } from './factors.js';
 import { CLIP_WIDTH, clipLists, icmEndsOf } from './icm-prep.js';
+import { LOOPS_TERMS, loopsRoom } from './loops.js';
+import { allocOn } from './lowrank.js';
 import { orderRowsOf } from './model.js';
 import { PreflopError, internal, invalid } from './errors.js';
 import { specHash } from './identity.js';
@@ -90,9 +92,11 @@ function sharedCopy(array, Type) {
  * `factors` (#614): { key, bytes }, factors an earlier solve decomposed (factors.js). They are read in place of the decomposition
  * when they are the ones this solve wants; otherwise, and with `bytes` null, it decomposes as ever, and `madeFactors()` gives
  * { key, bytes } of what it made (null when it was not asked for them under their key, or was given them).
+ * (ICM, #583) The factors of the product's 16 terms are in the memory of the loops (loops.js), which has a working area for this
+ * thread and for each of `threads` workers (`loopsArea(0)`, then from 1); without one (`room` gives null) they are where they were.
  */
 export function prepareSolve(spec, tables, model, {
-  exact = false, rank: rankInput = null, shared = false, factors: kept = null,
+  exact = false, rank: rankInput = null, shared = false, factors: kept = null, threads = 0, room: makeRoom = loopsRoom,
 } = {}) {
   const {
     tree, families, rank, lowrank,
@@ -101,8 +105,11 @@ export function prepareSolve(spec, tables, model, {
   const want = lowrank ? factorsWanted({ kind: model.kind, icm, families, rank, classes: model.classes }) : null;
   const orders = icm ? orderRowsOf(model) : null;
   const key = want === null || kept === null ? null : factorsKey(want, model.identity);
-  const given = key !== null && kept.key === key ? decodeFactors(kept.bytes, want, model, orders, { shared }) : null;
-  const F = want === null ? null : given ?? decomposed(want, model, orders, { shared });
+  const room = icm && want !== null && rank === LOOPS_TERMS ? makeRoom({ bytes: factorsBytes(want), areas: threads + 1, classes: model.classes }) : null;
+  const loopsArea = (k) => (room === null ? null : room.area(k));
+  const alloc = () => (room === null ? allocOn(shared) : room.take());
+  const given = key !== null && kept.key === key ? decodeFactors(kept.bytes, want, model, orders, { alloc: alloc() }) : null;
+  const F = want === null ? null : given ?? decomposed(want, model, orders, { alloc: alloc() });
   // (`kept` is in no closure: its bytes go with the caller's)
   const made = key !== null && kept.key === key && given === null;
   const madeFactors = () => (made ? { key, bytes: encodeFactors(F, want) } : null);
@@ -117,7 +124,7 @@ export function prepareSolve(spec, tables, model, {
   const rows = icm && families.orders && model.kind === 'independent' && (exact === true || F === null) ? orderRowsOf(model) : null;
   const orderRows = rows !== null && shared ? Object.freeze({ probs: sharedCopy(rows.probs, Float32Array), scale: sharedCopy(rows.scale, Float64Array) }) : rows;
   const sharedArrays = prepareShared({
-    tree, tables, model, exact: exact === true, factors: F, Ssym, ...(icm ? { clip, orderRows } : {}),
+    tree, tables, model, exact: exact === true, factors: F, Ssym, ...(icm ? { clip, orderRows, loops: loopsArea(0) } : {}),
   });
   const hash = specHash(spec, tables, model.identity, { exact: exact === true, rank });
   const descriptor = {
@@ -134,7 +141,7 @@ export function prepareSolve(spec, tables, model, {
   const usage = usageOfEnds(tree.terminals.map((t) => ({ kind: t.kind, k: t.inSeats.length })), model.kind);
   return {
     spec, tables, model, tree, shared: sharedArrays, families, lowrank, hash, descriptor, usage, exact: exact === true, rank, factors: F, Ssym,
-    clip, orderRows, madeFactors,
+    clip, orderRows, madeFactors, loopsArea,
   };
 }
 
@@ -200,8 +207,8 @@ export function buildResult(prep, core, partUsages) {
  * part's backward pass has carried up the values of a seat's own later decisions, so they are the action values only
  * on trees where no seat decides twice on a path: the pushfold shape that B1 compares with P2.
  */
-export function createPreflopSolver(spec, tables, model, { exact = false, rank = null, trace = null, factors = null } = {}) {
-  const prep = prepareSolve(spec, tables, model, { exact, rank, factors });
+export function createPreflopSolver(spec, tables, model, { exact = false, rank = null, trace = null, factors = null, room } = {}) {
+  const prep = prepareSolve(spec, tables, model, { exact, rank, factors, room });
   const plan = planSplit(prep.tree, { threads: 0 });
   const transport = sameThreadTransport(prep.shared, plan, { bb: BB });
   const observe = trace === null ? null : traceCollector(prep, trace);
@@ -246,6 +253,8 @@ export function createPreflopSolver(spec, tables, model, { exact = false, rank =
     hash: prep.hash,
     tree: prep.tree,
     factors: prep.madeFactors,
+    /** Whether the holders run the loops of loops.js in WebAssembly (one holder here). */
+    loops: () => [prep.shared.loops !== null],
   };
 }
 
