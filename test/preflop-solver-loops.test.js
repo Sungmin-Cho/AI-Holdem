@@ -3,20 +3,22 @@
 // the module cannot be had or is not right.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { axpyRows, crossInto, LOOPS_TERMS, loopsBytes, loopsRoom, openLoops, roomBytes } from '../training/preflop-solver/loops.js';
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
 import { encodeFactors, factorsKey, factorsWanted } from '../training/preflop-solver/factors.js';
-import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
+import { BASE_BYTES, estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
 import { independentModel } from '../training/preflop-solver/model.js';
 import { independentModel as p2IndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
-import { createPreflopWorkerSolver, descriptorOf } from '../tools/lab-solver-preflop.js';
+import { createPreflopWorkerSolver, defaultCreateWorker, descriptorOf } from '../tools/lab-solver-preflop.js';
 import { prng } from './helpers/pushfold-fixtures.mjs';
 import { independentInput } from './helpers/preflop-sources.mjs';
 import { fakeWorkerFactory } from './helpers/preflop-workers.mjs';
 import { icmSpec, syntheticEqr } from './helpers/preflop-icm.mjs';
 
 const r = LOOPS_TERMS;
+const MODULE = '9b9e9fcb5855ae999efeb588b6bd7c6d6542594ae08845617a23d2b8505dd3a8';
 const bitsOf = (x) => new BigUint64Array(Float64Array.from(x).buffer);
 const sameBits = (a, b, message) => assert.deepEqual(bitsOf(a), bitsOf(b), message);
 
@@ -83,10 +85,10 @@ test('the room: arrays of zeros one after another, from the start and of zeros a
   assert.throws(() => first(1), /larger than their room/);
   const areas = [0, 1, 2].map((k) => room.area(k));
   new Float64Array(M.buffer, areas[0].at, 4).fill(7);
-  M.fill(3);
-  const again = room.take()(C * C * r);
+  new Float64Array(M.buffer, 0, bytes / 8).fill(3);
+  const again = room.take()(bytes / 8);
   assert.equal(again.byteOffset, 0);
-  assert.ok(again.every((x) => Object.is(x, 0)), 'what the first take left is gone');
+  assert.ok(again.every((x) => Object.is(x, 0)), 'what the first take left is gone, to the last number');
   assert.deepEqual([...new Float64Array(M.buffer, areas[0].at, 4)], [7, 7, 7, 7], 'an area is no part of it');
   const size = areas[1].at - areas[0].at;
   assert.ok(areas[0].at === bytes && areas[2].at - areas[1].at === size && size % 8 === 0);
@@ -101,17 +103,17 @@ test('a thread whose loops are wrong anywhere they are looked at, or cannot be m
   const { room, matrices } = roomOf(prng(7), C, { count: 9, areas: 1 });
   const right = () => openLoops(room.area(0), { classes: C, matrices });
   // what the real loops give, changed in the last bit of one number when `wrong` says so
-  const faulty = (name, wrong) => () => {
+  const faulty = (name, wrong, bit = 1n) => () => {
     const loops = right();
-    const flip = (y, at) => { const bits = new BigUint64Array(y.buffer, y.byteOffset + 8 * at, 1); bits[0] ^= 1n; };
+    const flip = (y, at) => { const bits = new BigUint64Array(y.buffer, y.byteOffset + 8 * at, 1); bits[0] ^= bit; };
     return { ...loops, [name]: (...args) => { loops[name](...args); const M = args[name === 'project' ? 1 : 3]; if (wrong(args.at(-1), M)) flip(args[0], C - 1); } };
   };
   const opened = (make) => openLoops(room.area(0), { classes: C, matrices, make });
   assert.notEqual(right(), null);
-  assert.notEqual(opened(faulty('project', () => false)), null, 'the wrapper alone changes nothing');
+  assert.equal(opened(faulty('project', (ns) => ns === 0, 1n << 63n)), null, 'a zero of the other sign');
   for (const name of ['project', 'crossInto']) {
-    for (const size of [1, 2, 3, 4, 5, 7, 8]) assert.equal(opened(faulty(name, (ns) => ns === size)), null, `${name} wrong at ${size} classes`);
-    assert.equal(opened(faulty(name, (ns) => ns > 8 && ns < C)), null, `${name} wrong past eight classes`);
+    assert.notEqual(opened(faulty(name, () => false)), null, 'the wrapper alone changes nothing');
+    for (const size of [0, 1, 2, 3, 4, 5, 7, 8, 64]) assert.equal(opened(faulty(name, (ns) => ns === size)), null, `${name} wrong at ${size} classes`);
     assert.equal(opened(faulty(name, (ns) => ns === C)), null, `${name} wrong at all of them`);
     matrices.forEach((M, k) => assert.equal(opened(faulty(name, (_, read) => read === M)), null, `${name} wrong on matrix ${k}`));
   }
@@ -156,19 +158,81 @@ test('a solve in prize money runs the loops, and its bytes are those of the Java
   }
 });
 
-test('on two worker threads too, each in its own area; and with a thread that has none beside ones that do', async () => {
+/** `run` with every function of an instance going through `around(name, call, args)`. */
+const around = (see) => (real) => new Proxy(real, { get: (target, key) => (key !== 'Instance' ? target[key] : class {
+  constructor(...args) {
+    const { exports } = new target.Instance(...args);
+    this.exports = Object.fromEntries(Object.entries(exports).map(([name, call]) => [name, (...given) => see(name, call, given)]));
+  }
+}) });
+
+test('an iteration and a best-response pass go through the module, both loops of them', () => {
+  const [, { spec, tables }] = GAMES[0];
+  const calls = {};
+  const solver = withWebAssembly(around((name, call, args) => { calls[name] = (calls[name] ?? 0) + 1; call(...args); }), () => createPreflopSolver(spec, tables, model()));
+  const during = (run) => { for (const name of Object.keys(calls)) calls[name] = 0; run(); return { ...calls }; };
+  let plain = null;
+  for (let t = 1; t < 25; t += 1) plain = during(() => solver.step(1));
+  const measured = during(() => solver.step(1)); // the 25th iteration is measured: one more pass over every end
+  for (const name of ['axpy4', 'cross4']) assert.ok(plain[name] > 0 && measured[name] > 1.5 * plain[name], `${name}: ${plain[name]} calls in the 24th iteration, ${measured[name]} in the 25th with its best response`);
+});
+
+test('a machine that is wrong on any one of the factor matrices of a solve does not run the module in it', () => {
+  const [, { spec, tables }] = GAMES[0];
+  const { factors } = prepareSolve(spec, tables, model());
+  const matrices = [factors.U, ...factors.icm.mats];
+  assert.equal(matrices.length, 9);
+  for (const M of matrices) {
+    // (the last argument of each function is the address of a row it reads; the first, where it writes)
+    const wrong = around((name, call, args) => { call(...args); if (args.at(-1) >= M.byteOffset && args.at(-1) < M.byteOffset + M.byteLength) spoiled(args[0]); });
+    let memory;
+    const spoiled = (at) => { new BigUint64Array(memory.buffer, at, 1)[0] ^= 1n; };
+    const room = (wanted) => { const had = loopsRoom(wanted); memory = had.area(0).memory; return had; };
+    assert.deepEqual(withWebAssembly(wrong, () => createPreflopSolver(spec, tables, model(), { room }).loops()), [false], `the matrix at ${M.byteOffset}`);
+  }
+});
+
+test('on worker threads too, each in its own area; and with threads that have none, or cannot use theirs, beside ones that do', async () => {
   const [, game] = GAMES[0];
   const expected = solved(game, inJavaScript).bytes;
   const real = await solvedOn(2, game);
   assert.deepEqual(real.loops, [true, true, true]);
   assert.deepEqual(real.bytes, expected);
   const areas = [];
-  const mixed = await solvedOn(2, game, { createWorker: fakeWorkerFactory({ onRequest: (m) => { if (m.type === 'init') { areas.push(m.loops.at); if (areas.length === 2) m.loops = null; } } }) });
-  assert.deepEqual(mixed.loops, [true, true, false]);
+  let had = null;
+  const onRequest = (m) => {
+    if (m.type !== 'init') return;
+    areas.push(m.loops.at);
+    if (areas.length === 2) m.loops = null;
+    if (areas.length === 3) m.loops = { ...m.loops, at: m.loops.memory.buffer.byteLength }; // (no room for it there: it reads the factors in that memory in JavaScript)
+  };
+  const mixed = await solvedOn(3, game, { room: (wanted) => { had = loopsRoom(wanted); return had; }, createWorker: fakeWorkerFactory({ onRequest }) });
+  assert.deepEqual(mixed.loops, [true, true, false, false]);
   assert.deepEqual(mixed.bytes, expected);
-  assert.equal(new Set(areas).size, 2, 'an area each');
+  assert.deepEqual(areas, [1, 2, 3].map((k) => had.area(k).at), 'the first area is the coordinator\'s');
+  const local = await solvedOn(0, game);
+  assert.deepEqual([local.loops, local.bytes], [[true], expected], 'no workers');
   const none = await solvedOn(2, game, inJavaScript);
   assert.deepEqual([none.loops, none.bytes], [[false, false, false], expected]);
+});
+
+test('a solve on worker threads that is closed, or loses a worker, while the loops run gives no value, and its workers end', async () => {
+  const [, { spec, tables }] = GAMES[0];
+  const open = (options) => createPreflopWorkerSolver({ spec, tables, model: model(true), threads: 2, ...options });
+  const closed = await open();
+  assert.deepEqual(closed.loops(), [true, true, true]);
+  const step = closed.step(spec.maxIterations);
+  const stopped = assert.rejects(step, { code: 'PREFLOP_CLOSED' });
+  assert.deepEqual(await closed.close(), { confirmed: true });
+  await stopped;
+  await assert.rejects(closed.result(), { code: 'PREFLOP_CLOSED' });
+  const workers = [];
+  const broken = await open({ createWorker: () => { workers.push(defaultCreateWorker()); return workers.at(-1); } });
+  const lost = assert.rejects(broken.step(spec.maxIterations), { code: 'PREFLOP_WORKER_FAILED' });
+  await workers[1].terminate();
+  await lost;
+  await assert.rejects(broken.result(), { code: 'PREFLOP_WORKER_FAILED' });
+  assert.deepEqual(await broken.close(), { confirmed: true });
 });
 
 test('without WebAssembly, without the memory, or with a module that cannot be compiled or opened, a solve runs in JavaScript: the same bytes', () => {
@@ -187,14 +251,18 @@ test('without WebAssembly, without the memory, or with a module that cannot be c
 });
 
 test('only what the module is made for runs in it: not chips, not fewer terms than 16', () => {
+  const room = () => assert.fail('it asks for the memory');
   const [, { spec, tables }] = GAMES[0];
-  assert.deepEqual(createPreflopSolver(spec, tables, model(), { rank: 15 }).loops(), [false]);
+  assert.deepEqual(createPreflopSolver(spec, tables, model(), { rank: 15, room }).loops(), [false]);
+  assert.deepEqual(createPreflopSolver(spec, tables, model(), { exact: true, room }).loops(), [false]);
   const chips = icmSpec({ stacks: [10000, 10000, 10000, 1500], maxIterations: 2 });
-  const solver = createPreflopSolver(chips.spec, chips.tables, independentModel(snapshot, null, {}));
-  assert.deepEqual(solver.loops(), [false]);
+  assert.deepEqual(createPreflopSolver(chips.spec, chips.tables, independentModel(snapshot, null, {}), { room }).loops(), [false]);
 });
 
 test('kept factors are read into the same room; ones that are refused leave nothing of theirs in what is decomposed there instead', () => {
+  // (the last class is never dealt: a decomposition writes nothing of it, so a number left there by the refused factors would stay)
+  const dealt = modelSnapshot(p2IndependentModel(independentInput(C20, 7, { marginal: Array.from({ length: C20 }, (_, c) => (c === C20 - 1 ? 0 : 1 + (c % 3))) })));
+  const model = () => independentModel(dealt, null, { icm: true });
   const [, { spec, tables }] = GAMES[0];
   const made = prepareSolve(spec, tables, model());
   const want = factorsWanted({ kind: 'independent', icm: true, families: made.families, rank: r, classes: C20 });
@@ -215,17 +283,21 @@ test('the estimate counts the memory as it is: the factors, an area for this thr
   const [, { spec, tables }] = GAMES[0];
   for (const threads of [0, 1, 5]) {
     const prep = prepareSolve(spec, tables, model(threads > 0), { shared: threads > 0, threads });
-    const { arrays, shared } = estimatePreflopBytes(spec, tables, descriptorOf(model(threads > 0)), { threads });
+    const { arrays, shared, phases } = estimatePreflopBytes(spec, tables, descriptorOf(model(threads > 0)), { threads });
     assert.equal(arrays.factors + arrays.loops, prep.loopsArea(threads).memory.buffer.byteLength, `${threads} threads`);
     assert.throws(() => prep.loopsArea(threads + 1), /more than the room/);
     assert.equal(shared, arrays.model + arrays.factors + arrays.loops + arrays.Ssym + arrays.eqr + arrays.clip + arrays.orderRows);
+    assert.equal(phases.decompose, BASE_BYTES.process + arrays.model + arrays.eqr + arrays.treeObjects + arrays.factors + arrays.loops + arrays.Ssym + arrays.decomposing + arrays.clip + arrays.orderRows);
   }
   assert.equal(estimatePreflopBytes(spec, tables, descriptorOf(model()), { rank: 15 }).arrays.loops, 0);
   assert.equal(estimatePreflopBytes(spec, tables, descriptorOf(model()), { exact: true }).arrays.loops, 0);
 });
 
-test('the module is the same bytes every time, a valid one, of four functions over a shared memory it is given', () => {
-  assert.deepEqual(loopsBytes(), loopsBytes());
+test('the module is the bytes that were looked at, every time: four functions over a shared memory it is given', () => {
+  // (a thread looks at what its module gives, in the memory the factors are in: that finds a machine that runs it wrongly, not a
+  // module that writes elsewhere. Another module than this one is to be read, and its loops tested, before it is pinned.)
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  assert.deepEqual([sha(loopsBytes()), sha(loopsBytes())], [MODULE, MODULE]);
   const module = new WebAssembly.Module(loopsBytes());
   assert.deepEqual(WebAssembly.Module.imports(module).map(({ module: from, name, kind }) => [from, name, kind]), [['m', 'memory', 'memory']]);
   assert.deepEqual(WebAssembly.Module.exports(module).map(({ name }) => name), ['axpy4', 'axpy1', 'cross4', 'cross1']);

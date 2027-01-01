@@ -509,7 +509,7 @@ test('B10 (DESIGN §13.6): a chip lab estimate keeps its bytes; an ICM one is ne
     stacksBb, threads, chip: labEstimate(stacksBb, ante, null, threads), icm: labEstimate(stacksBb, ante, payouts, threads, stacksBb.length === 6 ? { caps: 'v1' } : {}), name: (kind) => `${kind} ${stacksBb} ${ante} t${threads}`,
   })));
   assert.equal(cases.length, 16);
-  // the totals first: a chip one the same bytes, an ICM one the same below seven seats and above from seven
+  // the totals first: a chip one the same bytes; an ICM one the same but for the loops' areas below seven seats, and above that from seven
   for (const { stacksBb, threads, chip, icm, name } of cases) {
     assert.equal(chip.total, BEFORE_NATIVE[name('chip')], name('chip'));
     const before = BEFORE_NATIVE[name('icm')];

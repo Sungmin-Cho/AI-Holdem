@@ -204,7 +204,8 @@ export function loopsRoom({ bytes, areas, classes }) {
 }
 
 // ------------------------------------------------------------ the loops of a thread
-// (The factors are whole rows of eight bytes a number and of sixteen numbers, so every address here is a multiple of eight.)
+// (The factors are whole rows of sixteen numbers of eight bytes, so the address of a number here is a multiple of eight; that of an
+// offset of the support, a multiple of four.)
 function loopsOn({ memory, at }, C) {
   const run = new WebAssembly.Instance(new WebAssembly.Module(loopsBytes()), { m: { memory } }).exports;
   const CR = C * LOOPS_TERMS;
@@ -248,7 +249,11 @@ function loopsOn({ memory, at }, C) {
 
 // How many classes the supports of the check have: every number of rows left over of four, and all of them.
 const CHECKED = Object.freeze([0, 1, 2, 3, 4, 5, 7, 8, 64, Infinity]);
-/** Whether the loops give the JavaScript ones' bits: each size of CHECKED, going round the matrices a solve reads. */
+/**
+ * Whether the loops give the JavaScript ones' bits: each size of CHECKED, going round the matrices a solve reads. It finds a machine that
+ * runs the module wrongly. That the module is the right one is not asked here, in the memory the factors are in: its bytes come from
+ * this file alone, and the test pins them.
+ */
 function agrees(loops, C, matrices) {
   const CR = C * LOOPS_TERMS;
   const number = (i) => (((i * 37) % 101) - 50) / 97; // of both signs, and 0
