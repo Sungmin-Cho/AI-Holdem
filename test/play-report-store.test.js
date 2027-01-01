@@ -190,6 +190,21 @@ test('giving up while a game is being read stops the hand reads', async () => {
   assert.ok(loads <= 4, `the read went on for ${loads} yields`);
 });
 
+test('the report lists the games under the budget and the signal it reads them with (#606)', async () => {
+  const store = makeStore();
+  createReplayGame(store, { aiCount: 2, hands: 2 });
+  const library = createReplayLibrary(store);
+  const asked = [];
+  const watched = { ...library,
+    listReportGames: (options) => { asked.push(options); return library.listReportGames(options); },
+    readReportGame: (gameId, options) => { asked.push(options); return library.readReportGame(gameId, options); } };
+  await createPlayReportReader(store, { library: watched }).read();
+  assert.equal(asked.length, 2);
+  assert.ok(asked[0].budget && asked[0].signal instanceof AbortSignal);
+  assert.equal(asked[1].budget, asked[0].budget);
+  assert.equal(asked[1].signal, asked[0].signal);
+});
+
 test('a hand that cannot be read is counted and the game is tried again', async () => {
   const store = makeStore();
   const game = createReplayGame(store, { aiCount: 2, hands: 3 });

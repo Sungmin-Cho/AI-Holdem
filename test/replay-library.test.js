@@ -1433,6 +1433,318 @@ test('reads overlapping a real engine writer (saveState + writeHandArchive in an
   assert.equal((await lib.listGames()).games[0].status, 'unfinished');
 });
 
+// #606: on Windows a name that is being renamed over is missing for a moment (35-200 ms measured on CI), with the
+// engine writer's temporary file beside it. These make that gap with the name the engine's own writer uses, under
+// another process's pid, and drive the reader's waiting with a clock that moves only when it waits.
+function writerSuffix(t, game) {
+  const real = fs.renameSync;
+  let suffix;
+  const mock = t.mock.method(fs, 'renameSync', (from, to) => {
+    if (path.basename(String(to)) === STATE_FILE) suffix = String(from).slice(String(to).length);
+    return real(from, to);
+  });
+  saveState(game.dir, readJson(statePath(game.dir)));
+  mock.mock.restore();
+  assert.equal(suffix, `.${process.pid}.tmp`);
+  return `.${process.pid + 1}.tmp`;
+}
+const WALL = Date.parse('2026-01-01T00:00:00Z');
+function fakeClock(onWait = () => {}) {
+  let at = 0;
+  // `broke`: a fixture step that failed inside a wait, which the reader would answer as a refusal of its own.
+  const clock = { waits: 0, broke: null, now: () => at, wall: () => WALL, pass: (ms) => { at += ms; },
+    sleep: async (ms) => {
+      at += ms;
+      clock.waits += 1;
+      try { onWait(clock.waits); } catch (error) { clock.broke = error; throw error; }
+    } };
+  return clock;
+}
+const enoent = () => Object.assign(new Error('gone'), { code: 'ENOENT' });
+// An lstat whose first looks at state.json say `first`, and every later one `then`.
+function stateLooks(first, then = (file) => fs.lstatSync(file)) {
+  let at = 0;
+  return (file) => {
+    if (!file.endsWith(STATE_FILE)) return fs.lstatSync(file);
+    const step = first[at];
+    at += 1;
+    return (step ?? then)(file);
+  };
+}
+const missing = () => { throw enoent(); };
+const unlinked = (file) => { const stat = fs.lstatSync(file); return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { nlink: 0 }); };
+const scanBudget = () => ({ used: 0, limit: 64 * 1024 * 1024 });
+// `file` under its writer's temporary name, as fresh as a live writer's.
+function takeAway(file, suffix, at = new Date(WALL)) {
+  fs.renameSync(file, file + suffix);
+  fs.utimesSync(file + suffix, at, at);
+}
+// The same, and at the third wait `back` runs (by default the writer's rename finishes).
+function gap(file, suffix, back = () => fs.renameSync(file + suffix, file)) {
+  takeAway(file, suffix);
+  return fakeClock((waits) => { if (waits === 3) back(); });
+}
+const MOST_WAITS = 100; // one second of 10 ms waits, for a whole request
+
+test('#606 a file missing while its writer renames over it is a retry once it is back, not a refusal', async (t) => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 2, seed: 606, replayReveal: 'all' });
+  const suffix = writerSuffix(t, game);
+  const state = statePath(game.dir);
+  const read = (clock, options = {}) => library(store, { ...options, clock }).lib;
+  await rejectCode(read(gap(state, suffix)).readHand(game.gameId, 2), 'REPLAY_BUSY');
+  await rejectCode(read(gap(state, suffix)).listHands(game.gameId), 'REPLAY_BUSY');
+  await rejectCode(read(gap(state, suffix)).readTournamentTerms(game.gameId), 'REPLAY_BUSY');
+  await rejectCode(read(gap(state, suffix)).readReportGame(game.gameId, { budget: scanBudget() }), 'REPLAY_BUSY');
+  // Back by the time the directory is listed: found without a wait, though no temporary is seen.
+  const quick = fakeClock();
+  await rejectCode(read(quick, { lstat: stateLooks([missing, missing]) }).readHand(game.gameId, 2), 'REPLAY_BUSY');
+  assert.equal(quick.waits, 0);
+  let row = (await read(gap(state, suffix)).listGames()).games[0];
+  assert.deepEqual([row.status, row.unavailableCode], ['unavailable', 'REPLAY_BUSY']);
+  // The gap opens after the catalogue saw the file, at the page's own read of it.
+  let looks = 0;
+  const clock = fakeClock((waits) => { if (waits === 3) fs.renameSync(state + suffix, state); });
+  const lstat = (file) => { if (file.endsWith(STATE_FILE) && (looks += 1) === 2) takeAway(state, suffix); return fs.lstatSync(file); };
+  row = (await read(clock, { lstat }).listGames()).games[0];
+  assert.deepEqual([row.status, row.unavailableCode, clock.waits], ['unavailable', 'REPLAY_BUSY', 3]);
+  // The wait is counted in time, not in looks: a file back after the longest gap CI measured (203 ms) is found.
+  takeAway(state, suffix);
+  const long = fakeClock(() => { if (long.now() === 250) fs.renameSync(state + suffix, state); });
+  await rejectCode(read(long).readHand(game.gameId, 2), 'REPLAY_BUSY');
+  assert.equal(long.now(), 250);
+  // A hand archive is not written over at every step: one missing at the first look is not waited for, whatever
+  // stands beside it.
+  const older = gap(handPath(game.dir, 1), suffix);
+  await rejectCode(read(older).readHand(game.gameId, 1), 'REPLAY_UNAVAILABLE');
+  assert.equal(older.waits, 0);
+  fs.renameSync(handPath(game.dir, 1) + suffix, handPath(game.dir, 1));
+  // Its first recheck counts all the same: back by then, it is a retry without a wait.
+  let misses = 1;
+  const once = fakeClock();
+  const archive = (file) => { if (file.endsWith('hand-0001.json') && misses > 0) { misses -= 1; throw enoent(); } return fs.lstatSync(file); };
+  await rejectCode(read(once, { lstat: archive }).readHand(game.gameId, 1), 'REPLAY_BUSY');
+  assert.equal(once.waits, 0);
+  // The catalogue saw state.json as an inode with no link, and the name is then missing for some looks: it was
+  // there a moment ago, so it is waited for without a temporary beside it.
+  const seen = fakeClock();
+  const catalogued = stateLooks([unlinked, missing, missing, missing, missing]);
+  const [listed] = await read(seen, { lstat: catalogued }).listReportGames({ budget: scanBudget() });
+  assert.deepEqual([listed.code, seen.waits], ['REPLAY_BUSY', 2]);
+  // The newest hand is also in the state, so a gap at its archive answers in full, without waiting.
+  const newest = gap(handPath(game.dir, 2), suffix);
+  assert.equal((await read(newest).readHand(game.gameId, 2)).handNo, 2);
+  assert.equal(newest.waits, 0);
+});
+
+test('#606 a file that is gone at the look after its read is a retry only if it comes back', async () => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 2, seed: 607 });
+  // The refusal #606 failed with: the bytes are read, and the name answers ENOENT at the next looks. No
+  // temporary file is there: a file seen a moment ago is waited for anyway. `open` 'ENOENT': the open misses too.
+  // `replaced`: the name comes back as another file of another size, as after a writer's rename.
+  const goneAfterSeen = (fileName, misses, { stale = false, open = null, replaced = false } = {}) => {
+    let opened = false;
+    let left = misses;
+    return {
+      clock: fakeClock(),
+      lstat: (file) => {
+        if (opened && path.basename(file) === fileName) {
+          if (stale) { stale = false; const stat = fs.lstatSync(file); return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { nlink: 0 }); }
+          if (left > 0) { left -= 1; throw enoent(); }
+          if (replaced) {
+            replaced = false;
+            fs.writeFileSync(`${file}.next`, `${fs.readFileSync(file)}\n`);
+            fs.renameSync(`${file}.next`, file);
+          }
+        }
+        return fs.lstatSync(file);
+      },
+      opened: () => { opened = true; },
+      openFile: (root, segments, limits) => {
+        if (segments.at(-1) !== fileName) return openContained(root, segments, limits);
+        const first = !opened;
+        opened = true;
+        if (first && open === 'ENOENT') throw enoent();
+        return openContained(root, segments, limits);
+      },
+    };
+  };
+  for (const [fileName, options] of [[STATE_FILE, {}], [STATE_FILE, { stale: true }], [STATE_FILE, { open: 'ENOENT' }], ['hand-0001.json', {}], ['hand-0002.json', {}],
+    [STATE_FILE, { replaced: true }], ['hand-0001.json', { replaced: true }]]) {
+    const handNo = fileName === 'hand-0001.json' ? 1 : 2;
+    await rejectCode(library(store, goneAfterSeen(fileName, 3, options)).lib.readHand(game.gameId, handNo), 'REPLAY_BUSY');
+    const never = goneAfterSeen(fileName, Infinity, options);
+    await rejectCode(library(store, never).lib.readHand(game.gameId, handNo), 'REPLAY_UNAVAILABLE');
+    assert.equal(never.clock.waits, MOST_WAITS);
+  }
+  const rows = (await library(store, goneAfterSeen('hand-0001.json', 3)).lib.listHands(game.gameId)).hands;
+  assert.deepEqual(rows.map((hand) => hand.unavailableCode), ['REPLAY_BUSY', null]);
+  // One miss is enough: the very first recheck finds the file, without a wait.
+  const once = goneAfterSeen(STATE_FILE, 1);
+  await rejectCode(library(store, once).lib.readHand(game.gameId, 2), 'REPLAY_BUSY');
+  const first = fakeClock();
+  await rejectCode(library(store, { clock: first, lstat: stateLooks([missing]) }).lib.readHand(game.gameId, 2), 'REPLAY_BUSY');
+  assert.deepEqual([once.clock.waits, first.waits], [0, 0]);
+  // The newest hand is in the state as well: an open that misses its archive is answered from there, without waiting.
+  const newest = goneAfterSeen('hand-0002.json', 3, { open: 'ENOENT' });
+  assert.equal((await library(store, newest).lib.readHand(game.gameId, 2)).handNo, 2);
+  assert.equal(newest.clock.waits, 0);
+  // A read the opener refused stays refused, though the name is then missing, or shows an inode with no link
+  // first, and comes back.
+  for (const [code, options] of [['UNSAFE_PATH', {}], ['UNSAFE_PATH', { stale: true }], ['EACCES', {}]]) {
+    const refused = goneAfterSeen(STATE_FILE, 3, options);
+    refused.openFile = () => { refused.opened(); throw Object.assign(new Error('refused'), { code }); };
+    await rejectCode(library(store, refused).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+    assert.equal(refused.clock.waits, 0);
+  }
+  // Time the looks themselves took counts: with the second gone there is no sleep left to take.
+  const slow = goneAfterSeen(STATE_FILE, Infinity);
+  const gone = slow.lstat;
+  slow.lstat = (file) => { try { return gone(file); } catch (error) { slow.clock.pass(2000); throw error; } };
+  await rejectCode(library(store, slow).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+  assert.equal(slow.clock.waits, 0);
+  // A name that then shows only an inode with no link has not come back.
+  const clock = fakeClock();
+  await rejectCode(library(store, { clock, lstat: stateLooks([missing], unlinked) }).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+});
+
+test('#606 a missing file stays a refusal: none coming, a dead writer\'s temporary, something else at its name, another directory', async (t) => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 2, seed: 608 });
+  const suffix = writerSuffix(t, game);
+  const state = statePath(game.dir);
+  const kept = fs.readFileSync(state);
+  const restore = () => { fs.rmSync(state, { recursive: true, force: true }); fs.rmSync(state + suffix, { force: true }); fs.writeFileSync(state, kept); };
+  const refused = async (clock, waits) => {
+    await rejectCode(library(store, { clock }).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+    assert.deepEqual([clock.waits, clock.broke], [waits, null]);
+    restore();
+  };
+  // No writer's temporary beside it, or one too old to be a live writer's: answered at once.
+  fs.rmSync(state);
+  await refused(fakeClock(), 0);
+  takeAway(state, suffix, new Date(WALL - 60_000));
+  await refused(fakeClock(), 0);
+  // A fresh temporary and no file: waited for, then refused.
+  takeAway(state, suffix);
+  const spent = fakeClock();
+  await refused(spent, MOST_WAITS);
+  assert.equal(spent.now(), 1000);
+  // What appears at the name is not a plain file of one link.
+  await refused(gap(state, suffix, () => fs.mkdirSync(state)), 3);
+  const other = path.join(game.dir, 'other.json');
+  fs.writeFileSync(other, kept);
+  if (HARDLINKS) await refused(gap(state, suffix, () => fs.linkSync(other, state)), 3);
+  // A symbolic link or a pipe at the name is not the file back either (the looks are made to show them).
+  for (const odd of [{ isFile: () => false, isSymbolicLink: () => true }, { isFile: () => false, isFIFO: () => true }]) {
+    const shown = (file) => Object.assign(fs.lstatSync(file), odd);
+    await rejectCode(library(store, { clock: fakeClock(), lstat: stateLooks([missing, missing], shown) }).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+  }
+  // The file that appears is in another directory than the one the read started in.
+  const aside = `${game.dir}-aside`;
+  await refused(gap(state, suffix, () => {
+    fs.renameSync(game.dir, aside);
+    fs.mkdirSync(game.dir);
+    fs.writeFileSync(state, kept);
+  }), 3);
+  fs.rmSync(aside, { recursive: true, force: true });
+});
+
+test('#606 one request waits for its absent files one second in all, and stops when it is aborted', async (t) => {
+  const store = makeStore();
+  const game = buildGame(store, { hands: 3, seed: 609 });
+  const suffix = writerSuffix(t, game);
+  // These archives are read and their names then answer ENOENT for good.
+  const vanishing = (names, clock) => {
+    const gone = new Set();
+    return {
+      clock,
+      lstat: (file) => { if (gone.has(path.basename(file))) throw enoent(); return fs.lstatSync(file); },
+      openFile: (root, segments, limits) => {
+        const bytes = openContained(root, segments, limits);
+        if (names.includes(segments.at(-1))) gone.add(segments.at(-1));
+        return bytes;
+      },
+    };
+  };
+  let clock = fakeClock();
+  const hands = (await library(store, vanishing(['hand-0001.json', 'hand-0002.json'], clock)).lib.listHands(game.gameId)).hands;
+  assert.deepEqual(hands.map((hand) => hand.unavailableCode), ['REPLAY_UNAVAILABLE', 'REPLAY_UNAVAILABLE', null]);
+  assert.equal(clock.waits, MOST_WAITS);
+  // The report's scan of one game, aborted while it waits for a hand, ends as aborted rather than as a hand unread.
+  const controller = new AbortController();
+  clock = fakeClock(() => controller.abort());
+  await rejectCode(library(store, vanishing(['hand-0001.json'], clock)).lib.readReportGame(game.gameId, { budget: scanBudget(), signal: controller.signal }), 'REPLAY_ABORTED');
+  assert.equal(clock.waits, 1);
+  // The report's catalogue and the games it then reads share the second, through the byte budget they share.
+  const other = buildGame(store, { hands: 2, seed: 611 });
+  takeAway(statePath(other.dir), suffix);
+  clock = fakeClock(() => { if (clock.now() === 300) fs.renameSync(statePath(other.dir) + suffix, statePath(other.dir)); });
+  let scan = library(store, { clock }).lib;
+  let budget = scanBudget();
+  const listed = await scan.listReportGames({ budget });
+  assert.equal(listed.find((row) => row.gameId === other.gameId).code, 'REPLAY_BUSY');
+  takeAway(statePath(game.dir), suffix);
+  await rejectCode(scan.readReportGame(game.gameId, { budget }), 'REPLAY_UNAVAILABLE');
+  assert.equal(clock.now(), 1000);
+  takeAway(statePath(other.dir), suffix);
+  clock = fakeClock();
+  scan = library(store, { clock }).lib;
+  budget = scanBudget();
+  for (const gameId of [game.gameId, other.gameId]) await rejectCode(scan.readReportGame(gameId, { budget }), 'REPLAY_UNAVAILABLE');
+  assert.equal(clock.waits, MOST_WAITS);
+  fs.renameSync(statePath(other.dir) + suffix, statePath(other.dir));
+  // An abort that arrives before the first wait, while there is nothing to wait for.
+  const early = new AbortController();
+  const lstat = stateLooks([(file) => { early.abort(); return missing(file); }, missing], missing);
+  clock = fakeClock();
+  await rejectCode(library(store, { clock, lstat }).lib.readReportGame(game.gameId, { budget: scanBudget(), signal: early.signal }), 'REPLAY_ABORTED');
+  assert.equal(clock.waits, 0);
+  // The catalogue's sessions share the second too.
+  const two = buildGame(store, { hands: 1, seed: 610 });
+  takeAway(statePath(two.dir), suffix);
+  clock = fakeClock();
+  const games = (await library(store, { clock }).lib.listGames()).games;
+  assert.deepEqual(games.map((row) => row.unavailableCode).sort(), ['REPLAY_UNAVAILABLE', 'REPLAY_UNAVAILABLE', null]);
+  assert.equal(clock.waits, MOST_WAITS);
+  // The report's catalogue is part of its scan: it stops when the scan is aborted, waiting or not. (One session,
+  // so no later one is there to notice the abort.)
+  const lone = makeStore();
+  takeAway(statePath(buildGame(lone, { hands: 1, seed: 614 }).dir), suffix);
+  const stop = new AbortController();
+  clock = fakeClock(() => stop.abort());
+  await rejectCode(library(lone, { clock }).lib.listReportGames({ budget: scanBudget(), signal: stop.signal }), 'REPLAY_ABORTED');
+  assert.equal(clock.waits, 1);
+  const healthy = makeStore();
+  buildGame(healthy, { hands: 1, seed: 612 });
+  await rejectCode(library(healthy).lib.listReportGames({ budget: scanBudget(), signal: AbortSignal.abort() }), 'REPLAY_ABORTED');
+  // Listing the directory counts as well: it stops when the second is spent, however much is left to look at.
+  const crowd = makeStore();
+  const full = buildGame(crowd, { hands: 1, seed: 613 });
+  fs.rmSync(statePath(full.dir));
+  for (let n = 1; n <= 5; n += 1) {
+    const temp = `${statePath(full.dir)}.${n}.tmp`;
+    fs.writeFileSync(temp, '{}');
+    fs.utimesSync(temp, new Date(WALL - 60_000), new Date(WALL - 60_000));
+  }
+  // Nor is it listed at all when the looks have already spent the second.
+  const listing = t.mock.method(fs.promises, 'opendir');
+  clock = fakeClock();
+  const spent = stateLooks([missing, (file) => { clock.pass(1100); return missing(file); }], missing);
+  await rejectCode(library(crowd, { clock, lstat: spent }).lib.readHand(full.gameId, 1), 'REPLAY_UNAVAILABLE');
+  assert.equal(listing.mock.callCount(), 0);
+  clock = fakeClock();
+  const real = fs.lstatSync;
+  let dated = 0;
+  t.mock.method(fs, 'lstatSync', (file, ...rest) => {
+    if (String(file).endsWith('.tmp')) { dated += 1; clock.pass(600); }
+    return real(file, ...rest);
+  });
+  await rejectCode(library(crowd, { clock }).lib.readHand(full.gameId, 1), 'REPLAY_UNAVAILABLE');
+  assert.deepEqual([dated, clock.waits], [2, 0]);
+});
+
 test('an inaccessible session is one unavailable row, not a failed catalog', async () => {
   const store=makeStore(), good=buildGame(store,{hands:1}), denied=buildGame(store,{hands:1});
   const deniedState=path.join(fs.realpathSync(denied.dir),'state.json');
