@@ -485,9 +485,9 @@ test('a share that is exactly the least counts where nearly all of a range is bl
     const plain = facing();
     assert.deepEqual(weight, plain.map((met, i) => (met > 0 ? equity.reach[p][i] * met : 0)));
     // The view of a flop solve (kernel-view.js) is asked the same way: what is asked to be summed again, it sums again.
-    const view = createKernelView({ lazy: null, kernel: null, spot: { board: spot.board, hands: spot.hands, description: '{}' } });
+    const flop = createKernelView({ lazy: null, kernel: null, spot: { board: spot.board, hands: spot.hands, description: '{}' } }).view;
     const everyHand = (solver) => solver.compatibleExact(p, equity.reach[1 - p], new Float64Array(weight.length), 1);
-    assert.deepEqual(everyHand(view), everyHand(spot.solver));
+    assert.deepEqual(everyHand(flop), everyHand(spot.solver));
   }
 });
 
