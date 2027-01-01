@@ -3,12 +3,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
+import { WEAK_ORDERINGS } from '../training/pushfold/allin-format.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { createPushFoldJob } from '../training/pushfold/pf-lab-job.js';
-import { analyzeProfile } from '../training/pushfold/pf-solver.js';
+import { analyzeProfile, createProfileAnalyzer } from '../training/pushfold/pf-solver.js';
 import { pairSource } from '../training/pushfold/pf-source.js';
 import { createPushFoldAnalysisJob } from '../training/solver/analysis-pushfold.js';
 import { readPushFoldTables } from '../tools/pushfold-tables.js';
+import { randomActs, toySource } from './helpers/pushfold-fixtures.mjs';
 
 const { pair } = readPushFoldTables();
 const TABLES = { pair };
@@ -129,4 +131,59 @@ test('what is hardly ever played has no value, as in a grade of the lab, on both
   assert.deepEqual([said(rare, '0:', 0), said(rare, '1:1', 1), said(rare, '1:1', 0)], [2, 2, 2]);
   // The line to the big blind's decision needs a tenth of a per cent.
   for (const [push, call] of [[0.0009, 'line-not-reached'], [0.0011, 2]]) assert.equal(said(playing(push, 0.5), '1:1', 1), call, `${push}`);
+});
+
+// The model of a two- or three-seat game (every dealt tuple of classes) is most of what an evaluation costs and holds, and one
+// answer asks for three of them (#591). Counted at the table: the model asks it once for every tuple it deals.
+function counted(tables) {
+  const calls = { asked: 0 };
+  const watch = (table) => ({ ...table, lookup: (...classes) => { calls.asked += 1; return table.lookup(...classes); } });
+  const open = {
+    pair: (bytes, sha256) => watch(openAllin2(bytes, sha256)),
+    // Three seats: a table of the first three classes only, so that a solve of it is quick; every tuple is still asked for.
+    triple: () => watch({ samples: 10_000, lookup: (...classes) => (classes.some((one) => one > 2) ? { possible: false, combos: 0, prob: new Array(13).fill(0) }
+      : { possible: true, combos: 1, prob: WEAK_ORDERINGS.map((ranks) => (ranks.every((rank, seat) => rank === dense(classes)[seat]) ? 1 : 0)) }) }),
+  };
+  return { calls, open, tables };
+}
+const dense = (classes) => classes.map((mine) => new Set(classes.filter((other) => other < mine)).size);
+
+for (const [seats, tuples, request, tables] of [
+  [2, 169 ** 2, REQUEST, TABLES],
+  [3, 169 ** 3, { seats: 3, stacksBb: [8, 12.5, 20], ante: true, payouts: [5000, 3000, 2000] }, { pair, triple: { bytes: new Uint8Array(1), sha256: 'stub' } }],
+]) {
+  test(`an answer about a decision of ${seats} seats builds its model once, and lets go of it`, () => {
+    const { calls, open } = counted(tables);
+    const job = createPushFoldAnalysisJob(request, tables, { open });
+    while (job.progress().phase === 'running') job.advance({ budgetMs: 200 });
+    const node = job.result().nodes[0].key;
+    calls.asked = 0;
+    const first = job.grid({ node, cls: 1, action: 1 });
+    assert.deepEqual([first.accurate, first.refused], [true, null], 'a decision that is compared, so both changed profiles are evaluated');
+    assert.equal(calls.asked, tuples, 'one model for the evaluation of the profile and both of the changed ones');
+    // Nothing of it is kept for the next question: a decision is asked once, in a thread of its own.
+    const again = job.grid({ node, cls: 1, action: 1 });
+    assert.equal(calls.asked, 2 * tuples);
+    assert.deepEqual(again, first);
+  });
+}
+
+test('one model says of every profile what a model of its own would, in any order and after a refused one', () => {
+  for (const players of [2, 3]) for (const utility of [{ kind: 'chip' }, { kind: 'icm', prizes: [5000, 3000, 2000].slice(0, players) }]) {
+    const spec = { players, sb: 50, bb: 100, ante: 100, stacks: [800, 1500, 2300].slice(0, players), utility };
+    const source = toySource(players, 4, { noise: 0.1 });
+    const [first, second] = [1, 2].map((seed) => randomActs(spec, 4, seed));
+    const alone = [first, second].map((acts) => analyzeProfile(spec, source, acts));
+    assert.notDeepEqual(alone[0], alone[1]);
+    const analyze = createProfileAnalyzer(spec, source);
+    const one = analyze(first);
+    assert.deepEqual(one, alone[0]);
+    assert.deepEqual(analyze(second), alone[1]);
+    // A profile refused half-way through its nodes: what it had said so far is not in the next answer.
+    const broken = { ...second, [Object.keys(second).at(-1)]: new Float64Array(4).fill(2) };
+    assert.throws(() => analyze(broken), { code: 'PF_SPEC_INVALID' });
+    assert.deepEqual(analyze(second), alone[1]);
+    assert.deepEqual(analyze(first), alone[0]);
+    assert.deepEqual(one, alone[0], 'an answer is the caller\'s own: a later one does not write into it');
+  }
 });

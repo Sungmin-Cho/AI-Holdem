@@ -291,23 +291,34 @@ function profileFrom(model, sigma, extra) {
   };
 }
 
-/** Gain and reach of a given profile `acts` (node key -> in-probability per class). */
-export function analyzeProfile(spec, source, acts, options) {
+/**
+ * The model of one game, for any number of profiles: `analyze(acts)` is the gain and reach of the profile `acts` (node key ->
+ * in-probability per class). Making the model, which walks every dealt tuple of classes, is most of the work and of the
+ * memory; no answer leaves anything of its profile in it. It is held as long as the function is.
+ */
+export function createProfileAnalyzer(spec, source, options) {
   const model = prepare(spec, source, options);
-  const sigma = new Float64Array(model.m * model.C);
-  model.nodes.forEach((node, k) => {
-    const row = acts?.[node.key];
-    if (!row || row.length !== model.C) throw refuse(`the profile has no ${model.C} probabilities for node ${node.key}`);
-    for (let c = 0; c < model.C; c += 1) {
-      if (!(row[c] >= 0 && row[c] <= 1)) throw refuse(`node ${node.key} class ${c}: ${row[c]} is not a probability`);
-      sigma[k * model.C + c] = row[c];
-    }
-  });
-  const gains = model.gainsOf(sigma, new Float64Array(model.m * model.C * 2));
-  const reach = Object.fromEntries(model.reachOf(sigma).map((r, k) => [model.nodes[k].key, r]));
-  return {
-    gains, reach, ...(model.spec.open === undefined ? {} : { open: openEcho(model) }),
+  return (acts) => {
+    const sigma = new Float64Array(model.m * model.C);
+    model.nodes.forEach((node, k) => {
+      const row = acts?.[node.key];
+      if (!row || row.length !== model.C) throw refuse(`the profile has no ${model.C} probabilities for node ${node.key}`);
+      for (let c = 0; c < model.C; c += 1) {
+        if (!(row[c] >= 0 && row[c] <= 1)) throw refuse(`node ${node.key} class ${c}: ${row[c]} is not a probability`);
+        sigma[k * model.C + c] = row[c];
+      }
+    });
+    const gains = model.gainsOf(sigma, new Float64Array(model.m * model.C * 2));
+    const reach = Object.fromEntries(model.reachOf(sigma).map((r, k) => [model.nodes[k].key, r]));
+    return {
+      gains, reach, ...(model.spec.open === undefined ? {} : { open: openEcho(model) }),
+    };
   };
+}
+
+/** Gain and reach of one profile (`createProfileAnalyzer`, asked once). */
+export function analyzeProfile(spec, source, acts, options) {
+  return createProfileAnalyzer(spec, source, options)(acts);
 }
 
 export function createSolver(rawSpec, source, options) {
