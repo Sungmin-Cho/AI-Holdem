@@ -18,6 +18,7 @@ import { pushedRow } from './helpers/lab-analysis-rows.mjs';
 import { DONE, FILE, codeOf, lab, measured, measuring, readJson, recorded, sleep, states, stub, thread, training, until } from './helpers/lab-analysis-service.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { sourceSnapshot } from './helpers/replay-library-fixture.mjs';
+import { heldAdmissions } from './helpers/preflop-admissions.mjs';
 
 // (The lab keeps nothing in the event loop: see test/lab-service.test.js.)
 const holdLoop = setInterval(() => {}, 1000);
@@ -195,7 +196,7 @@ test('a run holds the place for a solve: another start names it or is refused, a
 });
 
 test('while a measurement run is open nothing is said or started, whatever takes the run\'s place passes the gate, and a stop stops', async (t) => {
-  const { store, service, workers, start } = await lab(t, { solvers: [{ hold: true }] });
+  const { store, service, workers, start } = await lab(t, { preflopCacheDir: createOwnedTempDir('lab-analysis-cache'), solvers: [{ hold: true }] });
   const run = await start();
   await until(() => workers.length === 1, 'the solve begins');
   const kept = fs.readFileSync(path.join(store, FILE));
@@ -230,20 +231,23 @@ test('a measurement run that opens once a start has its turn keeps it from endin
     analysis: async ({ service }) => (replace) => service.analysisStart({ gameId: GAME, replace }, () => {}),
   };
   // The first look at the gate, as its turn comes, finds it open and the run opens right after: nothing is ended. Or the second
-  // does, the one the place is taken in: the analysis is over by then, and nothing comes in its place.
-  for (const looks of [1, 2]) for (const [kind, prepare] of Object.entries(starts)) {
+  // does, the one the place is taken in: the analysis is over by then, and nothing comes in its place. (A preflop start looks once
+  // more between the two, when what it is let have is reckoned — #614 — and a run that opens then finds nothing ended either.)
+  for (const looks of [1, 2, 3]) for (const [kind, prepare] of Object.entries(starts)) {
+    const last = kind === 'preflop' ? 3 : 2;
+    if (looks > last) continue;
     let left = 0;
-    const made = await lab(t, { solvers: [{ hold: true }], proof: () => { if (left > 0) { left -= 1; if (left === 0) measuring(made.store); } } });
+    const made = await lab(t, { preflopCacheDir: createOwnedTempDir('lab-analysis-cache'), solvers: [{ hold: true }], proof: () => { if (left > 0) { left -= 1; if (left === 0) measuring(made.store); } } });
     const ask = await prepare(made);
     const run = await made.start();
     await until(() => made.workers.length === 1, 'the solve begins');
     left = looks;
     assert.equal(await codeOf(ask(run.id)), 'GRID_LOCKED', kind);
-    assert.deepEqual([left, made.workers.length, made.workers[0].terminated > 0], [0, 1, looks === 2], kind);
+    assert.deepEqual([left, made.workers.length, made.workers[0].terminated > 0], [0, 1, looks === last], `${kind} ${looks}`);
     measured(made.store);
     const { state, code } = (await made.service.analysisRun(run.id, () => {})).run;
-    assert.deepEqual([state, code], looks === 1 ? ['running', null] : ['stopped', 'REPLACED'], kind);
-    if (looks === 2) assert.equal((await made.start()).state, 'running', `${kind}: nothing holds the place`);
+    assert.deepEqual([state, code], looks < last ? ['running', null] : ['stopped', 'REPLACED'], `${kind} ${looks}`);
+    if (looks === last) assert.equal((await made.start()).state, 'running', `${kind}: nothing holds the place`);
   }
 });
 
@@ -679,6 +683,26 @@ test('a solve is watched over from its first word on, however long the lock it w
   quiet.held.on = false;
   assert.equal((await mute.over(other)).state, 'done');
   assert.deepEqual(states(recorded(mute.store).decisions).slice(1), ['1:7 not-solved failed', '1:10 solved', '1:13 solved']);
+});
+
+test('a game that starts while a preflop start waits for its admission is heard of by the analysis\' solve before that is over (#614)', async (t) => {
+  let playing = false;
+  const { held, makeAdmission } = heldAdmissions();
+  const { service, start, over, workers } = await lab(t, { playing: () => playing, makeAdmission, preflopCacheDir: createOwnedTempDir('lab-analysis-cache'), limits: { ...LAB_LIMITS, gameEveryMs: 5 }, solvers: [{ hold: true }, {}] });
+  const run = await start();
+  await until(() => workers.length === 1 && workers[0].posted.length > 0, 'the solve begins');
+  const asked = service.preflopSolve({ seats: 2, stacksBb: [15, 15], anteBbPercent: 0, payouts: null }, () => {}).then(() => null, (error) => error.code);
+  await until(() => held.length === 1, 'the admission is asked');
+  await sleep(20);
+  assert.deepEqual(workers[0].posted.map(({ type }) => type), ['start']);
+  playing = true;
+  await until(() => workers[0].posted.length > 1, 'the solve is told of the game');
+  assert.deepEqual([workers[0].posted[1].type, workers[0].posted[1].active, held[0].over], ['threads', 1, false]);
+  held[0].finish();
+  // (the place is the analysis', which the start does not name)
+  assert.equal(await asked, 'LAB_OCCUPIED');
+  workers[0].finish();
+  assert.equal((await over(run)).state, 'done');
 });
 
 test('a game that starts as a solve ends has it graded on one thread', async (t) => {

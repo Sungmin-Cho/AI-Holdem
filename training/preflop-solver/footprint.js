@@ -19,6 +19,7 @@ import { createPart, prepareShared } from './kernel.js';
 import { valueTable } from './icm-ends.js';
 import { familiesOf, icmFamiliesOf } from './solver.js';
 import { planSplit } from './split.js';
+import { factorsWanted } from './factors.js';
 import { invalid } from './errors.js';
 import { LOWRANK_ICM_VERSION, LOWRANK_TERMS } from './versions.js';
 import {
@@ -249,7 +250,8 @@ export function estimatePreflopBytes(spec, tables, descriptor, options = {}) {
 /**
  * estimatePreflopBytes for one solve at several thread counts (an admission that tries them from the most down): what the
  * counts share — the descriptor's checks, the tree's families and (ICM) the end-state value table — is made once. Returns
- * ({ threads, exact, rank }) => the estimate, the same as estimatePreflopBytes's.
+ * ({ threads, exact, rank }) => the estimate, the same as estimatePreflopBytes's; its `factors` says what the solve decomposes at the
+ * usual rank (factors.js factorsWanted), or null.
  */
 export function preflopEstimator(spec, tables, descriptor) {
   const { kind, classes: C } = descriptor;
@@ -259,9 +261,10 @@ export function preflopEstimator(spec, tables, descriptor) {
   const shapeTree = buildTree(spec, tables);
   const families = icm ? icmFamiliesOf(shapeTree) : familiesOf(shapeTree);
   const values = icm ? valueTable(shapeTree, shapeTree.utility.prizes) : null;
-  return ({ threads = 0, exact = false, rank = null } = {}) => estimateOf(spec, tables, descriptor, {
+  const estimate = ({ threads = 0, exact = false, rank = null } = {}) => estimateOf(spec, tables, descriptor, {
     threads, exact, rank, icm, families, values,
   });
+  return Object.assign(estimate, { factors: factorsWanted({ kind, icm, families, rank: Math.min(LOWRANK_TERMS, C), classes: C }) });
 }
 
 function estimateOf(spec, tables, descriptor, {
