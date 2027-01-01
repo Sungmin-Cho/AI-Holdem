@@ -1518,6 +1518,7 @@ test('#606 a file missing while its writer renames over it is a retry once it is
   const older = gap(handPath(game.dir, 1), suffix);
   await rejectCode(read(older).readHand(game.gameId, 1), 'REPLAY_UNAVAILABLE');
   assert.equal(older.waits, 0);
+  fs.renameSync(handPath(game.dir, 1) + suffix, handPath(game.dir, 1));
   // Its first recheck counts all the same: back by then, it is a retry without a wait.
   let misses = 1;
   const once = fakeClock();
