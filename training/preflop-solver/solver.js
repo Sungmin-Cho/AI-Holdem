@@ -201,6 +201,22 @@ export function buildResult(prep, core, partUsages) {
 }
 
 /**
+ * (#626) What each node's decision alone loses, of a stopped core: kernel.js nodeLosses of every part in the tree's order, or null
+ * when any part's are missing or not as many doubles as it has nodes. Beside the result and never in it: a key of the result would
+ * be in its bytes (result.js encodeResult).
+ */
+export function gatherLosses(tree, { state, root }) {
+  if (!state.done) throw new PreflopError('PREFLOP_NOT_DONE', 'the solve has not stopped');
+  const out = new Float64Array(tree.nodes.length);
+  const parts = [[root.nodeList, state.rootNodeLoss], ...tree.units.map((unit, u) => [unit.nodes, state.pages[u].nodeLoss])];
+  for (const [nodes, losses] of parts) {
+    if (!(losses instanceof Float64Array) || losses.length !== nodes.length) return null;
+    nodes.forEach((k, j) => { out[k] = losses[j]; });
+  }
+  return out;
+}
+
+/**
  * The solver in this thread. `trace` (tests only, DESIGN §4.10 B1): called after each iteration with
  * { iteration, sigma, values } — copies of the strategy before the update and of every edge's action values
  * (edges x C, the tree's order). It changes no value and goes into no result or hash. The values are read before a
@@ -249,6 +265,11 @@ export function createPreflopSolver(spec, tables, model, { exact = false, rank =
         finished = buildResult(prep, core, [core.root.usage, ...[...transport.holder.parts.values()].map((p) => p.usage)]);
       }
       return copyResult(finished);
+    },
+    /** What each node's decision alone loses (gatherLosses), once the solve has stopped. */
+    nodeLosses() {
+      guard();
+      return gatherLosses(prep.tree, core);
     },
     hash: prep.hash,
     tree: prep.tree,

@@ -10,8 +10,9 @@
 //                  service of before says nothing of them. Only the pinned ones are read, FACTORS_PINS, and prepareSolve looks at
 //                  them once more; any other is as none)
 //                → { status } once the solve is prepared; a second one: LAB_BUSY
-//   result       → { bytes } (the result's encoding) once the solve is done; before: LAB_NOT_READY. Once that answer
-//                  was written, `measured` (below) is said once
+//   result       → { bytes, nodeLosses? } once the solve is done: the result's encoding, and beside it what each node's decision
+//                  alone loses (#626, solver.js gatherLosses; left out when it cannot be had, and passed over by a service of
+//                  before); before: LAB_NOT_READY. Once that answer was written, `measured` (below) is said once
 //   status       → { status, maxRssBytes }
 //   threads      { active }: a notice (no answer but `heard`), from the runner's next batch of requests to its workers on
 // and says, unasked: progress { status } (at most every PROGRESS_MS), done { status } (converged or out of iterations),
@@ -70,6 +71,7 @@ export function createPreflopJob({
   let solver = null;
   let active = null;
   let bytes = null;
+  let nodeLosses = null;
   let failed = null;
   const state = { phase: null, iteration: 0, maxIterations: null, startedAt: null };
   const times = { prepMs: null, iterateMs: null, maxStepMs: 0, encodeMs: null };
@@ -171,11 +173,14 @@ export function createPreflopJob({
       say('progress');
       const encoding = now();
       const encoded = preflopResultBytes(await solver.result());
+      // (Whatever keeps them from being had is no failure of the solve's.)
+      const losses = await Promise.resolve().then(() => solver.nodeLosses()).catch(() => null);
       times.encodeMs = now() - encoding;
       inTime();
       activeUsed = solver.active;
       close();
       bytes = encoded;
+      nodeLosses = losses;
       state.phase = null;
       say('done');
     } catch (error) {
@@ -190,7 +195,7 @@ export function createPreflopJob({
     result() {
       if (failed) throw coded('LAB_FAILED', 'the solve failed');
       if (bytes === null) throw coded('LAB_NOT_READY', 'the solve is not done');
-      return { bytes };
+      return { bytes, ...(nodeLosses === null ? {} : { nodeLosses }) };
     },
     status() { return { status: status(), maxRssBytes: rss() }; },
   };

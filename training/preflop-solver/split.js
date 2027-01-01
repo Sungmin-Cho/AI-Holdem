@@ -130,6 +130,11 @@ export function classWeights(model, seats) {
   return w;
 }
 
+/** (#626) A part's nodeLosses, or null when they cannot be had: nothing of a solve waits for them, and none fails for them. */
+function lossesOf(part, bb) {
+  try { return part.nodeLosses(bb); } catch { return null; }
+}
+
 /**
  * The units of one holder (this thread or one worker): the answer to a request of the order, for the units it holds.
  * `handle` throws on a request it cannot answer; it never answers part of one.
@@ -153,6 +158,8 @@ export function createHolder(shared, units, { bb }) {
             ownReach: copy(p.nodeOutputs.ownReach),
             cfMass: copy(p.nodeOutputs.cfMass),
             classValue: copy(p.nodeOutputs.classValue),
+            // (of the best-response pass this request follows: nothing has changed its values since)
+            nodeLoss: lossesOf(p, bb),
           });
         }
         return { seq, kind, iteration, units: answers };
@@ -242,7 +249,7 @@ export function createCore(shared, plan, {
   const weights = classWeights(model, n);
   const bounds = answerBounds(tree);
   const state = {
-    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null, clip: null,
+    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null, rootNodeLoss: null, clip: null,
   };
 
   const request = (kind, iteration) => {
@@ -433,6 +440,7 @@ export function createCore(shared, plan, {
     state.ev = ev;
     state.pages = pages;
     state.rootStrategySum = Float64Array.from(root.S);
+    state.rootNodeLoss = lossesOf(root, bb);
     state.done = true;
     state.converged = ok;
   }

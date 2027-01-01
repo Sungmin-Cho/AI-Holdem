@@ -25,16 +25,18 @@ export function cacheFileOf(hash, options) {
 }
 
 /**
- * The decoded result of that spec hash, or null (a miss). Never throws. `expect`: { identity, seats, utility }, the model,
+ * The decoded result of that spec hash with the SHA-256 of its bytes, { result, sha256 }, or null (a miss). Never throws. `expect`: { identity, seats, utility }, the model,
  * the table and the utility (undefined: chip EV) the hash was made for: the result must be that one
  * (training/preflop-solver/lab-view.js checkResult), as a solve's result must be before it is kept.
  */
-export function readCachedResult(hash, { expect, ...options } = {}) {
-  return readContent(RESULTS, hash, (content) => {
+export function readCachedSolve(hash, { expect, ...options } = {}) {
+  return readContent(RESULTS, hash, (content, sha256) => {
     const result = decodeResult(content);
-    return checkResult(result, { hash, ...expect }) ? result : null;
+    return checkResult(result, { hash, ...expect }) ? { result, sha256 } : null;
   }, options);
 }
+/** That result alone, or null. */
+export const readCachedResult = (hash, options) => readCachedSolve(hash, options)?.result ?? null;
 
-/** Writes the bytes of a committed result under its spec hash: true when the file is in place. Never throws. */
+/** Writes the bytes of a committed result under its spec hash: true when the file is in place (`seen` is then told their SHA-256). Never throws. */
 export const writeCachedResult = (hash, content, options) => writeContent(RESULTS, hash, content, options);

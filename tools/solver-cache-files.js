@@ -163,9 +163,9 @@ function contentFiles(kind, root, fsApi) {
  * Writes a content under its key: true when the file is in place. A failure throws nothing and leaves no temporary file. A file of
  * another kind or version at the address (or one that cannot be read) stays, and nothing is written. Past the kind's `maxFiles`
  * files of this kind and version, the ones written longest ago are removed; files of other kinds or versions, and temporary files,
- * are neither counted nor removed.
+ * are neither counted nor removed. `seen` is told the content's SHA-256 (hex) once the file is in place.
  */
-export function writeContent(kind, key, content, { dir = solverCacheDir(), fsApi = fs } = {}) {
+export function writeContent(kind, key, content, { dir = solverCacheDir(), fsApi = fs, seen: told = {} } = {}) {
   const file = fileOrNone(kind, key, dir);
   if (file === null) return false;
   if (!(content instanceof Uint8Array) || content.length > kind.maxContentBytes) return false;
@@ -183,6 +183,7 @@ export function writeContent(kind, key, content, { dir = solverCacheDir(), fsApi
     } finally { fsApi.closeSync(fd); }
     fsApi.renameSync(temporary, file);
     made = false;
+    told.sha256 = bytes.toString('hex', 40, 72);
   } catch {
     if (made) { try { fsApi.unlinkSync(temporary); } catch { /* nothing more to do */ } }
     return false;

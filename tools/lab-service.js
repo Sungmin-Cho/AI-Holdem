@@ -49,10 +49,11 @@ import { APART_KIND, apartRow, appendTrainerRow, countApart, readTrainerLog, sum
 import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
-import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
+import { checkResult, nodeLossesOk, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
 import { resultEnds, solvedOrigin, solvedPresetSource } from '../training/preflop-solver/solved-ends.js';
 import { buildTree } from '../training/preflop-solver/tree.js';
-import { readCachedResult, writeCachedResult } from './preflop-cache.js';
+import { readCachedSolve, writeCachedResult } from './preflop-cache.js';
+import { readCachedNodeLosses, writeCachedNodeLosses } from './preflop-node-loss-cache.js';
 import { readCachedFactors, writeCachedFactors } from './preflop-factors-cache.js';
 import { ANALYSIS_LIMITS, ANALYSIS_RULES, counts, leaksOf, mergeRows, postflopAnswer, postflopCause, pushFoldAnswer, totalsOf, unanswered } from '../training/solver/analysis-record.js';
 import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from './lab-analysis-store.js';
@@ -1891,6 +1892,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     pre = null;
     return retire(entry, state);
   }
+  // (#626) What each node's decision of a held result loses by itself, for the results that came with it: kept as long as the result is.
+  const preLosses = new WeakMap();
   // The results this service holds, by spec hash (the most recent few; one not read for a while is let go of).
   function keepResult(hash, result) {
     const held = preKept.get(hash);
@@ -1912,9 +1915,13 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   function finishedResult(hash, identity, seats, utility) {
     const held = preKept.get(hash);
     if (held) { keepResult(hash, held.result); return held.result; }
-    const read = readCachedResult(hash, { expect: { identity, seats, utility }, ...cacheOptions() });
-    if (read !== null) keepResult(hash, read);
-    return read;
+    const read = readCachedSolve(hash, { expect: { identity, seats, utility }, ...cacheOptions() });
+    if (read === null) return null;
+    const { result, sha256 } = read;
+    keepResult(hash, result);
+    const losses = readCachedNodeLosses(hash, { resultSha256: sha256, nodes: result.nodes.length, ...cacheOptions() });
+    if (losses !== null) preLosses.set(result, losses);
+    return result;
   }
   // A request read (DESIGN §11.1): its refusals are the lab's (an invalid one LAB_SPEC_INVALID; one not taken yet keeps its reason).
   // `utility`: the ICM utility of a request with prizes (#498 PR-B2b, DESIGN §13.2), undefined for chip EV.
@@ -2126,22 +2133,31 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // A solve that is done is asked for its result; what comes back is committed, or nothing is.
   function collect(entry) {
     entry.state = 'finishing';
-    ask(entry, 'result').then((answer) => { commit(entry, answer?.bytes); }, () => { void endPreflop(entry, 'failed', failedAs(entry, 'LAB_FAILED')); });
+    ask(entry, 'result').then((answer) => { commit(entry, answer); }, () => { void endPreflop(entry, 'failed', failedAs(entry, 'LAB_FAILED')); });
   }
   /**
    * The commit of a solve's result, in one synchronous step, only while it is the solve in the place and within its absolute
    * deadline (start, deadline and grace, on the monotonic clock: a deadline whose timer has not run yet counts all the same). The
    * result is checked (checkResult), written to the cache (a write that fails is let be), held, and the solve is done. A result
    * that fails a check is nowhere and the solve failed; one that comes after the solve was replaced, stopped or ended is nowhere.
+   * (#626) The losses of its nodes, when the child gave them whole, are held and written beside it, under the hash of the bytes that
+   * were written: the solve is done with them or without.
    */
-  function commit(entry, bytes) {
+  function commit(entry, answer) {
     if (entry !== pre) return;
+    const bytes = answer?.bytes;
     if (pastDeadline(entry)) { void endPreflop(entry, 'failed', 'LAB_TIMEOUT'); return; }
     let result = null;
     try { result = decodeResult(bytes); } catch { result = null; }
     if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, seats: entry.request.seats, utility: entry.utility })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }
-    writeCachedResult(entry.specHash, bytes, cacheOptions());
+    const seen = {};
+    const written = writeCachedResult(entry.specHash, bytes, { seen, ...cacheOptions() });
     keepResult(entry.specHash, result);
+    const { nodeLosses } = answer;
+    if (nodeLossesOk(nodeLosses, result.nodes.length)) {
+      preLosses.set(result, nodeLosses);
+      if (written) writeCachedNodeLosses(entry.specHash, nodeLosses, { resultSha256: seen.sha256, ...cacheOptions() });
+    }
     void endPreflop(entry, 'done');
   }
 
@@ -2912,7 +2928,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       const result = resultOfRecord(record);
       let view;
       // (`ends`, #498 PR-C3: each action says the flop end it leads to besides.)
-      try { view = nodeOf(result, node, record.request.seats, ends ? { endOf: heldOf(record.request, result).ends.endOf } : {}); } catch (error) {
+      // (`reach` and `loss`, #626: only of a result that came with them.)
+      try { view = nodeOf(result, node, record.request.seats, { nodeLosses: preLosses.get(result) ?? null, ...(ends ? { endOf: heldOf(record.request, result).ends.endOf } : {}) }); } catch (error) {
         if (error instanceof RangeError) throw coded('LAB_SPEC_INVALID', 'no such node');
         throw translate(error);
       }

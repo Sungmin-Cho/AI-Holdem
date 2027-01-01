@@ -218,12 +218,17 @@ test('B11 allocations counted apart: the coordinator\'s arrays, and the result p
     // (the solve above allocated them during its step): the estimate's pages, byte for byte
     const run = splitSolve(spec, tables, model);
     run.step();
+    const losses = [run.core.state.rootNodeLoss, ...run.core.state.pages.map((page) => page.nodeLoss)].reduce((s, x) => s + x.byteLength, 0);
     const pages = run.core.state.pages.reduce((s, page) => s + Object.values(page).reduce((t, x) => t + (ArrayBuffer.isView(x) ? x.byteLength : 0), 0), 0)
-      + run.core.state.rootStrategySum.byteLength;
+      + run.core.state.rootStrategySum.byteLength + run.core.state.rootNodeLoss.byteLength - losses;
     assert.equal(estimate.arrays.pages, pages, `${label}: the pages`);
-    const counted = pages + result.bytes + bytes.bytes + 2 * header;
+    // (#626) what each node's decision loses: as the parts gave it, gathered into one array, and that array as it leaves
+    const gathered = allocationsOf(() => solver.nodeLosses());
+    assert.equal(gathered.bytes, 8 * prep.tree.nodes.length, `${label}: the losses`);
+    assert.equal(estimate.arrays.nodeLosses, losses + 2 * gathered.bytes, `${label}: the losses`);
+    const counted = pages + estimate.arrays.nodeLosses + result.bytes + bytes.bytes + 2 * header;
     assert.ok(counted <= estimate.phases.result - estimate.phases.run, `${label}: the result phase allocates ${counted} bytes, estimated ${estimate.phases.result - estimate.phases.run}`);
-    assert.equal(estimate.phases.result - estimate.phases.run, estimate.arrays.pages + 2 * estimate.arrays.result + estimate.arrays.encoding, `${label}: the result phase`);
+    assert.equal(estimate.phases.result - estimate.phases.run, estimate.arrays.pages + estimate.arrays.nodeLosses + 2 * estimate.arrays.result + estimate.arrays.encoding, `${label}: the result phase`);
   }
 });
 

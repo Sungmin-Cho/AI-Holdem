@@ -12,7 +12,7 @@ import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SAID = '연구실 파일의 짝이 맞지 않습니다. 파일이 바뀌는 중일 수 있으니 새로 고쳐 주세요. 새로 고쳐도 같으면 학습 서비스를 다시 시작하세요.';
 // What the page may lack and be whole (#498 PR-C3).
-const OPTIONAL = ['LAB_SOLVED_LIST_KO', 'rangeSourceTexts', 'preflopEndView', 'preflopSetupLabel', 'solvedSourceLines'];
+const OPTIONAL = ['LAB_SOLVED_LIST_KO', 'rangeSourceTexts', 'preflopEndView', 'preflopSetupLabel', 'solvedSourceLines', 'preflopLossView'];
 let copies = 0;
 /** lab.js of the page beside a lab-format.js without the names `lacks` picks: the module, as the loader links it. */
 async function pageWithout(lacks, page = (source) => source) {

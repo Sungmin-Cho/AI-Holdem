@@ -7,6 +7,7 @@
 //   await solver.step(25);           // { iterations, done, converged }
 //   solver.progress();
 //   await solver.result();           // only once the solve has stopped
+//   await solver.nodeLosses();       // then too: what each node's decision alone loses (#626), or null
 //   solver.setActive(1);             // how many workers compute at once, from the next request on
 //   const { confirmed } = await solver.close();   // idempotent; ends again a worker whose end was not seen
 //
@@ -19,7 +20,7 @@ import { Worker } from 'node:worker_threads';
 import { BB } from '../training/preflop-solver/spec.js';
 import { PreflopError } from '../training/preflop-solver/errors.js';
 import {
-  buildResult, copyResult, decompositionOf, prepareSolve,
+  buildResult, copyResult, decompositionOf, gatherLosses, prepareSolve,
 } from '../training/preflop-solver/solver.js';
 import {
   createCore, createHolder, planSplit, runAsync, runSync,
@@ -244,6 +245,12 @@ function localSolver({ prep, estimate, signal }) {
         finished ??= buildResult(prep, core, [core.root.usage, ...unitUsages(prep)]);
         return copyResult(finished);
       });
+    },
+    async nodeLosses() {
+      if (signal?.aborted) onAbort();
+      if (failure) throw refusal();
+      if (state !== 'ready') throw coded('PREFLOP_BUSY', 'another operation is running');
+      return gatherLosses(prep.tree, core);
     },
     /** The typed-array bytes this thread holds (the root part, every unit, the shared arrays, the class weights, the plan). */
     coordinatorBytes: () => core.root.bytes() + [...holder.parts.values()].reduce((s, p) => s + p.bytes(), 0) + prep.shared.bytes()
@@ -541,6 +548,11 @@ async function workerSolver({
       if (!committed.done) throw coded('PREFLOP_NOT_DONE', 'the solve has not stopped');
       finished ??= buildResult(prep, core, [core.root.usage, ...unitUsages(prep)]);
       return copyResult(finished);
+    },
+    async nodeLosses() {
+      if (ended()) throw refusal();
+      if (state !== 'ready') throw coded('PREFLOP_BUSY', 'another operation is running');
+      return gatherLosses(tree, core);
     },
     /** The typed-array bytes each worker holds now (tests compare them with the estimate). */
     workerBytes() {

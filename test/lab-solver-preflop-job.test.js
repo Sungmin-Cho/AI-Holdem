@@ -41,7 +41,7 @@ const STATUS_KEYS = ['elapsedMs', 'iteration', 'maxIterations', 'phase'];
  * The job over a stand-in runner. `steps` how many steps the solve takes (25 iterations each); each waits for the test's
  * `release()`. `onPrepare`, `onStep(n)` and `onResult` run on the clock (`clock.ms`) or throw. `hash` the prepared solve's.
  */
-function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null, threads = 2, made = null, factorsPins = undefined } = {}) {
+function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null, threads = 2, made = null, factorsPins = undefined, nodeLosses = undefined } = {}) {
   const clock = { ms: 1000 };
   const said = [];
   const calls = [];
@@ -67,6 +67,7 @@ function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = ()
     async close() { solver.closed += 1; },
     // (what the solve decomposed, as the runner says it to whoever asked)
     factors: () => made,
+    ...(nodeLosses === undefined ? {} : { nodeLosses }),
   };
   let prepared = null;
   const start = (options) => {
@@ -512,4 +513,40 @@ test('a start with active 1 (a game was running) prepares and iterates on one wo
     if (most !== null) assert.equal(peak, most, 'one worker computes at a time, from the preparation to the end');
     else assert.ok(peak > 1, `the control computes on more than one at once (${peak})`);
   }
+});
+
+test('#626 the losses of the nodes go beside the bytes of the result, as the runner gives them; whatever keeps them from being had costs them alone', async () => {
+  const given = Float64Array.of(0.5, 0, 2.25);
+  const solved = async (nodeLosses) => {
+    const it = harness({ steps: 1, nodeLosses });
+    it.begin();
+    await it.prepare();
+    assert.equal((await it.runOut()).event, 'done');
+    it.ask(7, 'result');
+    const answer = answerTo(it.said, 7);
+    assert.equal(answer.ok, true);
+    assert.equal(sha(answer.result.bytes), sha(encodeResult(RESULT)), 'the same bytes, whatever comes with them');
+    return answer.result;
+  };
+  const whole = await solved(async () => given);
+  assert.deepEqual(Object.keys(whole), ['bytes', 'nodeLosses']);
+  assert.deepEqual(whole.nodeLosses, given);
+  for (const [name, none] of Object.entries({
+    'the runner has none': async () => null, 'refused later': async () => { throw new RangeError('Array buffer allocation failed'); }, 'refused at once': () => { throw new Error('no'); }, 'a runner that knows of none': undefined,
+  })) assert.deepEqual(Object.keys(await solved(none)), ['bytes'], name);
+});
+
+test('#626 a real two-seat solve in this thread gives the losses of its nodes with its bytes', async () => {
+  const said = [];
+  const job = createPreflopJob({ post: (message) => said.push(structuredClone(message)), createWorker: fakeWorkerFactory() });
+  job.handle({ id: 1, type: 'preflopStart', request: { ...REQUEST, gainTarget: 0.009 }, specHash: LAB.hash, tables: { pair: { bytes: PAIR, sha256: PINS.pair } }, deadlineMs: 60_000, workers: 2, active: 2, maxBytes: 2 ** 31 });
+  for (let k = 0; k < 20_000 && !said.some((message) => message.event === 'done' || message.event === 'failed'); k += 1) await sleep(1);
+  job.handle({ id: 2, type: 'result' });
+  const { bytes, nodeLosses } = answerTo(said, 2).result;
+  const model = jointModel(2, { pair: pairSource(openAllin2(PAIR, PINS.pair)) }, { pair: PINS.pair });
+  const alone = createPreflopSolver(LAB.spec, LAB.tables, model);
+  while (!alone.step(25).done);
+  assert.equal(sha(bytes), sha(encodeResult(alone.result())));
+  assert.deepEqual(nodeLosses, alone.nodeLosses());
+  assert.equal(nodeLosses.length, decodeResult(bytes).nodes.length);
 });

@@ -665,3 +665,31 @@ test('a read of a finished solve that failed waits for the user, however often i
   await until(() => page.cells().length === 169, 'the grid again');
   assert.deepEqual([nodes(), state.pre.error, page.$('lab-retry').hidden], [before + 2, null, true]);
 });
+
+test('#626: a node that says how rough it is: between its actions and the grid, under the seats\' gains; one of an older result or service says nothing', async (t) => {
+  const said = { 0: { reach: 1, loss: 0.0621 }, 2: { reach: 1e-9, loss: null } };
+  const open2 = async (withThem, summary) => {
+    const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('done') } : { ok: true, preflop: META('done'), summary }),
+      '/api/lab/preflop-node': (path, init) => { const answer = nodeAnswer(path, init); return answer.ok && withThem ? { ...answer, node: { ...answer.node, ...said[answer.node.index] } } : answer; } } });
+    page.$('tab-preflop').click();
+    page.$('pre-form').dispatch('submit');
+    await until(() => page.cells().length === 169, 'the grid');
+    return page;
+  };
+  const page = await open2(true, SUMMARY());
+  const view = page.view();
+  const order = ['좌석별 EV(', '첫 행동 · SB의 결정', '이 행동 뒤', '이 자리의 평균 손실 0.062BB', '이 자리의 빈도는 거칩니다.', '이 결정 하나만', '칸을 누르면'].map((text) => view.indexOf(text));
+  assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `${order}`);
+  assert.doesNotMatch(view, /거의 이르지 않는/);
+  // the node after the raise: nobody comes there, and that is all it says
+  [...page.$('lab-view').querySelectorAll('button')].filter((b) => b.textContent === '이 행동 뒤')[1].click();
+  await until(() => page.cells()[0]?.dataset.labCell === 'pre:2:AA', 'the node after the raise');
+  assert.match(page.view(), /거의 이르지 않는 자리입니다/);
+  assert.doesNotMatch(page.view(), /평균 손실|이 결정 하나만/);
+  // the unit is the result's
+  const icm = await open2(true, icmSummary('two', { gains: [0.004, 0.004] }));
+  assert.match(icm.view(), /이 자리의 평균 손실 0\.062 상금 등가 BB/);
+  const before = await open2(false, SUMMARY());
+  assert.doesNotMatch(before.view(), /평균 손실|거칩니다|거의 이르지 않는/);
+  assert.equal(before.$('lab-view').querySelectorAll('.lab-pre-loss').length, 0);
+});
