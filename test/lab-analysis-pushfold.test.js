@@ -144,7 +144,7 @@ function written(source, probabilities) {
       grid: (key) => ({ rows: [HAND_CLASSES.map((name, c) => ({ cls: name, p: acts[key][c] }))] }) };
   };
 }
-// (Every deal possible and the outcome a fixed ordering: its numbers mean nothing, it runs three seats without the 19 MB table.)
+// (Every deal but three of one class possible, and the outcome a fixed ordering: its numbers mean nothing, it runs three seats without the 19 MB table.)
 const syntheticTriple = () => ({
   samples: 1_000_000,
   lookup(a, b, c) {

@@ -480,9 +480,21 @@ test('a share that is exactly the least counts where nearly all of a range is bl
     }
     // Only what is decided reads the sums made again: the weights shown, and those a lock is filled by, stay as they were.
     const { p, weight, equity } = spot.solution.fillInput([0]);
-    const facing = (below) => spot.solver.compatibleExact(p, equity.reach[1 - p], new Float64Array(weight.length), below);
+    const facing = () => spot.solver.compatibleExact(p, equity.reach[1 - p], new Float64Array(weight.length));
     const plain = facing();
-    assert.notDeepEqual(facing(1e-3), plain);
     assert.deepEqual(weight, plain.map((met, i) => (met > 0 ? equity.reach[p][i] * met : 0)));
+  }
+});
+
+test('an action taken exactly as often as the least is compared where nearly all of a range is blocked', () => {
+  // The first player checks every ace and 1 of 20 of its 32o; the second bets its aces only, so the bet is all but that hand,
+  // 0.005 of the range when it bets the aces 1,432,081 times in 2,000,000 (whole sums: the store holds them exactly).
+  const aces = Object.fromEntries([...'QJT98765'].flatMap((rank) => [[`A${rank}s`, 0.9999], [`A${rank}o`, 0.9999]]));
+  const spot = oneBet(['Ac', 'Ad', 'Ks', 'Kc', '2d'], [{ ...aces, '32o': 0.0001 }, { AA: 1, KK: 0.0001 }]);
+  writeSums(spot, spot.tree.root, (cls) => (cls[0] === 'A' ? [1, 0] : [1, 19]));
+  for (const [bet, supported] of [[[567919, 1432081], true], [[567921, 1432079], false]]) {
+    writeSums(spot, spot.tree.root.children[0], (cls) => (cls === 'AA' ? bet : [1, 0]));
+    const view = spot.solution.node([0]);
+    assert.deepEqual([view.overall[1], view.actions[1].supported], [0.005, supported], `${bet}`);
   }
 });
