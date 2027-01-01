@@ -33,7 +33,7 @@ test('a file is kept as it came, under the name its bytes give; the same file tw
   assert.deepEqual([names(dir), fs.readFileSync(fileOf(dir, ID)), store.readImport(ID)], [[`${ID}.p8lx`], PACK, PACK]);
   const at = aged(fileOf(dir, ID), 90);
   assert.equal(store.keepImport(PACK), ID);
-  assert.deepEqual(store.imports(), [{ id: ID, size: PACK.length, at: fs.statSync(fileOf(dir, ID)).mtimeMs }]);
+  assert.deepEqual(store.imports().map(({ stamp: _stamp, ...one }) => one), [{ id: ID, size: PACK.length, at: fs.statSync(fileOf(dir, ID)).mtimeMs }]);
   assert.ok(Math.abs(store.imports()[0].at - at) < 2000, 'and it came when it came first');
   assert.equal(store.keepImport(OTHER), OTHER_ID);
   assert.deepEqual(store.imports().map(({ id }) => id), [OTHER_ID, ID], 'the latest first');
@@ -96,6 +96,23 @@ test('one that is not as it came is not there, and is replaced when it comes aga
   assert.deepEqual([watched.readImport(ID), opened], [PACK, [fileOf(dir, ID)]]);
 });
 
+test('a file that was written to is told from what it was, though its size and its time are the same', () => {
+  const { dir, store } = fresh();
+  store.keepImport(PACK);
+  const at = new Date(1.7e12);
+  fs.utimesSync(fileOf(dir, ID), at, at);
+  const before = store.imports()[0];
+  assert.deepEqual(store.imports()[0], before, 'and is the same as long as nobody touches it');
+  // (A file system that keeps whole milliseconds has to be in the next one.)
+  for (const until = Date.now() + 20; Date.now() < until;);
+  fs.writeFileSync(fileOf(dir, ID), Buffer.from(PACK).fill(0, 500, 501));
+  fs.utimesSync(fileOf(dir, ID), at, at);
+  const { stamp, ...rest } = store.imports()[0];
+  const { stamp: was, ...same } = before;
+  assert.deepEqual(rest, same);
+  assert.notEqual(stamp, was);
+});
+
 test('only what is so named, and is a plain file, is an imported one', () => {
   const { dir, outside, store } = fresh();
   store.keepImport(PACK);
@@ -140,6 +157,31 @@ test('a disk that refuses leaves nothing behind', () => {
   assert.deepEqual(names(dir), []);
   const blind = createLibraryStore({ dir, fsApi: { ...fs, readdirSync: no('list') } });
   assert.deepEqual([blind.imports(), blind.used()], [[], { items: 0, imports: 0, bytes: 0 }]);
+});
+
+test('a file that comes again takes no room but what it lacks, and one put there as room is made is not the old one', () => {
+  const { dir, store } = fresh();
+  store.keepImport(PACK);
+  store.write(B.hash, madeUpItem(B));
+  const all = { has: () => true };
+  const full = store.used().bytes;
+  assert.equal(store.makeRoom({ keep: all, hash: ID, incoming: PACK.length, maxBytes: full }), true, 'it is there already');
+  assert.equal(store.makeRoom({ keep: all, hash: ID, incoming: PACK.length, maxBytes: full - 1 }), false);
+  assert.equal(store.makeRoom({ keep: all, hash: OTHER_ID, incoming: OTHER.length, maxBytes: full }), false, 'another is not');
+  // The oldest is a damaged one, and comes again after the files were listed: what is there then is the newest, and another goes.
+  for (const [what, file, put, there] of [
+    ['a file', fileOf(dir, ID), () => store.keepImport(PACK), () => store.readImport(ID) !== null],
+    ['an item', path.join(dir, 'v1', 'items', B.hash.slice(0, 2), `${B.hash}.bin`), () => store.write(B.hash, madeUpItem(B)), () => store.read(B.hash) !== null]]) {
+    store.keepImport(OTHER);
+    aged(fileOf(dir, OTHER_ID), 30);
+    fs.writeFileSync(file, 'damaged');
+    aged(file, 60);
+    let listed = false;
+    // (Both folders are listed when the last of them is.)
+    const meanwhile = { ...fs, readdirSync: (at, ...how) => fs.readdirSync(at, ...how), lstatSync: (at, ...how) => { const stat = fs.lstatSync(at, ...how); if (!listed && at === fileOf(dir, [ID, OTHER_ID].sort()[1])) { listed = true; put(); } return stat; } };
+    createLibraryStore({ dir, fsApi: meanwhile }).makeRoom({ keep: new Set(), incoming: 1, maxBytes: 1 + store.used().bytes - 1 });
+    assert.deepEqual([listed, there(), store.readImport(OTHER_ID)], [true, true, null], what);
+  }
 });
 
 test('imported files count within the limit and go by age like items, whole; those of a set never do', () => {

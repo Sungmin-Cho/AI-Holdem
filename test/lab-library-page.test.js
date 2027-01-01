@@ -1143,7 +1143,7 @@ test('a file that came from elsewhere is reported on by itself: its own counts, 
   await svc.lib.known();
   await page.poll();
   assert.deepEqual([page.$('lib-from-field').hidden, page.$('lib-from').children.map((one) => one.value), page.$('lib-from').value], [false, ['', id], '']);
-  assert.match(page.$('lib-from').children[1].textContent, /^가져온 파일 · 2026-12-\d\d \d\d:\d\d · 항목 51개$/);
+  assert.match(page.$('lib-from').children[1].textContent, /^가져온 파일 [0-9a-f]{12} · 2026-12-\d\d \d\d:\d\d · 항목 51개$/);
   await page.read();
   assert.match(page.view(), /이 컴퓨터에서 푼 것으로 냈습니다/);
   assert.equal(page.lib().config, CONFIG);
@@ -1157,19 +1157,19 @@ test('a file that came from elsewhere is reported on by itself: its own counts, 
   await page.read();
   assert.match(page.view(), /25개가 더 필요/, 'none of this machine’s stands in for it');
   await page.read(OTHER);
-  assert.match(page.view(), /가져온 파일 하나로 냈습니다\. 가져온 파일의 값은 다시 풀어 확인하지 않았습니다\./);
+  assert.match(page.view(), /가져온 파일\([0-9a-f]{12}\)로 냈습니다\. 가져온 파일의 값은 다시 풀어 확인하지 않았습니다\./);
   assert.equal(svc.values().at(-1), `library-report?config=${OTHER}&from=${id}`);
   const { flop } = page.lib().report.report.rows[0];
   page.cell(`lib:${flop}`).click();
   await page.settled();
   assert.equal(svc.values().at(-1), `library-flop?config=${OTHER}&board=${flop}&from=${id}`);
-  assert.match(page.view(), /반복 \d+번\. 가져온 파일의 값은/);
+  assert.match(page.view(), /반복 \d+번\. 가져온 파일\([0-9a-f]{12}\)로 냈습니다\. 가져온 파일의 값은/);
   // Side by side: only what the file has.
   page.press('리포트로 돌아가기');
   page.$('lib-compare').click();
   await page.settled();
   assert.deepEqual(svc.values().slice(-2), [OTHER, 'btn-bb-srp-100-light'].map((one) => `library-report?config=${one}&from=${id}`));
-  assert.match(page.view(), /얼마나 맞는지는 재지 않았습니다\.\s*가져온 파일의 값은 다시 풀어 확인하지 않았습니다\.\s*값은 저마다의 시작 팟에 대한 비율입니다\./);
+  assert.match(page.view(), /얼마나 맞는지는 재지 않았습니다\.\s*가져온 파일\([0-9a-f]{12}\)로 냈습니다\. 가져온 파일의 값은 다시 풀어 확인하지 않았습니다\.\s*값은 저마다의 시작 팟에 대한 비율입니다\./);
   // Back to this machine's, and the file again, which is then gone from the folder.
   page.pick('lib-from', '');
   assert.deepEqual([page.lib().from, page.lib().compare, page.lib().report], [null, null, null]);
@@ -1200,6 +1200,66 @@ test('of two files that came from elsewhere the one that was picked stays so, an
     assert.match(label(CONFIG), mine);
     assert.match(label(OTHER), others);
   }
+});
+
+test('what was asked of one origin is not shown once another is picked: a report, depths side by side, a flop', async (t) => {
+  const DEEP = 'btn-bb-srp-100-light';
+  const svc = libraryService();
+  for (const id of [OTHER, DEEP]) svc.lib.fill(id, 25);
+  const ids = [svc.lib.came({ [OTHER]: 25, [DEEP]: 25 }, 2000), svc.lib.came({ [OTHER]: 26, [DEEP]: 26 }, 1000)];
+  const page = await reported(t, { svc });
+  const flopOf = () => { const { flop } = page.lib().report.report.rows[0]; return () => page.cell(`lib:${flop}`).click(); };
+  for (const [from, to] of [[ids[0], ids[1]], [ids[1], ''], ['', ids[0]]]) {
+    for (const [route, press] of [['library-report', () => () => page.$('lib-read').click()], ['library-report', () => () => page.$('lib-compare').click()], ['library-flop', flopOf]]) {
+      page.pick('lib-from', from);
+      await page.read(OTHER);
+      const late = svc.hold(`/api/lab/${route}`);
+      press()();
+      await late.reached;
+      page.pick('lib-from', to);
+      late.go();
+      await page.settled();
+      const { report, compare, flop, reading, from: now } = page.lib();
+      assert.deepEqual([report, compare, flop, reading, now], [null, null, null, false, to || null], `${route} ${from} ${to}`);
+      assert.doesNotMatch(page.view(), /로 냈습니다/);
+    }
+  }
+});
+
+test('where the values were solved is said with them, though nothing came from elsewhere and no report was read before', async (t) => {
+  const svc = libraryService();
+  for (const id of [OTHER, 'btn-bb-srp-100-light']) svc.lib.fill(id, 25);
+  const page = await libraryTab(t, { svc });
+  await svc.lib.known();
+  await page.poll();
+  assert.equal(page.$('lib-from-field').hidden, true);
+  page.$('lib-compare').click();
+  await page.settled();
+  assert.ok(page.lib().compare);
+  assert.match(page.view(), /이 컴퓨터에서 푼 것으로 냈습니다/);
+  await page.read(OTHER);
+  page.cell(`lib:${page.lib().report.report.rows[0].flop}`).click();
+  await page.settled();
+  assert.ok(page.lib().flop);
+  assert.match(page.view(), /반복 \d+번\. 이 컴퓨터에서 푼 것으로 냈습니다/);
+});
+
+test('a file that is gone takes what was said of it along, a refusal too', async (t) => {
+  const svc = libraryService();
+  svc.lib.fill(OTHER, 25);
+  const id = svc.lib.came({ [OTHER]: 3 });
+  const page = await libraryTab(t, { svc });
+  await svc.lib.known();
+  await page.poll();
+  // (While a batch runs the page looks by itself at what there is.)
+  await page.begin('base');
+  page.pick('lib-from', id);
+  await page.read(OTHER);
+  assert.match(page.view(), /22개가 더 필요/);
+  svc.lib.drop(id);
+  await page.poll();
+  assert.deepEqual([page.lib().from, page.lib().error, page.lib().errorAnswer], [null, null, null]);
+  assert.doesNotMatch(page.view(), /더 필요/);
 });
 
 test('nobody picked a configuration: the first that the origin has a report of is shown', async (t) => {

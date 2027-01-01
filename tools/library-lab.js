@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startLibraryBatch } from './library-batch.js';
 import { createCodeWatch } from './library-code.js';
-import { openPack } from './library-pack.js';
+import { atOnce, checking as checkingPack, openPack } from './library-pack.js';
 import { createLibraryStore, libraryDir } from './library-store.js';
 import { flopOf } from '../training/solver/library/flops.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
@@ -32,9 +32,9 @@ function decisionOf(line, node) {
     classes: classes.map(([cls, share, value, freq, ev]) => ({ cls: HAND_CLASSES[cls], share: share / UNITS.share, value: over(value, UNITS.value), freq: freq.map((x) => x / UNITS.freq), ev: ev.map((x) => over(x, UNITS.value)) })) };
 }
 
-/** Whether one of two folders is the other or in it, by what they are and not by how they are spelled. One that is not there yet is
- *  where the folders above it are. */
-function overlaps(one, other) {
+/** Whether a folder is the other or in it, by what they are and not by how they are spelled. One that is not there yet is where the
+ *  folders above it are. */
+export function isWithin(one, other) {
   const chain = (folder) => {
     let at = path.resolve(folder);
     let there = true;
@@ -50,8 +50,7 @@ function overlaps(one, other) {
       if (path.dirname(up) === up) return { ids, itself: there ? ids[0] : null };
     }
   };
-  const [a, b] = [chain(one), chain(other)];
-  return a.ids.includes(b.itself) || b.ids.includes(a.itself);
+  return chain(one).ids.includes(chain(other).itself);
 }
 /**
  * The library a service of `storeDir` has, { store, codeSame() }, or null: none when one of the two folders is in the other, or when that
@@ -61,7 +60,7 @@ function overlaps(one, other) {
 export function serviceLibrary({ storeDir, dir: given = null }) {
   try {
     const dir = given ?? libraryDir();
-    return overlaps(storeDir, dir) ? null : { store: createLibraryStore({ dir }), codeSame: createCodeWatch().same };
+    return isWithin(storeDir, dir) || isWithin(dir, storeDir) ? null : { store: createLibraryStore({ dir }), codeSame: createCodeWatch().same };
   } catch { return null; }
 }
 
@@ -79,7 +78,8 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
   let closed = false;
   let checking = null;
   const known = new Map(); // hash -> { stamp, whole }: what a file was found to be, while it is that file
-  const packs = new Map(); // the id of an imported file -> { stamp, hashes }: the items it holds, null when it is not as it came
+  const packs = new Map(); // the id of an imported file -> { stamp, hashes }: the items it holds, null when nothing is taken of it
+  const sound = new Map(); // the id of an imported file -> whether an import takes it. (The id is the sum of its bytes: it is so of every file of that name.)
   const made = new Map();
   const once = (key, make) => { if (!made.has(key)) made.set(key, make()); return made.get(key); };
   const itemsOf = (bundle) => once(`bundle ${bundle.id}`, () => bundleItems(bundle, chartOf));
@@ -111,11 +111,16 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
     const found = known.get(hash);
     return found?.stamp === stamp ? found.whole : null;
   }
-  const packStamp = ({ size, at }) => `${size},${at}`;
-  /** An imported file, opened (library-pack.js openPack), or null when it is not there as it came. */
-  function openImport(id) {
+  const isKnown = (hash) => once('all', () => new Set(BUNDLES.flatMap((bundle) => itemsOf(bundle).map((item) => item.hash)))).has(hash);
+  /** An imported file, opened (library-pack.js openPack) in steps, or null: when it is not there as it came, or is none an import takes. */
+  function* openImport(id) {
     const bytes = store.readImport(id);
-    try { return bytes && openPack(bytes); } catch { return null; }
+    if (bytes === null || sound.get(id) === false) return null;
+    if (sound.get(id)) return openPack(bytes);
+    let pack = null;
+    try { pack = yield* checkingPack(bytes, { isKnown }); } catch { /* nothing is taken of it */ }
+    sound.set(id, pack !== null);
+    return pack;
   }
   /** Reads what has not been read, one file after another. */
   function check(hashes, imports) {
@@ -126,16 +131,20 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
         await yieldTurn();
       }
       for (const one of imports) {
-        if (closed) return;
-        packs.set(one.id, { stamp: packStamp(one), hashes: openImport(one.id)?.hashes ?? null });
-        await yieldTurn();
+        const steps = openImport(one.id);
+        for (let step = steps.next(); ; step = steps.next()) {
+          if (step.done) packs.set(one.id, { stamp: one.stamp, hashes: step.value?.hashes ?? null });
+          await yieldTurn();
+          if (closed) return;
+          if (step.done) break;
+        }
       }
     })().finally(() => { checking = null; });
   }
   /** What reads an item of what is to be reported on: of what this machine solved, or of the imported file `from`. Never of both. */
   function readerOf(from) {
     if (from === null) return read;
-    const pack = openImport(from);
+    const pack = atOnce(openImport(from));
     if (pack === null) throw coded('LIBRARY_IMPORT_MISSING', 'the imported file is not there');
     return pack.read;
   }
@@ -179,7 +188,7 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
       const unopened = [];
       for (const one of store.imports()) {
         const found = packs.get(one.id);
-        if (found?.stamp !== packStamp(one)) { unopened.push(one); continue; }
+        if (found?.stamp !== one.stamp) { unopened.push(one); continue; }
         if (found.hashes === null) continue;
         const holds = new Set(found.hashes);
         const have = CONFIGS.map((config) => [config.id, sets(config, (hashes) => hashes.filter((hash) => holds.has(hash)).length)]).filter(([, counts]) => Object.values(counts).some((n) => n > 0));

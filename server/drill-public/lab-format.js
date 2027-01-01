@@ -2270,12 +2270,14 @@ export function libraryRunView(run, { bundles = [], configs = [] } = {}) {
 
 /** How many flops the report of a configuration can be of now (0: none yet), of `have` { [set size]: how many of it are there }. */
 export const libraryWhole = (have) => Math.max(0, ...Object.entries(have).map(([size, n]) => (n === Number(size) ? n : 0)));
+/** An imported file as the command line calls it too. */
+const fileName = (id) => id.slice(0, 12);
 /** Where what is reported on was solved, as [id, name]: this machine (''), then each file that came from elsewhere. */
 export function libraryOrigins(imports) {
   const two = (n) => String(n).padStart(2, '0');
   return [['', '이 컴퓨터에서 푼 것'], ...imports.map(({ id, at, items }) => {
     const when = new Date(at);
-    return [id, `가져온 파일 · ${day(at)} ${two(when.getHours())}:${two(when.getMinutes())} · 항목 ${items}개`];
+    return [id, `가져온 파일 ${fileName(id)} · ${day(at)} ${two(when.getHours())}:${two(when.getMinutes())} · 항목 ${items}개`];
   })];
 }
 /** The configurations with what one origin has of them (`from`: an imported file's id, or null for this machine). */
@@ -2322,8 +2324,10 @@ const GROUP_NAMES = {
 const gapText = (share) => pct(share, 2);
 /** What says how well a flop was solved: in a tournament it is no share of the pot. */
 const gapName = (config) => (config.icm ? '균형까지의 거리(두 사람의 이득을 저마다 시작 팟의 자기 상금 가치로 나눈 것의 평균)' : '착취 가능성(시작 팟 대비)');
-/** How well one flop was solved. */
-export const libraryFlopEnd = ({ config, end, from = null }) => `${gapName(config)} ${gapText(end.gapShare)} · 반복 ${end.iterations}번${from === null ? '' : `. ${LIBRARY_UNCHECKED_KO}`}`;
+// Where the values on screen were solved: said with every one of them.
+const originLine = (from) => (from === null ? '이 컴퓨터에서 푼 것으로 냈습니다.' : `가져온 파일(${fileName(from)})로 냈습니다. ${LIBRARY_UNCHECKED_KO}`);
+/** How well one flop was solved, and where. */
+export const libraryFlopEnd = ({ config, end, from = null }) => `${gapName(config)} ${gapText(end.gapShare)} · 반복 ${end.iterations}번. ${originLine(from)}`;
 // What is said of a report wherever its numbers are: how far so few flops may be from all of them, and where the ranges come from.
 const flopsLine = ({ flops, errors }, more) => `플랍 ${flops}개가 1,755개를 대신합니다. 그 차이는 1,755개를 모두 푼 작은 게임 둘(BTN 대 BB 싱글레이즈 5BB, 3벳 20BB)에서만 재었습니다. 플랍의 일부에서 다시 고르기를 열여섯 번 하니 베팅 빈도의 차이가 보통 ${
   errors.all.usual}%p, 클 때 ${errors.all.worst}%p였고, 이 묶음으로 낸 BB의 값은 팟의 ${errors.value}% 안에서 맞았습니다. ${more}`;
@@ -2345,7 +2349,7 @@ export function libraryReportView({ config, source, from = null, report }) {
     title: `${config.name} · 플랍 ${flops}개`,
     lines: [
       flopsLine(report, `질감별 베팅 빈도의 차이는 이 묶음으로 보통 ${errors.groups.usual}%p, 클 때 ${errors.groups.worst}%p였습니다. 체크레이즈와 크기의 차이는 재지 않았습니다.`),
-      from === null ? '이 컴퓨터에서 푼 것으로 냈습니다.' : `가져온 파일 하나로 냈습니다. ${LIBRARY_UNCHECKED_KO}`,
+      originLine(from),
       `푼 정확도: ${gapName(config)} 가장 큰 플랍 ${gapText(accuracy.most)}, 평균 ${gapText(accuracy.mean)}.${accuracy.unconverged > 0 ? ` 덜 풀린 플랍이 ${accuracy.unconverged}개 있습니다.` : ''}`,
       rangesLine(source, [config.depth]),
       `시작 팟 ${bb(config.pot)}BB, 남은 스택 ${bb(config.stack)}BB. ${treeLine(config.tree)}`,
@@ -2374,14 +2378,14 @@ export const LIBRARY_STAR_KO = '* 모든 패가 한 행동만 한다고 쳤을 �
  * of its own numbers is said here too, of these: they may be of fewer flops than the one that is read below them.
  */
 export function libraryCompareView(reports) {
-  const [{ config: first, source, report: { flops } }] = reports;
+  const [{ config: first, source, from = null, report: { flops } }] = reports;
   const measures = libraryMeasures(first);
   const row = (name, of) => [name, ...reports.map(of)];
   return {
     title: `스택 깊이별 비교 · 플랍 ${flops}개`,
     lines: [
       `모든 깊이를 같은 플랍 묶음으로 냈습니다. ${flopsLine(reports[0].report, '체크레이즈와 크기의 차이, 깊이를 견준 차이가 얼마나 맞는지는 재지 않았습니다.')}`,
-      ...(reports.some(({ from = null }) => from !== null) ? [LIBRARY_UNCHECKED_KO] : []),
+      originLine(from),
       `${first.icm ? '값은 상금 등가 BB를 저마다의 시작 팟(칩, BB)으로 나눈 것입니다.' : '값은 저마다의 시작 팟에 대한 비율입니다.'} 값이 있는 플랍이 무게의 90%보다 적으면 내지 않습니다.`,
       rangesLine(source, reports.map(({ config }) => config.depth)),
       treeLine(first.tree),

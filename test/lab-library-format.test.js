@@ -127,20 +127,26 @@ test('a report says what it is of, and every number with what it is a share of',
   assert.deepEqual([view, deep].map(({ lines, flops }) => [lines[2], flops.heads.at(-1)]), [['푼 정확도: 착취 가능성(시작 팟 대비) 가장 큰 플랍 0.41%, 평균 0.28%. 덜 풀린 플랍이 1개 있습니다.', '착취 가능성'],
     [`푼 정확도: ${own} 가장 큰 플랍 0.30%, 평균 0.28%.`, '균형까지의 거리']]);
   const end = { gapShare: 0.00281, iterations: 140 };
-  assert.deepEqual([false, true].map((icm) => libraryFlopEnd({ config: { ...CONFIG, icm }, end })), ['착취 가능성(시작 팟 대비) 0.28% · 반복 140번', `${own} 0.28% · 반복 140번`]);
+  assert.deepEqual([false, true].map((icm) => libraryFlopEnd({ config: { ...CONFIG, icm }, end })), ['착취 가능성(시작 팟 대비)', own].map((name) => `${name} 0.28% · 반복 140번. 이 컴퓨터에서 푼 것으로 냈습니다.`));
   // What came in a file that somebody else made is said to be that, wherever it is shown.
   const file = 'a'.repeat(64);
   const unchecked = '가져온 파일의 값은 다시 풀어 확인하지 않았습니다.';
-  assert.deepEqual([null, file].map((from) => libraryFlopEnd({ config: CONFIG, end, from })), ['', `. ${unchecked}`].map((more) => `착취 가능성(시작 팟 대비) 0.28% · 반복 140번${more}`));
-  assert.deepEqual([null, file].map((from) => libraryReportView({ ...TOLD, from }).lines[1]), ['이 컴퓨터에서 푼 것으로 냈습니다.', `가져온 파일 하나로 냈습니다. ${unchecked}`]);
-  assert.deepEqual([null, file].map((from) => libraryCompareView([{ ...TOLD, from }, { ...TOLD, from }]).lines.includes(unchecked)), [false, true]);
+  const where = ['이 컴퓨터에서 푼 것으로 냈습니다.', `가져온 파일(${file.slice(0, 12)})로 냈습니다. ${unchecked}`];
+  assert.deepEqual([null, file].map((from) => libraryFlopEnd({ config: CONFIG, end, from })), where.map((line) => `착취 가능성(시작 팟 대비) 0.28% · 반복 140번. ${line}`));
+  assert.deepEqual([null, file].map((from) => libraryReportView({ ...TOLD, from }).lines[1]), where);
+  // (A service of before imported files says nothing of where.)
+  assert.equal(libraryReportView(TOLD).lines[1], where[0]);
+  assert.deepEqual([null, file, undefined].map((from) => libraryCompareView([{ ...TOLD, from }, { ...TOLD, from }]).lines[1]), [...where, where[0]]);
 });
 
 test('of several imported files each has its own name, and its own counts of every configuration', () => {
   const local = (...when) => new Date(...when).getTime();
+  // (Two that came within a minute, with as many items: their names still differ.)
+  const twins = ['0123456789abcdef', '9123456789abcdef'].map((id) => ({ id, at: local(2027, 0, 2, 13, 45), items: 7, have: {} }));
+  assert.deepEqual(libraryOrigins(twins).slice(1).map(([, name]) => name), ['0123456789ab', '9123456789ab'].map((name) => `가져온 파일 ${name} · 2027-01-02 13:45 · 항목 7개`));
   const imports = [{ id: 'b', at: local(2026, 11, 29, 3, 4), items: 51, have: { one: { 25: 25, 49: 30 } } }, { id: 'a', at: local(2027, 0, 2, 13, 45), items: 7, have: { two: { 25: 3, 49: 7 } } }];
   assert.deepEqual(libraryOrigins([]), [['', '이 컴퓨터에서 푼 것']]);
-  assert.deepEqual(libraryOrigins(imports).slice(1), [['b', '가져온 파일 · 2026-12-29 03:04 · 항목 51개'], ['a', '가져온 파일 · 2027-01-02 13:45 · 항목 7개']]);
+  assert.deepEqual(libraryOrigins(imports).slice(1), [['b', '가져온 파일 b · 2026-12-29 03:04 · 항목 51개'], ['a', '가져온 파일 a · 2027-01-02 13:45 · 항목 7개']]);
   const configs = [{ id: 'one', name: '하나', have: { 25: 1, 49: 1 } }, { id: 'two', name: '둘', have: { 25: 2, 49: 2 } }];
   const of = (from) => libraryConfigs({ configs, imports }, from).map(({ id, name, have }) => [id, name, have]);
   assert.deepEqual(of(null), [['one', '하나', { 25: 1, 49: 1 }], ['two', '둘', { 25: 2, 49: 2 }]]);
@@ -170,7 +176,7 @@ test('what is said of another configuration is its own: its tree, pot, sizes, ac
   assert.deepEqual(view.all.rows[0], ['SB 컨티뉴에이션 벳(첫 행동)', '50.0%', '100.0%', '벳 2BB(팟의 33%) 25% · 올인 37BB 75%']);
   const beside = libraryCompareView([told, { ...told, config: { ...config, depth: 20 } }]).lines;
   assert.deepEqual([beside.includes(ranges), beside.includes(tree)], [true, true]);
-  assert.equal(libraryFlopEnd({ config, end: { gapShare: 0.0017, iterations: 60 } }), `${own} 0.17% · 반복 60번`);
+  assert.equal(libraryFlopEnd({ config, end: { gapShare: 0.0017, iterations: 60 } }), `${own} 0.17% · 반복 60번. 이 컴퓨터에서 푼 것으로 냈습니다.`);
   assert.deepEqual([{ how: 'one', action: 0, value: -0.43 }, { how: 'mixed', value: 1.07 }].map((worth) => libraryNodeView({ ...NODES[0], worth }, config).value), ['모두가 체크만 한다고 쳤을 때의 값 -0.43 상금 등가 BB', '이 자리의 값 1.07 상금 등가 BB']);
   const kings = { cls: 'KK', share: 0.03, value: 1.5, freq: [0.25, 0.75], ev: [1, 1.67] };
   assert.deepEqual(libraryClassView({ ...NODES[0], classes: [kings] }, 'KK', config), { head: 'KK — 이 자리에 온 레인지의 3.0% · 값 1.50 상금 등가 BB', rows: [['체크', '25.0%', '1.00 상금 등가 BB'], ['벳 2.75', '75.0%', '1.67 상금 등가 BB']] });

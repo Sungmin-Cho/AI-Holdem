@@ -40,11 +40,12 @@ const keysOf = (items) => [...new Set(items.flatMap(({ spec }) => spec.source.sp
 
 test('what is solved goes into one file, and another computer’s library has it as it was, beside its own', async () => {
   const it = setting();
+  // What is on the disk as the gate is asked, and what is on record as the file is made.
   let before = null;
-  const said = await it.take({ gate: (...given) => { before = it.left(); return labGate(...given); } });
+  const said = await it.take({ gate: (store, asked) => { before = [it.left(), it.views()]; return labGate(store, { ...asked, deliver() { before.push(it.left(), it.views()); asked.deliver(); } }); } });
   const bytes = fs.readFileSync(it.file);
   assert.deepEqual([said, it.left()], [{ items: 3, bytes: bytes.length }, ['library.p8lx']]);
-  assert.match(before.join(), /^\.library\.p8lx\.[0-9a-f]{16}\.tmp$/, 'it is made beside where it goes, and has its name last');
+  assert.deepEqual(before, [[], [], [], keysOf([...BASE, ICM])], 'nothing of it is on the disk before its charts are on record');
   assert.deepEqual(bytes, packItems([...BASE, ICM].map(({ hash }) => [hash, CONTENTS.get(hash)])), 'the same items are the same bytes');
   assert.deepEqual(it.views(), keysOf([...BASE, ICM]), 'the charts it hands out are on record');
   const other = setting({ items: [] });
@@ -121,13 +122,53 @@ test('no file is written over, one that came meanwhile no more than one that was
   fs.rmSync(it.file);
   assert.equal((await errorOf(it.take({ gate: (...given) => { fs.writeFileSync(it.file, 'mine'); return labGate(...given); } }))).code, 'LIBRARY_FILE_EXISTS');
   assert.deepEqual([fs.readFileSync(it.file, 'utf8'), it.left(), it.views()], ['mine', ['library.p8lx'], []]);
+  // At the very last: what came stays all the same, and the charts count as seen.
+  fs.rmSync(it.file);
+  const late = (store, given) => labGate(store, { ...given, deliver() { fs.writeFileSync(it.file, 'mine'); given.deliver(); } });
+  assert.equal((await errorOf(it.take({ gate: late }))).code, 'LIBRARY_FILE_EXISTS');
+  assert.deepEqual([fs.readFileSync(it.file, 'utf8'), it.left(), it.views()], ['mine', ['library.p8lx'], keysOf([...BASE, ICM])]);
 });
 
-test('a file that cannot take its name leaves its views on record, and nothing in the folder', async () => {
+test('a file that is cut short as it is written is taken away again, and its views stay on record', async (t) => {
   const it = setting();
-  const gate = (store, asked) => labGate(store, { ...asked, deliver() { throw Object.assign(new Error('no'), { code: 'EACCES' }); } });
-  assert.equal((await errorOf(it.take({ gate }))).code, 'EACCES');
-  assert.deepEqual([it.left(), it.views()], [[], keysOf([...BASE, ICM])]);
+  const write = fs.writeFileSync;
+  let cut = 0;
+  t.mock.method(fs, 'writeFileSync', (at, bytes, ...how) => {
+    if (typeof at !== 'number' || !Buffer.isBuffer(bytes) || bytes.toString('latin1', 0, 4) !== 'P8LX') return write(at, bytes, ...how);
+    cut += 1;
+    write(at, bytes.subarray(0, 900));
+    assert.deepEqual(it.left(), ['library.p8lx']);
+    throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
+  });
+  assert.equal((await errorOf(it.take())).code, 'LIBRARY_FILE_NOT_WRITTEN');
+  assert.deepEqual([cut, it.left(), it.views()], [1, [], keysOf([...BASE, ICM])]);
+});
+
+test('nothing is put into the store, by whatever name it is called', async () => {
+  const it = setting();
+  const training = path.join(it.store, '.training');
+  const places = [path.join(it.store, 'library.p8lx'), path.join(training, 'grid-exposures.json'), path.join(training, 'drill-session.json')];
+  fs.mkdirSync(path.join(it.store, 'deep', 'er'), { recursive: true });
+  places.push(path.join(it.store, 'deep', 'er', 'library.p8lx'));
+  if (process.platform !== 'win32') { fs.symlinkSync(training, path.join(it.out, 'link')); places.push(path.join(it.out, 'link', 'library.p8lx'), `${it.out}/link/../library.p8lx`); }
+  for (const file of places) assert.equal((await errorOf(it.take({ file }))).code, 'LIBRARY_FILE_IN_STORE', file);
+  assert.deepEqual([it.views(), fs.readdirSync(training).filter((name) => /p8lx|session|exposures/.test(name)), fs.existsSync(places[0])], [[], [], false]);
+  // Beside it is not in it.
+  const beside = `${it.store}.p8lx`;
+  assert.equal((await it.take({ file: beside })).items, 3);
+  assert.ok(fs.existsSync(beside));
+});
+
+test('the path is taken as the system takes it: from the folder the command is in, and up from where a link leads', async () => {
+  const it = setting();
+  await filesLines('export', ['all', path.relative(process.cwd(), it.file), it.store], { dir: it.dir });
+  assert.deepEqual(it.left(), ['library.p8lx']);
+  if (process.platform === 'win32') return;
+  const far = path.join(root, 'far', 'sub');
+  fs.mkdirSync(far, { recursive: true });
+  fs.symlinkSync(far, path.join(it.out, 'link'));
+  await filesLines('export', ['all', `${it.out}/link/../up.p8lx`, it.store], { dir: it.dir });
+  assert.deepEqual([fs.readdirSync(path.join(root, 'far')).sort(), it.left().sort()], [['sub', 'up.p8lx'], ['library.p8lx', 'link']]);
 });
 
 test('a place where no file can be put is said to be that, and nothing is left there', async () => {
@@ -136,10 +177,10 @@ test('a place where no file can be put is said to be that, and nothing is left t
   fs.writeFileSync(plain, 'mine');
   for (const folder of [path.join(it.out, 'nothing'), plain]) assert.equal((await errorOf(it.take({ file: path.join(folder, 'library.p8lx') }))).code, 'LIBRARY_FILE_NOT_WRITTEN', folder);
   assert.deepEqual([it.left(), it.views(), fs.readFileSync(plain, 'utf8')], [[], [], 'mine']);
-  // One that goes before it has its name: what it held counts as seen by then.
-  const gone = (...given) => { for (const name of it.left()) fs.rmSync(path.join(it.out, name)); return labGate(...given); };
+  // A folder that goes before the file is made: what it was to hold counts as seen by then.
+  const gone = (...given) => { fs.rmdirSync(it.out); return labGate(...given); };
   assert.equal((await errorOf(it.take({ gate: gone }))).code, 'LIBRARY_FILE_NOT_WRITTEN');
-  assert.deepEqual([it.left(), it.views()], [[], keysOf([...BASE, ICM])]);
+  assert.deepEqual([fs.existsSync(it.out), it.views()], [false, keysOf([...BASE, ICM])]);
 });
 
 test('what cannot be handed out is refused before anything is written', async () => {
@@ -187,6 +228,9 @@ test('an import takes a file whole or not at all, and makes no room for it', asy
   assert.deepEqual([into.library.imports(), into.library.read(ICM.hash)], [[], CONTENTS.get(ICM.hash)], 'what was there is as it was');
   importLibrary({ file: it.file, store: into.library });
   assert.equal(into.library.imports().length, 1);
+  // The same again needs no room, in a library that has none left.
+  const full = { ...into.library, makeRoom: (wanted) => into.library.makeRoom({ ...wanted, maxBytes: into.library.used().bytes }) };
+  assert.deepEqual(importLibrary({ file: it.file, store: full }), { id: packId(bytes), items: 3 });
 });
 
 test('verify says what is whole and what is not, of the items and of every imported file, and changes nothing', async () => {
@@ -266,7 +310,7 @@ test('the command line in words: what was handed out and taken, what is whole, a
   assert.equal(said[6], said[5]);
   assert.equal(faultLine(Object.assign(new Error(''), { code: 'LIBRARY_FILE_INVALID', why: 'content', item: 7 })), '받지 않았습니다: 7번째 항목 — 항목이 온전하지 않습니다.');
   assert.match(faultLine(await errorOf(lines('export', 'all', path.join(it.out, 'nothing', 'library.p8lx'), it.store))), /그 자리에 파일을 쓰지 못했습니다/);
-  const codes = ['LIBRARY_FULL', 'LIBRARY_NOT_WRITTEN', 'LIBRARY_FILE_NOT_WRITTEN', 'GRID_LOCKED', 'STUDY_BUSY', 'LOCKED'].map((code) => faultLine(Object.assign(new Error(''), { code })));
-  assert.equal(new Set(codes).size, 6);
+  const codes = ['LIBRARY_FULL', 'LIBRARY_NOT_WRITTEN', 'LIBRARY_FILE_NOT_WRITTEN', 'LIBRARY_FILE_IN_STORE', 'GRID_LOCKED', 'STUDY_BUSY', 'LOCKED'].map((code) => faultLine(Object.assign(new Error(''), { code })));
+  assert.equal(new Set(codes).size, 7);
   for (const odd of [new TypeError('a fault of the program'), Object.assign(new Error('no'), { code: 'toString' })]) assert.throws(() => faultLine(odd), odd);
 });

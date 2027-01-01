@@ -3352,7 +3352,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       Object.assign(state.lib, { there, stalled: false });
       // The first with a report, unless the user picked one. (A service that has just begun knows of none until it has read the files.)
       // (An imported file that is gone: what was read of it goes with it.)
-      if (state.lib.from !== null && !(there.imports ?? []).some(({ id }) => id === state.lib.from)) { libReads += 1; Object.assign(state.lib, LIB_READ, { from: null }); }
+      if (state.lib.from !== null && !(there.imports ?? []).some(({ id }) => id === state.lib.from)) libTurn({ from: null });
       libPick();
       opened();
     // (The connection is gone: the page stops asking by itself. A busy service is asked again.)
@@ -3433,18 +3433,18 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       } finally { state.lib.stopping = false; }
     });
   }
-  /** Picks a configuration: what is shown of another goes, and nothing is asked for. */
+  /** Turns to another thing to read of: what was read goes, what is still asked for is not shown, and nothing is asked for. */
+  function libTurn(to) { libReads += 1; Object.assign(state.lib, LIB_READ, { ...to, error: null, errorAnswer: null }); }
+  /** Picks a configuration. */
   function libChoose(config) {
     if (disposed || authLost() || config === state.lib.config) return;
-    libReads += 1;
-    Object.assign(state.lib, LIB_READ, { config, chosen: true, error: null, errorAnswer: null });
+    libTurn({ config, chosen: true });
     emit();
   }
   /** Picks where what is reported on was solved: an imported file, or null for this machine. The two are never put together. */
   function libChooseFrom(from) {
     if (disposed || authLost() || from === state.lib.from) return;
-    libReads += 1;
-    Object.assign(state.lib, LIB_READ, { from, error: null, errorAnswer: null });
+    libTurn({ from });
     libPick();
     emit();
   }
@@ -3652,7 +3652,8 @@ function sayFilesApart(status) {
 export function mountLab({ doc = document, location = window.location, history = window.history, fetcher = fetch,
   controllerOptions = {}, every = (fn, ms) => setInterval(fn, ms), stopEvery = (id) => clearInterval(id), heartbeat = startReplayHeartbeat } = {}) {
   const $ = (id) => doc.getElementById(id);
-  if (missingWords.length > 0) { sayFilesApart($('lab-status')); return null; }
+  // (And an older lab.html: what this page came with last is not in it.)
+  if (missingWords.length > 0 || $('lib-from') === null) { sayFilesApart($('lab-status')); return null; }
   // The boxes that hold what the service gave, looked up once: taking it off the page never depends on finding them
   // again.
   const editorBox = $('range-editor');

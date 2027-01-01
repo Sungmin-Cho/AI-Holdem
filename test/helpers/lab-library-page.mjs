@@ -34,7 +34,7 @@ export function libraryService({ presets = PRESETS, capabilities = { labLibrary:
   const packs = new Map(); // id -> { bytes, at }: the files that came from elsewhere
   const at = { status: { ...STATUS }, holder: null, same: true, begun: [] };
   let lab = createLibraryLab({ store: { read: (hash) => kept.get(hash) ?? null, stamp: (hash) => (kept.has(hash) ? 'there' : null),
-    imports: () => [...packs].map(([id, { bytes, at: came }]) => ({ id, size: bytes.length, at: came })), readImport: (id) => packs.get(id)?.bytes ?? null }, codeSame: () => at.same, chartOf: labChart,
+    imports: () => [...packs].map(([id, { bytes, at: came }]) => ({ id, size: bytes.length, at: came, stamp: id })), readImport: (id) => packs.get(id)?.bytes ?? null }, codeSame: () => at.same, chartOf: labChart,
     start: ({ items: given }) => { at.begun.push(given.length); at.status = { ...STATUS, total: given.length }; return { status: () => at.status, wanted() {}, stop: async () => { if (['running', 'waiting'].includes(at.status.state)) at.status = { ...at.status, state: 'stopped', code: 'USER', leftMs: 0 }; } }; } });
   // What it does, and what of that is said: a refusal by its code and what goes with it, and nothing while the gate is closed.
   const said = (act) => async (body, query, svc) => {

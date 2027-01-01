@@ -91,16 +91,20 @@ export function openPack(bytes) {
   };
 }
 /**
- * Looks at all of a file before it is taken: how many items it holds, or LIBRARY_FILE_INVALID, which says of which item. Each has to be one
- * this library could have (`isKnown(hash)`), which is asked before anything is made of its content, so that no tree is built but those of the
- * library's own spots; and each has to be whole.
+ * Looks at all of a file before anything of it is taken, one item between two steps: returns what openPack gives, or throws LIBRARY_FILE_INVALID,
+ * which says of which item. Each has to be one this library could have (`isKnown(hash)`), which is asked before anything is made of its
+ * content, so that no tree is built but those of the library's own spots; and each has to be whole.
  */
-export function checkPack(bytes, { isKnown }) {
-  const { hashes, read } = openPack(bytes);
-  const unknown = hashes.findIndex((hash) => !isKnown(hash));
+export function* checking(bytes, { isKnown }) {
+  const pack = openPack(bytes);
+  const unknown = pack.hashes.findIndex((hash) => !isKnown(hash));
   if (unknown >= 0) throw refused('unknown', unknown + 1);
-  for (const [k, hash] of hashes.entries()) if (read(hash) === null) throw refused('content', k + 1);
-  return hashes.length;
+  for (const [k, hash] of pack.hashes.entries()) { if (pack.read(hash) === null) throw refused('content', k + 1); yield; }
+  return pack;
 }
+/** What a generator returns, all its steps taken at once. */
+export function atOnce(steps) { for (;;) { const { done, value } = steps.next(); if (done) return value; } }
+/** The same at once. */
+export const checkPack = (bytes, options) => atOnce(checking(bytes, options));
 /** The name of a file by its bytes: two files of one name are the same file. */
 export const packId = (bytes) => sha256(bytes).toString('hex');

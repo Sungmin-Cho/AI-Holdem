@@ -3,28 +3,20 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { labChart } from '../tools/drill-cli.js';
-import { PACK_LIMITS, checkPack, openPack, packId, packItems } from '../tools/library-pack.js';
+import { PACK_LIMITS, checkPack, checking, openPack, packId, packItems } from '../tools/library-pack.js';
 import { bundleItems, bundleOf } from '../training/solver/library/grid.js';
 import { LIBRARY_LIMITS, encodeItem } from '../training/solver/library/item.js';
-import { madeUpItem } from './helpers/library-item.mjs';
+import { madeUpItem, packFile as file } from './helpers/library-item.mjs';
 
 const ITEMS = bundleItems(bundleOf('icm-20'), labChart).slice(0, 4).map((item, k) => [item.hash, madeUpItem(item, { seed: k + 1 })]).sort(([a], [b]) => (a < b ? -1 : 1));
 const GOOD = packItems(ITEMS);
 const KNOWN = new Set(ITEMS.map(([hash]) => hash));
-const check = (bytes, options = {}) => checkPack(bytes, { isKnown: (hash) => KNOWN.has(hash), ...options });
+const check = (bytes, options = {}) => checkPack(bytes, { isKnown: (hash) => KNOWN.has(hash), ...options }).hashes.length;
 /** What a file holds, all of it looked at. */
 function unpack(bytes) { check(bytes); const { hashes, read } = openPack(bytes); return hashes.map((hash) => [hash, read(hash)]); }
 const sum = (bytes) => crypto.createHash('sha256').update(bytes).digest();
 const invalid = (why, item = null) => ({ code: 'LIBRARY_FILE_INVALID', why, item });
 /** A file of these entries [hash, content bytes, length said], with a sum that is right. */
-function file(entries, { magic = 'P8LX', version = 1, count = entries.length, more = Buffer.alloc(0) } = {}) {
-  const head = Buffer.alloc(12);
-  head.write(magic, 0, 'latin1');
-  head.writeUInt32LE(version, 4);
-  head.writeUInt32LE(count, 8);
-  const body = Buffer.concat([head, ...entries.flatMap(([hash, content, length = content.length]) => { const entry = Buffer.alloc(36); entry.write(hash, 0, 'hex'); entry.writeUInt32LE(length, 32); return [entry, content]; }), more]);
-  return Buffer.concat([body, sum(body)]);
-}
 const entries = () => ITEMS.map(([hash, content]) => [hash, Buffer.from(encodeItem(content))]);
 
 test('what is written is read back, and the same items are the same bytes in whatever order they come', () => {
@@ -40,9 +32,16 @@ test('what is written is read back, and the same items are the same bytes in wha
 });
 
 test('each content is let go before the next is asked for', () => {
-  let out = 0;
-  const one = function* () { for (const [hash, content] of ITEMS) { out += 1; yield [hash, content]; assert.equal(out, ITEMS.findIndex(([at]) => at === hash) + 1); } };
+  // (Each is spoiled as soon as another is asked for: whoever still meant to read it would find nothing.)
+  const one = function* () { for (const [hash, content] of ITEMS) { const given = structuredClone(content); yield [hash, given]; for (const key of Object.keys(given)) delete given[key]; } };
   assert.deepEqual(packItems(one()), GOOD);
+});
+
+test('a file is looked at in steps, one item at a time, and nothing of it is given before the last', () => {
+  const steps = checking(GOOD, { isKnown: (hash) => KNOWN.has(hash) });
+  for (let k = 0; k < ITEMS.length; k += 1) assert.deepEqual(steps.next(), { done: false, value: undefined });
+  const { done, value } = steps.next();
+  assert.deepEqual([done, value.hashes, value.read(ITEMS[1][0])], [true, ITEMS.map(([hash]) => hash).sort(), ITEMS[1][1]]);
 });
 
 test('an item is read alone: null for one the file has not got, or that is not whole', () => {

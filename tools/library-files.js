@@ -1,12 +1,11 @@
 // Taking the precomputed library to another computer (#577): what the command line's `export` and `import` do. An export hands content out, so
 // it passes the gate of a store as the lab's answers do: with a measurement run open it leaves no file, and what it hands out goes on
-// record as views of the charts its ranges come from. An import brings nothing out: it is looked at whole and kept, or refused.
-import crypto from 'node:crypto';
+// record as views of the charts its ranges come from, before a byte of it is on the disk. An import brings nothing out: it is looked at whole and kept, or refused.
 import fs from 'node:fs';
 import path from 'node:path';
 import { labChart, labGate } from './drill-cli.js';
-import { serviceLibrary } from './library-lab.js';
-import { PACK_LIMITS, checkPack, openPack, packItems } from './library-pack.js';
+import { isWithin, serviceLibrary } from './library-lab.js';
+import { PACK_LIMITS, checkPack, packId, packItems } from './library-pack.js';
 import { readPlain } from './library-store.js';
 import { canonicalJson } from '../shared/decision-observation.js';
 import { BUNDLES, bundleItems, bundleOf } from '../training/solver/library/grid.js';
@@ -14,9 +13,15 @@ import { BUNDLES, bundleItems, bundleOf } from '../training/solver/library/grid.
 const coded = (code, message) => Object.assign(new Error(message), { code });
 const all = (value) => ({ has: () => value });
 const isFolder = (at) => { try { return fs.statSync(at).isDirectory(); } catch { return false; } };
+const occupied = () => coded('LIBRARY_FILE_EXISTS', 'there is a file of that name');
 // (No such folder, no right to it, no space on it: to who asked for the file it is one thing.)
-const put = (step) => { try { return step(); } catch { throw coded('LIBRARY_FILE_NOT_WRITTEN', 'the file cannot be put there'); } };
-const exists = (at) => put(() => fs.lstatSync(at, { throwIfNoEntry: false })) !== undefined;
+const unwritten = () => coded('LIBRARY_FILE_NOT_WRITTEN', 'the file cannot be put there');
+/** Makes a file that was not there, or none: one that is there stays, and one that was cut short goes. */
+function putNew(file, bytes) {
+  let fd;
+  try { fd = fs.openSync(file, 'wx'); } catch (error) { throw error?.code === 'EEXIST' ? occupied() : unwritten(); }
+  try { try { fs.writeFileSync(fd, bytes); } finally { fs.closeSync(fd); } } catch { try { fs.unlinkSync(file); } catch { /* gone */ } throw unwritten(); }
+}
 
 /** Every address this library could have an item at, with where its ranges come from: Map hash -> source. */
 function addresses(bundles = BUNDLES) {
@@ -36,8 +41,7 @@ export function verifyLibrary({ store }) {
   for (const { id } of store.imports()) {
     const bytes = store.readImport(id);
     try {
-      const items = checkPack(bytes, { isKnown: (hash) => known.has(hash) });
-      const pack = openPack(bytes);
+      const pack = checkPack(bytes, { isKnown: (hash) => known.has(hash) });
       let same = 0;
       let other = 0;
       for (const hash of pack.hashes) {
@@ -45,7 +49,7 @@ export function verifyLibrary({ store }) {
         if (own === null) continue;
         if (canonicalJson(own) === canonicalJson(pack.read(hash))) same += 1; else other += 1;
       }
-      imports.push({ id, whole: true, items, same, other });
+      imports.push({ id, whole: true, items: pack.hashes.length, same, other });
     } catch { imports.push({ id, whole: false, items: 0, same: 0, other: 0 }); }
   }
   return { items: store.used().items, whole, imports };
@@ -53,7 +57,7 @@ export function verifyLibrary({ store }) {
 /** Looks at a file as an import would, and keeps nothing: how many items it holds. Throws as importLibrary does of the file. */
 export function checkFile({ file }) {
   const known = addresses();
-  return checkPack(readFile(file), { isKnown: (hash) => known.has(hash) });
+  return checkPack(readFile(file), { isKnown: (hash) => known.has(hash) }).hashes.length;
 }
 function readFile(file) {
   try { return readPlain(file, PACK_LIMITS.bytes); } catch { throw coded('LIBRARY_FILE_UNREADABLE', 'the file cannot be read'); }
@@ -67,8 +71,8 @@ function readFile(file) {
 export function importLibrary({ file, store }) {
   const bytes = readFile(file);
   const known = addresses();
-  const items = checkPack(bytes, { isKnown: (hash) => known.has(hash) });
-  if (!store.makeRoom({ keep: all(true), incoming: bytes.length })) throw coded('LIBRARY_FULL', 'no room for it');
+  const items = checkPack(bytes, { isKnown: (hash) => known.has(hash) }).hashes.length;
+  if (!store.makeRoom({ keep: all(true), hash: packId(bytes), incoming: bytes.length })) throw coded('LIBRARY_FULL', 'no room for it');
   const id = store.keepImport(bytes);
   if (id === null) throw coded('LIBRARY_NOT_WRITTEN', 'it could not be written');
   return { id, items };
@@ -77,8 +81,9 @@ export function importLibrary({ file, store }) {
 /**
  * Writes what the library in `dir` has of a bundle ('all': of every one) to `file`, which must not be there yet: { items, bytes }. `storeDir` is the
  * store whose gate it passes: GRID_LOCKED, STUDY_BUSY or LOCKED when that keeps it from being written, and then neither a file nor a view
- * is left. (Views that were recorded for a file that could not take its name stay: more are on record than were seen, never fewer.)
- * LIBRARY_NO_BUNDLE, LIBRARY_NO_STORE, LIBRARY_FILE_EXISTS, LIBRARY_EMPTY and LIBRARY_FILE_NOT_WRITTEN are its own.
+ * is left. (Views that were recorded for a file that could not be written stay: more are on record than were seen, never fewer. A
+ * command that is ended while it writes leaves a part of the file, which is no library.) LIBRARY_NO_BUNDLE, LIBRARY_NO_STORE,
+ * LIBRARY_FILE_EXISTS, LIBRARY_FILE_IN_STORE, LIBRARY_EMPTY and LIBRARY_FILE_NOT_WRITTEN are its own.
  */
 export async function exportLibrary({ storeDir, bundle, file, dir, lockRetries = 20, retryMs = 150, gate = labGate }) {
   const bundles = bundle === 'all' ? BUNDLES : [bundleOf(bundle)].filter(Boolean);
@@ -87,7 +92,14 @@ export async function exportLibrary({ storeDir, bundle, file, dir, lockRetries =
   if (!path.isAbsolute(storeDir) || !isFolder(path.join(storeDir, '.training'))) throw coded('LIBRARY_NO_STORE', 'no such store');
   const library = serviceLibrary({ storeDir, dir });
   if (library === null) throw coded('LIBRARY_NO_STORE', 'the store and the library are in one another');
-  if (exists(file)) throw coded('LIBRARY_FILE_EXISTS', 'there is a file of that name');
+  // (As the system takes the path: the `..` of a link leads to where the link's folder is.)
+  let folder;
+  try { folder = fs.realpathSync.native(path.dirname(file)); } catch { throw unwritten(); }
+  if (!isFolder(folder)) throw unwritten();
+  if (isWithin(folder, storeDir)) throw coded('LIBRARY_FILE_IN_STORE', 'that is in the store');
+  const target = path.join(folder, path.basename(file));
+  const isThere = () => fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined;
+  if (isThere()) throw occupied();
   const spotKeys = new Set();
   let items = 0;
   function* whole() {
@@ -101,21 +113,17 @@ export async function exportLibrary({ storeDir, bundle, file, dir, lockRetries =
     if (items === 0) throw coded('LIBRARY_EMPTY', 'nothing of it is solved');
   }
   const bytes = packItems(whole());
-  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${crypto.randomBytes(8).toString('hex')}.tmp`);
-  try {
-    put(() => fs.writeFileSync(temporary, bytes, { flag: 'wx' }));
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await gate(storeDir, {
-          check() { if (exists(file)) throw coded('LIBRARY_FILE_EXISTS', 'there is a file of that name'); },
-          plan: () => ({ ledger: [...spotKeys], file: [] }),
-          deliver() { put(() => fs.renameSync(temporary, file)); },
-        });
-        return { items, bytes: bytes.length };
-      } catch (error) {
-        if (error?.code !== 'LOCKED' || attempt >= lockRetries) throw error;
-        await new Promise((resolve) => { setTimeout(resolve, retryMs); });
-      }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await gate(storeDir, {
+        check() { if (isThere()) throw occupied(); },
+        plan: () => ({ ledger: [...spotKeys], file: [] }),
+        deliver() { putNew(target, bytes); },
+      });
+      return { items, bytes: bytes.length };
+    } catch (error) {
+      if (error?.code !== 'LOCKED' || attempt >= lockRetries) throw error;
+      await new Promise((resolve) => { setTimeout(resolve, retryMs); });
     }
-  } finally { try { fs.unlinkSync(temporary); } catch { /* it has its name, or was never there */ } }
+  }
 }
