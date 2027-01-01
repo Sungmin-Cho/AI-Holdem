@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { HAND_CLASSES, cardInt, cardStr, combosOfClass, seedFrom, xorshift32 } from '../shared/poker-eval.js';
 import { handIndex } from '../training/solver/ranges.js';
 import { DISPLAY_BANDS, SOLUTION_LIMITS } from '../training/solver/solution.js';
+import { createKernelView } from '../training/solver/kernel-view.js';
 import { naiveFacing, naiveHandValue, naiveLocate, questionDistribution, solveSpot } from './helpers/solver-oracle.mjs';
 
 const RIVER = { street: 'river', board: ['Kd', 'Qh', '8c', '5s', '2d'], pot: 8, stack: 30,
@@ -483,6 +484,10 @@ test('a share that is exactly the least counts where nearly all of a range is bl
     const facing = () => spot.solver.compatibleExact(p, equity.reach[1 - p], new Float64Array(weight.length));
     const plain = facing();
     assert.deepEqual(weight, plain.map((met, i) => (met > 0 ? equity.reach[p][i] * met : 0)));
+    // The view of a flop solve (kernel-view.js) is asked the same way: what is asked to be summed again, it sums again.
+    const view = createKernelView({ lazy: null, kernel: null, spot: { board: spot.board, hands: spot.hands, description: '{}' } });
+    const everyHand = (solver) => solver.compatibleExact(p, equity.reach[1 - p], new Float64Array(weight.length), 1);
+    assert.deepEqual(everyHand(view), everyHand(spot.solver));
   }
 });
 
