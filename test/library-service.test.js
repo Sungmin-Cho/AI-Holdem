@@ -29,6 +29,7 @@ import { SNG, lab as analysed, stub, thread } from './helpers/lab-analysis-servi
 import { openRun } from './helpers/lab-flop-worker.mjs';
 import { madeUpAnswers, madeUpItem } from './helpers/library-item.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
+import { heldAdmissions } from './helpers/preflop-admissions.mjs';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -210,6 +211,83 @@ test('a preflop solve that was stopped holds no place, but no child of the batch
   await solving(2);
   assert.ok(log.indexOf('child 0 gone') < log.indexOf('child 1 made'), log.join(', '));
   assert.equal((await status()).state, 'running');
+});
+
+test('while what a preflop start is let have is reckoned the batch keeps its item and begins no other; a start that is refused leaves it alone', async (t) => {
+  const { held, makeAdmission } = heldAdmissions();
+  let most = 2 ** 40;
+  const { service, files, made, log, begin, solving, status, waiting } = lab(t, { makeAdmission, memory: () => most });
+  const reckoned = (count) => until(() => held.length === count, `start ${count} is being reckoned`);
+  await begin();
+  await solving(1);
+  // One that does not fit: nothing was told to go for it.
+  most = 1000;
+  const refused = errorOf(service.preflopSolve({ ...PREFLOP }, () => {}));
+  await reckoned(1);
+  most = 2 ** 40;
+  held[0].finish();
+  assert.equal((await refused).code, 'LAB_TOO_LARGE');
+  await sleep(LOOK * 4);
+  assert.deepEqual([made.length, log.includes('child 0 told to go'), (await status()).state, (await status()).waiting], [1, false, 'running', null]);
+  // Another: the item that is done meanwhile is kept, what there is is told, and no child is made before the start has its own.
+  const starting = service.preflopSolve({ ...PREFLOP }, () => {});
+  await reckoned(2);
+  assert.equal(log.includes('child 0 told to go'), false);
+  made[0].finish();
+  await until(() => files.read(ITEMS[0].hash) !== null, 'the item is kept');
+  await sleep(LOOK * 4);
+  assert.equal(made.length, 1);
+  await waiting('place');
+  assert.equal((await status()).done, 1);
+  held[1].finish();
+  const { preflop } = await starting;
+  await until(() => log.includes('child 1 preflopStart'), 'it is started');
+  await sleep(LOOK * 4);
+  assert.deepEqual([made.length, (await status()).waiting], [2, 'place']);
+  // It goes, and the batch goes on.
+  service.preflopStop(preflop.solveId);
+  await solving(3);
+  assert.deepEqual(made[2].posted[0].spec, ITEMS[1].spec.spot);
+});
+
+test('a batch started, stopped, or closed with the lab while a preflop start is being reckoned', async (t) => {
+  // Started: it waits for its turn, and is told of the solve that has the place by then.
+  const first = heldAdmissions();
+  const one = lab(t, { makeAdmission: first.makeAdmission });
+  const mine = one.service.preflopSolve({ ...PREFLOP }, () => {});
+  await until(() => first.held.length === 1, 'it is being reckoned');
+  let answered = false;
+  const begun = errorOf(one.begin()).finally(() => { answered = true; });
+  await sleep(LOOK * 4);
+  assert.deepEqual([answered, one.made.length, await one.status()], [false, 0, null]);
+  first.held[0].finish();
+  const { preflop } = await mine;
+  const { code, solve } = await begun;
+  assert.deepEqual([code, solve], ['LAB_OCCUPIED', { solveId: preflop.solveId, kind: 'preflop' }]);
+  // Stopped: at once, and its child is gone before the start has one.
+  const second = heldAdmissions();
+  const two = lab(t, { makeAdmission: second.makeAdmission });
+  await two.begin();
+  await two.solving(1);
+  const next = two.service.preflopSolve({ ...PREFLOP }, () => {});
+  await until(() => second.held.length === 1, 'it is being reckoned');
+  assert.equal((await two.service.libraryStop(() => {})).run.state, 'stopped');
+  assert.deepEqual([two.made[0].ended, two.made.length], [true, 1]);
+  second.held[0].finish();
+  await next;
+  assert.equal(two.made.length, 2);
+  // Closed: the thread and the child are both seen to end, the start is refused, and nothing is made after it.
+  const third = heldAdmissions();
+  const three = lab(t, { makeAdmission: third.makeAdmission });
+  await three.begin();
+  await three.solving(1);
+  const last = errorOf(three.service.preflopSolve({ ...PREFLOP }, () => {}));
+  await until(() => third.held.length === 1, 'it is being reckoned');
+  await three.service.dispose();
+  assert.deepEqual([third.held[0].asked, third.held[0].over, three.made[0].ended], [1, true, true]);
+  assert.match((await last).code, /^LAB_/);
+  await sleep(LOOK * 6);
+  assert.deepEqual([three.made.length, three.service.libraryNeeded()], [1, false]);
 });
 
 test('an analysis has the place from its first solve to its last, and until its solver has gone when it is stopped', async (t) => {
