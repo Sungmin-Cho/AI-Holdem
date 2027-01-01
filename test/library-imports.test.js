@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { packId, packItems } from '../tools/library-pack.js';
 import { createLibraryStore, fileBytes } from '../tools/library-store.js';
+import { LIBRARY_LIMITS } from '../training/solver/library/item.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { madeUpItem, presetItem } from './helpers/library-item.mjs';
 
@@ -38,6 +39,15 @@ test('a file is kept as it came, under the name its bytes give; the same file tw
   assert.equal(store.keepImport(OTHER), OTHER_ID);
   assert.deepEqual(store.imports().map(({ id }) => id), [OTHER_ID, ID], 'the latest first');
   assert.equal(store.read(A.hash), null, 'what came is no item of this computer');
+});
+
+test('a file larger than any one item is kept and read like any other', () => {
+  const { store } = fresh();
+  // (Whether it is a library is asked before: here it is only bytes.)
+  const large = Buffer.alloc(3 * 1024 * 1024, 7);
+  assert.ok(large.length > fileBytes(content) && large.length > LIBRARY_LIMITS.contentBytes);
+  assert.equal(store.keepImport(large), packId(large));
+  assert.ok(store.readImport(packId(large)).equals(large));
 });
 
 test('they are told the latest first, whatever they are called, and those of one time by their names', () => {

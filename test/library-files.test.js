@@ -20,8 +20,8 @@ import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 const root = createOwnedTempDir('library-files');
 const BASE = bundleItems(bundleOf('base'), labChart).slice(0, 2);
 const [ICM] = bundleItems(bundleOf('icm-20'), labChart);
-// One whose ranges come from other charts than theirs.
-const FAR = bundleItems(bundleOf('base'), labChart).find(({ spec }) => !spec.source.spotKeys.some((key) => [...BASE, ICM].some((item) => item.spec.source.spotKeys.includes(key))));
+// One whose ranges come from other charts than theirs, and from more of them: three.
+const FAR = bundleItems(bundleOf('base'), labChart).find(({ spec }) => spec.source.spotKeys.length === 3 && !spec.source.spotKeys.some((key) => [...BASE, ICM].some((item) => item.spec.source.spotKeys.includes(key))));
 const CONTENTS = new Map([...BASE, ICM, FAR].map((item, at) => [item.hash, madeUpItem(item, { seed: at + 1 })]));
 const errorOf = async (of) => { try { await (typeof of === 'function' ? of() : of); } catch (error) { return error; } throw new Error('nothing was refused'); };
 // (A path from one drive to another is no relative one: on Windows the temporary folder may be on another than the tests.)
@@ -356,6 +356,11 @@ test('the command as it is run: what it says is its output, and a refusal goes w
   const run = (...args) => { const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL('../tools/solver-library.js', import.meta.url)), ...args], childSpawnOptions({ encoding: 'utf8', timeout: 60_000 })); return [status, stdout, stderr]; };
   assert.deepEqual(run('verify', it.file), [0, '항목 3개가 모두 온전합니다. 값이 맞는지는 다시 풀어 보아야 압니다.\n', '']);
   assert.deepEqual(run('verify', text), [1, '', '받지 않았습니다: 이 프로그램의 라이브러리 파일이 아닙니다.\n']);
+  // (Each with as few words as it takes: what is refused here is refused before any library is looked at.)
+  assert.deepEqual(run('import', text), [1, '', '받지 않았습니다: 이 프로그램의 라이브러리 파일이 아닙니다.\n']);
+  const [end, out, said] = run('export', 'none', path.join(it.out, 'new'), it.store);
+  assert.deepEqual([end, out], [1, '']);
+  assert.match(said, /^그런 묶음이 없습니다/);
   const [status, , usage] = run('verify', text, text);
   assert.equal(status, 2);
   for (const command of ['plan', 'status', 'verify [<file>]', 'flop-sets', "export <bundle | all> <file> '/abs/store'", 'import <file>']) assert.ok(usage.includes(command), command);
