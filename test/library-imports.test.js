@@ -159,32 +159,7 @@ test('a disk that refuses leaves nothing behind', () => {
   assert.deepEqual([blind.imports(), blind.used()], [[], { items: 0, imports: 0, bytes: 0 }]);
 });
 
-test('a file that comes again takes no room but what it lacks, and one put there as room is made is not the old one', () => {
-  const { dir, store } = fresh();
-  store.keepImport(PACK);
-  store.write(B.hash, madeUpItem(B));
-  const all = { has: () => true };
-  const full = store.used().bytes;
-  assert.equal(store.makeRoom({ keep: all, hash: ID, incoming: PACK.length, maxBytes: full }), true, 'it is there already');
-  assert.equal(store.makeRoom({ keep: all, hash: ID, incoming: PACK.length, maxBytes: full - 1 }), false);
-  assert.equal(store.makeRoom({ keep: all, hash: OTHER_ID, incoming: OTHER.length, maxBytes: full }), false, 'another is not');
-  // The oldest is a damaged one, and comes again after the files were listed: what is there then is the newest, and another goes.
-  for (const [what, file, put, there] of [
-    ['a file', fileOf(dir, ID), () => store.keepImport(PACK), () => store.readImport(ID) !== null],
-    ['an item', path.join(dir, 'v1', 'items', B.hash.slice(0, 2), `${B.hash}.bin`), () => store.write(B.hash, madeUpItem(B)), () => store.read(B.hash) !== null]]) {
-    store.keepImport(OTHER);
-    aged(fileOf(dir, OTHER_ID), 30);
-    fs.writeFileSync(file, 'damaged');
-    aged(file, 60);
-    let listed = false;
-    // (Both folders are listed when the last of them is.)
-    const meanwhile = { ...fs, readdirSync: (at, ...how) => fs.readdirSync(at, ...how), lstatSync: (at, ...how) => { const stat = fs.lstatSync(at, ...how); if (!listed && at === fileOf(dir, [ID, OTHER_ID].sort()[1])) { listed = true; put(); } return stat; } };
-    createLibraryStore({ dir, fsApi: meanwhile }).makeRoom({ keep: new Set(), incoming: 1, maxBytes: 1 + store.used().bytes - 1 });
-    assert.deepEqual([listed, there(), store.readImport(OTHER_ID)], [true, true, null], what);
-  }
-});
-
-test('imported files count within the limit and go by age like items, whole; those of a set never do', () => {
+test('imported files count within the limit and are never removed for it: what this machine solved goes, and can be solved again', () => {
   const sizes = { pack: PACK.length, item: fileBytes(content) };
   const setup = () => {
     const at = fresh();
@@ -193,18 +168,15 @@ test('imported files count within the limit and go by age like items, whole; tho
     aged(path.join(at.dir, 'v1', 'items', A.hash.slice(0, 2), `${A.hash}.bin`), 30);
     return at;
   };
-  const left = ({ store }) => [store.readImport(ID) !== null, store.read(A.hash) !== null];
-  const all = setup();
-  assert.equal(all.store.makeRoom({ keep: new Set(), incoming: 10, maxBytes: sizes.pack + sizes.item + 10 }), true);
-  assert.deepEqual(left(all), [true, true], 'to the byte');
-  assert.equal(all.store.makeRoom({ keep: new Set(), incoming: 11, maxBytes: sizes.pack + sizes.item + 10 }), true);
-  assert.deepEqual(left(all), [false, true], 'the older one');
-  const newer = setup();
-  aged(fileOf(newer.dir, ID), 5);
-  assert.equal(newer.store.makeRoom({ keep: new Set(), incoming: 0, maxBytes: sizes.pack }), true);
-  assert.deepEqual(left(newer), [true, false]);
-  const kept = setup();
-  aged(fileOf(kept.dir, ID), 5);
-  assert.equal(kept.store.makeRoom({ keep: new Set([A.hash]), incoming: 0, maxBytes: sizes.item }), true);
-  assert.deepEqual(left(kept), [false, true]);
+  const both = sizes.pack + sizes.item;
+  for (const [what, asked, room, left] of [
+    ['to the byte', { incoming: 10, maxBytes: both + 10 }, true, [true, true]],
+    ['one more: the item goes, though the file came first', { incoming: 11, maxBytes: both + 10 }, true, [true, false]],
+    ['the file alone is too much', { incoming: 1, maxBytes: sizes.pack }, false, [true, false]],
+    ['what is to be replaced is an item, whatever a file is called', { hash: ID, incoming: 0, maxBytes: sizes.item }, false, [true, false]],
+    ['and is not counted', { hash: A.hash, incoming: sizes.item, maxBytes: both }, true, [true, true]]]) {
+    const { store } = setup();
+    assert.equal(store.makeRoom({ keep: new Set(), ...asked }), room, what);
+    assert.deepEqual([store.readImport(ID) !== null, store.read(A.hash) !== null], left, what);
+  }
 });

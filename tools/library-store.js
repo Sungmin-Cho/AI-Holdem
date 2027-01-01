@@ -5,7 +5,7 @@
 //   <libraryDir()>/v1/items/<first two characters of the hash>/<hash>.bin
 //   'P8L1', the hash (32 bytes), the SHA-256 of the content (32), the content's length (u32 LE), the content (item.js encodeItem)
 //   <libraryDir()>/v1/imports/<the SHA-256 of its bytes>.p8lx
-//   a library somebody solved elsewhere (tools/library-pack.js), as it came: never mixed with the items, and removed only whole
+//   a library somebody solved elsewhere (tools/library-pack.js), as it came: never mixed with the items, and removed only by whoever put it there
 //
 // Nothing outside the folder is read, written or removed: a name is made of a hash alone, the folders above it are used only while each is
 // a folder and not a link, and what is read is a plain file. A read writes nothing: what is not whole
@@ -92,7 +92,7 @@ export function readPlain(file, most, fsApi = fs) {
  *   write(hash, content)  whether a whole item stood at the address when this was done. One that is there already stays. Throws nothing.
  *   makeRoom({ keep, hash, incoming, maxBytes })  removes the items written longest ago, but none in the Set `keep`, until `incoming` bytes
  *                         more are within `maxBytes`; false when they cannot be. What stands at `hash` is about to be replaced: it is
- *                         neither counted nor removed. Imported files count too, and go like items do.
+ *                         neither counted nor removed. Imported files count too, and stay: they cannot be solved again.
  *   imports()             the imported files there are, [{ id, size, at, stamp }] (`at`: when it came, ms since the epoch; `stamp`: as of an item),
  *                         the latest first. Throws nothing.
  *   readImport(id)        the bytes of one, or null when there is none that is as it came. Throws nothing.
@@ -178,17 +178,17 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
     } catch { /* as with an item */ }
     return readImport(id) === null ? null : id;
   }
-  /** The files named as imported ones: { hash, file, size, at, stamp }, `hash` being the id. */
+  /** The files named as imported ones: { id, size, at, stamp }. */
   function packs() {
     if (!importLevels.every(isFolder)) return [];
     return fsApi.readdirSync(imported).flatMap((name) => {
       const id = name.slice(0, -5);
       if (!isHash(id) || path.join(imported, name) !== importOf(id)) return [];
-      try { const stat = fsApi.lstatSync(importOf(id)); return stat.isFile() ? [{ hash: id, file: importOf(id), size: stat.size, at: stat.mtimeMs, stamp: [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join() }] : []; } catch { return []; /* gone meanwhile */ }
+      try { const stat = fsApi.lstatSync(importOf(id)); return stat.isFile() ? [{ id, size: stat.size, at: stat.mtimeMs, stamp: [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join() }] : []; } catch { return []; /* gone meanwhile */ }
     });
   }
   function imports() {
-    try { return packs().map(({ hash: id, size, at, stamp: seen }) => ({ id, size, at, stamp: seen })).sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : 1)); } catch { return []; }
+    try { return packs().sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : 1)); } catch { return []; }
   }
 
   /** The files named as items: { hash, file, size, at }. They are not opened: whatever is so named here is the library's. */
@@ -212,13 +212,12 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
 
   function makeRoom({ keep, hash, incoming, maxBytes = LIBRARY_STORE.maxBytes }) {
     try {
-      const found = [...files(), ...packs()].filter((item) => item.hash !== hash);
-      let bytes = incoming + found.reduce((sum, { size }) => sum + size, 0);
-      for (const { file, size, at, hash: old } of found.sort((a, b) => a.at - b.at)) {
+      const found = files().filter((item) => item.hash !== hash);
+      let bytes = incoming + [...found, ...packs()].reduce((sum, { size }) => sum + size, 0);
+      for (const { file, size, hash: old } of found.sort((a, b) => a.at - b.at)) {
         if (bytes <= maxBytes) break;
         if (keep.has(old)) continue;
-        // (One that was put there since they were listed is not the old one.)
-        try { if (fsApi.lstatSync(file).mtimeMs !== at) continue; fsApi.unlinkSync(file); } catch (error) { if (error?.code !== 'ENOENT') continue; }
+        try { fsApi.unlinkSync(file); } catch (error) { if (error?.code !== 'ENOENT') continue; }
         bytes -= size;
       }
       return bytes <= maxBytes;

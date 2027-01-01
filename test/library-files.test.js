@@ -176,6 +176,23 @@ test('the path is taken as the system takes it: from the folder the command is i
   assert.deepEqual([fs.readdirSync(path.join(root, 'far')).sort(), it.left().sort()], [['sub', 'up.p8lx'], ['library.p8lx', 'link']]);
 });
 
+test('the store is the one the system finds by that name: its gate is asked, its views are recorded, and nothing is put into it', { skip: process.platform === 'win32' }, async () => {
+  const it = setting();
+  const [near, far] = ['near', 'far-off'].map((name) => path.join(root, name));
+  for (const folder of [path.join(near, 'store', '.training'), path.join(far, 'store', '.training'), path.join(far, 'side')]) fs.mkdirSync(folder, { recursive: true });
+  fs.symlinkSync(path.join(far, 'side'), path.join(near, 'link'));
+  const storeDir = `${near}/link/../store`;
+  const run = path.join(far, 'store', '.training', 'drill-session.json');
+  fs.writeFileSync(run, JSON.stringify(openRun()));
+  assert.equal((await errorOf(it.take({ storeDir }))).code, 'GRID_LOCKED');
+  fs.unlinkSync(run);
+  assert.equal((await errorOf(it.take({ storeDir, file: path.join(far, 'store', 'library.p8lx') }))).code, 'LIBRARY_FILE_IN_STORE');
+  const inside = (store) => fs.readdirSync(path.join(store, 'store', '.training')).filter((name) => name.startsWith('grid-exposure'));
+  assert.deepEqual([it.left(), inside(near), inside(far)], [[], [], []]);
+  await it.take({ storeDir });
+  assert.deepEqual([it.left(), inside(near), inside(far).length > 0], [['library.p8lx'], [], true]);
+});
+
 test('a place where no file can be put is said to be that, and nothing is left there', async () => {
   const it = setting();
   const plain = path.join(root, 'plain');
@@ -270,6 +287,14 @@ test('verify holds an imported file to what this machine solved itself, number f
   turned.library.write(ICM.hash, theirs[2][1]);
   const back = turned.library.keepImport(packItems([[ICM.hash, CONTENTS.get(ICM.hash)]]));
   assert.deepEqual(verifyLibrary({ store: turned.library }).imports, [{ id: back, items: 1, whole: true, same: 0, other: 1 }]);
+  // The same mixes and values, and only how the solve ended is another.
+  for (const end of [{ gapShare: 0.0027 }, { iterations: 140 }]) {
+    const one = setting({ items: [ICM] });
+    const other = madeUpItem(ICM, { seed: 3, ...end });
+    assert.deepEqual(other.nodes, CONTENTS.get(ICM.hash).nodes);
+    one.library.keepImport(packItems([[ICM.hash, other]]));
+    assert.deepEqual(verifyLibrary({ store: one.library }).imports.map(({ same, other: odd }) => [same, odd]), [[0, 1]], JSON.stringify(end));
+  }
   const said = async () => (await filesLines('verify', [], { dir: it.dir }))[1];
   assert.equal(await said(), `가져온 파일 ${id.slice(0, 12)}: 항목 3개가 모두 온전합니다. 이 컴퓨터도 푼 2개 가운데 1개의 값이 같습니다. 다른 1개는 어느 쪽인가 틀렸습니다.`);
   // An item of its own that is broken is nothing to hold it to.

@@ -1249,6 +1249,28 @@ test('where the values were solved is said with them, though nothing came from e
   assert.match(page.view(), /반복 \d+번\. 이 컴퓨터에서 푼 것으로 냈습니다/);
 });
 
+test('a service that knows of no files from elsewhere says nothing of them, and is asked for none', async (t) => {
+  const svc = libraryService();
+  for (const id of [OTHER, 'btn-bb-srp-100-light']) svc.lib.fill(id, 25);
+  for (const [route, more] of [['library', 'imports'], ['library-report', 'from'], ['library-flop', 'from']]) {
+    const own = svc.answers[`/api/lab/${route}`];
+    svc.answers[`/api/lab/${route}`] = async (...asked) => { const told = { ...await own(...asked) }; assert.ok(Object.hasOwn(told, more), route); delete told[more]; return told; };
+  }
+  const page = await libraryTab(t, { svc });
+  await svc.lib.known();
+  await page.poll();
+  page.$('lib-compare').click();
+  await page.settled();
+  await page.read(OTHER);
+  const { flop } = page.lib().report.report.rows[0];
+  page.cell(`lib:${flop}`).click();
+  await page.settled();
+  assert.ok(page.lib().flop);
+  assert.ok(svc.values().every((asked) => !asked.includes('from')), svc.values().join());
+  assert.equal(svc.values().at(-1), `library-flop?config=${OTHER}&board=${flop}`);
+  assert.match(page.view(), /이 컴퓨터에서 푼 것으로 냈습니다/);
+});
+
 test('a file that is gone takes what was said of it along, a refusal too', async (t) => {
   const svc = libraryService();
   svc.lib.fill(OTHER, 25);

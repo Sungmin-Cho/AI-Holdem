@@ -132,11 +132,12 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
       }
       for (const one of imports) {
         const steps = openImport(one.id);
-        for (let step = steps.next(); ; step = steps.next()) {
-          if (step.done) packs.set(one.id, { stamp: one.stamp, hashes: step.value?.hashes ?? null });
-          await yieldTurn();
+        for (let done = false; !done;) {
           if (closed) return;
-          if (step.done) break;
+          const step = steps.next();
+          ({ done } = step);
+          if (done) packs.set(one.id, { stamp: one.stamp, hashes: step.value?.hashes ?? null });
+          await yieldTurn();
         }
       }
     })().finally(() => { checking = null; });

@@ -11,8 +11,10 @@ import { canonicalJson } from '../shared/decision-observation.js';
 import { BUNDLES, bundleItems, bundleOf } from '../training/solver/library/grid.js';
 
 const coded = (code, message) => Object.assign(new Error(message), { code });
-const all = (value) => ({ has: () => value });
+const everything = { has: () => true };
 const isFolder = (at) => { try { return fs.statSync(at).isDirectory(); } catch { return false; } };
+/** The folder a path leads to as the system takes it (the `..` after a link is over where the link leads), or null. */
+const folderAt = (at) => { try { const real = fs.realpathSync.native(at); return isFolder(real) ? real : null; } catch { return null; } };
 const occupied = () => coded('LIBRARY_FILE_EXISTS', 'there is a file of that name');
 // (No such folder, no right to it, no space on it: to who asked for the file it is one thing.)
 const unwritten = () => coded('LIBRARY_FILE_NOT_WRITTEN', 'the file cannot be put there');
@@ -72,7 +74,7 @@ export function importLibrary({ file, store }) {
   const bytes = readFile(file);
   const known = addresses();
   const items = checkPack(bytes, { isKnown: (hash) => known.has(hash) }).hashes.length;
-  if (!store.makeRoom({ keep: all(true), hash: packId(bytes), incoming: bytes.length })) throw coded('LIBRARY_FULL', 'no room for it');
+  if (store.readImport(packId(bytes)) === null && !store.makeRoom({ keep: everything, incoming: bytes.length })) throw coded('LIBRARY_FULL', 'no room for it');
   const id = store.keepImport(bytes);
   if (id === null) throw coded('LIBRARY_NOT_WRITTEN', 'it could not be written');
   return { id, items };
@@ -85,17 +87,16 @@ export function importLibrary({ file, store }) {
  * command that is ended while it writes leaves a part of the file, which is no library.) LIBRARY_NO_BUNDLE, LIBRARY_NO_STORE,
  * LIBRARY_FILE_EXISTS, LIBRARY_FILE_IN_STORE, LIBRARY_EMPTY and LIBRARY_FILE_NOT_WRITTEN are its own.
  */
-export async function exportLibrary({ storeDir, bundle, file, dir, lockRetries = 20, retryMs = 150, gate = labGate }) {
+export async function exportLibrary({ storeDir: named, bundle, file, dir, lockRetries = 20, retryMs = 150, gate = labGate }) {
   const bundles = bundle === 'all' ? BUNDLES : [bundleOf(bundle)].filter(Boolean);
   if (bundles.length === 0) throw coded('LIBRARY_NO_BUNDLE', 'no such bundle');
   // (A folder no store of this program's is in is not made one: the gate would write its lock into it.)
-  if (!path.isAbsolute(storeDir) || !isFolder(path.join(storeDir, '.training'))) throw coded('LIBRARY_NO_STORE', 'no such store');
+  const storeDir = path.isAbsolute(named) ? folderAt(named) : null;
+  if (storeDir === null || !isFolder(path.join(storeDir, '.training'))) throw coded('LIBRARY_NO_STORE', 'no such store');
   const library = serviceLibrary({ storeDir, dir });
   if (library === null) throw coded('LIBRARY_NO_STORE', 'the store and the library are in one another');
-  // (As the system takes the path: the `..` of a link leads to where the link's folder is.)
-  let folder;
-  try { folder = fs.realpathSync.native(path.dirname(file)); } catch { throw unwritten(); }
-  if (!isFolder(folder)) throw unwritten();
+  const folder = folderAt(path.dirname(file));
+  if (folder === null) throw unwritten();
   if (isWithin(folder, storeDir)) throw coded('LIBRARY_FILE_IN_STORE', 'that is in the store');
   const target = path.join(folder, path.basename(file));
   const isThere = () => fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined;

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { labChart } from '../tools/drill-cli.js';
 import { PACK_LIMITS, checkPack, checking, openPack, packId, packItems } from '../tools/library-pack.js';
-import { bundleItems, bundleOf } from '../training/solver/library/grid.js';
+import { BUNDLES, bundleItems, bundleOf } from '../training/solver/library/grid.js';
 import { LIBRARY_LIMITS, encodeItem } from '../training/solver/library/item.js';
 import { madeUpItem, packFile as file } from './helpers/library-item.mjs';
 
@@ -16,7 +16,6 @@ const check = (bytes, options = {}) => checkPack(bytes, { isKnown: (hash) => KNO
 function unpack(bytes) { check(bytes); const { hashes, read } = openPack(bytes); return hashes.map((hash) => [hash, read(hash)]); }
 const sum = (bytes) => crypto.createHash('sha256').update(bytes).digest();
 const invalid = (why, item = null) => ({ code: 'LIBRARY_FILE_INVALID', why, item });
-/** A file of these entries [hash, content bytes, length said], with a sum that is right. */
 const entries = () => ITEMS.map(([hash, content]) => [hash, Buffer.from(encodeItem(content))]);
 
 test('what is written is read back, and the same items are the same bytes in whatever order they come', () => {
@@ -90,6 +89,11 @@ test('an item that is none of this library is refused before anything is made of
   const foreign = [second[0], Buffer.from('{"spec":{"spot":'), 16];
   assert.throws(() => check(file([first, foreign, third]), { isKnown: (hash) => hash !== second[0] }), invalid('unknown', 2));
   assert.throws(() => check(file([[first[0], Buffer.from('{}')], foreign]), { isKnown: (hash) => hash !== second[0] }), invalid('unknown', 2), 'and before any other is read');
+});
+
+test('a file may hold all there could be of this library, and no more than is said of it', () => {
+  assert.deepEqual(PACK_LIMITS, { items: 10_000, bytes: 128 * 1024 * 1024 });
+  assert.ok(new Set(BUNDLES.flatMap((bundle) => bundleItems(bundle, labChart).map(({ hash }) => hash))).size <= PACK_LIMITS.items);
 });
 
 test('what it says of its sizes is looked at before anything is made of it', () => {

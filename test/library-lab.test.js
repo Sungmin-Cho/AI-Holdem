@@ -320,6 +320,17 @@ test('a file that came is looked at once, an item at a time with a turn for othe
   made.lab.close();
   await next();
   assert.equal(turns.length, 0);
+  // Closed while an item is: no file is begun.
+  const other = lab(t, { yieldTurn: () => new Promise((resolve) => { turns.push(resolve); }) });
+  other.put(ICM.slice(0, 1));
+  other.store.keepImport(packItems([[ICM[0].hash, madeUpItem(ICM[0])]]));
+  const { readImport } = other.store;
+  let begun = 0;
+  other.store.readImport = (given) => { begun += 1; return readImport(given); };
+  other.lab.overview();
+  other.lab.close();
+  await next();
+  assert.deepEqual([turns.length, begun], [0, 0]);
 });
 
 test('what came from elsewhere is told apart, and is a source of its own: never put together with what this machine solved', async (t) => {
