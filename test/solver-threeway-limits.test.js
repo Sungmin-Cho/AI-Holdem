@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
-import { THREEWAY_CLASSES, THREEWAY_DEADLINES, THREEWAY_FASTEST, THREEWAY_ICM_FACTOR, THREEWAY_SPEEDUP, admitThreeway, threewayClass, threewayEstimate, threewayHands, threewayMostEnds, threewayTaken } from '../training/solver/threeway-limits.js';
+import { THREEWAY_CLASSES, THREEWAY_DEADLINES, THREEWAY_FASTEST, THREEWAY_ICM_FACTOR, THREEWAY_SPEEDUP, admitThreeway, threewayClass, threewayEstimate, threewayHands, threewayMostEnds, threewayPlan, threewayTaken } from '../training/solver/threeway-limits.js';
 import { estimateThreewayBytes } from '../training/solver/threeway-split.js';
 import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES, threewayShape } from '../training/solver/threeway-tree.js';
@@ -144,6 +144,52 @@ test('a size that was not solved is refused and its time is said to be at least 
     }
     assert.equal(threewayEstimate(spot, { threads: 5 }).solveBound, threewayTaken({ street, tree, ends: spot.layout.ends, hands: handsIn(spot) }) ? 'about' : 'at-least');
   }
+});
+
+test('a spot with a side pot is played for it where that tree is solved, without it where only that one is, and never by the machine', () => {
+  const RANGES = [{ AA: 1, QJs: 0.3 }, { JTs: 0.2, KQs: 1 }, { 88: 1, A9s: 0.6 }];
+  const asked = (stacks, change = {}) => ({ schemaVersion: 1, kind: 'threeway', street: 'turn', board: BOARD.slice(0, 4), pot: 9, stacks, ranges: RANGES, tree: 'small', line: null, observed: null, ...change });
+  const exactly = (spec) => ({ ...spec, schemaVersion: 2, sidePot: 'exact' });
+  const [near, far] = [[16.5, 17.5, 17.5], [7.5, 17.5, 37.5]];
+  const [exact, capped] = [exactly(asked(near)), asked(near)].map((spec) => prepareThreewaySpot(spec));
+  const wide = prepareThreewaySpot(exactly(asked(far)));
+  const hands = handsIn(exact);
+  assert.ok(exact.layout.ends > capped.layout.ends && hands === handsIn(capped));
+  // What is solved of each kind: nothing, such a tree for one hand less, such a tree for these hands.
+  const size = (maxEnds, room) => [{ maxEnds, maxWork: maxEnds * (hands - 2 + room), nanos: 90, iterations: 80, measured: true }];
+  const classes = (without, withOne, ends = exact.layout.ends) => ({ turn: { small: without === 0 ? [] : size(capped.layout.ends, without) }, sidePots: { turn: { small: withOne === 0 ? [] : size(ends, withOne) } } });
+  const kind = (spec, table) => { const { spec: made, spot } = threewayPlan(spec, table); assert.equal(spot.description, JSON.stringify(made)); return [made.schemaVersion, made.sidePot, spot.sidePots, spot.approximate.sidePot]; };
+  const [PLAYED, CAPPED] = [[2, 'exact', true, false], [1, undefined, false, true]];
+  // By what is solved without a side pot (down) and with one (across).
+  const expected = [[PLAYED, PLAYED, PLAYED], [CAPPED, PLAYED, PLAYED], [CAPPED, CAPPED, PLAYED]];
+  for (const without of [0, 1, 2]) for (const withOne of [0, 1, 2]) {
+    const table = classes(without, withOne);
+    for (const spec of [asked(near), exactly(asked(near))]) assert.deepEqual(kind(spec, table), expected[without][withOne], `${without} ${withOne} ${spec.schemaVersion}`);
+    // What it makes is asked again as an edit does, and is the same; whether a solve starts is then what the table says of it.
+    const { spec, spot } = threewayPlan(asked(near), table);
+    assert.deepEqual(threewayPlan(spec, table).spec, spec);
+    const best = Math.max(without, withOne);
+    assert.equal(admit(spot, {}, table).reason, ['threeway-tree', 'threeway-time', null][best], `${without} ${withOne}`);
+  }
+  // Fewer hands are another size: an edit can make the side pot one that is played for, and back.
+  const few = { ...asked(near), ranges: [{ AA: 1 }, { KQs: 1 }, { 88: 1 }] };
+  const tight = classes(2, 1);
+  assert.deepEqual([kind(asked(near), tight), kind({ ...threewayPlan(asked(near), tight).spec, ranges: few.ranges }, tight)], [CAPPED, PLAYED]);
+  assert.deepEqual(kind({ ...threewayPlan(few, tight).spec, ranges: RANGES }, tight), CAPPED);
+  // More than a big blind of a side pot is played for or refused: there is no game without it to fall back on.
+  for (const withOne of [0, 1, 2]) {
+    const table = classes(2, withOne, wide.layout.ends);
+    assert.deepEqual(kind(asked(far), table), PLAYED);
+    assert.equal(admit(threewayPlan(asked(far), table).spot, {}, table).reason, ['threeway-tree', 'threeway-time', null][withOne]);
+  }
+  assert.deepEqual([[16.5, 17.5001, 17.5001], [16.5, 17.5, 17.5], [16.5, 16.5001, 30]].map((stacks) => kind(asked(stacks), classes(2, 0))[0]), [2, 1, 1]);
+  // Without a side pot it is the spot it always was, whatever is solved with one.
+  for (const stacks of [[17.5, 17.5, 17.5], [16.5, 16.5, 17.5]]) for (const table of [classes(0, 2), classes(2, 2), classes(0, 0)]) {
+    assert.deepEqual(kind(asked(stacks), table), [1, undefined, false, false]);
+    assert.equal(threewayPlan(exactly(asked(stacks)), table).spot.description, prepareThreewaySpot(asked(stacks)).description);
+  }
+  // What is no spot is refused as it is everywhere.
+  assert.throws(() => threewayPlan(asked(near, { pot: 0 })), { code: 'SOLVER_SPEC_INVALID' });
 });
 
 test('an estimate that is no time is not compared with a deadline', () => {

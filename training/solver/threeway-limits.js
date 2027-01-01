@@ -10,6 +10,7 @@
 // depends on the board as well, and not every board was tried: a solve that was taken may last longer than was said of it. What
 // runs it stops it at its deadline, short of the target, and the gains say how much each player could still win.
 import { estimateThreewayBytes } from './threeway-split.js';
+import { THREEWAY_SCHEMA_VERSION, THREEWAY_SIDE_POT_VERSION, normalizeThreewaySpot, prepareThreewaySpot } from './threeway-spot.js';
 
 /** How long a solve may last, in ms: what runs it stops it then, whatever it has reached. */
 export const THREEWAY_DEADLINES = Object.freeze({ flop: 1_800_000, turn: 300_000, river: 300_000 });
@@ -92,6 +93,32 @@ export function threewayHands({ street, tree, sidePots, ends }, classes = THREEW
   // Each size has room for more than the one before it.
   const last = sizesOf(classes, { street, tree, sidePots }).findLast(({ maxEnds, measured }) => measured === true && ends <= maxEnds);
   return last === undefined ? 0 : Math.floor(last.maxWork / ends);
+}
+
+/**
+ * Which game the lab makes of a spot somebody asks for, where the stacks leave a side pot: { spec, spot }, its normal form and what a solve of
+ * it is made of (threeway-spot.js). The side pot is played for (version 2) where that tree is of a size that is solved for so many hands. Where
+ * it is not, and the game without it (version 1, which is there up to 1 BB of a side pot) comes nearer to being taken, it is that one, and its
+ * `approximate` says so. Where neither is taken it is the one whose tree would be, for fewer hands, and else the one with its side pot:
+ * admitThreeway then says why not. Without a side pot there is one game, and no choice.
+ *
+ * It reads the trees, the hands and the sizes alone: not the workers, the memory or a game being played, on which the same request would be
+ * another game from one time to the next. Which version `asked` has does not matter, so edited ranges go through it again as the spot itself did.
+ */
+export function threewayPlan(asked, classes = THREEWAY_CLASSES) {
+  const { sidePot: _said, ...fields } = asked;
+  const made = (version) => { const spec = normalizeThreewaySpot({ ...fields, ...version }); return { spec, spot: prepareThreewaySpot(spec) }; };
+  const exact = made({ schemaVersion: THREEWAY_SIDE_POT_VERSION, sidePot: 'exact' });
+  if (!exact.spot.sidePots) return exact;
+  let capped;
+  try { capped = made({ schemaVersion: THREEWAY_SCHEMA_VERSION }); } catch (error) { if (error.reason === 'side-pot') return exact; throw error; }
+  // 2: taken; 1: its tree is, for fewer hands; 0: no such tree is.
+  const near = ({ spot }) => {
+    const shape = { street: spot.street, tree: spot.tree, sidePots: spot.sidePots, ends: spot.layout.ends };
+    const hands = spot.hands.reduce((sum, h) => sum + h.c1.length, 0);
+    return threewayTaken({ ...shape, hands }, classes) ? 2 : threewayHands(shape, classes) > 0 ? 1 : 0;
+  };
+  return near(capped) > near(exact) ? capped : exact;
 }
 
 /**
