@@ -157,7 +157,7 @@ test('nothing is put into the store, by whatever name it is called', async () =>
   places.push(path.join(it.store, 'deep', 'er', 'library.p8lx'));
   // (Nor into the library's own folder, where one of these names would be taken for an item of it, and go when room is made.)
   places.push(path.join(it.dir, 'mine.p8lx'), path.join(it.dir, 'v1', 'items', ICM.hash.slice(0, 2), `${ICM.hash.slice(0, 2)}${'0'.repeat(62)}.bin`));
-  if (process.platform !== 'win32') { fs.symlinkSync(training, path.join(it.out, 'link')); places.push(path.join(it.out, 'link', 'library.p8lx'), `${it.out}/link/../library.p8lx`); }
+  if (process.platform !== 'win32') { fs.symlinkSync(training, path.join(it.out, 'link')); fs.symlinkSync(it.store, path.join(it.out, 'side')); places.push(path.join(it.out, 'link', 'library.p8lx'), `${it.out}/link/../library.p8lx`, `${it.out}/side/../library/mine.p8lx`); }
   for (const file of places) assert.equal((await errorOf(it.take({ file }))).code, 'LIBRARY_FILE_IN_STORE', file);
   assert.deepEqual([it.views(), fs.readdirSync(training).filter((name) => /p8lx|session|exposures/.test(name)), fs.existsSync(places[0])], [[], [], false]);
   // Beside it is not in it.
@@ -176,6 +176,9 @@ test('the path is taken as the system takes it: from the folder the command is i
   fs.symlinkSync(far, path.join(it.out, 'link'));
   await filesLines('export', ['all', `${it.out}/link/../up.p8lx`, it.store], { dir: it.dir });
   assert.deepEqual([fs.readdirSync(path.join(root, 'far')).sort(), it.left().sort()], [['sub', 'up.p8lx'], ['library.p8lx', 'link']]);
+  // (Here a name may end in what parts folders elsewhere.)
+  await it.take({ file: `${it.out}/odd\\` });
+  assert.ok(it.left().includes('odd\\'));
 });
 
 test('the store is the one the system finds by that name: its gate is asked, its views are recorded, and nothing is put into it', { skip: process.platform === 'win32' }, async () => {

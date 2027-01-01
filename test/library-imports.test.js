@@ -56,7 +56,7 @@ test('a file that is cut off while it is read is not there, though what is missi
   const id = store.keepImport(bytes);
   assert.ok(store.readImport(id).equals(bytes));
   let cut = false;
-  const cutting = { ...fs, readSync: (...given) => { if (!cut) { cut = true; fs.truncateSync(fileOf(dir, id), bytes.length - 2); } return fs.readSync(...given); } };
+  const cutting = { ...fs, readSync: (...given) => { if (!cut) { fs.truncateSync(fileOf(dir, id), bytes.length - 2); cut = true; } return fs.readSync(...given); } };
   assert.equal(createLibraryStore({ dir, fsApi: cutting }).readImport(id), null);
   assert.equal(cut, true);
 });
