@@ -2151,12 +2151,13 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     try { result = decodeResult(bytes); } catch { result = null; }
     if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, seats: entry.request.seats, utility: entry.utility })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }
     const seen = {};
-    const written = writeCachedResult(entry.specHash, bytes, { seen, ...cacheOptions() });
+    writeCachedResult(entry.specHash, bytes, { seen, ...cacheOptions() });
     keepResult(entry.specHash, result);
     const { nodeLosses } = answer;
     if (nodeLossesOk(nodeLosses, result.nodes.length)) {
       preLosses.set(result, nodeLosses);
-      if (written) writeCachedNodeLosses(entry.specHash, nodeLosses, { resultSha256: seen.sha256, ...cacheOptions() });
+      // (a result that was not written has told no hash: nothing is written for it)
+      writeCachedNodeLosses(entry.specHash, nodeLosses, { resultSha256: seen.sha256, ...cacheOptions() });
     }
     void endPreflop(entry, 'done');
   }

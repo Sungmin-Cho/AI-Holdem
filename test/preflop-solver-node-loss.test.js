@@ -100,6 +100,26 @@ test('one deal, all-in or fold, valued by hand: 0.25 BB for the small blind, 3 B
   assert.ok(Math.abs(ownReach[2 + 1] * cfMass[2 + 1] - 0.5) <= 1e-15);
 });
 
+test('actions worth the same, whose mix rounds above them, lose nothing: never less than 0', () => {
+  // 16 BB each, no ante: the big blind's call is worth exactly its fold, -1 BB
+  const source = {
+    players: 2, classes: 2, rankVectors: PAIR_RANKS, cardModel: 'toy', stdErrBound: 0, weight: (a, b) => (a === 0 && b === 1 ? 1 : 0), outcomes: () => [0.53125, 0, 0.46875],
+  };
+  const { spec, tables } = resolveSpec({ schema: 1, seats: 2, stacks: [1600, 1600], ante: 0, tree: { shape: 'pushfold', caps: [2, 2, 2, 2] }, eqr: 'none', maxIterations: 1, gainTarget: 1e-12 });
+  const model = jointModel(2, { pair: source });
+  let above = 0;
+  for (let k = 1; k < 97; k += 1) {
+    const mix = [k / 97, 1 - k / 97];
+    const { nodeLosses, edgeValues } = evaluateProfile(spec, tables, model, profileOf(buildTree(spec, tables), 2, (node, c, i) => (node.seat === 0 ? [0.3, 0.7][i] : mix[i])));
+    const [fold, call] = [edgeValues[2 * 2 + 1], edgeValues[3 * 2 + 1]];
+    assert.equal(fold, call);
+    if (mix[0] * fold + mix[1] * call > fold) above += 1;
+    // (a mix that rounds below them may leave its last bits)
+    assert.ok(nodeLosses[1] >= 0 && nodeLosses[1] <= 1e-15, `${k}: ${nodeLosses[1]}`);
+  }
+  assert.ok(above > 0, 'some mix rounds above');
+});
+
 test('it is this decision alone: where the seat decides again, its first decision loses less than the seat would gain in all', () => {
   const { spec, tables } = icmSpec({ stacks: [10000, 10000], maxIterations: 7 });
   const solver = createPreflopSolver(spec, tables, two.model());
@@ -178,6 +198,22 @@ test('an answer without the sums, or with something else in their place, costs t
       assert.equal(sha(encodeResult(await solver.result())), bytes, name);
     } finally { await solver.close(); }
   }
+});
+
+test('the sums are asked for one operation at a time, as the result is: while the workers compute they are refused, and the solve goes on', async () => {
+  const { spec, tables } = PARTS();
+  const solver = await createPreflopWorkerSolver({ spec, tables, model: four.model({ shared: true, icm: true }), threads: 2, createWorker: fakeWorkerFactory() });
+  try {
+    const stepping = solver.step(30);
+    await assert.rejects(solver.nodeLosses(), (error) => error.code === 'PREFLOP_BUSY');
+    await stepping;
+    assert.ok(await solver.nodeLosses() instanceof Float64Array);
+  } finally { await solver.close(); }
+  const given = new AbortController();
+  const local = await createPreflopWorkerSolver({ spec, tables, model: four.model({ icm: true }), threads: 0, signal: given.signal });
+  await local.step(30);
+  given.abort();
+  await assert.rejects(local.nodeLosses(), (error) => error.code === 'PREFLOP_CLOSED');
 });
 
 test('a calculation of the sums that throws, in a unit or outside the units, costs the sums alone', () => {

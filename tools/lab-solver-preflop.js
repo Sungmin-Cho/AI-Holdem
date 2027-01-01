@@ -249,7 +249,6 @@ function localSolver({ prep, estimate, signal }) {
     async nodeLosses() {
       if (signal?.aborted) onAbort();
       if (failure) throw refusal();
-      if (state !== 'ready') throw coded('PREFLOP_BUSY', 'another operation is running');
       return gatherLosses(prep.tree, core);
     },
     /** The typed-array bytes this thread holds (the root part, every unit, the shared arrays, the class weights, the plan). */

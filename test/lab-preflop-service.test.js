@@ -2173,6 +2173,13 @@ test('#626: losses that cannot be written, cannot be read or are broken on the d
   const alone = await again(cache);
   assert.ok(silent(alone));
   assert.deepEqual(alone, without(held));
+  // the result cannot be written and they could be: there is no file of losses without its result
+  const barred = fresh('cache');
+  fs.mkdirSync(path.join(barred, 'preflop'), { recursive: true });
+  fs.writeFileSync(path.join(barred, 'preflop', 'v1'), 'in the way');
+  const other = lab(t, { preflopCacheDir: barred });
+  assert.deepEqual(await nodesOf(other, await solvedOn(other)), held);
+  assert.deepEqual([cacheFiles(barred), lossFiles(barred)], [[], []]);
   // on a folder that has both: broken, cut short, not to be read (a folder in its place), then gone
   const kept = lab(t);
   await solvedOn(kept);
