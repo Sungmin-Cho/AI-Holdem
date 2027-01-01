@@ -22,21 +22,22 @@ export const nodeLossFileOf = (hash, options) => contentFileOf(NODE_LOSSES, hash
 /** Keeps the losses of the result of that spec hash whose bytes have that SHA-256: true when the file is in place. Never throws. */
 export function writeCachedNodeLosses(hash, losses, { resultSha256, ...options } = {}) {
   if (!isSha(resultSha256) || !nodeLossesOk(losses, losses?.length)) return false;
-  let content;
   try {
-    content = Buffer.alloc(SHA_BYTES + losses.length * 8);
+    const content = Buffer.alloc(SHA_BYTES + losses.length * 8);
     content.write(resultSha256, 0, 'hex');
     losses.forEach((loss, k) => content.writeDoubleLE(loss, SHA_BYTES + k * 8));
-  } catch { return false; }
-  return writeContent(NODE_LOSSES, hash, content, options);
+    return writeContent(NODE_LOSSES, hash, content, options);
+  } catch { return false; /* (whatever it was: the result they go with is in place) */ }
 }
 
 /** The losses kept for the result of that spec hash whose bytes have that SHA-256, of `nodes` nodes, or null. Never throws. */
 export function readCachedNodeLosses(hash, { resultSha256, nodes, ...options } = {}) {
-  return readContent(NODE_LOSSES, hash, (bytes) => {
-    const content = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    if (content.length !== SHA_BYTES + nodes * 8 || content.toString('hex', 0, SHA_BYTES) !== resultSha256) return null;
-    const losses = Float64Array.from({ length: nodes }, (_, k) => content.readDoubleLE(SHA_BYTES + k * 8));
-    return nodeLossesOk(losses, nodes) ? losses : null;
-  }, options);
+  try {
+    return readContent(NODE_LOSSES, hash, (bytes) => {
+      const content = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      if (content.length !== SHA_BYTES + nodes * 8 || content.toString('hex', 0, SHA_BYTES) !== resultSha256) return null;
+      const losses = Float64Array.from({ length: nodes }, (_, k) => content.readDoubleLE(SHA_BYTES + k * 8));
+      return nodeLossesOk(losses, nodes) ? losses : null;
+    }, options);
+  } catch { return null; }
 }

@@ -3,7 +3,7 @@
 // this kind's own: the numbers are of the result whose bytes they name.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import crypto, { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { NODE_LOSS_CACHE, nodeLossFileOf, readCachedNodeLosses, writeCachedNodeLosses } from '../tools/preflop-node-loss-cache.js';
@@ -56,9 +56,10 @@ test('numbers that are no losses are neither written nor read back; nor a file b
     assert.equal(writeCachedNodeLosses(KEY, bad, { dir, resultSha256: RESULT }), false, String(bad));
     assert.deepEqual(there(dir), []);
   }
-  for (const sha of [undefined, null, 'd'.repeat(63), 'D'.repeat(64)]) {
+  for (const sha of [undefined, null, 'd'.repeat(63), 'D'.repeat(64), `${RESULT}00`, `00${RESULT}`]) {
     const dir = fresh();
     assert.equal(writeCachedNodeLosses(KEY, LOSSES, { dir, resultSha256: sha }), false, String(sha));
+    assert.deepEqual(there(dir), []);
   }
   assert.equal(writeCachedNodeLosses(KEY, LOSSES), false, 'nothing said of the result');
   // what is too large is not written; nor what cannot be put into bytes, and nothing is thrown
@@ -92,7 +93,7 @@ test('numbers that are no losses are neither written nor read back; nor a file b
   assert.equal(readCachedNodeLosses(KEY, { dir, ...OF }), null, 'cut short');
 });
 
-test('a write or a read that the file system refuses throws nothing and leaves nothing half done', () => {
+test('a write or a read that the file system refuses, or that fails before or after it, throws nothing and leaves nothing half done', (t) => {
   const refused = () => { throw Object.assign(new Error('refused'), { code: 'EACCES' }); };
   for (const step of ['mkdirSync', 'openSync', 'writeSync', 'renameSync']) {
     const dir = fresh();
@@ -103,6 +104,17 @@ test('a write or a read that the file system refuses throws nothing and leaves n
   kept(dir);
   for (const step of ['lstatSync', 'openSync', 'fstatSync', 'readSync']) assert.equal(readCachedNodeLosses(KEY, { dir, ...OF, fsApi: { ...fs, [step]: refused } }), null, step);
   assert.deepEqual([...readCachedNodeLosses(KEY, { dir, ...OF })], [...LOSSES], 'the file is still there');
+  // what the writing and the reading of every kind do outside their own guard: the name of the temporary file, the hash of what was read
+  const empty = fresh();
+  for (const name of ['randomBytes', 'createHash']) {
+    const broken = t.mock.method(crypto, name, refused);
+    assert.equal(writeCachedNodeLosses(KEY, LOSSES, { dir: empty, resultSha256: RESULT }), false, name);
+    if (name === 'createHash') assert.equal(readCachedNodeLosses(KEY, { dir, ...OF }), null, name);
+    assert.ok(broken.mock.callCount() > 0, name);
+    broken.mock.restore();
+  }
+  assert.deepEqual(there(empty), []);
+  assert.deepEqual([...readCachedNodeLosses(KEY, { dir, ...OF })], [...LOSSES]);
 });
 
 test('as many are kept as results, the ones written longest ago go first; the results beside them are neither counted nor touched', () => {

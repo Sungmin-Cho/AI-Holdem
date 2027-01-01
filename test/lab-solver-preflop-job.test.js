@@ -531,7 +531,7 @@ test('#626 the losses of the nodes go beside the bytes of the result, as the run
   const whole = await solved(async () => given);
   assert.deepEqual(Object.keys(whole), ['bytes', 'nodeLosses']);
   assert.deepEqual(whole.nodeLosses, given);
-  // the deadline is the result's: the losses had after it, or on their way as it passes, fail nothing
+  // the deadline is the result's: the losses are asked for after the last look at it, and whatever they take fails nothing
   const late = harness({ steps: 1, nodeLosses: async () => { late.clock.ms += 120_000; return given; } });
   late.begin();
   await late.prepare();
@@ -556,4 +556,22 @@ test('#626 a real two-seat solve in this thread gives the losses of its nodes wi
   assert.equal(sha(bytes), sha(encodeResult(alone.result())));
   assert.deepEqual(nodeLosses, alone.nodeLosses());
   assert.equal(nodeLosses.length, decodeResult(bytes).nodes.length);
+});
+
+test('#626 losses that do not come are waited for only so long: the solve is done without them, and its solver is closed', async () => {
+  assert.equal(PREFLOP_JOB_LIMITS.lossesMs, 5000);
+  const it = harness({ steps: 1, nodeLosses: () => new Promise(() => {}) });
+  it.begin();
+  await it.prepare();
+  const from = performance.now();
+  while (!it.said.some((message) => message.event === 'done')) {
+    assert.ok(performance.now() - from < 15_000, 'it is done');
+    it.solver.waiting?.();
+    await sleep(20);
+  }
+  // (a timer may run a little before its time by another clock)
+  assert.ok(performance.now() - from > 4900, 'they were waited for');
+  assert.equal(it.solver.closed, 1);
+  it.ask(7, 'result');
+  assert.deepEqual(Object.keys(answerTo(it.said, 7).result), ['bytes']);
 });

@@ -177,7 +177,7 @@ test('#626: no number where no average can be had: nobody comes there, next to n
   };
   assert.equal(MIN_REACH, 2.2250738585072014e-308);
   assert.deepEqual(at(0, 0.5, 0), [0, null]);
-  assert.deepEqual(at(1, MIN_REACH / 2, MIN_REACH), [MIN_REACH / 2, null], 'below the smallest normal double');
+  assert.deepEqual(at(1, MIN_REACH - Number.MIN_VALUE, MIN_REACH), [MIN_REACH - Number.MIN_VALUE, null], 'the double below the smallest normal one');
   assert.deepEqual(at(1, MIN_REACH, MIN_REACH * 3), [MIN_REACH, 3]);
   assert.deepEqual(at(1, MIN_REACH, 1e10), [MIN_REACH, null], 'beyond the doubles');
   assert.deepEqual(at(0.5, 0.5, 0.75), [0.25, 3]);

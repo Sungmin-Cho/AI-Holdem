@@ -1892,16 +1892,15 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     pre = null;
     return retire(entry, state);
   }
-  // (#626) What each node's decision of a held result loses by itself, for the results that came with it: kept as long as the result is.
-  const preLosses = new WeakMap();
-  // The results this service holds, by spec hash (the most recent few; one not read for a while is let go of).
-  function keepResult(hash, result) {
+  // The results this service holds, by spec hash (the most recent few; one not read for a while is let go of), each with what its nodes'
+  // decisions lose by themselves (#626), or null for a result that came without.
+  function keepResult(hash, result, losses) {
     const held = preKept.get(hash);
     if (held) clearTimeout(held.timer);
     preKept.delete(hash);
     const timer = setTimeout(() => { if (preKept.get(hash)?.timer === timer) preKept.delete(hash); }, preLimits.keptIdleMs);
     timer.unref?.();
-    preKept.set(hash, { result, timer });
+    preKept.set(hash, { result, losses, timer });
     while (preKept.size > preLimits.kept) {
       const [oldest, { timer: old }] = preKept.entries().next().value;
       clearTimeout(old);
@@ -1914,13 +1913,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
    */
   function finishedResult(hash, identity, seats, utility) {
     const held = preKept.get(hash);
-    if (held) { keepResult(hash, held.result); return held.result; }
+    if (held) { keepResult(hash, held.result, held.losses); return held.result; }
     const read = readCachedSolve(hash, { expect: { identity, seats, utility }, ...cacheOptions() });
     if (read === null) return null;
     const { result, sha256 } = read;
-    keepResult(hash, result);
-    const losses = readCachedNodeLosses(hash, { resultSha256: sha256, nodes: result.nodes.length, ...cacheOptions() });
-    if (losses !== null) preLosses.set(result, losses);
+    keepResult(hash, result, readCachedNodeLosses(hash, { resultSha256: sha256, nodes: result.nodes.length, ...cacheOptions() }));
     return result;
   }
   // A request read (DESIGN §11.1): its refusals are the lab's (an invalid one LAB_SPEC_INVALID; one not taken yet keeps its reason).
@@ -2152,14 +2149,14 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, seats: entry.request.seats, utility: entry.utility })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }
     const seen = {};
     writeCachedResult(entry.specHash, bytes, { seen, ...cacheOptions() });
-    keepResult(entry.specHash, result);
-    if (nodeLossesOk(answer.nodeLosses, result.nodes.length)) {
+    let losses = null;
+    try {
       // (a copy: what came may lie in the memory of the whole message, the result's bytes with it, and is held as long as the result)
-      const nodeLosses = answer.nodeLosses.slice();
-      preLosses.set(result, nodeLosses);
-      // (a result that was not written has told no hash: nothing is written for it)
-      writeCachedNodeLosses(entry.specHash, nodeLosses, { resultSha256: seen.sha256, ...cacheOptions() });
-    }
+      if (nodeLossesOk(answer.nodeLosses, result.nodes.length)) losses = answer.nodeLosses.slice();
+    } catch { /* the result is whole without them */ }
+    keepResult(entry.specHash, result, losses);
+    // (a result that was not written has told no hash: nothing is written for it)
+    if (losses !== null) writeCachedNodeLosses(entry.specHash, losses, { resultSha256: seen.sha256, ...cacheOptions() });
     void endPreflop(entry, 'done');
   }
 
@@ -2931,7 +2928,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       let view;
       // (`ends`, #498 PR-C3: each action says the flop end it leads to besides.)
       // (`reach` and `loss`, #626: only of a result that came with them.)
-      try { view = nodeOf(result, node, record.request.seats, { nodeLosses: preLosses.get(result) ?? null, ...(ends ? { endOf: heldOf(record.request, result).ends.endOf } : {}) }); } catch (error) {
+      try { view = nodeOf(result, node, record.request.seats, { nodeLosses: preKept.get(record.specHash).losses, ...(ends ? { endOf: heldOf(record.request, result).ends.endOf } : {}) }); } catch (error) {
         if (error instanceof RangeError) throw coded('LAB_SPEC_INVALID', 'no such node');
         throw translate(error);
       }

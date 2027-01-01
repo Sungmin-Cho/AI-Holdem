@@ -353,7 +353,7 @@ test('#626: what a node says of itself: its loss, that it is rough from 0.05 as 
   // rough by the number as it is shown: never "0.050BB" without the sentence, nor the sentence beside "0.049BB"
   for (const [loss, shown, rough] of [[0.0494, '0.049', false], [0.0496, '0.050', true], [0.05, '0.050', true]]) assert.deepEqual(say(0.3, loss).lines, [`이 자리의 평균 손실 ${shown}BB`, ...(rough ? [ROUGH] : [])], String(loss));
   // rare by itself, with a small loss and with a large one; one in a million is not under it
-  assert.deepEqual(say(9.9e-7, 0.01).lines, ['이 자리의 평균 손실 0.010BB', RARE]);
+  assert.deepEqual(say(1e-6 * (1 - Number.EPSILON), 0.01).lines, ['이 자리의 평균 손실 0.010BB', RARE]);
   assert.deepEqual(say(1e-20, 2.3).lines, ['이 자리의 평균 손실 2.300BB', ROUGH, RARE]);
   assert.deepEqual(say(1e-6, 0.01).lines, ['이 자리의 평균 손실 0.010BB']);
   // no average can be had: that hardly any hand comes here stands alone, and nothing is explained that is not shown

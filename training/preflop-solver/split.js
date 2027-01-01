@@ -130,11 +130,6 @@ export function classWeights(model, seats) {
   return w;
 }
 
-/** (#626) A part's nodeLosses, or null when they cannot be had: nothing of a solve waits for them, and none fails for them. */
-function lossesOf(part, bb) {
-  try { return part.nodeLosses(bb); } catch { return null; }
-}
-
 /**
  * The units of one holder (this thread or one worker): the answer to a request of the order, for the units it holds.
  * `handle` throws on a request it cannot answer; it never answers part of one.
@@ -158,12 +153,13 @@ export function createHolder(shared, units, { bb }) {
             ownReach: copy(p.nodeOutputs.ownReach),
             cfMass: copy(p.nodeOutputs.cfMass),
             classValue: copy(p.nodeOutputs.classValue),
-            // (of the best-response pass this request follows: nothing has changed its values since)
-            nodeLoss: lossesOf(p, bb),
           });
         }
         return { seq, kind, iteration, units: answers };
       }
+      // (#626) what each node's decision alone loses, asked for once the solve has stopped and its result was given, or never: of the
+      // best-response pass before the result, whose values nothing has changed since
+      if (kind === 'nodeLosses') return { seq, kind, iteration, units: units.map((u) => ({ unit: u, nodeLoss: parts.get(u).nodeLosses(bb) })) };
       const byUnit = new Map(request.units.map((x) => [x.unit, x.inputs]));
       for (const u of units) {
         const p = parts.get(u);
@@ -249,7 +245,7 @@ export function createCore(shared, plan, {
   const weights = classWeights(model, n);
   const bounds = answerBounds(tree);
   const state = {
-    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null, rootNodeLoss: null, clip: null,
+    t: 0, done: false, converged: false, gains: null, ev: null, seq: 0, pages: null, rootStrategySum: null, clip: null,
   };
 
   const request = (kind, iteration) => {
@@ -440,7 +436,6 @@ export function createCore(shared, plan, {
     state.ev = ev;
     state.pages = pages;
     state.rootStrategySum = Float64Array.from(root.S);
-    state.rootNodeLoss = lossesOf(root, bb);
     state.done = true;
     state.converged = ok;
   }

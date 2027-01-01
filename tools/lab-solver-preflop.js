@@ -7,7 +7,7 @@
 //   await solver.step(25);           // { iterations, done, converged }
 //   solver.progress();
 //   await solver.result();           // only once the solve has stopped
-//   await solver.nodeLosses();       // then too: what each node's decision alone loses (#626), or null
+//   await solver.nodeLosses();       // after it: what each node's decision alone loses (#626); one that fails breaks the solver
 //   solver.setActive(1);             // how many workers compute at once, from the next request on
 //   const { confirmed } = await solver.close();   // idempotent; ends again a worker whose end was not seen
 //
@@ -20,7 +20,7 @@ import { Worker } from 'node:worker_threads';
 import { BB } from '../training/preflop-solver/spec.js';
 import { PreflopError } from '../training/preflop-solver/errors.js';
 import {
-  buildResult, copyResult, decompositionOf, gatherLosses, prepareSolve,
+  buildResult, copyResult, decompositionOf, gatherLosses, lossesRequest, prepareSolve,
 } from '../training/preflop-solver/solver.js';
 import {
   createCore, createHolder, planSplit, runAsync, runSync,
@@ -102,9 +102,8 @@ function ownBuffers(reply) {
   const seen = new Set();
   for (const unit of reply.units) {
     if (unit === null || typeof unit !== 'object') return false;
-    for (const [name, value] of Object.entries(unit)) {
-      // (#626: what the decisions lose is no part of the solve: whatever it lies on fails nothing)
-      if (name === 'nodeLoss' || !ArrayBuffer.isView(value)) continue;
+    for (const value of Object.values(unit)) {
+      if (!ArrayBuffer.isView(value)) continue;
       if (!(value.buffer instanceof ArrayBuffer) || seen.has(value.buffer)) return false;
       seen.add(value.buffer);
     }
@@ -248,8 +247,8 @@ function localSolver({ prep, estimate, signal }) {
       });
     },
     async nodeLosses() {
-      if (failure) throw refusal();
-      return gatherLosses(prep.tree, core);
+      const ask = lossesRequest(core);
+      return operate(() => gatherLosses(prep.tree, core, transport.send(ask).units));
     },
     /** The typed-array bytes this thread holds (the root part, every unit, the shared arrays, the class weights, the plan). */
     coordinatorBytes: () => core.root.bytes() + [...holder.parts.values()].reduce((s, p) => s + p.bytes(), 0) + prep.shared.bytes()
@@ -551,7 +550,8 @@ async function workerSolver({
     async nodeLosses() {
       if (ended()) throw refusal();
       if (state !== 'ready') throw coded('PREFLOP_BUSY', 'another operation is running');
-      return gatherLosses(tree, core);
+      const ask = lossesRequest(core);
+      return operate(async () => (await transport.send(ask)).units, (units) => gatherLosses(tree, core, units));
     },
     /** The typed-array bytes each worker holds now (tests compare them with the estimate). */
     workerBytes() {

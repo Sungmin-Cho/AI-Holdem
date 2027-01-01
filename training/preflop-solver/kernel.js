@@ -297,7 +297,7 @@ export function symmetrizeS(model, out) {
  *   leaves()                  end-state, fold and forced-fold values into T, Ts and out
  *   update(t)                 backward pass of iteration t: regrets, strategy sums, sigma; values to the previous edge
  *   measure()                 backward pass of the best response under the average strategy (values T, excess B)
- *   nodeLosses()              right after measure(): per node, what its decision alone loses against the best action per class
+ *   nodeLosses()              after the last measure(): per node, what its decision alone loses against the best action per class
  */
 export function createPart(shared, unitIndex) {
   const {
@@ -1212,7 +1212,7 @@ export function createPart(shared, unitIndex) {
   /**
    * (#626) Per node of this part, over its classes: the seat's own reach times what the best action is worth above the average
    * strategy's mix of them, everything else by the average strategy (big blinds; lab-view.js divides it by the node's reach).
-   * Read from what measure() leaves: T is settled and holds the values under the average strategy, later own decisions too
+   * Read from what the last measure() leaves: T is settled and holds the values under the average strategy, later own decisions too
    * (what the best response makes of those is in B alone).
    */
   function nodeLosses(bb) {

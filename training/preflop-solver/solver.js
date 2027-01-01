@@ -200,17 +200,22 @@ export function buildResult(prep, core, partUsages) {
   };
 }
 
+/** (#626) The request that asks the holders of a stopped core for what the decisions of their units lose (split.js createHolder). */
+export function lossesRequest({ state }) {
+  if (!state.done) throw new PreflopError('PREFLOP_NOT_DONE', 'the solve has not stopped');
+  return { seq: state.seq + 1, kind: 'nodeLosses', iteration: state.t, units: [] };
+}
+
 /**
- * (#626) What each node's decision alone loses, of a stopped core: kernel.js nodeLosses of every part in the tree's order, or null
- * when any part's are missing or not as many doubles as it has nodes. Beside the result and never in it: a key of the result would
+ * (#626) What each node's decision alone loses, of a stopped core, in the tree's order: kernel.js nodeLosses of the root part and of
+ * the units, `units` the holders' answers to lossesRequest in any order. Beside the result and never in it: a key of the result would
  * be in its bytes (result.js encodeResult).
  */
-export function gatherLosses(tree, { state, root }) {
-  if (!state.done) throw new PreflopError('PREFLOP_NOT_DONE', 'the solve has not stopped');
+export function gatherLosses(tree, { root }, units) {
   const out = new Float64Array(tree.nodes.length);
-  const parts = [[root.nodeList, state.rootNodeLoss], ...tree.units.map((unit, u) => [unit.nodes, state.pages[u].nodeLoss])];
-  for (const [nodes, losses] of parts) {
-    if (!(losses instanceof Float64Array) || losses.length !== nodes.length) return null;
+  const of = new Map(units.map(({ unit, nodeLoss }) => [unit, nodeLoss]));
+  for (const [nodes, losses] of [[root.nodeList, root.nodeLosses(BB)], ...tree.units.map((unit, u) => [unit.nodes, of.get(u)])]) {
+    if (!(losses instanceof Float64Array) || losses.length !== nodes.length) throw internal('the losses of a part are not a double for each of its nodes');
     nodes.forEach((k, j) => { out[k] = losses[j]; });
   }
   return out;
@@ -269,7 +274,7 @@ export function createPreflopSolver(spec, tables, model, { exact = false, rank =
     /** What each node's decision alone loses (gatherLosses), once the solve has stopped. */
     nodeLosses() {
       guard();
-      return gatherLosses(prep.tree, core);
+      return gatherLosses(prep.tree, core, transport.send(lossesRequest(core)).units);
     },
     hash: prep.hash,
     tree: prep.tree,

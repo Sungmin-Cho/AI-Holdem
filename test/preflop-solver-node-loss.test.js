@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { BB, resolveSpec } from '../training/preflop-solver/spec.js';
-import { createPreflopSolver, gatherLosses } from '../training/preflop-solver/solver.js';
+import { createPreflopSolver, gatherLosses, lossesRequest } from '../training/preflop-solver/solver.js';
 import { evaluateProfile } from '../training/preflop-solver/profile.js';
 import { independentModel, jointModel } from '../training/preflop-solver/model.js';
 import { buildTree } from '../training/preflop-solver/tree.js';
@@ -158,9 +158,13 @@ test('the sums have the same bits with any number of holders and any order of th
   given.fill(7);
   assert.equal(sha(alone.nodeLosses()), want, 'what is given is the caller\'s');
   for (const [threads, seed] of [[2, 3], [3, 11]]) {
-    const split = splitSolve(spec, tables, four.model({ icm: true }), { threads, arrange: shuffled(seed) });
+    const split = splitSolve(spec, tables, four.model({ icm: true }), { threads });
+    split.step(25);
+    assert.throws(() => lossesRequest(split.core), (error) => error.code === 'PREFLOP_NOT_DONE');
     split.step();
-    assert.equal(sha(gatherLosses(split.prep.tree, split.core)), want, `${threads} holders`);
+    const answers = split.holders.flatMap((holder) => holder.handle(lossesRequest(split.core)).units);
+    assert.equal(answers.length, split.prep.tree.units.length);
+    assert.equal(sha(gatherLosses(split.prep.tree, split.core, shuffled(seed)(answers))), want, `${threads} holders`);
   }
   for (const threads of [0, 1, 3]) {
     const solver = await createPreflopWorkerSolver({ spec, tables, model: four.model({ shared: threads > 0, icm: true }), threads, createWorker: fakeWorkerFactory() });
@@ -174,35 +178,36 @@ test('the sums have the same bits with any number of holders and any order of th
   }
 });
 
-test('an answer without the sums, or with something else in their place, costs the sums alone: the result is whole', async () => {
+test('nothing of the sums is computed or answered before they are asked for, once the result was given; an answer that is not them costs the sums alone', async () => {
   const { spec, tables } = PARTS();
   const alone = createPreflopSolver(spec, tables, four.model({ icm: true }));
   alone.step(30);
   const bytes = sha(encodeResult(alone.result()));
+  const first = (reply) => reply.units.find((unit) => unit.nodeLoss.length > 0);
   const changes = {
-    'none (a thread file of before)': (unit) => { delete unit.nodeLoss; },
-    'one short': (unit) => { unit.nodeLoss = new Float64Array(unit.nodeLoss.length - 1); },
-    'one long': (unit) => { unit.nodeLoss = new Float64Array(unit.nodeLoss.length + 1); },
-    'not doubles': (unit) => { unit.nodeLoss = new Float32Array(unit.nodeLoss.length); },
-    'a plain list': (unit) => { unit.nodeLoss = [...unit.nodeLoss]; },
-    'short, on the memory of another array of the answer': (unit) => { unit.nodeLoss = new Float64Array(unit.cfMass.buffer, 0, 0); },
-    'short, on shared memory': (unit) => { unit.nodeLoss = new Float64Array(new SharedArrayBuffer(0)); },
+    'a thread file of before, which knows no such request': (message) => ({ ...message, type: 'error', code: 'PREFLOP_INTERNAL', message: 'no request kind nodeLosses' }),
+    none: (message) => { delete first(message.reply).nodeLoss; return message; },
+    'one short': (message) => { const unit = first(message.reply); unit.nodeLoss = new Float64Array(unit.nodeLoss.length - 1); return message; },
+    'one long': (message) => { const unit = first(message.reply); unit.nodeLoss = new Float64Array(unit.nodeLoss.length + 1); return message; },
+    'not doubles': (message) => { const unit = first(message.reply); unit.nodeLoss = new Float32Array(unit.nodeLoss.length); return message; },
+    'a unit missing': (message) => { message.reply.units = message.reply.units.filter((unit) => unit !== first(message.reply)); return message; },
   };
   for (const [name, change] of Object.entries(changes)) {
-    let changed = 0;
+    let asked = 0;
     const createWorker = fakeWorkerFactory({
       answer(message) {
-        const unit = message.reply?.kind === 'result' ? message.reply.units.find((x) => x.nodeLoss?.length > 0) : undefined;
-        if (unit !== undefined && changed === 0) { changed += 1; change(unit); }
-        return message;
+        if (message.reply?.kind !== 'nodeLosses') { assert.ok(!(message.reply?.units ?? []).some((unit) => 'nodeLoss' in unit), 'not in an answer of the solve'); return message; }
+        asked += 1;
+        return asked === 1 ? change(message) : message;
       },
     });
     const solver = await createPreflopWorkerSolver({ spec, tables, model: four.model({ shared: true, icm: true }), threads: 2, createWorker });
     try {
       await solver.step(30);
-      assert.equal(changed, 1, name);
-      assert.equal(await solver.nodeLosses(), null, name);
       assert.equal(sha(encodeResult(await solver.result())), bytes, name);
+      assert.equal(asked, 0, `${name}: the solve asks for none`);
+      await assert.rejects(solver.nodeLosses(), (error) => error.code === 'PREFLOP_INTERNAL', name);
+      assert.ok(asked > 0, name);
     } finally { await solver.close(); }
   }
 });
@@ -229,24 +234,4 @@ test('a solver that broke gives the failure it broke with, not that it has not s
   const broke = (error) => error.code === 'PREFLOP_INTERNAL' && /the trace broke/.test(error.message);
   assert.throws(() => solver.step(1), broke);
   assert.throws(() => solver.nodeLosses(), broke);
-});
-
-test('a calculation of the sums that throws, in a unit or outside the units, costs the sums alone', () => {
-  const { spec, tables } = PARTS();
-  const alone = createPreflopSolver(spec, tables, four.model({ icm: true }));
-  alone.step(30);
-  const bytes = sha(encodeResult(alone.result()));
-  const broken = () => { throw new RangeError('Array buffer allocation failed'); };
-  const places = {
-    'a unit': (split) => { [...split.holders[1].parts.values()].find((part) => part.nodeList.length > 0).nodeLosses = broken; },
-    'the root part': (split) => { split.core.root.nodeLosses = broken; },
-  };
-  for (const [name, spoil] of Object.entries(places)) {
-    const split = splitSolve(spec, tables, four.model({ icm: true }), { threads: 2 });
-    spoil(split);
-    split.step();
-    assert.equal(split.core.state.done, true, name);
-    assert.equal(gatherLosses(split.prep.tree, split.core), null, name);
-    assert.equal(sha(encodeResult(split.result())), bytes, name);
-  }
 });

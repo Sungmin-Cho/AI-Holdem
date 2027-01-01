@@ -13,7 +13,7 @@
 // clipping lists counted at their bound (CLIP_CELLS_MAX cells for every key of the tree: the lists are made from the
 // tables, after the estimate), each thread's value table and pair matrices, each part's V - B rows and scratch, the
 // threads' working areas beside the factors (#583, loops.js), and the result header's utility and clipping figures. A chip
-// spec's estimate is the estimate of PR-B2a.
+// spec's estimate is the estimate of PR-B2a, and since #626 three doubles a node in the result phase, as an ICM one's is.
 import { BB } from './spec.js';
 import { buildTree } from './tree.js';
 import { createPart, prepareShared } from './kernel.js';
@@ -352,7 +352,7 @@ function estimateOf(spec, tables, descriptor, {
   }, 0) + 8 * holders[0].root.L * C;
   const arrays = 8 * (tree.edges * C + 3 * tree.nodes.length * C);
   // (#626) what each node's decision alone loses, a double a node: as the parts give them (every node is in one part), in one array,
-  // and that array once more as it leaves for the service
+  // and that array once more as it leaves for the service, beside the result and its bytes
   const nodeLosses = 3 * 8 * tree.nodes.length;
   // the header is canonical JSON: its node list is known from the tree, and so is the one label whose length the
   // table decides (`eqr-<id>-<status>`, counted at three bytes per UTF-16 unit: the most either the string or its UTF-8

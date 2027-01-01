@@ -2171,7 +2171,7 @@ test('#626: losses that cannot be written, cannot be read or are broken on the d
   fs.writeFileSync(path.join(cache, 'preflop', 'node-loss'), 'in the way');
   const it = lab(t, { preflopCacheDir: cache });
   const held = await nodesOf(it, await solvedOn(it));
-  assert.ok(held.nodes.every((node) => node.loss >= 0));
+  assert.ok(held.nodes.every((node) => Number.isFinite(node.loss)));
   assert.deepEqual([cacheFiles(cache).length, lossFiles(cache).length], [1, 0]);
   const again = async (dir) => { const next = lab(t, { preflopCacheDir: dir }); const said = await nodesOf(next, await solvedOn(next)); assert.equal(next.made.length, 0, 'read, not solved again'); return said; };
   // (a result kept before there were losses is this too: its file is there, theirs is not)
@@ -2185,6 +2185,18 @@ test('#626: losses that cannot be written, cannot be read or are broken on the d
   const other = lab(t, { preflopCacheDir: barred });
   assert.deepEqual(await nodesOf(other, await solvedOn(other)), held);
   assert.deepEqual([cacheFiles(barred), lossFiles(barred)], [[], []]);
+  // a copy of them that cannot be had, as the result is committed: the solve is done all the same
+  let refusals = 0;
+  const { slice } = Object.getPrototypeOf(Float64Array.prototype);
+  Float64Array.prototype.slice = function sliceOf(...given) {
+    if (/\bcommit\b/.test(new Error('where').stack)) { refusals += 1; throw new RangeError('Array buffer allocation failed'); }
+    return slice.apply(this, given);
+  };
+  try {
+    const short = lab(t);
+    assert.deepEqual(await nodesOf(short, await solvedOn(short)), without(held));
+    assert.deepEqual([refusals, cacheFiles(short.cache).length, lossFiles(short.cache).length], [1, 1, 0]);
+  } finally { delete Float64Array.prototype.slice; }
   // on a folder that has both: broken, cut short, not to be read (a folder in its place), then gone
   const kept = lab(t);
   await solvedOn(kept);

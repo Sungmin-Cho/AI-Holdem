@@ -37,7 +37,7 @@ import { sha256Hex } from '../training/preflop-solver/identity.js';
 import { SPEC_SCHEMA } from '../training/preflop-solver/versions.js';
 import { preflopResultBytes, startPreflopSolve } from './lab-solver-preflop.js';
 
-export const PREFLOP_JOB_LIMITS = Object.freeze({ stepIterations: 25, progressMs: 400 });
+export const PREFLOP_JOB_LIMITS = Object.freeze({ stepIterations: 25, progressMs: 400, lossesMs: 5_000 });
 // What a failure is told as: these codes as they are, any other as LAB_FAILED.
 const KEPT = new Set(['LAB_TIMEOUT', 'LAB_TOO_LARGE', 'PFLAB_TABLE_MISMATCH', 'LAB_BUSY', 'LAB_NOT_READY', 'LAB_SPEC_INVALID']);
 const coded = (code, message) => Object.assign(new Error(message), { code });
@@ -45,6 +45,13 @@ const codeOf = (error) => {
   if (error?.code === 'PREFLOP_TOO_LARGE') return 'LAB_TOO_LARGE';
   return KEPT.has(error?.code) ? error.code : 'LAB_FAILED';
 };
+
+/** What `ask()` gives within `ms`, or null: when it throws, rejects or takes longer. */
+async function within(ms, ask) {
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, ms, null); });
+  try { return await Promise.race([ask(), late]); } catch { return null; } finally { clearTimeout(timer); }
+}
 
 /**
  * The model a solve of `seats` reads, built from the opened tables (on shared memory when workers read it; made for ICM
@@ -175,9 +182,9 @@ export function createPreflopJob({
       const encoded = preflopResultBytes(await solver.result());
       times.encodeMs = now() - encoding;
       inTime();
-      // (#626: after the last look at the deadline, which is the result's: whatever keeps these from being had, or takes its time, is
-      // no failure of the solve's.)
-      const losses = await Promise.resolve().then(() => solver.nodeLosses()).catch(() => null);
+      // (#626: asked for after the last look at the deadline, which is the result's, and waited for only so long: whatever keeps them
+      // from being had is no failure of the solve's.)
+      const losses = await within(PREFLOP_JOB_LIMITS.lossesMs, () => solver.nodeLosses());
       activeUsed = solver.active;
       close();
       bytes = encoded;
