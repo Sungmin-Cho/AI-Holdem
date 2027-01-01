@@ -31,6 +31,7 @@ test('#479 a sweep takes every game of its workers once, and fails where one is 
   await assert.rejects(sweepOf('if (first === 1) answer.push([12, [\'a\', \'b\']]); parentPort.postMessage(answer);'), /no game 12/);
   await assert.rejects(sweepOf('if (first === 1) answer[0] = [1, [\'a\']]; parentPort.postMessage(answer);'), /game 1 answers two shapes/);
   await assert.rejects(sweepOf('if (first === 1) throw new Error(\'a worker dies\'); parentPort.postMessage(answer);'), /a worker dies/);
-  await assert.rejects(sweepOf('if (first !== 1) parentPort.postMessage(answer);'), /sweep worker 1 of 2 ended with 0 and no answer/);
-  await assert.rejects(sweepOf('parentPort.postMessage(answer); if (first === 1) process.exit(3);'), /sweep worker 1 of 2 ended with 3 and an answer/);
+  await assert.rejects(sweepOf('if (first !== 1) parentPort.postMessage(answer);'), /sweep worker 1 of 2 ended with 0 after 0 answers/);
+  await assert.rejects(sweepOf('parentPort.postMessage(answer); if (first === 1) setTimeout(() => parentPort.postMessage(answer), 20);'), /sweep worker 1 of 2 ended with 0 after 2 answers/);
+  await assert.rejects(sweepOf('parentPort.postMessage(answer); if (first === 1) process.exit(3);'), /sweep worker 1 of 2 ended with 3 after 1 answers/);
 });
