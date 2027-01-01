@@ -1232,10 +1232,11 @@ function heldIn(outcome, before = null) {
 // is the machine publisher's halt alone (the annotation flush still runs), and what the relay took
 // before it failed releases the hold at the second look. Out of time (`stopped`: the finalization's
 // deadline, or a stop request), the first look is the last one, and a second look starts no further
-// publisher. One that says nothing once the time is gone was stopped before it judged anything, between
-// two envelopes, or after the last one went: what is still queued (`waiting`, null when that cannot be
-// read) tells which. Nothing left is nothing to say; otherwise the first look's word stands, for what is
-// left. What is still held then stays queued, and the game says so.
+// publisher. One that ends once the time is gone was stopped before it judged anything, between two
+// envelopes, in the middle of one, or after the last one went: what is still queued (`waiting`, null when
+// that cannot be read) tells which. Nothing left is nothing to say; otherwise the last reason given stands,
+// for what is left, and a publish that failed is still the answer. What is left stays queued, and the game
+// says so.
 export function annotationFlushAtFinalization({ flush, settle, stopped = () => false, waiting = () => null, notice }) {
   return async () => {
     let outcome = await flush({ rowsFirst: true });
@@ -1246,13 +1247,16 @@ export function annotationFlushAtFinalization({ flush, settle, stopped = () => f
       } catch { /* the next look judges what the settlement did */ }
       if (!stopped()) {
         const second = await flush({ shouldStop: stopped });
-        const cut = stopped();
-        const left = cut ? waiting() : null;
-        if (second !== null || !cut || left === 0) {
+        if (!stopped()) {
           outcome = second;
-          held = left === 0 ? null : heldIn(second, held);
+          held = heldIn(second, held);
+        } else {
+          const left = waiting();
+          const last = heldIn(second, held) ?? held;
+          held = left === 0 ? null : { reason: last.reason, rows: left ?? last.rows };
+          const failed = second !== null && !HOLD_REASONS.has(second.error);
+          outcome = failed ? second : held && { error: held.reason, rows: held.rows };
         }
-        if (held && left !== null) held = { ...held, rows: left };
       }
     }
     if (held) notice(`training annotation publish held: ${held.reason}${held.rows > 0 ? ` (${held.rows})` : ''}`);
@@ -4230,7 +4234,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     stopped: () => publishStopped() || stopRequested,
     waiting: () => {
       try {
-        return annotationsToSend(createTrainingControl().loadAuthority(root)).length;
+        const auth = createTrainingControl().loadAuthority(root);
+        return auth ? annotationsToSend(auth).length : null;
       } catch {
         return null;
       }

@@ -1701,18 +1701,21 @@ test('#478 time left after the result-wait cutoff is time for the final flush: i
 
 // The waiver's final flush with two annotations that travel one at a time (as after a refusal of a body they shared),
 // behind a row the publisher refuses until the first look has held both. `onQueued` hears how many are still queued each
-// time the loop reads its clock once the row can go: the flush reads it before every envelope.
-async function waiverWithTwoEnvelopes(t, onQueued) {
+// time the loop reads its clock once the row can go: the flush reads it before every envelope. `onPublish` hears the
+// same just before each publisher starts.
+async function waiverWithTwoEnvelopes(t, { onQueued = () => {}, onPublish = () => {} }) {
   let gameDir = null;
   let skewNs = 0n;
   let held = false;
   let stop = null;
+  const expire = () => { skewNs = 3_600_000_000_000n; };
   const queued = () => Object.keys(createTrainingControl().loadAuthority(gameDir)?.annotationQueue ?? {}).length;
   const setup = await waiverWithOwedRow(t, ({ publisher, logs }) => ({
     monotonicNs: () => {
-      if (held) onQueued(queued(), { stop, expire: () => { skewNs = 3_600_000_000_000n; } });
+      if (held) onQueued(queued(), { stop, expire, gameDir });
       return process.hrtime.bigint() + skewNs;
     },
+    onPublishInvoke: () => { if (held) onPublish(queued(), { expire }); },
     log: (record) => {
       logs.push(record);
       if (record.event === 'training-annotation-held' && !held) { publisher.release(); held = true; }
@@ -1738,11 +1741,14 @@ async function waiverWithTwoEnvelopes(t, onQueued) {
 
 test('#504 a stop requested while the final flush is sending starts no publisher for the next envelope, and what is left is said', { timeout: 120_000 }, async (t) => {
   let stopped = false;
-  const { loop, sent, queued, notices } = await waiverWithTwoEnvelopes(t, (left, { stop }) => {
-    if (left === 1 && !stopped) { stopped = true; stop(); }
+  let startedAfterStop = 0;
+  const { loop, sent, queued, notices } = await waiverWithTwoEnvelopes(t, {
+    onQueued: (left, { stop }) => { if (left === 1 && !stopped) { stopped = true; stop(); } },
+    onPublish: () => { if (stopped) startedAfterStop += 1; },
   });
   await loop.run().catch(() => {});
   assert.equal(stopped, true, 'the stop came once the first envelope was marked');
+  assert.equal(startedAfterStop, 0, 'whether or not it would have lived to record an answer');
   assert.deepEqual(sent(), [[1, 'ok']]);
   assert.equal(queued(), 1);
   assert.deepEqual(notices(), ['training annotation publish held: MACHINE_ROW_UNPUBLISHED (1)']);
@@ -1750,8 +1756,8 @@ test('#504 a stop requested while the final flush is sending starts no publisher
 
 test('#504 a final flush whose time runs out just after its last envelope was marked says nothing stayed behind', { timeout: 120_000 }, async (t) => {
   let expired = false;
-  const { gameDir, loop, sent, queued, notices } = await waiverWithTwoEnvelopes(t, (left, { expire }) => {
-    if (left === 0 && !expired) { expired = true; expire(); }
+  const { gameDir, loop, sent, queued, notices } = await waiverWithTwoEnvelopes(t, {
+    onQueued: (left, { expire }) => { if (left === 0 && !expired) { expired = true; expire(); } },
   });
   await loop.run();
   assert.equal(expired, true, 'the time was gone before the flush asked again');
@@ -1760,6 +1766,36 @@ test('#504 a final flush whose time runs out just after its last envelope was ma
   assert.deepEqual(notices(), []);
   const waiver = readJson(path.join(gameDir, 'loop-state.json')).reviewWaiver;
   assert.equal(waiver.failedSteps.some((step) => step.startsWith('annotations:')), false, JSON.stringify(waiver));
+});
+
+test('#504 a final flush whose time runs out as it publishes the last envelope says that one stayed behind, though its row had arrived', { timeout: 120_000 }, async (t) => {
+  let expired = false;
+  const { gameDir, loop, sent, queued, notices } = await waiverWithTwoEnvelopes(t, {
+    onPublish: (left, { expire }) => { if (left === 1 && !expired) { expired = true; expire(); } },
+  });
+  await loop.run();
+  assert.equal(expired, true, 'the time ran out after the flush had asked, before the publisher was started');
+  assert.deepEqual(sent(), [[1, 'ok']]);
+  assert.equal(queued(), 1);
+  assert.deepEqual(notices(), ['training annotation publish held: MACHINE_ROW_UNPUBLISHED (1)']);
+  const waiver = readJson(path.join(gameDir, 'loop-state.json')).reviewWaiver;
+  assert.ok(waiver.failedSteps.includes('annotations:FINALIZATION_DEADLINE_EXCEEDED'), JSON.stringify(waiver));
+});
+
+test('#504 a final flush cut short whose queue is gone does not take that for an empty one', { timeout: 120_000 }, async (t) => {
+  let removed = false;
+  const { loop, sent, notices } = await waiverWithTwoEnvelopes(t, {
+    onQueued: (left, { expire, gameDir }) => {
+      if (left !== 1 || removed) return;
+      removed = true;
+      fs.rmSync(path.join(gameDir, 'training', '.training-authority.json'));
+      expire();
+    },
+  });
+  await loop.run().catch(() => {});
+  assert.equal(removed, true, 'the queue went once the first envelope was marked');
+  assert.deepEqual(sent(), [[1, 'ok']]);
+  assert.deepEqual(notices(), ['training annotation publish held: MACHINE_ROW_UNPUBLISHED (2)'], 'the first look\'s count stands');
 });
 
 test('#478 when the finalization\'s time is already gone at the final flush\'s first look, the flush looks at nothing, holds nothing and sends nothing', { timeout: 120_000 }, async (t) => {
