@@ -1058,6 +1058,65 @@ test('#498: the preflop tab\'s offer to replace the page\'s flop solve goes once
 // is not live, the service starts nothing. (`failure` is main's, byte for byte.) Here the next request about the flop hears
 // LAB_NOT_FOUND. A lab that is closing may answer it otherwise: busy, and the screen locks as it always does (the next test), or
 // not at all.
+test('a start that found the solve before it still going down: the spot goes with that solve, and what the page says is what to do about it (#601)', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  page.pick('flop-threads', '2');
+  await page.settled();
+  const held = page.svc.hold((route, body) => route === '/api/lab/solve' && body !== undefined);
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_STUCK' };
+  page.$('flop-solve').click();
+  await held.reached;
+  // (The answer is made; the service has nothing in the place any more: tools/lab-service.js vacate.)
+  page.svc.solve = null;
+  held.go();
+  await page.settled();
+  assert.deepEqual([page.controller.state.spot, page.controller.state.error, page.$('flop-panel').hidden], [null, 'LAB_STUCK', true]);
+  assert.equal(page.status(), labError('LAB_STUCK'));
+  // Said of that start alone: the next flop that is gone is said to be gone.
+  page.svc.nodes = 0;
+  await stoppedFlop(page);
+  assert.equal(page.controller.state.error, null);
+  page.svc.solve = null;
+  await page.controller.recheck();
+  await page.settled();
+  assert.deepEqual([page.controller.state.spot, page.controller.state.error], [null, 'FLOP_LOST']);
+});
+
+test('a flop that is gone after its first start found another solve still going down: that it is gone is what the page says (#601)', async (t) => {
+  const page = await open(t);
+  await flopSpot(page);
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_STUCK' };
+  page.$('flop-solve').click();
+  await page.settled();
+  assert.deepEqual([page.controller.state.spot === null, page.controller.state.solve, page.status()], [false, null, labError('LAB_STUCK')]);
+  page.svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_NOT_FOUND' };
+  page.pick('flop-threads', '2');
+  await page.settled();
+  assert.deepEqual([page.controller.state.spot, page.controller.state.error], [null, 'FLOP_LOST']);
+  assert.equal(page.status(), labError('FLOP_LOST'));
+});
+
+test('a class of a flop node closed while something else has its turn: closed as it is pressed, and not open again in another view (#619)', async (t) => {
+  const page = await open(t);
+  await stoppedFlop(page);
+  await page.controller.select('AA');
+  await page.settled();
+  assert.equal(page.controller.state.detail, 'AA');
+  assert.match(page.view(), /AA 콤보별 전략과 값/);
+  const held = page.svc.hold('/api/lab/estimate');
+  page.pick('flop-threads', '2');
+  await held.reached;
+  void page.controller.select('AA');
+  assert.equal(page.controller.state.detail, null);
+  assert.doesNotMatch(page.view(), /AA 콤보별 전략과 값/, 'on the page too, while its read waits');
+  const before = page.svc.sent('/api/lab/node').length;
+  void page.controller.setView('ev');
+  held.go();
+  await page.settled();
+  assert.deepEqual([page.controller.state.detail, page.svc.sent('/api/lab/node').slice(before).map(({ body }) => body.detail)], [null, [undefined]]);
+});
+
 test('a request about the whole lab or about something else that hears LAB_NOT_FOUND is heard as on main: the flop on screen goes when the next request about it hears so', async (t) => {
   const gone = { ok: false, code: 'LAB_NOT_FOUND' };
   // (What main's `failure` leaves of the spot on screen when the solve is said to be gone.)
@@ -2051,7 +2110,7 @@ test('a service of before the flop: no flop is offered, and its spots are made a
   assert.deepEqual([...half.$('f-street').children].map((node) => node.value), ['turn', 'river']);
 });
 
-test('how long the page waits for an answer: what the service itself waits and ten seconds, and its queue where one is asked to start', async () => {
+test('how long the page waits for an answer: what the service itself waits and ten seconds, and its queue where one is asked to start, or a flop solve anything (#600)', async () => {
   const waits = async (presets, street) => {
     const svc = service({ presets });
     const seen = [];
@@ -2071,8 +2130,12 @@ test('how long the page waits for an answer: what the service itself waits and t
     controller.dispose();
     return Object.fromEntries(seen);
   };
-  assert.deepEqual(await waits(PRESETS, 'flop'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': 2 * REPLY_MS + 10_000, 'GET solve': undefined, 'POST stop': REPLY_MS + 10_000, 'POST node': REPLY_MS + 10_000 });
+  assert.deepEqual(await waits(PRESETS, 'flop'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': 2 * REPLY_MS + 10_000, 'GET solve': undefined, 'POST stop': 2 * REPLY_MS + 10_000, 'POST node': 2 * REPLY_MS + 10_000 });
   assert.deepEqual(await waits(PRESETS, 'river'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': REPLY_MS + 40_000, 'GET solve': undefined, 'POST stop': undefined, 'POST node': undefined });
+  // (A service that does not say how long its queue may be: as long as its solver may take.)
+  const { queueMs: _queueMs, ...limits } = PRESETS.limits;
+  const told = await waits({ ...PRESETS, limits }, 'flop');
+  assert.deepEqual([told['POST solve'], told['POST stop'], told['POST node']], [REPLY_MS + 10_000, REPLY_MS + 10_000, REPLY_MS + 10_000]);
   assert.deepEqual(await waits(OLD_PRESETS, 'river'), { 'GET presets': undefined, 'POST spot': undefined, 'POST solve': undefined, 'GET solve': undefined, 'POST stop': undefined, 'POST node': undefined });
 });
 

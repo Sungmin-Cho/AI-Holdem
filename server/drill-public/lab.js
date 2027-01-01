@@ -47,6 +47,8 @@ const REPLY_MS = 40_000;
 
 const GATE_MS = 30_000;
 // Content is shown for at most this long after the gate last said, conclusively, that it may be.
+// (A read that takes longer would be covered before its answer, and read again, for ever. None does: on the largest flops the lab takes
+// the longest read of a node took 28 s on one thread, of three players, and 21 s of two, and 6 s on five threads, all on one machine, #599.)
 const VIEW_LIMIT_MS = 2 * GATE_MS;
 // How many pairs of a game and a seat the tendency count takes (tools/lab-service.js TENDENCY_SEATS), and how many played games
 // the panel lists to add seats from (the replay library's page of games at its largest).
@@ -543,9 +545,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // the flop's place back to where a spot is made (`flopLost`); anything else is what `failure` says. (A request about the whole
   // lab, or about something else, is heard as `failure` hears it, as on main: what is left of a flop on screen goes when a request
   // about it hears so. It cannot start anything meanwhile: told to go on with a solve that is not live, the service starts nothing.)
+  // (A start that was refused because the solve before it would not go down, LAB_STUCK, says what to do about it. The service has let go
+  // of that solve by then, and the look after it hears that it is gone: the page takes the solve off, and what to do stays said, #601.
+  // With no solve on screen there was none to look after: what is gone then is something else, and is said to be.)
+  const staysStuck = () => state.error === 'LAB_STUCK' && state.solve !== null;
   function failureAbout(code, slot = 'error') {
     if (code === 'LAB_NOT_FOUND' && isFlop()) { flopLost(); return; }
+    const stuck = code === 'LAB_NOT_FOUND' && staysStuck();
     failure(code, slot);
+    if (stuck) state.error = 'LAB_STUCK';
   }
   // A change the service was too busy for keeps a way to make it again, for as long as its premise holds.
   function refuse(code, again, valid = () => true, about = 'spot') {
@@ -705,7 +713,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // made again from what it holds (a random board is drawn again; edited ranges are edited again). Whichever request heard of
   // it, this is what is done, and all of it. What this page holds of that solve goes with it — its id as the page's own, a
   // push/fold notice that names it — and nothing else: another solve of the page's, a turn's or a river's, is still its own.
-  function flopLost(notice = isThree() ? 'THREE_LOST' : 'FLOP_LOST') {
+  function flopLost(notice = staysStuck() ? 'LAB_STUCK' : isThree() ? 'THREE_LOST' : 'FLOP_LOST') {
     if (!isFlop()) return;
     const lost = state.solve?.solveId ?? null;
     if (lost !== null && ownSolveId === lost) ownSolveId = null;
@@ -767,7 +775,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const flopAsStarted = () => flopSettings !== null && flopSettings.threads === state.flop.threads && flopSettings.memoryShare === state.flop.memoryShare;
   // How long a request about a solve of that street may take: what the service itself waits for its solver, and for a
   // solve's turn when one is asked for. (A service that does not say so waits no longer than the page always did.)
-  // (Of three players every request the solver answers waits for a turn too: one may stand behind another that takes minutes.)
+  // (Every request a flop solve or one of three players answers waits for a turn too: a stop for a start to end, a long read for the
+  // one before it, and each may take minutes, #600.)
   function patience(street, { queued = false } = {}) {
     const limits = state.presets?.limits;
     const replyMs = limits?.streets?.[street]?.replyMs;
@@ -1181,7 +1190,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       if (flop) { state.stopping = id; emit(); }
       try {
         const hear = hearing(flop);
-        const { answer: stopped, current } = hear(await ask('/api/lab/stop', { method: 'POST', ...(flop ? patience('flop', { queued: isThree() }) : {}), body: { solveId: id } }));
+        const { answer: stopped, current } = hear(await ask('/api/lab/stop', { method: 'POST', ...(flop ? patience('flop', { queued: true }) : {}), body: { solveId: id } }));
         if (stopped.code === 'DISPOSED') return;
         // (A flop's says where the solve stands, as the answer to a look does; a turn's or a river's next look says it.)
         if (state.stopping === id) state.stopping = null;
@@ -1363,7 +1372,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     owed = null;
     const flop = isFlop();
     const hear = hearing(flop);
-    const { answer, current } = hear(await ask(route, { method: 'POST', body, about: solveId, ...(flop ? patience('flop', { queued: isThree() }) : {}) }));
+    const { answer, current } = hear(await ask(route, { method: 'POST', body, about: solveId, ...(flop ? patience('flop', { queued: true }) : {}) }));
     const release = () => { if (grading && gradingFor === grading) { gradingFor = null; state.grading = false; } };
     if (answer.code === 'DISPOSED') return null;
     // Content reads are sent only on an uncovered page, and nothing lifts a cover while one is on its way (only a gate
@@ -1553,7 +1562,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const descend = (index) => (state.node?.actions?.[index] ? go([...state.path, index], [...state.steps, stepTaken(index)]) : Promise.resolve());
   const dealCard = (card) => (state.node ? go([...state.path, card], [...state.steps, `${card} 딜`]) : Promise.resolve());
   const back = (length) => go(state.path.slice(0, length), state.steps.slice(0, length));
-  const pickClass = (cls) => go(state.path, state.steps, cls === state.detail ? null : cls);
+  // (The class that is open is closed as it is pressed, as one of a question's answer is: nothing has to be read for that, and
+  // whatever reads the node next — another view, the tab come back to, a retry — reads it without the class, #619. The node is
+  // read as before; that says nothing to the page by itself where the values of the view without the class are on their way already.)
+  function pickClass(cls) {
+    if (cls !== state.detail) return go(state.path, state.steps, cls);
+    Object.assign(state, { detail: null, node: state.node && { ...state.node, detail: null } });
+    if (flopWanted) flopWanted = { ...flopWanted, detail: null };
+    emit();
+    return go(state.path, state.steps, null);
+  }
   // (`seat`: of three players, whose range `opponent` shows. The view is the two of them: another seat's range is another view.)
   function setView(view, seat = 0) {
     if (isFlop() && (view !== state.view || seat !== state.seat)) {
