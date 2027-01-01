@@ -4,11 +4,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { labChart, labGate } from '../tools/drill-cli.js';
 import { checkFile, exportLibrary, importLibrary, verifyLibrary } from '../tools/library-files.js';
 import { PACK_LIMITS, openPack, packId, packItems } from '../tools/library-pack.js';
 import { createLibraryStore } from '../tools/library-store.js';
 import { faultLine, filesLines, statusLines } from '../tools/solver-library.js';
+import { childSpawnOptions } from '../shared/child-spawn-options.js';
 import { bundleItems, bundleOf } from '../training/solver/library/grid.js';
 import { openRun } from './helpers/lab-flop-worker.mjs';
 import { madeUpItem, presetItem } from './helpers/library-item.mjs';
@@ -317,4 +320,18 @@ test('the command line in words: what was handed out and taken, what is whole, a
   const codes = ['LIBRARY_FULL', 'LIBRARY_NOT_WRITTEN', 'LIBRARY_FILE_NOT_WRITTEN', 'LIBRARY_FILE_IN_STORE', 'GRID_LOCKED', 'STUDY_BUSY', 'LOCKED'].map((code) => faultLine(Object.assign(new Error(''), { code })));
   assert.equal(new Set(codes).size, 7);
   for (const odd of [new TypeError('a fault of the program'), Object.assign(new Error('no'), { code: 'toString' })]) assert.throws(() => faultLine(odd), odd);
+});
+
+test('the command as it is run: what it says is its output, and a refusal goes where errors do, with an end of its own', async () => {
+  const it = setting();
+  await it.take();
+  const text = path.join(it.out, 'text');
+  fs.writeFileSync(text, 'x'.repeat(100));
+  // (A file that is only looked at: nothing here comes near the library of whoever runs the tests.)
+  const run = (...args) => { const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL('../tools/solver-library.js', import.meta.url)), ...args], childSpawnOptions({ encoding: 'utf8', timeout: 60_000 })); return [status, stdout, stderr]; };
+  assert.deepEqual(run('verify', it.file), [0, '항목 3개가 모두 온전합니다. 값이 맞는지는 다시 풀어 보아야 압니다.\n', '']);
+  assert.deepEqual(run('verify', text), [1, '', '받지 않았습니다: 이 프로그램의 라이브러리 파일이 아닙니다.\n']);
+  const [status, , usage] = run('verify', text, text);
+  assert.equal(status, 2);
+  for (const command of ['plan', 'status', 'verify [<file>]', 'flop-sets', "export <bundle | all> <file> '/abs/store'", 'import <file>']) assert.ok(usage.includes(command), command);
 });

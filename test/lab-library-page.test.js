@@ -899,10 +899,10 @@ test('a paint that fails leaves nothing of the library on screen', async (t) => 
   const page = await reported(t);
   const mend = page.breakPaint('lib-read');
   page.controller.repaint();
-  assert.deepEqual([page.view(), page.$('lib-bundles').children.length, page.$('lib-config').children.length, page.$('lib-stop').hidden], ['', 0, 0, true]);
+  assert.deepEqual([page.view(), page.$('lib-bundles').children.length, page.$('lib-config').children.length, page.$('lib-from').children.length, page.$('lib-stop').hidden], ['', 0, 0, 0, true]);
   mend();
   assert.match(page.view(), /질감별/);
-  assert.deepEqual([page.$('lib-bundles').children.length, page.$('lib-config').children.length], [5, 19]);
+  assert.deepEqual([page.$('lib-bundles').children.length, page.$('lib-config').children.length, page.$('lib-from').children.length], [5, 19, 1]);
 });
 
 test('a page that is left, or is no longer let in, keeps nothing of the library on it and looks no more', async (t) => {
@@ -922,10 +922,10 @@ test('a page that is left, or is no longer let in, keeps nothing of the library 
     await page.begin('base');
     Object.assign(page.svc.lib.status, { failed: 2 });
     await page.poll();
-    const drawn = () => [page.runLine() !== '', page.notes() !== '', page.$('lib-stop').hidden, page.$('lib-bundles').children.length, page.$('lib-config').children.length, page.live().length];
-    assert.deepEqual(drawn(), [true, true, false, 5, 19, 1], name);
+    const drawn = () => [page.runLine() !== '', page.notes() !== '', page.$('lib-stop').hidden, page.$('lib-bundles').children.length, page.$('lib-config').children.length, page.$('lib-from').children.length, page.live().length];
+    assert.deepEqual(drawn(), [true, true, false, 5, 19, 1, 1], name);
     await away(page);
-    assert.deepEqual(drawn(), [false, false, true, 0, 0, 0], name);
+    assert.deepEqual(drawn(), [false, false, true, 0, 0, 0, 0], name);
     assert.deepEqual([page.lib().there, page.lib().live], [null, null], name);
   }
 });
@@ -1159,6 +1159,8 @@ test('a file that came from elsewhere is reported on by itself: its own counts, 
   await page.read(OTHER);
   assert.match(page.view(), /가져온 파일\([0-9a-f]{12}\)로 냈습니다\. 가져온 파일의 값은 다시 풀어 확인하지 않았습니다\./);
   assert.equal(svc.values().at(-1), `library-report?config=${OTHER}&from=${id}`);
+  page.pick('lib-from', id);
+  assert.ok(page.lib().report, 'what is picked already is not turned to anew');
   const { flop } = page.lib().report.report.rows[0];
   page.cell(`lib:${flop}`).click();
   await page.settled();
@@ -1193,6 +1195,9 @@ test('of two files that came from elsewhere the one that was picked stays so, an
     page.pick('lib-from', id);
     const now = () => [page.lib().from, page.$('lib-from').value];
     assert.deepEqual(now(), [id, id]);
+    const drawn = [...page.$('lib-from').children];
+    page.controller.repaint();
+    assert.ok(drawn.every((one, at) => one === page.$('lib-from').children[at]), 'a list somebody has open is not drawn anew under them');
     page.hide();
     page.back();
     await page.settled();
