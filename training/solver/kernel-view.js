@@ -71,7 +71,7 @@ export function createKernelView({ lazy, kernel, spot, check = () => {}, utility
   const view = {
     size,
     utility,
-    compatibleExact: (p, opp, out) => base.compatibleExact(p, opp, out),
+    compatibleExact: (p, opp, out, below) => base.compatibleExact(p, opp, out, below),
     averageStrategy(node) {
       if (!pass) throw coded('SOLVER_INTERNAL', 'read outside an answer');
       const found = pass.strategies.get(node) ?? pass.missedStrategies.get(node);

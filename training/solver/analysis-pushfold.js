@@ -17,13 +17,24 @@ import { LAB_MAX_IN, createPushFoldJob, modelKindOf, validatePushFoldRequest } f
 import { buildIndependentModel } from '../pushfold/pf-model.js';
 import { analyzeProfile } from '../pushfold/pf-solver.js';
 import { pairSource, tripleSource } from '../pushfold/pf-source.js';
-import { SOLUTION_LIMITS } from './solution.js';
+import { SOLUTION_LIMITS, atLeast } from './solution.js';
 
 // The blinds of the lab's push/fold game, in its chips (a stack of 1 BB is 100).
 const SB = 50;
 const BB = 100;
 // A class' share of all two-card hands.
 const SHARE = Float64Array.from(HAND_CLASSES, (name) => (name.length === 2 ? 6 : name.endsWith('s') ? 4 : 12) / 1326);
+
+/**
+ * How far below the least a push/fold share may come out and still count (solution.js atLeast; its count is not this one's). u = 2^-53.
+ * A line is a sum of 169 classes' share x reach. A reach is, for 2 or 3 seats, one sum over another, each of at most 169^2
+ * cells of the class (3.2e-12 of itself each, 6.4e-12 together), and for 4 or more seats a product of at most 8 sums of 169,
+ * one of them a difference that is off by at most 170 u, no more than 1.9e-11 of one that is 0.001 or more (1.5e-10 together).
+ * So a line is off by at most 2e-10 of itself, and so is the share of going in. The share of folding is 1 less that one, which
+ * multiplies its error by up to 199 near the least share: 2.6e-9 for 2 and 3 seats (with 4 and more the reach is the same for
+ * every class and cancels, and this is far less). 1e-8 is allowed.
+ */
+const ROUNDING = 1e-8;
 
 const failed = (message) => Object.assign(new Error(message), { code: 'LAB_FAILED' });
 
@@ -94,10 +105,10 @@ export function createPushFoldAnalysisJob(request, tables, { make = createPushFo
     const history = key.slice(key.indexOf(':') + 1);
     const decidesAfter = (bit) => result.nodes.some((one) => one.seat > node.seat && one.key.slice(one.key.indexOf(':') + 1).startsWith(`${history}${bit}`));
     const share = [1 - taken / line, taken / line];
-    const supported = share.map((part, bit) => part >= SOLUTION_LIMITS.supportShare || !decidesAfter(bit));
+    const supported = share.map((part, bit) => atLeast(part, SOLUTION_LIMITS.supportShare, ROUNDING) || !decidesAfter(bit));
     const said = { accurate: true, ...solved };
     const none = (refused) => ({ ...said, refused, lossBb: null, marginBb: null, best: null, compared: 0, frequency: null });
-    if (!(line >= SOLUTION_LIMITS.reachShare)) return none('line-not-reached');
+    if (!atLeast(line, SOLUTION_LIMITS.reachShare, ROUNDING)) return none('line-not-reached');
     if (!(reach[cls] > SOLUTION_LIMITS.facingShare)) return none('hand-not-possible');
     if (!supported[action]) return none('action-not-supported');
     const weight = SHARE[cls] * reach[cls];
