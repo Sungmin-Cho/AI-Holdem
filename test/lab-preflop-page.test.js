@@ -291,12 +291,13 @@ test('B2b: a result in prize money: its values in prize-equivalent big blinds, t
   }
 });
 
-// (#498 PR-B2b, the coordinator's ruling on the B10 time targets) Six seats in prize money: the page says their caps (icm-v1) beside
-// the label; a chip result of six seats and a result in prize money of four do not.
-test('B2b caps: the page says six seats in prize money keep two seats from the four-bet, and only for them', async (t) => {
+// (#498 PR-B2b, #583) A service from before #583 gives six seats in prize money solved on icm-v1 (caps-3332): the page says those caps
+// beside the label. It does not of six seats in prize money solved now, of a chip result of six seats, or of four in prize money.
+test('B2b caps: the page says a six-seat result in prize money keeps two seats from the four-bet when its caps do, and only then', async (t) => {
   const SIX_SAID = 'ICM 6인은 칩 EV 6인(단계마다 3명)과 달리 4벳부터 두 좌석까지만 팟에 남깁니다.';
-  for (const [name, said] of [['six', true], ['sixChip', false], ['four', false]]) {
-    const summary = icmSummary(name, { converged: true, claim: true, gains: Array(ICM_RESULTS[name].spec.seats).fill(0.004), gainTarget: 0.009 });
+  const before = (summary) => ({ ...summary, abstraction: summary.abstraction.map((label) => (label === 'caps-3333' ? 'caps-3332' : label)) });
+  for (const [name, said, from = (summary) => summary] of [['six', false], ['six', true, before], ['sixChip', false], ['four', false]]) {
+    const summary = from(icmSummary(name, { converged: true, claim: true, gains: Array(ICM_RESULTS[name].spec.seats).fill(0.004), gainTarget: 0.009 }));
     const page = await open(t, { script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('done') } : { ok: true, preflop: META('done'), summary }),
       '/api/lab/preflop-node': nodeAnswer } });
     page.$('tab-preflop').click();

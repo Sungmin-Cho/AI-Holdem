@@ -1730,9 +1730,9 @@ function icmOutcomeLine(summary) {
   return `${ICM_LINEAR_KO} ${seats === 2 ? '그래서 값은 칩 EV의 상수배입니다.' : '다만 3인 플랍 끝의 음의 몫은 ICM에서만 0에서 잘라 다시 나누므로 값이 칩 EV의 상수배와 조금 다를 수 있습니다.'}`;
 }
 
-// (#498 PR-B2b, the coordinator's ruling on the B10 time targets) Six seats in prize money take the caps table icm-v1, where chip EV
-// keeps three seats at every level: the sentence names the first level that keeps two, from the result's own caps. Caps that keep
-// two at no level (a six-seat result in prize money of an earlier service, caps-3333) get no sentence (the closed check of PR-B2b).
+// (#498 PR-B2b until #583) Six seats in prize money took the caps table icm-v1, where chip EV keeps three seats at every level, and a
+// service from then may still give such a result: the sentence names the first level that keeps two, from the result's own caps. Caps
+// that keep two at no level (caps-3333, what six seats in prize money are solved on) get no sentence (the closed check of PR-B2b).
 const CAPS_LEVELS_KO = ['블라인드', '오픈', '3벳', '4벳'];
 function icmSixCapsLine(digits) {
   const from = CAPS_LEVELS_KO[[...digits].findIndex((cap) => cap === '2')];
