@@ -1350,7 +1350,8 @@ test('B2b: a nine-seat solve in prize money that one thread fitted before is ref
   // a chip solve of the same table is admitted on one thread's allowance of before (its estimate has no native bytes): it passes the
   // memory and is refused only when the table, a sparse file of the right size, is read (the closed check of PR-B2b: the control
   // names the step it reaches, and the allowance is pinned to its bytes of 189b77e1)
-  const CHIP_ONE_THREAD = 2812776178;
+  // (#626: and 1.7 times the 24 bytes of each of its 14,500 nodes)
+  const CHIP_ONE_THREAD = 2812776178 + 591600;
   assert.equal(allowanceOf({ ...NINE_ICM, payouts: null }, 1), CHIP_ONE_THREAD);
   const chip = lab(t, { pushFoldTablesDir: tables, memory: () => CHIP_ONE_THREAD, threads: () => 5 });
   const read = await errorOf(chip.service.preflopSolve({ ...NINE_ICM, payouts: null }, () => {}));
@@ -2143,6 +2144,12 @@ test('#626: each node of a finished solve says what its decision loses and how l
     const other = lab(t, { preflopCacheDir: it.cache });
     assert.deepEqual(await nodesOf(other, await solvedOn(other, body)), first);
     assert.equal(other.made.length, 0);
+    // and one that holds none: read anew each time
+    const bare = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
+    const again = await solvedOn(bare, body);
+    assert.deepEqual(await nodesOf(bare, again), first);
+    fs.rmSync(path.join(it.cache, lossFiles(it.cache)[0]));
+    assert.deepEqual(await nodesOf(bare, again), without(first));
   }
 });
 

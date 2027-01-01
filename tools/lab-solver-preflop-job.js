@@ -182,10 +182,10 @@ export function createPreflopJob({
       const encoded = preflopResultBytes(await solver.result());
       times.encodeMs = now() - encoding;
       inTime();
-      // (#626: asked for after the last look at the deadline, which is the result's, and waited for only so long: whatever keeps them
-      // from being had is no failure of the solve's.)
-      const losses = await within(PREFLOP_JOB_LIMITS.lossesMs, () => solver.nodeLosses());
       activeUsed = solver.active;
+      // (#626: asked for after the last look at the deadline, which is the result's, and waited for only so long, out of the time the
+      // service leaves for the result to come: whatever keeps them from being had is no failure of the solve's.)
+      const losses = await within(PREFLOP_JOB_LIMITS.lossesMs, () => solver.nodeLosses());
       close();
       bytes = encoded;
       nodeLosses = losses;

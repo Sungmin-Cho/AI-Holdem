@@ -1892,15 +1892,15 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     pre = null;
     return retire(entry, state);
   }
-  // The results this service holds, by spec hash (the most recent few; one not read for a while is let go of), each with what its nodes'
-  // decisions lose by themselves (#626), or null for a result that came without.
-  function keepResult(hash, result, losses) {
+  // The finished solves this service holds, by spec hash (the most recent few; one not read for a while is let go of): each its result
+  // and `losses`, what its nodes' decisions lose by themselves (#626), or null for a result that came without.
+  function keepSolve(hash, solve) {
     const held = preKept.get(hash);
     if (held) clearTimeout(held.timer);
     preKept.delete(hash);
     const timer = setTimeout(() => { if (preKept.get(hash)?.timer === timer) preKept.delete(hash); }, preLimits.keptIdleMs);
     timer.unref?.();
-    preKept.set(hash, { result, losses, timer });
+    preKept.set(hash, { solve, timer });
     while (preKept.size > preLimits.kept) {
       const [oldest, { timer: old }] = preKept.entries().next().value;
       clearTimeout(old);
@@ -1908,18 +1908,21 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     }
   }
   /**
-   * The finished result of a spec hash: one held, or one of the cache (then held), or null. It is the one asked for (checkResult),
-   * in the utility it was asked in (`utility`: the request's, undefined for chip EV; #498 PR-B2b).
+   * The finished solve of a spec hash, { result, losses }: one held, or one of the cache (then held), or null. Its result is the one
+   * asked for (checkResult), in the utility it was asked in (`utility`: the request's, undefined for chip EV; #498 PR-B2b).
    */
-  function finishedResult(hash, identity, seats, utility) {
+  function finishedSolve(hash, identity, seats, utility) {
     const held = preKept.get(hash);
-    if (held) { keepResult(hash, held.result, held.losses); return held.result; }
+    if (held) { keepSolve(hash, held.solve); return held.solve; }
     const read = readCachedSolve(hash, { expect: { identity, seats, utility }, ...cacheOptions() });
     if (read === null) return null;
     const { result, sha256 } = read;
-    keepResult(hash, result, readCachedNodeLosses(hash, { resultSha256: sha256, nodes: result.nodes.length, ...cacheOptions() }));
-    return result;
+    const solve = { result, losses: readCachedNodeLosses(hash, { resultSha256: sha256, nodes: result.nodes.length, ...cacheOptions() }) };
+    keepSolve(hash, solve);
+    return solve;
   }
+  /** Its result alone, or null. */
+  const finishedResult = (...asked) => finishedSolve(...asked)?.result ?? null;
   // A request read (DESIGN §11.1): its refusals are the lab's (an invalid one LAB_SPEC_INVALID; one not taken yet keeps its reason).
   // `utility`: the ICM utility of a request with prizes (#498 PR-B2b, DESIGN §13.2), undefined for chip EV.
   function preflopParsed(body) {
@@ -1952,10 +1955,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     if (record.state !== 'done') throw coded(record.state === 'failed' ? record.code ?? 'LAB_FAILED' : 'LAB_NOT_FOUND', 'the solve has no result');
     return record;
   }
-  function resultOfRecord(record) {
-    const result = finishedResult(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
-    if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
-    return result;
+  function solveOfRecord(record) {
+    const solve = finishedSolve(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
+    if (solve === null) throw reasoned('LAB_NOT_FOUND', 'gone');
+    return solve;
   }
   /** The finished solves of two-seat games, as a played hand asks for them (training/solver/from-replay.js `solved`). None is started. */
   function preflopSolves() {
@@ -1978,7 +1981,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     try {
       const record = doneRecord(input.preflop.id);
       if (record.request.prizes !== undefined) throw reasoned('LAB_SPEC_INVALID', 'preflop-icm');
-      const source = solvedPresetSource(heldOf(record.request, resultOfRecord(record)), input.preflop.history);
+      const source = solvedPresetSource(heldOf(record.request, solveOfRecord(record).result), input.preflop.history);
       if (source.reason !== undefined) throw reasoned('LAB_SPEC_INVALID', source.reason);
       parts = presetParts(solvedPresetSpot({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, source));
       // (A range that the whole board leaves no hand of is refused before a spot is kept, as an edited one is; a flop's was prepared above.)
@@ -2154,7 +2157,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       // (a copy: what came may lie in the memory of the whole message, the result's bytes with it, and is held as long as the result)
       if (nodeLossesOk(answer.nodeLosses, result.nodes.length)) losses = answer.nodeLosses.slice();
     } catch { /* the result is whole without them */ }
-    keepResult(entry.specHash, result, losses);
+    keepSolve(entry.specHash, { result, losses });
     // (a result that was not written has told no hash: nothing is written for it)
     if (losses !== null) writeCachedNodeLosses(entry.specHash, losses, { resultSha256: seen.sha256, ...cacheOptions() });
     void endPreflop(entry, 'done');
@@ -2924,11 +2927,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     async preflopNode({ id: solveId, node, ends = false }, send) {
       open();
       const record = doneRecord(solveId);
-      const result = resultOfRecord(record);
+      const { result, losses } = solveOfRecord(record);
       let view;
       // (`ends`, #498 PR-C3: each action says the flop end it leads to besides.)
       // (`reach` and `loss`, #626: only of a result that came with them.)
-      try { view = nodeOf(result, node, record.request.seats, { nodeLosses: preKept.get(record.specHash).losses, ...(ends ? { endOf: heldOf(record.request, result).ends.endOf } : {}) }); } catch (error) {
+      try { view = nodeOf(result, node, record.request.seats, { nodeLosses: losses, ...(ends ? { endOf: heldOf(record.request, result).ends.endOf } : {}) }); } catch (error) {
         if (error instanceof RangeError) throw coded('LAB_SPEC_INVALID', 'no such node');
         throw translate(error);
       }

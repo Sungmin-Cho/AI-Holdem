@@ -102,6 +102,11 @@ test('one deal, all-in or fold, valued by hand: 0.25 BB for the small blind, 3 B
   // big blind: fold -1; call 0.6 x 15 - 0.4 x 15 = 3; its mix -0.75 + 0.75 = 0; it is reached with probability 0.5
   assert.ok(maxDiff(nodeLosses, Float64Array.of(0.25, 1.5)) <= 1e-12, `${[...nodeLosses]}`);
   assert.ok(Math.abs(ownReach[2 + 1] * cfMass[2 + 1] - 0.5) <= 1e-15);
+  // reached once in 10^16 hands the big blind's decision loses a hand that comes there as much
+  const rare = evaluateProfile(spec, tables, model, profileOf(tree, 2, (node, c, i) => (node.seat === 0 ? [1, 1e-16] : [0.75, 0.25])[i]));
+  const reach = rare.ownReach[2 + 1] * rare.cfMass[2 + 1];
+  assert.ok(Math.abs(reach / 1e-16 - 1) <= 1e-12);
+  assert.ok(Math.abs(rare.nodeLosses[1] / reach - 3) <= 1e-9, `${rare.nodeLosses[1] / reach}`);
 });
 
 test('actions worth the same, whose mix rounds above them, lose nothing: never less than 0', () => {

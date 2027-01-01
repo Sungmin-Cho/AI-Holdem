@@ -56,7 +56,7 @@ test('numbers that are no losses are neither written nor read back; nor a file b
     assert.equal(writeCachedNodeLosses(KEY, bad, { dir, resultSha256: RESULT }), false, String(bad));
     assert.deepEqual(there(dir), []);
   }
-  for (const sha of [undefined, null, 'd'.repeat(63), 'D'.repeat(64), `${RESULT}00`, `00${RESULT}`]) {
+  for (const sha of [undefined, null, 'd'.repeat(63), 'D'.repeat(64), `${RESULT}00`, `00${RESULT}`, `${'d'.repeat(63)}g`]) {
     const dir = fresh();
     assert.equal(writeCachedNodeLosses(KEY, LOSSES, { dir, resultSha256: sha }), false, String(sha));
     assert.deepEqual(there(dir), []);

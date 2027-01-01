@@ -558,20 +558,35 @@ test('#626 a real two-seat solve in this thread gives the losses of its nodes wi
   assert.equal(nodeLosses.length, decodeResult(bytes).nodes.length);
 });
 
-test('#626 losses that do not come are waited for only so long: the solve is done without them, and its solver is closed', async () => {
-  assert.equal(PREFLOP_JOB_LIMITS.lossesMs, 5000);
-  const it = harness({ steps: 1, nodeLosses: () => new Promise(() => {}) });
-  it.begin();
-  await it.prepare();
-  const from = performance.now();
-  while (!it.said.some((message) => message.event === 'done')) {
-    assert.ok(performance.now() - from < 15_000, 'it is done');
-    it.solver.waiting?.();
-    await sleep(20);
-  }
-  // (a timer may run a little before its time by another clock)
-  assert.ok(performance.now() - from > 4900, 'they were waited for');
+test('#626 losses that do not come are waited for 5 seconds: the solve is then done without them, and its solver is closed; the wait goes with an answer or a refusal', async (t) => {
+  const real = { set: globalThis.setTimeout, clear: globalThis.clearTimeout };
+  const waits = [];
+  // (the timers of more than a second are the job's: they are held until the test lets them go)
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...given) => {
+    if (!(ms > 1000)) return real.set(run, ms, ...given);
+    const wait = { ms, go: () => run(...given), cleared: false };
+    waits.push(wait);
+    return wait;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (timer) => { if (waits.includes(timer)) timer.cleared = true; else real.clear(timer); });
+  const begun = async (nodeLosses) => { const it = harness({ steps: 1, nodeLosses }); it.begin(); await it.prepare(); return it; };
+  const it = await begun(() => new Promise(() => {}));
+  await it.release();
+  for (let k = 0; k < 400 && waits.length === 0; k += 1) await sleep(1);
+  assert.deepEqual(waits.map(({ ms }) => ms), [5000]);
+  // a notice heard meanwhile is for a solve that has stopped: how it ran is told as it was
+  it.job.handle({ type: 'threads', active: 1 });
+  await sleep(5);
+  assert.ok(!it.said.some((message) => message.event === 'done'), 'not before');
+  waits[0].go();
+  await it.until((message) => message.event === 'done');
   assert.equal(it.solver.closed, 1);
   it.ask(7, 'result');
   assert.deepEqual(Object.keys(answerTo(it.said, 7).result), ['bytes']);
+  assert.equal((await it.until((message) => message.event === 'measured')).active, 2);
+  for (const nodeLosses of [async () => Float64Array.of(1), async () => { throw new Error('no'); }, () => { throw new Error('no'); }]) {
+    const other = await begun(nodeLosses);
+    assert.equal((await other.runOut()).event, 'done');
+  }
+  assert.deepEqual(waits.map(({ ms, cleared }) => [ms, cleared]), Array(4).fill([5000, true]), 'no timer is left');
 });
