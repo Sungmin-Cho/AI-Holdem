@@ -97,7 +97,11 @@ export const NAMED = {
     // Node 20 | 22, median / max: recovery 29.5 / 37.2 | 29.2 / 35.9, study-c 30.5 / 34.8 | 27.0 / 34.2, loop-b 25.8 / 28.9 | 22.5 / 30.2.
     // With 1.6 min more study-c would be at 32.1 / 36.4 | 28.6 / 35.8 and loop-b is at 27.4 / 30.5 | 24.1 / 31.8 (calibrate-eqr,
     // which left loop-b at #611, is still in these). On Linux it is in mixed, 21.1 / 24.6 | 22.2 / 26.5 without it.
-    'solver-threeway-reference.test.js'],
+    'solver-threeway-reference.test.js',
+    // library-batch and library-child (#577): a bundle that is solved, one of them in a real solver child; 1.2 and 1.5 min at most on
+    // Windows and 1.1 and 1.4 on Linux over the six runs named at library-service in study-c. They came from learning-b (the hash),
+    // whose tests took 33.6 min on Windows Node 20 in run 53103405539. On Linux they are in mixed.
+    'library-batch.test.js', 'library-child.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
@@ -148,7 +152,13 @@ export const NAMED = {
     'study-version-service.test.js',
     // table-display-sweeps (#479): the two 1,000-seed sweeps of table-display-contract, on worker threads, apart from it:
     // in loop-c the two were one file in the ubuntu services job, 34.8 job minutes on Node 20; on Linux this is in loops.
-    'table-display-sweeps.test.js'],
+    'table-display-sweeps.test.js',
+    // the precomputed library in the lab (#577): its service, a study service with it in a process of its own, and its tab. About a
+    // minute each on Windows, reckoned from 0.3 to 0.4 on the dev machine until a run has timed them. Test minutes at most with them
+    // over six green runs (53064378788, 53068787059, 53078993679, 53085429869, 53092948399, 53103405539), Windows Node 20 | 22:
+    // study-c 31.9 | 31.6, loop-b 31.5 | 32.2, learning-b 31.0 | 28.6, study-b 31.1 | 29.4, rest 30.1 | 28.8, and loop, which has none of
+    // them, 32.2 | 29.8. Left to the hash, learning-b is at 33.7 and rest at 32.0. On Linux this shard is in loops, 29.9 | 29.3.
+    'library-service.test.js', 'library-study-service.test.js', 'lab-library-page.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;
