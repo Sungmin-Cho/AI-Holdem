@@ -712,11 +712,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       : context.origin === 'replay' ? kernelShape(kernelSpot, context.ranges.depthBb)
         : flopShape({ pot: spec.pot, stack: spec.stack, tree: spec.tree, depth: context.depth });
     const { cells } = kernelSpot.layout;
-    const { fits, threads: count, bytes, limit } = flop ? admit(spec, kernelSpot, settings) : admitLab(kernelSpot, { threads: threadsNow(), limit: memory() });
+    const { fits, threads: count, bytes, limit, hot } = flop ? admit(spec, kernelSpot, settings) : admitLab(kernelSpot, { threads: threadsNow(), limit: memory() });
     // (How long an iteration lasts was measured in chips: a tournament spot's has its own terminals and no lanes, and is
     // said as a multiple of it, a rougher number: perIterationMs.)
     return { street: spec.street, actions, maxActions, cells, bytes, limit, threads: count, fits,
-      perIterationMs: flop ? perIterationMs(cells, count, spec.utility === undefined ? 'chip' : 'icm') : null };
+      perIterationMs: flop ? perIterationMs(cells, count, spec.utility === undefined ? 'chip' : 'icm', hot) : null };
   }
 
   // (`solved`, #498 PR-C3: a preset spot whose ranges come from a finished preflop solve. An edit of it keeps saying so.)
@@ -1662,7 +1662,16 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // fourth kind, and its id is a flop's, for flop solves are part of it: whatever names it is a request about a flop, and passes
   // the gate wherever one does. Its solves are this lab's own (`owned`: how long they may take, how they are ended, the one
   // thread while a game is played) but never `solve`: no request can ask for one of them.
-  const runRecord = ({ id: runId, gameId, state, code, done, total, current }) => ({ id: runId, gameId, state, code, done, total, current });
+  // `current` says how the flop solve it is at runs (`engine`, `engineReason`; of a turn's and a river's nothing): as that
+  // solve's own status does, and for the one in prize money, whose status says none, the only kernel there is for it
+  // (lab-solver-job.js createFlopSolve). It is told with the run's progress and is no part of the record.
+  const runRecord = ({ id: runId, gameId, state, code, done, total, current, solving }) => {
+    const { status, entry } = solving ?? {};
+    const inPrizes = Boolean(status) && entry.spec.street === 'flop' && entry.spec.utility !== undefined;
+    const { engine = inPrizes ? 'js' : undefined, engineReason } = status ?? {};
+    return { id: runId, gameId, state, code, done, total,
+      current: current && { ...current, ...(engine ? { engine, ...(engineReason ? { engineReason } : {}) } : {}) } };
+  };
   const runOf = (runId) => {
     const found = [run, lastRun].find((one) => one?.id === runId);
     if (!found) throw coded('LAB_NOT_FOUND', 'unknown analysis');
@@ -1711,6 +1720,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       // made. (The lock is not held while it makes itself ready.)
       await inGate(mine, () => {
         fresh = own(null, { spec: plan.spec }, 'starting');
+        mine.solving = fresh;
         over = new Promise((resolve) => { fresh.settled = resolve; });
         fresh.workers = count;
         fresh.active = playing() ? 1 : count;
@@ -1738,6 +1748,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       standsStill(fresh);
       return postflopAnswer(plan, status, grade);
     } finally {
+      mine.solving = null;
       if (fresh) await retire(fresh, 'analysed');
       if (run === mine && owned.size) throw coded('LAB_STUCK', 'a solver could not be stopped');
     }

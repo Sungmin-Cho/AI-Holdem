@@ -1,8 +1,8 @@
 // #498 PR-B2b: finished preflop results of each kind, solved here on synthetic sources of three classes (light: a few solves of 20
 // iterations), for the tests of what the lab reads of a result and shows of it (DESIGN §13.10 O19: a summary is made from a
 // result by the product's summaryOf, not written by hand). Two seats (joint, linear prizes), three seats (joint, with clipping,
-// without, and linear prizes), four seats (independent, decomposed and exact, with clipping), six seats (independent, with the caps
-// table icm-v1), and the chip results of the same stacks.
+// without, and linear prizes), four seats (independent, decomposed and exact, with clipping), six seats (independent), and
+// the chip results of the same stacks.
 import { createPreflopSolver } from '../../training/preflop-solver/solver.js';
 import { decodeResult, encodeResult } from '../../training/preflop-solver/result.js';
 import { independentModel, jointModel } from '../../training/preflop-solver/model.js';
@@ -35,7 +35,6 @@ export function icmResults() {
   const threeNoClip = icmSpec({ stacks: [1500, 2200, 1800], prizes: PRIZES, eqr: syntheticEqr(C3, 5), maxIterations: 20 });
   const threeLinear = icmSpec({ stacks: [1500, 2200, 1800], prizes: [6000, 2000, 2000], eqr: syntheticEqr(C3, 5, { clip: true }), maxIterations: 20 });
   const four = icmSpec({ stacks: [1500, 1700, 1500, 1500], prizes: PRIZES, eqr: syntheticEqr(C3, 4, { clip: true }), maxIterations: 20 });
-  // (six seats in prize money take the caps table icm-v1, their chip twin v1: the coordinator's ruling on the B10 time targets)
   const six = icmSpec({ stacks: [1500, 1700, 1500, 1500, 1600, 1500], prizes: PRIZES, eqr: syntheticEqr(C3, 6, { clip: true }), maxIterations: 20 });
   const chipOf = (s) => icmSpec({ stacks: s.spec.stacks, eqr: s.tables.eqr, maxIterations: 20 });
   const pair = { pair: syntheticBundle(C3, 17).pair };
