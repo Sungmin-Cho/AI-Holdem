@@ -17,6 +17,8 @@
 // The store is the solo lobby game's as the relay sees it: the given session token, control protocol 1,
 // hints off (no hint configuration), no players file, no engine state, no study link. (#397 b6: a history whose
 // ops save them, 'save', has a roster and an engine state: a game with a participant.)
+// The clock of this thread's own waits: a case may hold a page open, which stands its clock in for the global one.
+import { performance } from 'node:perf_hooks';
 import { MessageChannel, Worker, receiveMessageOnPort } from 'node:worker_threads';
 import { createOwnedTempDir, registerOwnedServer } from './owned-fixtures.mjs';
 
