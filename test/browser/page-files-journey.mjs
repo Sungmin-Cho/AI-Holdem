@@ -41,6 +41,7 @@ async function startFront(origin) {
     const headers = { ...req.headers, host: upstream.host, ...(req.headers.origin ? { origin: upstream.origin } : {}) };
     const target = (upstream.protocol === 'https:' ? https : http).request({ host: '127.0.0.1', port: upstream.port, path: req.url, method: req.method, headers, agent: false,
       ...(upstream.protocol === 'https:' ? { servername: upstream.hostname, ca: fs.readFileSync(CERT) } : {}) }, (answer) => {
+      answer.once('close', () => { if (!answer.complete) res.destroy(); }); // cut short: the page is told, and does not wait
       if (fault?.path !== pathname) { res.writeHead(answer.statusCode, answer.headers); answer.pipe(res); return; }
       const chunks = [];
       answer.on('data', (chunk) => chunks.push(chunk));
@@ -98,10 +99,9 @@ export async function runPageFilesJourney(outDir) {
   const open = async (front, target, fault, label) => {
     Object.assign(front, { fault, applied: 0 });
     await browser(['open', address(front, target)]);
-    const seen = await wait(() => evaluate(NOTICES('document')), `${label} loads`);
-    if (fault) assert.ok(front.applied > 0, `${label}: the page asked for the changed file`);
-    return seen;
+    return wait(() => evaluate(NOTICES('document')), `${label} loads`);
   };
+  const assertApplied = (front, label) => assert.ok(front.applied > 0, `${label}: the page asked for the changed file`);
   try {
     await setHostPassword(root, '화면 파일 저니 비밀번호');
     app = await startAppService(root, { resolver: async () => ({ player: null, upper: null, notices: [] }), publicPort: 0,
@@ -116,12 +116,15 @@ export async function runPageFilesJourney(outDir) {
       assert.deepEqual(await open(fronts[at], target, null, `${page} whole`), { count: 0 }, `${page}: nothing is said of files that fit`);
       checks.push(`${page}-whole`);
       assertSaid(await open(fronts[at], target, { path: module, name }, `${page} without ${name}`), `${page} without ${name}`);
+      assertApplied(fronts[at], `${page} without ${name}`);
       await browser(['screenshot', path.join(outDir, `${page}-name.png`)]);
       checks.push(`${page}-name`);
       assertSaid(await open(fronts[at], target, { gone: file }, `${page} without ${file}`), `${page} without ${file}`);
+      assertApplied(fronts[at], `${page} without ${file}`);
       checks.push(`${page}-file`);
     }
     assert.deepEqual(await open(fronts.app, '/table', { gone: '/table.css' }, 'table without a stylesheet'), { count: 0 });
+    assertApplied(fronts.app, 'table without a stylesheet');
     checks.push('other-file-silent');
     assert.deepEqual(await open(fronts.app, '/table', null, 'table once more'), { count: 0 });
     await evaluate("(() => { const late = document.createElement('script'); late.type = 'module'; late.src = '/no-such-module.js'; late.onerror = () => { window.__lateFailed = true; }; document.head.append(late); return true; })()");
@@ -130,9 +133,11 @@ export async function runPageFilesJourney(outDir) {
     checks.push('later-failure-silent');
 
     // The lobby catches the failure itself (lobby-bootstrap.js) and says it in its own words: there is no second notice.
+    // It asks for its modules with import(), which a loaded page may still be waiting for: what it says comes first here.
     for (const fault of [{ path: '/invite.js', name: 'copyText' }, { gone: '/uuid.js' }]) {
       await open(fronts.app, `/${lobby.hash}`, fault, 'lobby');
       await wait(() => evaluate("document.querySelector('#error').textContent.includes('화면을 불러오지 못했습니다')"), 'the lobby tells');
+      assertApplied(fronts.app, `lobby without ${fault.name ?? fault.gone}`);
       assert.deepEqual(await evaluate(NOTICES('document')), { count: 0 });
     }
     checks.push('lobby-says-it-once');
@@ -152,6 +157,7 @@ export async function runPageFilesJourney(outDir) {
       assertSaid(await wait(framed, `the table's notice, in a frame on the screen, at ${width}`, 60_000), `the table in the lobby's frame at ${width}`);
       await browser(['screenshot', path.join(outDir, `table-in-lobby-${width}.png`)]);
     }
+    assertApplied(fronts.app, 'the table in the frame');
     checks.push('table-in-the-lobby-frame');
   } catch (error) { failure = error; }
   finally {

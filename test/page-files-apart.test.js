@@ -26,12 +26,12 @@ function page() {
   const window = vm.runInContext('globalThis', context); // what the script knows itself by; not the object made here
   vm.runInContext(SOURCE, context);
   // An error of a script or a picture does not bubble: on its way to the element, only listeners of the capture phase hear it.
-  const send = (type, event) => { for (const one of listeners.filter((l) => l.type === type && (l.capture || event.target === window))) one.handler(event); };
+  const send = (type, event) => { for (const one of listeners.filter((l) => l.type === type && (l.capture || event.bubbles || event.target === window))) one.handler(event); };
   return {
     notices: () => body.children,
     thrown: (error) => send('error', { type: 'error', target: window, error }),
     failed: (tagName, type = '') => send('error', { type: 'error', target: { tagName, type } }),
-    parsed: () => send('DOMContentLoaded', { type: 'DOMContentLoaded', target: window }),
+    parsed: () => send('DOMContentLoaded', { type: 'DOMContentLoaded', target: context.document, bubbles: true }),
   };
 }
 
