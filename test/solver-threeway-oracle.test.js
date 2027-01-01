@@ -11,10 +11,11 @@ import { NODE } from '../training/solver/kernel-base.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { buildTree } from '../training/solver/tree.js';
 import { makeThreeway } from '../training/solver/threeway-spot.js';
+import { createThreewaySolution } from '../training/solver/threeway-solution.js';
 import { createLocalThreeway } from '../training/solver/threeway-split.js';
 import { THREEWAY_TREES, buildThreewayTemplates } from '../training/solver/threeway-tree.js';
 import { spec } from './helpers/solver-kernel-fixtures.mjs';
-import { EMPTY_SEAT, boardOn, decisionsOf, farthest, handsOf, ints, random, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { even, EMPTY_SEAT, boardOn, cellsOf, decisionsOf, farthest, handsOf, ints, random, rangeOn, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 
 // (Sizes at which no hand's price is one of the equities that a few hands can have: at a pot of 6 and stacks of 17 one is, and
 // rounding then decides the sign of a regret of 1e-15.)
@@ -67,11 +68,11 @@ test('with an empty seat the menus are those of the heads-up tree, also where a 
     for (const stack of [round4(bet + 2.5 * (pot + 2 * bet)), round4(bet / 0.67), 17.5]) {
       const config = { bet: [...sizes.bet], raise: [...sizes.raise], maxRaises: sizes.maxRaises, allInThreshold: 0.67, allInMaxSpr: 2.5 };
       const expected = two(buildTree({ street: 'river', pot, stack, config, deck: [] }));
-      for (const alive of [3, 5, 6]) assert.deepEqual(three(buildThreewayTemplates({ street: 'river', pot, stack, sizes: { 3: sizes, 2: sizes }, deck, alive })), expected, `${name} ${pot} ${stack} ${alive}`);
+      for (const alive of [3, 5, 6]) assert.deepEqual(three(buildThreewayTemplates({ street: 'river', pot, stacks: even(stack), sizes: { 3: sizes, 2: sizes }, deck, alive })), expected, `${name} ${pot} ${stack} ${alive}`);
     }
   }
   // Three in, `large`: after a bet of 5.88 into 7.84 there are 49 left, 2.5 times 19.6; one more fold changes nothing.
-  const built = buildThreewayTemplates({ street: 'river', pot: 7.84, stack: 54.88, sizes: THREEWAY_TREES.large, deck });
+  const built = buildThreewayTemplates({ street: 'river', pot: 7.84, stacks: even(54.88), sizes: THREEWAY_TREES.large, deck });
   const menus = three(built);
   assert.ok(menus.includes('2 fold call5.88 raise17.64 allin54.88') && menus.includes('20 fold call5.88 raise17.64 allin54.88'), menus.slice(0, 12).join('; '));
 });
@@ -85,7 +86,7 @@ for (const [street, stack, iterations, all, cards] of [['river', 17.23, 200, SEA
       const board = boardOn(street);
       const hands = [EMPTY_SEAT, EMPTY_SEAT, EMPTY_SEAT];
       seats.forEach((s, p) => { hands[s] = rangeOn(RANGES[p], board); });
-      const three = makeThreeway({ street, board: ints(board), pot: POT, stack, hands, sizes: TREE, alive: (1 << seats[0]) | (1 << seats[1]), held: 4 });
+      const three = makeThreeway({ street, board: ints(board), pot: POT, stacks: even(stack), hands, sizes: TREE, alive: (1 << seats[0]) | (1 << seats[1]), held: 4 });
       const two = prepareKernelSpot(spec({ street, board, pot: POT, stack, ranges: RANGES, tree: HEADS_UP_TREE }));
       const ours = createLocalThreeway({ spot: three });
       const theirs = createLocalSolver({ spot: two });
@@ -100,15 +101,64 @@ for (const [street, stack, iterations, all, cards] of [['river', 17.23, 200, SEA
       sameAnswers({ three, two, seats, ours, theirs, cards });
       ours.solver.iterate();
       theirs.solver.iterate();
-      // One more iteration writes the same cells, to the rounding of 32 bits.
-      for (const kind of ['regrets', 'sums']) {
-        let worst = 0;
-        mine[kind].forEach((page, k) => { const other = reference[kind][k];
-          for (let x = 0; x < page.length; x += 1) worst = Math.max(worst, Math.abs(page[x] - other[x]) / (1e-9 + Math.max(Math.abs(page[x]), Math.abs(other[x])))); });
-        assert.ok(worst <= 2.5e-7, `${kind} ${worst}`);
+      // One more iteration writes the same cells, to the rounding of 32 bits: those of every hand that can be there. What the cells of a
+      // hand that holds a card dealt since the start say changes nothing (the test after this one), and the two solvers write other things
+      // into them.
+      const absent = [0, 1, 2].find((s) => !seats.includes(s));
+      const looked = { cells: 0, dealt: 0, all: 2 * mine.regrets.reduce((total, page) => total + page.length, 0) };
+      for (const [key, { address, player, actions }] of decisionsOf(three, { silent: (p) => p === absent })) {
+        const { page, at } = cellsOf(three, address);
+        const { c1, c2 } = three.hands[player];
+        const dealt = ints(key.split(' ').filter((step) => /^[2-9TJQKA][shdc]$/.test(step)));
+        for (const kind of ['regrets', 'sums']) for (let i = 0; i < c1.length; i += 1) {
+          if (dealt.includes(c1[i]) || dealt.includes(c2[i])) { looked.dealt += actions.length; continue; }
+          for (let x = at + i, a = 0; a < actions.length; a += 1, x += c1.length) {
+            const [one, other] = [mine[kind][page][x], reference[kind][page][x]];
+            const off = Math.abs(one - other) / (1e-9 + Math.max(Math.abs(one), Math.abs(other)));
+            if (!(off <= 2.5e-7)) assert.fail(`${kind} ${key} hand ${i} action ${a}: ${one} for ${other}`);
+          }
+          looked.cells += actions.length;
+        }
       }
+      assert.equal(looked.cells + looked.dealt, looked.all, 'every cell there is');
+      assert.ok(street === 'river' ? looked.dealt === 0 : looked.dealt > 0 && looked.dealt < looked.all / 10, `${looked.dealt} of ${looked.all}`);
     });
   }
+}
+
+// (On the flop one card is dealt after the other: a hand may hold either.)
+const SMALL = [['AsAd', 'KhQh', '6c5c'], ['KdQd', 'AhQs', '8d7s'], ['QcJd', 'JhTh', 'AsKh']];
+for (const [name, street, stacks, sizes, hands, dealt] of [
+  ['a turn', 'turn', even(9.11), TREE, [0, 1, 1].map((p) => rangeOn(RANGES[p], boardOn('turn'))), ['Qs']],
+  ['a flop with a side pot', 'flop', [1.2, 2.63, 2.63], THREEWAY_TREES.small, SMALL.map((combos) => handsOf(combos)), ['Qs', 'Ah']]]) {
+  test(`what stands in the cells of a hand that holds a dealt card changes nothing: ${name}`, async () => {
+    const three = makeThreeway({ street, board: ints(boardOn(street)), pot: POT, stacks, hands, sizes });
+    const [clean, other] = [0, 1].map(() => createLocalThreeway({ spot: three }));
+    for (let it = 0; it < 3; it += 1) { clean.solver.iterate(); other.solver.iterate(); }
+    const [mine, theirs] = [clean.pages(), other.pages()];
+    const cells = { there: [], held: [] };
+    for (const [key, { address, player, actions }] of decisionsOf(three)) {
+      const { page, at } = cellsOf(three, address);
+      const { c1, c2 } = three.hands[player];
+      const out = ints(key.split(' ').filter((step) => /^[2-9TJQKA][shdc]$/.test(step)));
+      for (let i = 0; i < c1.length; i += 1) for (let a = 0; a < actions.length; a += 1) cells[out.includes(c1[i]) || out.includes(c2[i]) ? 'held' : 'there'].push([page, at + a * c1.length + i]);
+    }
+    assert.ok(cells.held.length > 1000 && cells.there.length > cells.held.length, `${cells.held.length} ${cells.there.length}`);
+    cells.held.forEach(([page, x], k) => { theirs.regrets[page][x] = 1 + (k % 7); theirs.sums[page][x] = 1 + (k % 5); });
+    const same = async (when) => {
+      assert.deepEqual(other.solver.gains(), clean.solver.gains(), when);
+      // What is said of the first decision of each street, all three having checked.
+      const [a, b] = [clean, other].map(({ solver }) => createThreewaySolution({ spot: three, solver }));
+      for (let cards = 0; cards <= dealt.length; cards += 1) {
+        const path = dealt.slice(0, cards).flatMap((card) => [0, 0, 0, card]);
+        assert.deepEqual(await b.numbers(path), await a.numbers(path), `${when}: ${path}`);
+      }
+    };
+    await same('before another step');
+    for (let it = 0; it < 2; it += 1) { clean.solver.iterate(); other.solver.iterate(); }
+    for (const kind of ['regrets', 'sums']) for (const [page, x] of cells.there) if (!Object.is(mine[kind][page][x], theirs[kind][page][x])) assert.fail(`${kind} ${page} ${x}: ${mine[kind][page][x]} ${theirs[kind][page][x]}`);
+    await same('after it');
+  });
 }
 
 // The third player checks, and folds to a bet. Its hand (3h3d on K 9 4 7 2) loses to every hand of the other two and its
@@ -124,7 +174,7 @@ function passivePair(seats) {
   const ranges = [{ AA: 1, KQs: 1, T9s: 0.5, 99: 0.25, 77: 0.7 }, { QQ: 1, AKs: 1, '97s': 1, 55: 1, 44: 0.75 }];
   const hands = [LOSER, LOSER, LOSER];
   seats.forEach((s, p) => { hands[s] = rangeOn(ranges[p], board); });
-  const three = makeThreeway({ street: 'river', board: ints(board), pot: POT, stack: STACK, hands, sizes: TREE, passive: third });
+  const three = makeThreeway({ street: 'river', board: ints(board), pot: POT, stacks: even(STACK), hands, sizes: TREE, passive: third });
   const two = prepareKernelSpot(spec({ street: 'river', board, pot: POT, stack: STACK, ranges, tree: HEADS_UP_TREE }));
   return { three, two, third };
 }
@@ -174,7 +224,7 @@ test('the same game solved apart by the two solvers comes to the same values', (
 const KUHN_BOARD = ['2c', '7d', '9h', '3s', '5c'];
 const KUHN_HANDS = ['JsJh', 'QsQh', 'KsKh', 'AsAh'];
 const KUHN_SIZES = { 3: { bet: [1 / 3], raise: [], maxRaises: 0 }, 2: { bet: [1 / 3], raise: [], maxRaises: 0 } };
-const kuhnSpot = () => makeThreeway({ street: 'river', board: ints(KUHN_BOARD), pot: 3, stack: 1, hands: [0, 1, 2].map(() => handsOf(KUHN_HANDS)), sizes: KUHN_SIZES });
+const kuhnSpot = () => makeThreeway({ street: 'river', board: ints(KUHN_BOARD), pot: 3, stacks: even(1), hands: [0, 1, 2].map(() => handsOf(KUHN_HANDS)), sizes: KUHN_SIZES });
 // The paper's situations of each player by the betting before it (K check, B bet, F fold, C call).
 const SITUATIONS = [{ '': 1, KKB: 2, KBF: 3, KBC: 4 }, { K: 1, B: 2, KKBF: 3, KKBC: 4 }, { KK: 1, KB: 2, BF: 3, BC: 4 }];
 const LETTER = { check: 'K', fold: 'F', call: 'C', bet: 'B', allin: 'B' };

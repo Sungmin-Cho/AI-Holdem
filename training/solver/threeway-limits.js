@@ -14,8 +14,12 @@ import { estimateThreewayBytes } from './threeway-split.js';
 /** How long a solve may last, in ms: what runs it stops it then, whatever it has reached. */
 export const THREEWAY_DEADLINES = Object.freeze({ flop: 1_800_000, turn: 300_000, river: 300_000 });
 
-/** The least an end took one thread, per hand of the three ranges together, in any solve that was measured: ns, by street. */
-export const THREEWAY_FASTEST = Object.freeze({ flop: 64, turn: 50, river: 62 });
+/**
+ * The least an end takes one thread, per hand of the three ranges together: ns, by street. Two fifths of the least there was in any
+ * solve measured before the sums of issue 548, which took 0.49 of the time of those before where they gained most (a river of three full
+ * ranges); to be measured again with the sizes. It decides nothing about what is taken: only the least time that is said of a size that is not.
+ */
+export const THREEWAY_FASTEST = Object.freeze({ flop: 25, turn: 20, river: 25 });
 const size = (maxEnds, hands, nanos, iterations, measured = true) => Object.freeze({ maxEnds, maxWork: maxEnds * hands, nanos, iterations, measured });
 /**
  * By street and tree, the sizes in rising order; a spot belongs to the first with room for its ends and its hands.
@@ -24,9 +28,8 @@ const size = (maxEnds, hands, nanos, iterations, measured = true) => Object.free
  *   nanos       what an end takes one thread, per hand of the three ranges together: the most of its spots, and 5 % more
  *   iterations  how many the slowest of its spots in chips took until no player could gain more than 0.3 % of the pot
  *   measured    false: its spots did not come to 0.5 % of the pot in the time meant for them, and are refused. What is said of
- *               them is a least: `nanos` is that of the street, `iterations` the fewest that one of them did. A size whose only
- *               solve was of a board that takes many iterations is left out instead (a flop of 688,563 ends, 120 to 0.5 %):
- *               that is no least for the other boards
+ *               them is a least: `nanos` is that of the street. `iterations`, the fewest that one of them did, is not said: ranges
+ *               that are nearly one hand each take fewer
  */
 export const THREEWAY_CLASSES = Object.freeze({
   flop: Object.freeze({
@@ -47,8 +50,15 @@ export const THREEWAY_CLASSES = Object.freeze({
 });
 /** How many times faster two to five workers are than one; more count as five. A river is solved by one. */
 export const THREEWAY_SPEEDUP = Object.freeze({ flop: Object.freeze([1, 1.78, 2.58, 3.16, 3.75]), turn: Object.freeze([1, 1.84, 2.72, 3.53, 3.97]), river: Object.freeze([1]) });
-/** How much longer an iteration is in a tournament spot, at the most: what is below a fold counts too, and who wins it. */
-export const THREEWAY_ICM_FACTOR = 2;
+/**
+ * How much longer an iteration is in a tournament spot than the chip times above say, by street: what is below a fold counts too, and who
+ * wins it. Those times are of the sums before issue 548; with the sums since, a tournament spot takes up to 1.9 times what the chip spot
+ * took before on the flop, 2.16 on the turn (three aces) and 2.3 on the river (two pairs, where many hands tie and the chip time above is
+ * somewhat short as well). The next tenth above; no flop on which many hands tie was measured, and it has the number of the turn. It was one
+ * number until this was measured: a river lasts seconds, and turns would have been refused for it. On a river that everybody ties on it is
+ * 3 times. It says whether a solve may start; what ends one that takes longer is its deadline.
+ */
+export const THREEWAY_ICM_FACTOR = Object.freeze({ flop: 2.2, turn: 2.2, river: 2.4 });
 /** The gains are looked at every twentieth iteration: six traversals, and one iteration's work again. */
 const CHECKED = 1.16;
 
@@ -57,11 +67,14 @@ function coded(code, message) {
   error.code = code;
   return error;
 }
+// The sizes of a tree. What was measured are spots without a side pot (threeway-spot.js version 1). An end with one takes longer, so a spot of
+// version 2 is of none of those sizes, whatever its ends and hands: its own would stand under `sidePots`, and there are none yet.
+const sizesOf = (classes, { street, tree, sidePots = false }) => (sidePots ? classes.sidePots : classes)?.[street]?.[tree] ?? [];
 const speedup = (street, threads) => THREEWAY_SPEEDUP[street][Math.min(threads, THREEWAY_SPEEDUP[street].length) - 1];
 
-/** The size a spot belongs to, or null: { maxEnds, maxWork, nanos, iterations, measured }. `hands`: of the three ranges together. */
-export function threewayClass({ street, tree, ends, hands }, classes = THREEWAY_CLASSES) {
-  return classes[street]?.[tree]?.find(({ maxEnds, maxWork }) => ends <= maxEnds && ends * hands <= maxWork) ?? null;
+/** The size a spot belongs to, or null: { maxEnds, maxWork, nanos, iterations, measured }. `hands`: of the three ranges together; `sidePots`: threeway-spot.js. */
+export function threewayClass({ street, tree, sidePots, ends, hands }, classes = THREEWAY_CLASSES) {
+  return sizesOf(classes, { street, tree, sidePots }).find(({ maxEnds, maxWork }) => ends <= maxEnds && ends * hands <= maxWork) ?? null;
 }
 
 /** Whether the lab solves a tree of this name with so many ends for ranges of so many hands. */
@@ -70,14 +83,14 @@ export function threewayTaken(shape, classes = THREEWAY_CLASSES) {
 }
 
 /** The most ends a tree of this name may have on a street; 0: no tree of this name is solved there. */
-export function threewayMostEnds({ street, tree }, classes = THREEWAY_CLASSES) {
-  return (classes[street]?.[tree] ?? []).reduce((most, { maxEnds, measured }) => (measured ? Math.max(most, maxEnds) : most), 0);
+export function threewayMostEnds({ street, tree, sidePots }, classes = THREEWAY_CLASSES) {
+  return sizesOf(classes, { street, tree, sidePots }).reduce((most, { maxEnds, measured }) => (measured ? Math.max(most, maxEnds) : most), 0);
 }
 
 /** How many hands the three ranges may have together for a tree of this name with so many ends; 0: the lab does not solve it. */
-export function threewayHands({ street, tree, ends }, classes = THREEWAY_CLASSES) {
+export function threewayHands({ street, tree, sidePots, ends }, classes = THREEWAY_CLASSES) {
   // Each size has room for more than the one before it.
-  const last = classes[street]?.[tree]?.findLast(({ maxEnds, measured }) => measured === true && ends <= maxEnds);
+  const last = sizesOf(classes, { street, tree, sidePots }).findLast(({ maxEnds, measured }) => measured === true && ends <= maxEnds);
   return last === undefined ? 0 : Math.floor(last.maxWork / ends);
 }
 
@@ -99,19 +112,18 @@ export const THREEWAY_TAKES = Object.freeze({
  * What a spot (threeway-spot.js threewaySpotOf) takes on `threads` workers: { decisions, ends, hands, cells, bytes, perIterationMs,
  * solveMs, solveBound }. `solveBound` says what `solveMs` is:
  *   'about'      the size was solved to the target: its time, somewhat rounded up
- *   'at-least'   it was not: the time at the fastest seen on this street, for the fewest iterations that a solve of such a
- *                size did (or, of a size nobody tried, the fewest any took)
+ *   'at-least'   it was not: the time of one iteration at the fastest seen on this street. No solve ends before its first, and one
+ *                may end with it: it is measured at the last iteration it was asked for, and that may be the first
  */
 export function threewayEstimate(spot, { threads }, classes = THREEWAY_CLASSES) {
   const { street, layout } = spot;
   const hands = spot.hands.reduce((sum, h) => sum + h.c1.length, 0);
-  const shape = { street, tree: spot.tree, ends: layout.ends, hands };
+  const shape = { street, tree: spot.tree, sidePots: spot.sidePots, ends: layout.ends, hands };
   const taken = threewayTaken(shape, classes);
-  const fewest = () => Object.values(classes[street]).flat().reduce((low, one) => Math.min(low, one.iterations), Infinity);
-  const { nanos, iterations } = threewayClass(shape, classes) ?? { nanos: THREEWAY_FASTEST[street], iterations: fewest() };
-  const perIterationMs = (layout.ends * hands * nanos) / speedup(street, threads) / 1e6 * (taken && spot.utility !== null ? THREEWAY_ICM_FACTOR : 1);
+  const { nanos, iterations } = threewayClass(shape, classes) ?? { nanos: THREEWAY_FASTEST[street] };
+  const perIterationMs = (layout.ends * hands * nanos) / speedup(street, threads) / 1e6 * (taken && spot.utility !== null ? THREEWAY_ICM_FACTOR[street] : 1);
   const estimate = { decisions: layout.decisionInstances, ends: layout.ends, hands, cells: layout.cells, bytes: estimateThreewayBytes(spot, { threads }).total,
-    perIterationMs, solveMs: perIterationMs * iterations * (taken ? CHECKED : 1), solveBound: taken ? 'about' : 'at-least' };
+    perIterationMs, solveMs: taken ? perIterationMs * iterations * CHECKED : perIterationMs, solveBound: taken ? 'about' : 'at-least' };
   for (const key of ['decisions', 'ends', 'hands', 'cells', 'bytes', 'perIterationMs', 'solveMs']) {
     if (!(estimate[key] > 0 && estimate[key] < Infinity)) throw coded('SOLVER_INTERNAL', `an estimate without its ${key}`);
   }
@@ -134,7 +146,7 @@ export function admitThreeway(spot, { threads, limit, playing = false }, classes
   while (count > 1 && estimateThreewayBytes(spot, { threads: count }).total > limit) count -= 1;
   const estimate = threewayEstimate(spot, { threads: count }, classes);
   const limitMs = THREEWAY_DEADLINES[spot.street];
-  const mostHands = threewayHands({ street: spot.street, tree: spot.tree, ends: estimate.ends }, classes);
+  const mostHands = threewayHands({ street: spot.street, tree: spot.tree, sidePots: spot.sidePots, ends: estimate.ends }, classes);
   const reason = mostHands === 0 ? 'threeway-tree'
     : playing && spot.street === 'flop' ? 'threeway-game'
       : estimate.bytes > limit ? 'memory'

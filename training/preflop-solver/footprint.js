@@ -19,6 +19,7 @@ import { createPart, prepareShared } from './kernel.js';
 import { valueTable } from './icm-ends.js';
 import { familiesOf, icmFamiliesOf } from './solver.js';
 import { planSplit } from './split.js';
+import { factorsWanted } from './factors.js';
 import { invalid } from './errors.js';
 import { LOWRANK_ICM_VERSION, LOWRANK_TERMS } from './versions.js';
 import {
@@ -65,8 +66,6 @@ export function partBytes(fp, C, r) {
   b += 3 * f8 * fp.nodes * C; // ownReach, cfMass, classValue
   b += 2 * 4 * C + 2 * f8 * C + f8; // supA, supB, tmpV, tmpB, tmpS
   b += fp.proj * f8 * C * r + fp.cross * (f8 * C * r + C) + fp.pool * f8 * C * C;
-  // (an additive table, chips) both seats' part of the pot at an end and what it is of, and the two floor figures
-  if (fp.floor === true) b += 4 * f8 * C + 2 * f8;
   // (ICM) the end states' V - B rows, the pass's scratch (six vectors of C, two of the seats, two of the 13 orderings
   // and nine numbers) and the three clipping figures
   if (fp.icm !== undefined) b += f8 * fp.icm.coef + f8 * (6 * C + 2 * fp.n + 2 * TRIPLE_ORDERINGS + 9) + 3 * f8;
@@ -79,7 +78,6 @@ export function sharedBytes(fp, C) {
   if (fp.weight2) b += 2 * 8 * C * C;
   b += fp.matrices * 2 * 8 * C * C + fp.pairShare3 * 8 * C * C;
   if (fp.ownSsym) b += 8 * C * C * C;
-  if (fp.added !== undefined) b += fp.added * 2 * 8 * C; // (an additive table) the corrections of its flop ends
   // (ICM) the value table (V and the baselines of every end), the two-seat win and tie matrices, a list made here
   if (fp.icm !== undefined) {
     b += 8 * fp.icm.seats * (fp.icm.outcomes + fp.icm.ends) + (fp.icm.pairs ? 4 * 8 * C * C : 0) + 8 * CLIP_WIDTH * fp.icm.clipCells;
@@ -252,7 +250,8 @@ export function estimatePreflopBytes(spec, tables, descriptor, options = {}) {
 /**
  * estimatePreflopBytes for one solve at several thread counts (an admission that tries them from the most down): what the
  * counts share — the descriptor's checks, the tree's families and (ICM) the end-state value table — is made once. Returns
- * ({ threads, exact, rank }) => the estimate, the same as estimatePreflopBytes's.
+ * ({ threads, exact, rank }) => the estimate, the same as estimatePreflopBytes's; its `factors` says what the solve decomposes at the
+ * usual rank (factors.js factorsWanted), or null.
  */
 export function preflopEstimator(spec, tables, descriptor) {
   const { kind, classes: C } = descriptor;
@@ -262,9 +261,10 @@ export function preflopEstimator(spec, tables, descriptor) {
   const shapeTree = buildTree(spec, tables);
   const families = icm ? icmFamiliesOf(shapeTree) : familiesOf(shapeTree);
   const values = icm ? valueTable(shapeTree, shapeTree.utility.prizes) : null;
-  return ({ threads = 0, exact = false, rank = null } = {}) => estimateOf(spec, tables, descriptor, {
+  const estimate = ({ threads = 0, exact = false, rank = null } = {}) => estimateOf(spec, tables, descriptor, {
     threads, exact, rank, icm, families, values,
   });
+  return Object.assign(estimate, { factors: factorsWanted({ kind, icm, families, rank: Math.min(LOWRANK_TERMS, C), classes: C }) });
 }
 
 function estimateOf(spec, tables, descriptor, {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { inspect } from 'node:util';
 import { spawnSync } from 'node:child_process';
+import { commitTmp } from '../engine/state.js';
 import { createRelayAccess, RelayDenied, RELAY_DENY_REASONS } from '../tools/relay-access.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import {
@@ -276,4 +277,112 @@ test('no denial, capability or error carries the session token, pid, port or sta
     }
   }
   assert.deepEqual(Object.keys(capability), ['use']);
+});
+
+// #499 B: the engine and the relay replace state.json and lock.json whole, so a read of either can
+// meet one ordinary replacement between any two of its steps. Only that shape is read again.
+const FS_STEPS = ['lstatSync', 'openSync', 'fstatSync', 'readSync', 'closeSync'];
+const START = 50_000; // the app has run for a while
+// Counts the file steps one read of `file` takes, and runs `before[step](n)` ahead of the nth call. The
+// clock the reads look at stands still unless a case moves it, so a slow machine reaches no time limit.
+function watchReads(t, file, before = {}) {
+  const steps = [], fds = new Set(), seen = {}, clock = { now: START };
+  t.mock.method(performance, 'now', () => clock.now);
+  let changing = false; // the change itself may read the same file
+  for (const name of FS_STEPS) {
+    const real = fs[name];
+    t.mock.method(fs, name, function step(target, ...rest) {
+      const ours = typeof target === 'number' ? fds.has(target) : target === file;
+      if (!ours || changing) return real.call(this, target, ...rest);
+      seen[name] = (seen[name] ?? 0) + 1;
+      changing = true;
+      try { before[name]?.(seen[name]); } finally { changing = false; }
+      steps.push(name);
+      const out = real.call(this, target, ...rest);
+      if (name === 'openSync') fds.add(out);
+      if (name === 'closeSync') fds.delete(target);
+      return out;
+    });
+  }
+  return { steps, seen, clock, openFds: () => fds.size };
+}
+// The same bytes under a new inode, as the engine's own writer leaves them (it waits a Windows sharing violation out).
+function replaceSame(file) {
+  const next = `${file}.next`;
+  fs.writeFileSync(next, fs.readFileSync(file));
+  commitTmp(next, file);
+}
+const FILES = ['lockPath', 'statePath'];
+// Windows refuses to replace a file this process holds open, so there only the first order exists.
+const ORDERS = process.platform === 'win32' ? ['openSync'] : ['openSync', 'fstatSync'];
+
+for (const which of FILES) for (const step of ORDERS) {
+  test(`#499 one replacement of ${which} before ${step} is read again and authorizes the request`, async (t) => {
+    const r = rig();
+    const watch = watchReads(t, r.session[which], { [step]: (n) => { if (n === 1) replaceSame(r.session[which]); } });
+    const capability = r.access.capture();
+    assert.equal(watch.seen.openSync, 2, 'the first read is taken again once');
+    assert.equal(await capability.use(r.request(), r.send), 'sent');
+    assert.equal(r.sent.length, 1);
+    assert.equal(watch.openFds(), 0, 'every descriptor is closed');
+  });
+}
+
+test('#499 a read that meets no replacement takes the same file steps as before', async (t) => {
+  for (const which of FILES) {
+    const r = rig();
+    // However slow it is: the time limit is on reading again.
+    const watch = watchReads(t, r.session[which], { lstatSync: () => { watch.clock.now += 5_000; } });
+    const capability = r.access.capture();
+    assert.deepEqual(watch.steps, FS_STEPS, which);
+    assert.equal(await capability.use(r.request(), r.send), 'sent');
+    t.mock.restoreAll();
+  }
+});
+
+test('#499 a name that never holds still is refused after five opens, and a slow one after a second', async (t) => {
+  for (const which of FILES) {
+    const r = rig();
+    const watch = watchReads(t, r.session[which], { openSync: () => replaceSame(r.session[which]) });
+    assertDenied(await denial(r.access.capture().use(r.request(), r.send)), 'LOCK_BAD', r);
+    assert.equal(watch.seen.openSync, 5, which);
+    assert.equal(watch.openFds(), 0);
+    t.mock.restoreAll();
+  }
+  // [what the time passes in, how much has passed by its nth, the opens the one second leaves]
+  for (const [step, at, opens] of [['openSync', (n) => 600 * n, 2], ['lstatSync', (n) => [0, 999, 1000][n - 1], 2], ['lstatSync', (n) => [0, 1000][n - 1], 1]]) {
+    const r = rig();
+    const pass = (name) => (n) => { if (name === step) watch.clock.now = START + at(n); if (name === 'openSync') replaceSame(r.session.lockPath); };
+    const watch = watchReads(t, r.session.lockPath, { lstatSync: pass('lstatSync'), openSync: pass('openSync') });
+    assertDenied(await denial(r.access.capture().use(r.request(), r.send)), 'LOCK_BAD', r);
+    assert.equal(watch.seen.openSync, opens, `no open starts once the second is over (${step})`);
+    t.mock.restoreAll();
+  }
+});
+
+// What takes the replaced name's place is judged like any other entry, at once.
+const UNSAFE_AFTER_REPLACEMENT = process.platform === 'win32' ? [] : [
+  ['a symlink to a valid file', (file) => { fs.copyFileSync(file, `${file}.real`); fs.rmSync(file); fs.symlinkSync(`${file}.real`, file); }],
+  ['a file with a second link', (file) => { fs.copyFileSync(file, `${file}.a`); fs.linkSync(`${file}.a`, `${file}.b`); fs.renameSync(`${file}.a`, file); }],
+  ['a FIFO with no writer', (file) => { fs.rmSync(file); assert.equal(spawnSync('mkfifo', [file]).status, 0); }],
+  ['a file over the size limit', (file) => { fs.writeFileSync(`${file}.big`, Buffer.alloc(64 * 1024 + 1, 0x20)); fs.renameSync(`${file}.big`, file); }],
+  ['a directory', (file) => { fs.rmSync(file); fs.mkdirSync(file); }],
+];
+for (const [name, put] of UNSAFE_AFTER_REPLACEMENT) for (const step of ORDERS) {
+  test(`#499 a lock replaced before ${step} by ${name} is refused at once`, async (t) => {
+    const r = rig();
+    const watch = watchReads(t, r.session.lockPath, { [step]: (n) => { if (n === 1) put(r.session.lockPath); } });
+    assertDenied(await denial(r.access.capture().use(r.request(), r.send)), 'LOCK_BAD', r);
+    // Before the open the change is met through the descriptor or the open itself; after it, by the
+    // one lstat that follows the lost link. Neither is looked at once more.
+    assert.deepEqual([watch.seen.lstatSync, watch.seen.openSync], [step === 'openSync' ? 1 : 2, 1]);
+    assert.deepEqual([r.calls.listener, r.calls.startTime], [0, 0]);
+  });
+}
+
+test('#499 a lock of the same bytes under a new inode after the capture still refuses the request', async () => {
+  const r = rig();
+  const capability = r.access.capture();
+  replaceSame(r.session.lockPath);
+  assertDenied(await denial(capability.use(r.request(), r.send)), 'CHANGED', r);
 });

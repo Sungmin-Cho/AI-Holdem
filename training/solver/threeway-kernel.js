@@ -19,6 +19,7 @@ import { NODE } from './kernel-base.js';
 import { discountsAfter } from './kernel.js';
 import { createTerminals, terminalBytes } from './threeway-terminals.js';
 import { playersIn } from './threeway-tree.js';
+import { SIDE_VALUES } from './threeway-utility.js';
 
 const { DECISION, FOLD, SHOWDOWN, EXIT } = NODE;
 const NEGATIVE_DISCOUNT = 0.5;
@@ -62,12 +63,12 @@ export function scratchShape(spot, role) {
 }
 
 /** Bytes of every array a part makes besides its storage and its strength tables. */
-export function partScratchBytes(spot, role, general) {
+export function partScratchBytes(spot, role, general, sided = false) {
   const size = spot.hands.map((h) => h.c1.length);
   const maxN = Math.max(...size);
   const { levels, actions } = scratchShape(spot, role);
   const held = 2 * 4 * (size[0] + size[1] + size[2]); // withCard: each hand under its two cards
-  return terminalBytes(maxN, general) + 8 * (levels * (4 + 2 * actions) * maxN + maxN + 8) + 2 * 8 * (size[0] + size[1] + size[2]) + held;
+  return terminalBytes(maxN, general, sided) + 8 * (levels * (4 + 2 * actions) * maxN + maxN + 8) + 2 * 8 * (size[0] + size[1] + size[2]) + held;
 }
 
 /**
@@ -76,17 +77,17 @@ export function partScratchBytes(spot, role, general) {
  */
 export function createThreewayPart({ spot, utility, role, entries = [] }) {
   if (role !== 'upper' && role !== 'shard') throw coded('SOLVER_INTERNAL', 'part role');
-  const { hands, board, pot, held } = spot;
+  const { hands, board, held } = spot;
   const { templates, root: rootTemplate } = spot.templateSet;
   const deck = Array.from(spot.templateSet.deck);
   const Ls = spot.layout.templates;
-  const { general, tables: U } = utility;
+  const { general, sided, chips, tables: U, sides } = utility;
   const external = role === 'upper';
   const size = hands.map((h) => h.c1.length);
   const maxN = Math.max(...size);
-  const base = pot / playersIn(spot.alive);
+  const base = spot.pot / playersIn(spot.alive);
   const exitTemplates = templates[rootTemplate].exitTemplate;
-  const terminals = createTerminals({ hands, board, general });
+  const terminals = createTerminals({ hands, board, general, sided });
 
   // withCard[p][card]: the hands of player p that hold the card.
   const withCard = hands.map(({ c1, c2 }) => {
@@ -112,7 +113,7 @@ export function createThreewayPart({ spot, utility, role, entries = [] }) {
   const worth = new Float64Array(8);
   const rootReach = hands.map((h) => Float64Array.from(h.weight));
   const rootOut = size.map((n) => new Float64Array(n));
-  const scratchBytes = terminalBytes(maxN, general) + [...vectors.flat(), ...sigmas, share, worth, ...rootReach, ...rootOut, ...withCard.flat()]
+  const scratchBytes = terminalBytes(maxN, general, sided) + [...vectors.flat(), ...sigmas, share, worth, ...rootReach, ...rootOut, ...withCard.flat()]
     .reduce((total, { byteLength }) => total + byteLength, 0);
 
   let positiveDiscount = 0;
@@ -144,27 +145,48 @@ export function createThreewayPart({ spot, utility, role, entries = [] }) {
     return mass.vector;
   }
 
+  // Who has put in less than the two others at an end with a side pot.
+  const shortOf = (T, node) => { const at = 3 * node; const c = T.commitAt; return c[at] < c[at + 1] ? 0 : c[at + 1] < c[at] ? 1 : 2; };
+
   // The value to pl of an end, or of a node below which nothing matters to it.
   function endValue(t, node, pl, rq, rr, out, mass) {
     const T = templates[t];
     const n = size[pl];
     const alive = T.aliveAt[node];
-    const v = massOf(mass, pl, rq, rr);
+    // A showdown that pl is in ends with every hand added: it leaves the mass of these reaches where nothing has made it yet.
+    const ready = mass.ready || T.kind[node] !== SHOWDOWN || !((alive >> pl) & 1);
+    const v = ready ? massOf(mass, pl, rq, rr) : mass.vector;
+    mass.ready = true;
     if (general) {
+      const side = sides[t] === null ? -1 : sides[t].at[node];
+      if (side >= 0) {
+        const short = shortOf(T, node);
+        terminals.sideOutcomes(pl, short, sides[t].values.subarray(side + pl * SIDE_VALUES, side + (pl + 1) * SIDE_VALUES), rq, rr, v, terminals.tableFor(dealt), out, ready);
+        return;
+      }
       const table = U[t];
       for (let W = 1; W < 8; W += 1) worth[W] = table[24 * node + 3 * W + pl];
-      terminals.outcomes(pl, alive, worth, rq, rr, v, T.kind[node] === SHOWDOWN ? terminals.tableFor(dealt) : null, out);
+      terminals.outcomes(pl, alive, worth, rq, rr, v, T.kind[node] === SHOWDOWN ? terminals.tableFor(dealt) : null, out, ready);
       return;
     }
-    const at = 3 * node;
-    const lose = -base - T.commitAt[at + pl];
-    if (settled(general, alive, pl)) { for (let i = 0; i < n; i += 1) out[i] = lose * v[i]; return; }
-    const all = pot + T.commitAt[at] + T.commitAt[at + 1] + T.commitAt[at + 2];
-    if (T.kind[node] === FOLD) { const win = lose + all; for (let i = 0; i < n; i += 1) out[i] = win * v[i]; return; }
+    if (settled(general, alive, pl)) { const lose = -base - T.commitAt[3 * node + pl]; for (let i = 0; i < n; i += 1) out[i] = lose * v[i]; return; }
+    const at = 5 * node;
+    const [even, main, side] = [chips[t][at + pl], chips[t][at + 3], chips[t][at + 4]];
+    if (T.kind[node] === FOLD) { for (let i = 0; i < n; i += 1) out[i] = even * v[i]; return; }
     const table = terminals.tableFor(dealt);
-    if (alive === 7) terminals.share3(pl, rq, rr, table, share);
-    else terminals.share2(pl, (alive >> ((pl + 1) % 3)) & 1 ? (pl + 1) % 3 : (pl + 2) % 3, rq, rr, table, share);
-    for (let i = 0; i < n; i += 1) out[i] = lose * v[i] + all * share[i];
+    if (alive === 7) {
+      // Everyone has put in the same for each pot it contends for, so that an equal part of them is what each began with: 0.
+      terminals.share3(pl, rq, rr, table, v, ready, share);
+      for (let i = 0; i < n; i += 1) out[i] = main * share[i];
+      if (side === 0) return;
+      const short = shortOf(T, node);
+      if (short === pl) return;
+      terminals.share2(pl, 3 - pl - short, rq, rr, table, v, true, share);
+      for (let i = 0; i < n; i += 1) out[i] += side * share[i];
+      return;
+    }
+    terminals.share2(pl, (alive >> ((pl + 1) % 3)) & 1 ? (pl + 1) % 3 : (pl + 2) % 3, rq, rr, table, v, ready, share);
+    for (let i = 0; i < n; i += 1) out[i] = even * v[i] + main * share[i];
   }
 
   // The chance of each card when `dealt.length` are out: every card is as likely, for hands that do not hold it.

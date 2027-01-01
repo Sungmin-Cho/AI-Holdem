@@ -8,9 +8,10 @@ import { rangeHands } from '../training/solver/ranges.js';
 import { SOLUTION_LIMITS } from '../training/solver/solution.js';
 import { THREEWAY_VIEW, createThreewaySolution } from '../training/solver/threeway-solution.js';
 import { createLocalThreeway } from '../training/solver/threeway-split.js';
-import { makeThreeway } from '../training/solver/threeway-spot.js';
+import { makeThreeway, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { THREEWAY_TREES } from '../training/solver/threeway-tree.js';
-import { decisionsOf, handsOf, ints, random, within, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { hasSidePot } from '../training/solver/threeway-utility.js';
+import { even, decisionsOf, handsOf, ints, random, within, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 import { playOut } from './helpers/solver-threeway-reference.mjs';
 
 const ICM = { kind: 'icm', stacks: [6.1, 6.1, 6.1, 14, 3], starts: [8.6, 8.8, 8.33, 14.5, 3], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
@@ -39,6 +40,11 @@ function pathsOf(spot, cards) {
   visit(root, 0, { slot: -1, deal: -1, exit: -1, next: -1 }, [], []);
   return out;
 }
+
+// The least share a hand must meet to have a value: in prize money twice the usual where a showdown of all three has a side pot, which is
+// one that they come to with different amounts in.
+const leastOf = ({ utility, templateSet }) => (utility !== null && templateSet.templates.some((T) => Array.from(T.kind)
+  .some((kind, node) => kind === NODE.SHOWDOWN && T.aliveAt[node] === 7 && new Set(T.commitAt.subarray(3 * node, 3 * node + 3)).size > 1)) ? 2e-4 : 1e-4);
 
 /** Everything numbers(path) says, by going through every deal of three hands. */
 function counter(spot, solver) {
@@ -126,7 +132,7 @@ async function hold(spot, solver, wanted = () => true, { cards = [] } = {}) {
       assert.equal(got.held[i], expected.facing[i] > 0, `${what} hand ${i} held`);
       if (!holds) near(got.facing[i], expected.facing[i], 1e-9 * expected.opposing, `${what} mass ${i}`);
       near(got.weight[i], expected.joint[p][i], 1e-9 * expected.total + 1e-300, `${what} weight ${i}`);
-      const valued = expected.facing[i] > 0 && counts(expected.facing[i], THREEWAY_VIEW.facingShare * expected.opposing);
+      const valued = expected.facing[i] > 0 && counts(expected.facing[i], leastOf(spot) * expected.opposing);
       assert.equal(got.valued[i], valued, `${what} hand ${i} valued`);
       if (got.held[i] && !valued) seen.hidden += 1;
       for (let a = 0; a < actions; a += 1) {
@@ -186,7 +192,7 @@ const randomly = (spot, seed) => { const solve = createLocalThreeway({ spot }); 
 
 for (const [name, utility] of [['chips', null], ['prizes', ICM]]) {
   test(`every decision of a river says what counting the deals says: ${name}`, async () => {
-    const spot = makeThreeway({ street: 'river', board: ints(LOW), pot: 7.93, stack: 6.1, hands: HANDS, sizes: THREEWAY_TREES.medium, utility });
+    const spot = makeThreeway({ street: 'river', board: ints(LOW), pot: 7.93, stacks: even(6.1), hands: HANDS, sizes: THREEWAY_TREES.medium, utility });
     const seen = await hold(spot, solveOf(spot, 60).solver);
     assert.ok(seen.decisions > 20 && seen.values > 100 && seen.unsupported > 0 && seen.unreached > 0 && seen.folded > 0, JSON.stringify(seen));
     // Under strategies that go everywhere every decision is reached.
@@ -194,7 +200,7 @@ for (const [name, utility] of [['chips', null], ['prizes', ICM]]) {
     assert.ok(all.unsupported === 0 && all.values > seen.values, JSON.stringify(all));
   });
   test(`and of a turn, before and after a card: ${name}`, async () => {
-    const spot = makeThreeway({ street: 'turn', board: ints(LOW.slice(0, 4)), pot: 7.93, stack: 6.1, hands: HANDS, sizes: THREEWAY_TREES.small, utility });
+    const spot = makeThreeway({ street: 'turn', board: ints(LOW.slice(0, 4)), pot: 7.93, stacks: even(6.1), hands: HANDS, sizes: THREEWAY_TREES.small, utility });
     // As and Qh: cards that players hold, and one that nobody does.
     for (const solve of [solveOf(spot, 12), randomly(spot, 9)]) {
       const seen = await hold(spot, solve.solver, (path) => path.length < 6 || path.length > 7, { cards: ['As', 'Qh', '2d'] });
@@ -203,10 +209,24 @@ for (const [name, utility] of [['chips', null], ['prizes', ICM]]) {
   });
 }
 
+for (const short of [0, 1, 2]) {
+  test(`and where player ${short} has less than the two others, who play for a side pot`, async () => {
+    const stacks = [0, 1, 2].map((p) => (p === short ? 2.3 : 6.1));
+    for (const utility of [null, { ...ICM, stacks: [...stacks, ...ICM.stacks.slice(3)], starts: ICM.starts.map((x, seat) => (seat === short ? Math.round((x - 3.8) * 1e4) / 1e4 : x)) }]) {
+      const spot = makeThreeway({ street: 'river', board: ints(LOW), pot: 7.93, stacks, hands: HANDS, sizes: THREEWAY_TREES.medium, utility });
+      for (const solve of [solveOf(spot, 60), randomly(spot, 5)]) {
+        const seen = await hold(spot, solve.solver);
+        assert.ok(seen.decisions > 20 && seen.values > 80 && seen.folded > 0, JSON.stringify(seen));
+      }
+    }
+    assert.deepEqual([THREEWAY_VIEW.facingShare, THREEWAY_VIEW.sideFacingShare], [1e-4, 2e-4]);
+  });
+}
+
 test('and of a flop, after two cards in either order', async () => {
   // (Two hands a player: every deal of them is played out over every turn and river.)
   const two = HANDS.map((h) => ({ c1: h.c1.slice(0, 2), c2: h.c2.slice(0, 2), weight: h.weight.slice(0, 2), cls: h.cls.slice(0, 2) }));
-  const spot = makeThreeway({ street: 'flop', board: ints(LOW.slice(0, 3)), pot: 7.93, stack: 6.1, hands: two, sizes: THREEWAY_TREES.small });
+  const spot = makeThreeway({ street: 'flop', board: ints(LOW.slice(0, 3)), pot: 7.93, stacks: even(6.1), hands: two, sizes: THREEWAY_TREES.small });
   // (The first card of a rank: taken for the one before it in the deck, the river would be of another rank.)
   const cards = ['7s', 'As'];
   const isDealt = (path) => path.filter((step) => typeof step === 'string').length === 2;
@@ -222,7 +242,7 @@ test('and of a flop, after two cards in either order', async () => {
 });
 
 // ------------------------------------------------------------ ranges that can hardly be dealt together
-const ranged = ({ street = 'river', board, ranges, pot, stack, tree = 'small' }) => makeThreeway({ street, board: ints(board), pot, stack, hands: ranges.map((range) => rangeHands(range, ints(board))), sizes: THREEWAY_TREES[tree] });
+const ranged = ({ street = 'river', board, ranges, pot, stack, tree = 'small' }) => makeThreeway({ street, board: ints(board), pot, stacks: even(stack), hands: ranges.map((range) => rangeHands(range, ints(board))), sizes: THREEWAY_TREES[tree] });
 test('hands that meet hardly anything count, and are valued only where the value has its digits', async () => {
   const PAIRED = ['Qc', 'Qd', '9h', '3s', 'As'];
   // 270 deals in all, and the aces of the first player are 0.62 % of them: with a rule per hand they would vanish.
@@ -263,7 +283,7 @@ test('hands that meet hardly anything count, and are valued only where the value
   // One hand of a class meets 0.9e-4 of the others' reaches and has no value, the other 2.4e-4: the class is worth what that is.
   const suited = [handsOf(['QsJs', 'QhJh', 'AhAd'], [1, 1, 0.5]), handsOf(['QsQh', '8d8h', 'QsTs'], [1, 0.9e-4, 1.5e-4]), handsOf(['KdKh', '7d7c'], [1, 0.4])];
   suited.forEach((h, p) => { h.cls = Uint8Array.from(h.c1, (_, i) => [[40, 40, 0], [2, 5, 41], [1, 6]][p][i]); });
-  const mixed = makeThreeway({ street: 'river', board: ints(['Ks', '9d', '4c', '7h', '2s']), pot: 8, stack: 17.5, hands: suited, sizes: THREEWAY_TREES.small });
+  const mixed = makeThreeway({ street: 'river', board: ints(['Ks', '9d', '4c', '7h', '2s']), pot: 8, stacks: even(17.5), hands: suited, sizes: THREEWAY_TREES.small });
   const either = randomly(mixed, 4).solver;
   assert.ok((await hold(mixed, either)).hidden > 0);
   const { valued: which } = await createThreewaySolution({ spot: mixed, solver: either }).numbers([]);
@@ -399,6 +419,21 @@ test('and so does what a hand can meet, where nearly all of a range is blocked',
   }
 });
 
+test('in prize money twice the share is asked where a showdown has a side pot, and not wherever the stacks differ', async () => {
+  // A share of 1.52e-4. In `small` no line comes to a showdown of all three with more in from two of them than from the third.
+  const asked = { schemaVersion: 2, sidePot: 'exact', kind: 'threeway', street: 'river', board: ['Ac', 'Ad', '9h', '3s', '8c'], pot: 4, stacks: [21, 20, 21], ranges: [{ AA: 1, KK: 1 }, { AJs: 0.8889, QQ: 0.0037 }, { AJs: 0.8889, TT: 0.0037 }],
+    line: null, observed: null, utility: { kind: 'icm', stacks: [21, 20, 21], starts: [22, 22, 22], payouts: [5000, 3000, 2000], seats: [0, 1, 2] } };
+  for (const [tree, sided, shown] of [['small', false, true], ['medium', true, false]]) {
+    const spot = prepareThreewaySpot({ ...asked, tree });
+    const { solver } = createLocalThreeway({ spot });
+    solver.iterate();
+    const { facing, reach, held, valued } = await createThreewaySolution({ spot, solver }).numbers([]);
+    const aces = [...spot.hands[0].cls].findIndex((cls) => HAND_CLASSES[cls] === 'AA');
+    near(facing[aces] / (sum([...reach[1]]) * sum([...reach[2]])), 1.521111e-4, 1e-9, 'the share');
+    assert.deepEqual([hasSidePot(spot), leastOf(spot), held[aces], valued[aces]], [sided, sided ? 2e-4 : 1e-4, true, shown], tree);
+  }
+});
+
 test('in the largest spot there is a value is shown only where it has its digits', async () => {
   // The aces win every deal they are in: the whole pot and both calls. What they meet is 720 hands of a ten-thousandth, of which
   // `check` in `check + other` are played this way, among 72 hands of weight 1 that they block, played so `heavy` times in 1,000. At a
@@ -485,7 +520,7 @@ test('a hand is asked for by its two cards', async () => {
 });
 
 test('a number is shown with the digits it says, no more and no fewer', async () => {
-  const spot = makeThreeway({ street: 'river', board: ints(LOW), pot: 7.93, stack: 6.1, hands: HANDS, sizes: THREEWAY_TREES.medium });
+  const spot = makeThreeway({ street: 'river', board: ints(LOW), pot: 7.93, stacks: even(6.1), hands: HANDS, sizes: THREEWAY_TREES.medium });
   const solution = createThreewaySolution({ spot, solver: randomly(spot, 5).solver });
   const digits = { lineShare: 6, overall: 4, combos: 3, share: 6, freq: 4, ev: 3, 'their share': 6, 'reach of a hand': 4, 'freq of a hand': 4, 'ev of a hand': 3 };
   const shown = Object.fromEntries(Object.keys(digits).map((field) => [field, []]));
@@ -547,7 +582,7 @@ test('on the bubble of a tournament a hand that meets little more than the least
   // Two aces that meet little more than the least share of the others' reaches, with hundreds of big blinds' worth to win: the
   // rounding goes with all the chips there are. (At a thousandth of that share they were read 1.2e-6 and 2.0e-6 big blinds off.)
   const board = ['Qc', 'Qd', '9h', '3s', 'As'];
-  const bubble = (behind, others, payouts, ranges) => makeThreeway({ street: 'river', board: ints(board), pot: 7.5, stack: behind, sizes: THREEWAY_TREES.small, hands: ranges.map((range) => rangeHands(range, ints(board))),
+  const bubble = (behind, others, payouts, ranges) => makeThreeway({ street: 'river', board: ints(board), pot: 7.5, stacks: even(behind), sizes: THREEWAY_TREES.small, hands: ranges.map((range) => rangeHands(range, ints(board))),
     utility: { kind: 'icm', seats: [0, 1, 2], stacks: [behind, behind, behind, ...others], starts: [behind + 2.5, behind + 2.5, behind + 2.5, ...others], payouts } });
   const few = { AA: 0.489, KK: 0.0065 };
   const less = { AA: 0.9947, KK: 0.0031 };
@@ -582,7 +617,8 @@ test('in a large pot a hand that meets little more than the least is read right'
   // Two aces of the third player's just above the least share: a check behind wins the whole pot from kings.
   const pot = 800;
   const stack = 1600;
-  const spot = ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot, stack, ranges: [{ AA: 0.9947, KK: 0.0065 }, { AA: 0.9947, KK: 0.0065 }, { AA: 1, 22: 0.2 }] });
+  const spotOf = (KK) => ranged({ board: ['Qc', 'Qd', '9h', '3s', 'As'], pot, stack, ranges: [{ AA: 0.9947, KK }, { AA: 0.9947, KK }, { AA: 1, 22: 0.2 }] });
+  const spot = spotOf(0.0085);
   const solution = createThreewaySolution({ spot, solver: solveOf(spot, 20).solver });
   const { valued, facing, reach, ev } = await solution.numbers([0, 0]);
   const aces = [...spot.hands[2].c1].findIndex((card, i) => cardStr(card) === 'Ah' && cardStr(spot.hands[2].c2[i]) === 'Ad');
@@ -590,4 +626,8 @@ test('in a large pot a hand that meets little more than the least is read right'
   assert.ok(valued[aces] && share < 1.2e-4, `${share}`);
   near(ev[0][aces], pot, within.read(spot), 'a check behind');
   assert.equal((await solution.node([0, 0], { side: 2, hand: ['Ah', 'Ad'] })).hand.ev[0], pot);
+  // With fewer kings they meet less than the least, and are given no value.
+  const fewer = await createThreewaySolution({ spot: spotOf(0.0065), solver: solveOf(spotOf(0.0065), 20).solver }).numbers([0, 0]);
+  const less = fewer.facing[aces] / (sum([...fewer.reach[0]]) * sum([...fewer.reach[1]]));
+  assert.ok(!fewer.valued[aces] && less > 5e-5 && less < 1e-4, `${less}`);
 });

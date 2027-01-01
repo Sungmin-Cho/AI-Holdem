@@ -4,15 +4,19 @@
 // loads it. Like the postflop job it reads and writes no file and answers only what the service asks:
 //
 //   preflopStart { request: { seats, stacks, ante, gainTarget, utility? }, specHash, tables: { pair: { bytes, sha256 },
-//                  triple? }, deadlineMs, workers, active, maxBytes }
+//                  triple? }, deadlineMs, workers, active, maxBytes, factors?: { key, bytes | null } }
 //                  (utility: the ICM spec utility of a request with prizes, #498 PR-B2b; none for chip EV)
+//                  (factors, #614: what an earlier solve decomposed, or null when the service has none and would keep them; a
+//                  service of before says nothing of them. Only the pinned ones are read, FACTORS_PINS, and prepareSolve looks at
+//                  them once more; any other is as none)
 //                → { status } once the solve is prepared; a second one: LAB_BUSY
 //   result       → { bytes } (the result's encoding) once the solve is done; before: LAB_NOT_READY. Once that answer
 //                  was written, `measured` (below) is said once
 //   status       → { status, maxRssBytes }
 //   threads      { active }: a notice (no answer but `heard`), from the runner's next batch of requests to its workers on
 // and says, unasked: progress { status } (at most every PROGRESS_MS), done { status } (converged or out of iterations),
-// failed { code, status }, heard { notices } (a threads notice heard). A status is { phase, iteration, maxIterations,
+// failed { code, status }, heard { notices } (a threads notice heard), factors { key, bytes } (once, after the start is answered, when
+// the start asked for them and they were decomposed here; a service of before that hears it lets it be). A status is { phase, iteration, maxIterations,
 // elapsedMs }: no gain, no value. And a diagnostic the service ignores (the acceptance runs read it from the worker they
 // made): measured { maxRssBytes, threads, active, prepMs, iterateMs, maxStepMs, encodeMs }, after the result's answer was
 // written, so what the transfer took is in the high-water mark.
@@ -27,6 +31,8 @@ import { buildIndependentModel, modelSnapshot } from '../training/pushfold/pf-mo
 import { independentModel, jointModel } from '../training/preflop-solver/model.js';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { labDescriptor, labModelKind } from '../training/preflop-solver/request.js';
+import { FACTORS_PINS } from '../training/preflop-solver/factors.js';
+import { sha256Hex } from '../training/preflop-solver/identity.js';
 import { SPEC_SCHEMA } from '../training/preflop-solver/versions.js';
 import { preflopResultBytes, startPreflopSolve } from './lab-solver-preflop.js';
 
@@ -52,12 +58,12 @@ function modelOf(seats, { pairTable, tripleTable, pins }, shared, icm) {
 
 /**
  * `post(message, sent?)` sends to the service (`sent`: called once that message was written). `now` (ms), `start` (startPreflopSolve's stand-in), `rss` (the process's high-water
- * resident set in bytes) and `createWorker` are seams for tests. `handle(message, receivedAt?)`: `receivedAt` is when the message
+ * resident set in bytes), `createWorker` and `factorsPins` are seams for tests. `handle(message, receivedAt?)`: `receivedAt` is when the message
  * reached the process, on the clock of `now` (the child gives it): a start's deadline and its elapsed time count from then, not
  * from when the job was made and given it (DESIGN §11.5).
  */
 export function createPreflopJob({
-  post, now = () => performance.now(), start = startPreflopSolve, rss = () => process.resourceUsage().maxRSS * 1024, createWorker,
+  post, now = () => performance.now(), start = startPreflopSolve, rss = () => process.resourceUsage().maxRSS * 1024, createWorker, factorsPins = FACTORS_PINS,
 }) {
   let notices = 0;
   let begun = false;
@@ -92,35 +98,49 @@ export function createPreflopJob({
     return failed;
   }
 
+  // Opens the tables and prepares the solve. (What the start brought is held by this call alone: the tables' and the factors' bytes are
+  // parts of one message, and any of them held on would keep it all for as long as the solve.)
+  function prepared({ request, tables, factors, deadlineMs, workers, maxBytes }) {
+    let pairTable;
+    let tripleTable = null;
+    try {
+      pairTable = openAllin2(tables.pair.bytes, tables.pair.sha256);
+      if (tables.triple) tripleTable = openAllin3(tables.triple.bytes, tables.triple.sha256);
+    } catch (error) { throw coded('PFLAB_TABLE_MISMATCH', error.message); }
+    // (The factors by their hash, as the tables: of any other content nothing is read.)
+    const right = factors !== null && factors.bytes instanceof Uint8Array && sha256Hex(factors.bytes) === factorsPins[factors.key];
+    const pins = { pair: tables.pair.sha256, ...(tables.triple ? { triple: tables.triple.sha256 } : {}) };
+    const kind = labModelKind(request.seats);
+    if (kind !== 'joint2' && tripleTable === null) throw coded('PFLAB_TABLE_MISMATCH', 'a solve of three seats or more reads the triple table');
+    const { spec, tables: resolved } = resolveSpec({
+      schema: SPEC_SCHEMA, seats: request.seats, stacks: request.stacks, ante: request.ante, gainTarget: request.gainTarget,
+      ...(request.utility === undefined ? {} : { utility: request.utility }),
+    });
+    state.maxIterations = spec.maxIterations;
+    const icm = spec.utility?.kind === 'icm';
+    const descriptor = labDescriptor(request.seats, { pair: tables.pair.bytes.length, triple: tables.triple ? tables.triple.bytes.length : 0 }, { icm });
+    return start({
+      spec, tables: resolved, descriptor, maxBytes, threads: workers, ...(active !== null ? { active } : {}),
+      roundTripMs: deadlineMs, loadModel: () => modelOf(request.seats, { pairTable, tripleTable, pins }, workers > 0, icm),
+      ...(factors === null ? {} : { factors: { key: factors.key, bytes: right ? factors.bytes : null } }), ...(createWorker ? { createWorker } : {}),
+    });
+  }
+
   async function run(body, answer, refuse, receivedAt) {
-    const { request, specHash, tables, deadlineMs, workers, maxBytes } = body;
+    const { specHash, deadlineMs } = body;
+    // (Factors without a key are none: a start of a service of before.)
+    body.factors = typeof body.factors?.key === 'string' ? body.factors : null;
+    const keeps = body.factors !== null;
     state.startedAt = Number.isFinite(receivedAt) ? receivedAt : now();
     state.phase = 'preparing';
     const deadlineAt = state.startedAt + deadlineMs;
     const inTime = () => { if (now() > deadlineAt) throw coded('LAB_TIMEOUT', 'the solve ran out of time'); };
     let answered = false;
     try {
-      let pairTable;
-      let tripleTable = null;
-      try {
-        pairTable = openAllin2(tables.pair.bytes, tables.pair.sha256);
-        if (tables.triple) tripleTable = openAllin3(tables.triple.bytes, tables.triple.sha256);
-      } catch (error) { throw coded('PFLAB_TABLE_MISMATCH', error.message); }
-      const pins = { pair: tables.pair.sha256, ...(tables.triple ? { triple: tables.triple.sha256 } : {}) };
-      const kind = labModelKind(request.seats);
-      if (kind !== 'joint2' && tripleTable === null) throw coded('PFLAB_TABLE_MISMATCH', 'a solve of three seats or more reads the triple table');
-      const { spec, tables: resolved } = resolveSpec({
-        schema: SPEC_SCHEMA, seats: request.seats, stacks: request.stacks, ante: request.ante, gainTarget: request.gainTarget,
-        ...(request.utility === undefined ? {} : { utility: request.utility }),
-      });
-      state.maxIterations = spec.maxIterations;
-      const icm = spec.utility?.kind === 'icm';
-      const descriptor = labDescriptor(request.seats, { pair: tables.pair.bytes.length, triple: tables.triple ? tables.triple.bytes.length : 0 }, { icm });
-      const made = await start({
-        spec, tables: resolved, descriptor, maxBytes, threads: workers, ...(active !== null ? { active } : {}),
-        roundTripMs: deadlineMs, loadModel: () => modelOf(request.seats, { pairTable, tripleTable, pins }, workers > 0, icm),
-        ...(createWorker ? { createWorker } : {}),
-      });
+      const preparing = prepared(body);
+      body.tables = undefined;
+      body.factors = null;
+      const made = await preparing;
       solver = made;
       workersUsed = made.threads;
       times.prepMs = now() - state.startedAt;
@@ -131,6 +151,11 @@ export function createPreflopJob({
       state.phase = 'iterating';
       answered = true;
       answer({ status: status() });
+      // (Whatever keeps them from being said is no failure of the solve's.)
+      try {
+        const decomposed = keeps ? solver.factors() : null;
+        if (decomposed !== null) post({ event: 'factors', ...decomposed, notices });
+      } catch { /* the next solve decomposes them again */ }
       const iterating = now();
       for (;;) {
         const stepAt = now();

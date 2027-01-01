@@ -7,6 +7,8 @@ import { NODE } from '../../training/solver/kernel-base.js';
 import { rangeFromFrequencies, rangeHands } from '../../training/solver/ranges.js';
 import { STREETS } from '../../training/solver/tree.js';
 
+/** Three stacks of the same size. */
+export const even = (stack) => [stack, stack, stack];
 export const ints = (cards) => cards.map((card) => cardInt(card));
 
 /** The hands of a list of two-card combos ('AsAh') with their weights. */
@@ -73,18 +75,18 @@ export function writeStrategy(spot, pages, address, strategy) {
 }
 
 /**
- * The largest value there can be in a spot, in big blinds: in chips the pot and three stacks, in a tournament all the chips in it
+ * The largest value there can be in a spot, in big blinds: in chips the pot and what the three can put in, in a tournament all the chips in it
  * (just before the prizes staying in is worth that much, however small the pot). Worked out here from the spot: were it read from
  * the solver, a bound that is too large there would let more rounding pass here. That the two agree is a test of its own.
  */
-export const moneyOf = ({ pot, stack, utility }) => (utility ? utility.starts.reduce((a, b) => a + b, 0) : pot + 3 * stack);
+export const moneyOf = ({ pot, stacks, utility }) => (utility ? utility.starts.reduce((a, b) => a + b, 0) : stacks.reduce((a, b) => a + b, pot));
 /**
  * How far rounding may take two ways to the same number apart, in big blinds: ROUNDING x money / share, but never less than a fixed
  * amount, which is what counts while there is little money.
  *   ROUNDING  what the sums that take out shared cards may err by where the least share is left, as a share of the product of the
  *             reaches they are of. Set by what was measured (below); it is no bound. Ranges built for it go beyond: 720 hands of weight
  *             0.0001 next to 72 blocked ones of weight 1 left a mass 3.3e-14 of the product off. The bound, counted from the
- *             additions, is 5.6e-13 (threeway-terminals.js), and tests of such ranges are held to that one
+ *             additions, is 5.7e-13 (threeway-terminals.js), and tests of such ranges are held to that one
  *   share     how much of that product can be dealt. A value is such a sum divided by it, so the less is left the fewer digits
  *             the value has. The least that is taken: for the values and gains of a solve (`solve`) the least share of a spot's
  *             deals, for a value of a hand that is shown (`read`) the least a hand must meet
