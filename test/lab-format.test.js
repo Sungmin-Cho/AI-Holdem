@@ -2,9 +2,10 @@
 // (createLabController in lab.js) against a scripted study service.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, retryable, actionLabel, actionRows, actionSlots, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
+import { LAB_HONESTY_KO, LAB_NOTHING_SOLVED_KO, retryable, actionLabel, bb, actionRows, actionSlots, cellBackground, decisionRow, editorCells, gradeView, hidesContent, historyLine,
   labError, matrixModel, normalizeDraft, parseBoard, rangeSize, readLabEntry, reasonText, sameDraft, serviceLost, sessionSummary, solveLine, spotLines, stepLabel,
   weightLabel, trainerHistoryView, LAB_NOT_RECORDED_KO, LAB_TRAINER_SAVED_KO, LAB_SESSION_ONLY_KO } from '../server/drill-public/lab-format.js';
+import * as words from '../server/drill-public/lab-format.js';
 import { createLabController } from '../server/drill-public/lab.js';
 import { summarizeTrainer } from '../tools/lab-trainer-log.js';
 
@@ -4265,4 +4266,33 @@ test('#487 a solve against a bot in words: its phase, what it found, its decisio
     '이 창의 연습: 문제 3개 · 칩 EV 문제 1개(견줄 수 있었던 답 1개, 평균 차이 팟의 2.0%) · 토너먼트($EV) 문제 2개(견줄 수 있었던 답 1개, 평균 차이 각자 몫의 팟 값의 50.0%) · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다 · 고정한 상대로 답한 1개는 이 평균과 따로입니다');
   assert.equal(sessionSummary(both),
     '이 창의 연습: 문제 3개 · 칩 EV 문제 1개(견줄 수 있었던 답 1개, 평균 차이 팟의 2.0%) · 토너먼트($EV) 문제 2개(견줄 수 있었던 답 1개, 평균 차이 각자 몫의 팟 값의 50.0%) · 덜 풀린 풀이에서 답한 1개는 평균에서 뺐습니다');
+});
+
+// ---- how an amount is written (#596) --------------------------------------------------------------------------------
+test('an amount that ends in a half is rounded one way however it was worked out, on both sides of zero, wherever it is written (#596)', () => {
+  // (The same call of 4.225 BB: the number itself, a hair less a hundred times over, and what two amounts of a tree leave, a hair more.)
+  const [told, left] = [4.225, 12.675 - 8.45];
+  assert.notEqual(told, left);
+  for (const toCall of [told, left]) assert.equal(actionLabel({ kind: 'call', to: toCall }, { ...NODE, toCall, commit: [0, 0] }), '콜 4.23', String(toCall));
+  assert.equal(decisionRow({ decisionId: 'd', street: 'turn', action: 'call', amount: 169, eligible: true, reason: null }, 40).text, '턴 · 콜 4.23BB', 'as the chips it was paid in');
+  assert.equal(historyLine([{ player: 0, kind: 'bet', to: 8.45 }, { player: 1, kind: 'raise', to: 12.675 }, { player: 0, kind: 'call', to: 12.675 }], ['BB', 'BTN']), 'BB 벳 8.45 → BTN 레이즈 12.68까지 → BB 콜 4.23');
+  assert.deepEqual([1.005, -1.005, 0, -0.004, 2].map((value) => words.evText(value, { sign: true })), ['+1.01', '-1.01', '+0.00', '-0.00', '+2.00']);
+  assert.deepEqual([1.005, -1.005, 2, null, undefined].map((value) => words.evText(value)), ['1.01', '-1.01', '2.00', '값 없음', '값 없음']);
+  assert.deepEqual([bb(-4.225), bb(-0.004), bb(3), bb(NaN)], ['-4.23', '0', '3', '—']);
+});
+
+test('a size that a sentence says is outside the chart\'s is never written as one of the chart\'s (#596)', () => {
+  const said = (ranges, sizes) => spotLines({ street: 'turn', pot: 9.1, stack: 95.7 }, { origin: 'replay', seated: 6, potType: '3bp', positions: ['BB', 'BTN'], tree: 'light', openBb: 2.5, threeBetBb: 8, ranges, ...sizes }).at(-1);
+  const depth = (depthBb) => said({ projection: ['depth'], depthBb }, {});
+  const open = (openBb) => said({ projection: ['open-size'], depthBb: 100 }, { openBb });
+  const third = (threeBetBb) => said({ projection: ['3bet-size'], depthBb: 100 }, { threeBetBb });
+  for (const [text, words] of [[depth(79.9999), '스택 깊이 79.9999BB는 기준표 범위(80~150BB)'], [depth(150.0025), '스택 깊이 150.003BB는'], [depth(79.5), '스택 깊이 79.5BB는'],
+    [open(3.0001), '오픈 3.0001BB는 기준표 크기(2~3BB)'], [open(1.996), '오픈 1.996BB는'], [open(3.5), '오픈 3.5BB는'],
+    [third(12.004), '3벳 12.004BB는 기준표 크기(6~12BB)'], [third(5.9999), '3벳 5.9999BB는'],
+    // One that the service rounded to the very bound: on which side of it is what is known.
+    [depth(80), '스택 깊이 80BB 미만은'], [depth(150), '스택 깊이 150BB 초과는'], [open(3), '오픈 3BB 초과는'], [open(2), '오픈 2BB 미만은'], [third(12), '3벳 12BB 초과는'], [third(6), '3벳 6BB 미만은']]) assert.ok(text.includes(words), `${words}: ${text}`);
+  // (A service that does not say the size: as before.)
+  for (const none of [undefined, null]) assert.ok(open(none).includes('오픈 —BB는 기준표 크기(2~3BB)'), open(none));
+  const row = (depthBb) => decisionRow({ decisionId: 'd', street: 'turn', action: 'check', amount: 0, eligible: false, reason: 'no-preflop-range', depthBb }, 100).reason;
+  for (const [value, words] of [[24.9975, '24.998BB인데'], [25, '25BB 미만인데'], [250, '250BB 초과인데'], [250.004, '250.004BB인데'], [10, '10BB인데'], [300.5, '300.5BB인데']]) assert.ok(row(value).includes(` ${words}`), row(value));
 });

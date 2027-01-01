@@ -121,8 +121,11 @@ export function service({ presets = PRESETS, answers: own = {} } = {}) {
     if (hold && svc.answerWith) { const said = svc.answerWith; svc.answerWith = null; return { ok: false, status: 409, json: async () => said }; }
     return { ok: answer.ok === true, status: answer.ok === true ? 200 : 409, json: async () => answer };
   };
+  const everHeld = [];
+  /** Lets go of all that was kept: a request still waiting keeps its deadline's timer, and with it the process of a test that failed. */
+  svc.letGo = () => { for (const go of everHeld.splice(0)) go.resolve(); };
   /** Keeps the next request `match` picks: its answer (made already) with `answered`, or the request itself. */
-  svc.hold = (match, { answered = true } = {}) => { const entry = { match: typeof match === 'string' ? (route) => route === match : match, answered, go: deferred(), reached: deferred() }; svc.holds.push(entry); return { go: entry.go.resolve, reached: entry.reached.promise }; };
+  svc.hold = (match, { answered = true } = {}) => { const entry = { match: typeof match === 'string' ? (route) => route === match : match, answered, go: deferred(), reached: deferred() }; svc.holds.push(entry); everHeld.push(entry.go); return { go: entry.go.resolve, reached: entry.reached.promise }; };
   svc.sent = (route, method = null) => svc.requests.filter((request) => request.route === route && (method === null || request.method === method));
   return svc;
 }
@@ -175,6 +178,7 @@ export async function open(t, { svc = service(), search = '', now = null } = {})
     every: (fn) => { repeats.push(fn); return repeats.length; }, stopEvery() {},
     heartbeat: (options) => startReplayHeartbeat({ ...options, setInterval: () => 'beat', clearInterval() {} }) });
   t.after(() => doc.defaultView.fire('pagehide', { persisted: false }));
+  t.after(() => svc.letGo?.());
   t.after(() => assert.deepEqual(paintErrors.map((error) => error.stack), [], 'no paint threw'));
   await until(() => $('f-seated').children.length > 0, 'the presets arrived');
   await controller.settled();

@@ -13,8 +13,8 @@ import { THREEWAY_VIEW } from '../training/solver/threeway-solution.js';
 import { THREEWAY_LIMITS, makeThreeway, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { TABLE_BYTES } from '../training/solver/threeway-terminals.js';
 import { THREEWAY_TREES } from '../training/solver/threeway-tree.js';
-import { threewayModel, threewayTables } from '../training/solver/threeway-utility.js';
-import { LEAST_SHARE, cellsOf, decisionsOf, farthest, handsOf, ints, moneyOf, random, within, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
+import { tablesBytes, threewayModel, threewayTables } from '../training/solver/threeway-utility.js';
+import { even, LEAST_SHARE, cellsOf, decisionsOf, farthest, handsOf, ints, moneyOf, random, within, writeStrategy } from './helpers/solver-threeway-fixtures.mjs';
 
 const solved = (spot, iterations, options = {}) => {
   const solve = createLocalThreeway({ spot, ...options });
@@ -55,7 +55,7 @@ test('in chips the three values add up to 0, nobody gains less than nothing, and
 test('what a card leaves of a range may be next to nothing: the answer is right, and is taken', () => {
   // After the ace of spades the second player has the twos alone, which take the line with 1e-17 of their reach.
   const hands = [handsOf(['KsKh', 'KdKc']), handsOf(['AsAh', '2s2h']), handsOf(['JsJh', 'JdJc'])];
-  const spot = makeThreeway({ street: 'turn', board: ints(['Ac', 'Ad', '9h', '3s']), pot: 8, stack: 5, hands, sizes: THREEWAY_TREES.small });
+  const spot = makeThreeway({ street: 'turn', board: ints(['Ac', 'Ad', '9h', '3s']), pot: 8, stacks: even(5), hands, sizes: THREEWAY_TREES.small });
   const { solver, pages } = solved(spot, 1);
   for (const { address, player, actions } of [...decisionsOf(spot, { cards: [] }).values()].filter((at) => at.player === 1)) {
     writeStrategy(spot, pages(), address, Float64Array.from({ length: 2 * actions.length }, (_, x) => (x % 2 === 0 ? 1 / actions.length : x === 1 ? 1 : 1e-17)));
@@ -95,9 +95,9 @@ test('ranges of which nearly every hand is blocked are solved, and their values 
 const PERMUTATIONS = [];
 for (let code = 0; code < 256; code += 1) { const p = [code & 3, (code >> 2) & 3, (code >> 4) & 3, code >> 6]; if (new Set(p).size === 4) PERMUTATIONS.push(p); }
 const moved = (perm) => (card) => (card & ~3) + perm[card & 3];
-const spotOf = ({ street = 'river', board, ranges, pot, stack, tree, utility = null }, perm) => {
+const spotOf = ({ street = 'river', board, ranges, pot, stack, stacks = even(stack), tree, utility = null }, perm) => {
   const cards = ints(board).map(moved(perm));
-  return makeThreeway({ street, board: cards, pot, stack, hands: ranges.map((range) => rangeHands(range, cards)), sizes: THREEWAY_TREES[tree], utility });
+  return makeThreeway({ street, board: cards, pot, stacks, hands: ranges.map((range) => rangeHands(range, cards)), sizes: THREEWAY_TREES[tree], utility });
 };
 /** For every hand of `from`, where it is in `to` once its suits are renamed. */
 const places = (from, to, perm) => from.hands.map((h, p) => {
@@ -119,9 +119,13 @@ const [DEEP, HUGE] = [{ ...HARDLY, pot: 100, stack: 170 }, { ...HARDLY, pot: 150
 // Three short stacks among nine, just before the prizes: one of them wins two thousand big blinds' worth by staying in.
 const others = Array(6).fill(1999);
 const BUBBLE = { ...HARDLY, tree: 'small', pot: 7.5, stack: 2.5, utility: { kind: 'icm', seats: [0, 1, 2], stacks: [2.5, 1997.5, 2.5, ...others], starts: [5, 2000, 5, ...others], payouts: Array(8).fill(1250) } };
+// One stack is smaller, and the two others play for a side pot.
+const SIDE = { ...NO_TIE, stacks: [13.37, 4.1, 13.37] };
+const SIDE_PRIZES = { ...SIDE, stacks: [4.1, 13.37, 13.37], utility: { kind: 'icm', seats: [0, 1, 2], stacks: [4.1, 13.37, 15, 11], starts: [6.6, 16.37, 17.43, 11], payouts: [5000, 3000, 2000] } };
 
 for (const [name, fixture, perms, iterations] of [['with price ties', TIE, PERMUTATIONS, 20], ['without', NO_TIE, PERMUTATIONS, 20], ['on the turn', TURN, [[1, 0, 2, 3], [0, 3, 1, 2], [3, 2, 1, 0]], 5],
-  ['two hundred big blinds deep', DEEP, PERMUTATIONS, 20], ['in a huge pot', HUGE, PERMUTATIONS, 20], ['on the bubble of a tournament', BUBBLE, PERMUTATIONS, 20]]) {
+  ['two hundred big blinds deep', DEEP, PERMUTATIONS, 20], ['in a huge pot', HUGE, PERMUTATIONS, 20], ['on the bubble of a tournament', BUBBLE, PERMUTATIONS, 20],
+  ['with a side pot', SIDE, PERMUTATIONS, 20], ['with a side pot in prize money', SIDE_PRIZES, PERMUTATIONS, 20]]) {
   test(`the same strategies are worth the same and could gain the same under any names of the suits, ${name}`, () => {
     assert.equal(PERMUTATIONS.length, 24);
     const base = spotOf(fixture, [0, 1, 2, 3]);
@@ -224,14 +228,14 @@ test('with a tie the answers may part, each of them within its target', () => {
 });
 
 test('the money that rounding goes with is the largest value the solver allows', () => {
-  for (const fixture of [TIE, NO_TIE, TURN, DEEP, HUGE, BUBBLE]) {
+  for (const fixture of [TIE, NO_TIE, TURN, DEEP, HUGE, BUBBLE, SIDE, SIDE_PRIZES]) {
     const spot = spotOf(fixture, [0, 1, 2, 3]);
     assert.ok(Math.abs(threewayModel(spot).bound / moneyOf(spot) - 1) <= 1e-12, `${threewayModel(spot).bound} ${moneyOf(spot)}`);
   }
   // The shares it is divided by are the least that are taken. Of a value that is shown a millionth of a big blind is allowed, whatever
   // the money.
   assert.deepEqual(LEAST_SHARE, { solve: THREEWAY_LIMITS.minDealShare, read: THREEWAY_VIEW.facingShare });
-  const largest = { pot: SPOT_LIMITS.maxPotBb, stack: SPOT_LIMITS.maxStackBb, utility: null };
+  const largest = { pot: SPOT_LIMITS.maxPotBb, stacks: even(SPOT_LIMITS.maxStackBb), utility: null };
   assert.deepEqual([largest, { ...largest, utility: { starts: Array(ICM_LIMITS.maxSeats).fill(SPOT_LIMITS.maxStackBb) } }].map((spot) => within.read(spot)), [1e-6, 1e-6]);
   assert.deepEqual([NO_TIE, HUGE, BUBBLE].map((fixture) => Math.round(moneyOf(spotOf(fixture, [0, 1, 2, 3])) * 100) / 100), [48.04, 6000, 14004]);
 });
@@ -277,8 +281,9 @@ const bytes = (lists) => lists.map((list) => Buffer.from(list.buffer, list.byteO
 test('the parts a solve is split into, and which of them answers first, do not change a byte', async () => {
   const small = [handsOf(['AsAh', 'QsQh', '8c7c'], [1, 0.3, 0.7]), handsOf(['JsJh', 'TsTh', 'AdKd'], [0.2, 1, 0.9]), handsOf(['8s8h', '6s6h', 'QdJd'], [1, 0.6, 0.35])];
   const icm = { kind: 'icm', stacks: [6.1, 6.1, 6.1, 14, 3], starts: [8.6, 8.8, 8.33, 14.5, 3], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
-  for (const [street, board, stack, sizes, utility, splits] of [['turn', ['Ks', '9d', '4c', '7h'], 6.1, 'medium', null, [2, 3, 5]], ['turn', ['Ks', '9d', '4c', '7h'], 6.1, 'small', icm, [2, 5]], ['flop', ['Ks', '9d', '4c'], 2.6, 'small', null, [4]]]) {
-    const spot = makeThreeway({ street, board: ints(board), pot: 7.93, stack, hands: small, sizes: THREEWAY_TREES[sizes], utility });
+  for (const [street, board, stack, sizes, utility, splits] of [['turn', ['Ks', '9d', '4c', '7h'], 6.1, 'medium', null, [2, 3, 5]], ['turn', ['Ks', '9d', '4c', '7h'], 6.1, 'small', icm, [2, 5]], ['flop', ['Ks', '9d', '4c'], 2.6, 'small', null, [4]],
+    ['turn', ['Ks', '9d', '4c', '7h'], [6.1, 2.3, 6.1], 'small', null, [2, 5]], ['turn', ['Ks', '9d', '4c', '7h'], [6.1, 6.1, 2.3], 'small', { ...icm, stacks: [6.1, 6.1, 2.3, 14, 3], starts: [8.6, 8.8, 4.53, 14.5, 3] }, [5]]]) {
+    const spot = makeThreeway({ street, board: ints(board), pot: 7.93, stacks: Array.isArray(stack) ? stack : even(stack), hands: small, sizes: THREEWAY_TREES[sizes], utility });
     // Of the smallest game every decision there is, of the others those after three of the cards.
     const decisions = [...decisionsOf(spot, { cards: utility === null ? ['As', 'Td', '2h'] : null }).values()];
     const addresses = decisions.map(({ address }) => address);
@@ -326,7 +331,7 @@ function changed(spot, change) {
 
 test('a question is checked before anything runs, and an answer before it is taken', () => {
   const hands = [handsOf(['AsAh', 'QsQh']), handsOf(['JsJh', 'AdKd']), handsOf(['8s8h', 'AcKc'])];
-  const spot = makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stack: 6.1, hands, sizes: THREEWAY_TREES.small });
+  const spot = makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stacks: even(6.1), hands, sizes: THREEWAY_TREES.small });
   const plan = planSplit(spot, { threads: 0 });
   const [{ address, player }] = [...decisionsOf(spot, { cards: ['Ad'] }).values()].filter(({ address: { slot } }) => slot !== -1);
   assert.equal(player, 0);
@@ -358,7 +363,7 @@ test('a question is checked before anything runs, and an answer before it is tak
 
 test('a check lets rounding pass and nothing beyond it: each a tenth to both sides of its limit', () => {
   const hands = [handsOf(['KhKd', 'QsQh']), handsOf(['AsAh']), handsOf(['8s8h', 'JcTc'])];
-  const spot = makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stack: 6.1, hands, sizes: THREEWAY_TREES.small });
+  const spot = makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stacks: even(6.1), hands, sizes: THREEWAY_TREES.small });
   const utility = threewayTables(spot);
   const most = 7.93 + 3 * 6.1;
   const gainsOf = (gains, values) => () => checkedGains(spot, utility, { gains, values });
@@ -410,12 +415,13 @@ test('a solve takes the memory that was said', async () => {
   const icm = { kind: 'icm', stacks: [6.1, 6.1, 6.1, 14, 3], starts: [8.6, 8.8, 8.33, 14.5, 3], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
   const split = async (spot, threads) => { const parts = scattered(spot, threads, random(3)); await parts.solver.iterate(); return parts; };
   // `rest`: what is said besides the arrays the parts make (templates and messages), as a share of them.
-  for (const [street, stack, utility, runouts, rest] of [['river', 6.1, null, 1, 0.1], ['turn', 6.1, icm, 48, 0.3], ['turn', 6.1, null, 48, 0.3], ['flop', 2.6, null, (49 * 48) / 2, 0.1]]) {
+  for (const [street, stack, utility, runouts, rest] of [['river', 6.1, null, 1, 0.1], ['turn', 6.1, icm, 48, 0.3], ['turn', 6.1, null, 48, 0.3], ['flop', 2.6, null, (49 * 48) / 2, 0.1],
+    ['turn', [6.1, 6.1, 2.3], null, 48, 0.3], ['turn', [2.3, 6.1, 6.1], { ...icm, stacks: [2.3, 6.1, 6.1, 14, 3], starts: [4.8, 8.8, 8.33, 14.5, 3] }, 48, 0.3]]) {
     const board = ['Ks', '9d', '4c', '7h', '2s'].slice(0, { flop: 3, turn: 4, river: 5 }[street]);
-    const spot = makeThreeway({ street, board: ints(board), pot: 7.93, stack, hands: small, sizes: THREEWAY_TREES.small, utility });
+    const spot = makeThreeway({ street, board: ints(board), pot: 7.93, stacks: Array.isArray(stack) ? stack : even(stack), hands: small, sizes: THREEWAY_TREES.small, utility });
     const solve = solved(spot, 1);
     const general = utility !== null;
-    const scratch = ['upper', 'shard'].reduce((all, role) => all + partScratchBytes(spot, role, general), 0);
+    const scratch = ['upper', 'shard'].reduce((all, role) => all + partScratchBytes(spot, role, general, Array.isArray(stack)), 0);
     assert.deepEqual(solve.bytes, { storage: 8 * spot.layout.cells, tables: TABLE_BYTES * 9 * runouts, scratch }, street);
     // Reading makes nothing that is kept.
     const first = [...decisionsOf(spot).values()][0];
@@ -443,12 +449,14 @@ test('a solve takes the memory that was said', async () => {
   }
   // What another hand for each player takes, to the byte: nothing that goes with the hands is hidden behind the templates.
   const more = small.map((h, p) => { const next = handsOf([['5s5h'], ['TdTc'], ['Ac2c']][p]); return Object.fromEntries(['c1', 'c2', 'weight', 'cls'].map((key) => [key, h[key].constructor.from([...h[key], ...next[key]])])); });
-  const [few, many] = [small, more].map((hands) => makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stack: 6.1, hands, sizes: THREEWAY_TREES.small }));
-  // What is left of what is said is the process, and the templates: their arrays, a number a node more, and 200 bytes a decision.
+  const [few, many] = [small, more].map((hands) => makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stacks: even(6.1), hands, sizes: THREEWAY_TREES.small }));
+  // What is left of what is said is the process, and the templates: their arrays, a number a node more, 200 bytes a decision and what the
+  // ends are worth.
   assert.equal(CHILD_BYTES, FLOP_CHILD_BYTES);
   const { templates } = few.templateSet;
   const arrays = sum([...templates, ...few.layout.templates].flatMap((one) => Object.values(one).filter(ArrayBuffer.isView).map(({ byteLength }) => byteLength)));
-  const ofTemplates = arrays + 4 * sum(templates.map(({ size }) => size)) + 200 * sum(templates.map(({ decisions }) => decisions));
+  const tablesOf = (spot) => { const { chips, tables, sides } = threewayTables(spot); return sum([...(chips ?? []), ...(tables ?? []), ...(sides ?? []).flatMap((side) => (side === null ? [] : [side.at, side.values]))].map(({ byteLength }) => byteLength)); };
+  const ofTemplates = arrays + 4 * sum(templates.map(({ size }) => size)) + 200 * sum(templates.map(({ decisions }) => decisions)) + tablesOf(few);
   for (const threads of [1, 2, 5]) {
     const [a, b] = await Promise.all([few, many].map(async (spot) => {
       const { plan, upper, parts } = await split(spot, threads);
@@ -466,10 +474,17 @@ test('a solve takes the memory that was said', async () => {
     const [said, saidMore] = [few, many].map((spot) => estimateThreewayBytes(spot, { threads }));
     for (const key of ['coordinator', 'workers']) assert.equal(saidMore[key] - said[key], b[key] - a[key], `${key} of ${threads}`);
   }
-  // A tournament spot takes the tables of its ends besides, in every worker, and wider working arrays.
-  const [chips, prizes] = [null, icm].map((utility) => makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stack: 6.1, hands: small, sizes: THREEWAY_TREES.small, utility }));
+  // A tournament spot takes larger tables of its ends, in every worker, and wider working arrays.
+  const [chips, prizes] = [null, icm].map((utility) => makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stacks: even(6.1), hands: small, sizes: THREEWAY_TREES.small, utility }));
   assert.equal(threewayTables(chips).tables, null);
-  const values = threewayTables(prizes).tables.reduce((all, { byteLength }) => all + byteLength, 0);
+  const values = tablesOf(prizes) - tablesOf(chips);
+  assert.ok(values > 0);
+  // (The tables of a side pot too, to the byte: how many there are, and how large.)
+  for (const utility of [null, { ...icm, stacks: [6.1, 2.3, 6.1, 14, 3], starts: [8.6, 5, 8.33, 14.5, 3] }]) {
+    const spot = makeThreeway({ street: 'turn', board: ints(['Ks', '9d', '4c', '7h']), pot: 7.93, stacks: [6.1, 2.3, 6.1], hands: small, sizes: THREEWAY_TREES.small, utility });
+    assert.equal(tablesBytes(spot), tablesOf(spot));
+    assert.equal(utility !== null, threewayTables(spot).sides?.some(Boolean) ?? false);
+  }
   const wider = (role) => partScratchBytes(prizes, role, true) - partScratchBytes(chips, role, false);
   for (const threads of [0, 2, 5]) {
     assert.equal(estimateThreewayBytes(prizes, { threads }).total - estimateThreewayBytes(chips, { threads }).total, (1 + threads) * values + wider('upper') + Math.max(1, threads) * wider('shard'), `${threads}`);
