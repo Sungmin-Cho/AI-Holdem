@@ -43,10 +43,16 @@ function evaluator(request, tables, open) {
   const { seats, stacks, ante, utility } = validatePushFoldRequest(request);
   const spec = { players: seats, sb: SB, bb: BB, ante: ante ? BB : 0, stacks, utility };
   const opened = { pair: () => (open?.pair ?? openAllin2)(tables.pair.bytes, tables.pair.sha256), triple: () => (open?.triple ?? openAllin3)(tables.triple.bytes, tables.triple.sha256) };
-  if (seats <= 3) return createProfileAnalyzer(spec, seats === 2 ? pairSource(opened.pair()) : tripleSource(opened.triple()));
+  if (seats <= 3) {
+    const source = seats === 2 ? pairSource(opened.pair()) : tripleSource(opened.triple());
+    // The model of these games (every dealt tuple of classes, hundreds of megabytes for three seats) is made at the first
+    // evaluation and shared until `release` (#591).
+    let analyze = null;
+    return Object.assign((acts) => (analyze ??= createProfileAnalyzer(spec, source))(acts), { release: () => { analyze = null; } });
+  }
   const model = buildIndependentModel({ pairTable: opened.pair(), tripleTable: opened.triple(),
     tables: { pair: { file: 'allin2-v1.bin', sha256: tables.pair.sha256 }, triple: { file: 'allin3-v1.bin', sha256: tables.triple.sha256 } } });
-  return (acts) => analyzeIndependentProfile({ ...spec, maxIn: LAB_MAX_IN }, model, acts);
+  return Object.assign((acts) => analyzeIndependentProfile({ ...spec, maxIn: LAB_MAX_IN }, model, acts), { release: () => {} });
 }
 
 /** Every node's in-probability per class, read back from the job's 13x13 views. */
@@ -68,9 +74,6 @@ function profileOf(job, nodes) {
 export function createPushFoldAnalysisJob(request, tables, { make = createPushFoldJob, ...options } = {}) {
   let job = make(request, tables, options);
   let over = null;
-  // The game's model, made when a profile is first evaluated and let go of with the answer: it is hundreds of megabytes (#591).
-  let model = null;
-  const evaluate = (acts) => (model ??= evaluator(request, tables, options.open))(acts);
 
   function finish() {
     if (over !== null) return over;
@@ -80,19 +83,21 @@ export function createPushFoldAnalysisJob(request, tables, { make = createPushFo
     const acts = profileOf(job, result.nodes);
     // The job's own model goes before a second one is made (4 or more seats: hundreds of megabytes of tables).
     job = frozen(job.progress(), result);
+    const evaluate = evaluator(request, tables, options.open);
     const base = evaluate(acts);
     if (base.gains.length !== result.gains.length || !base.gains.every((gain, seat) => Object.is(gain, result.gains[seat]))) {
       throw failed('the evaluated game is not the one that was solved');
     }
-    return over = { result, acts, base };
+    return over = { result, acts, evaluate, base };
   }
 
+  // What the evaluations of one answer share goes with it: none of it is held while the thread does something else.
   function answer(question) {
-    try { return answerOf(question); } finally { model = null; }
+    try { return answerOf(question); } finally { over?.evaluate?.release(); }
   }
 
   function answerOf({ node: key, cls, action }) {
-    const { result, acts, base } = finish();
+    const { result, acts, evaluate, base } = finish();
     const maxGainBb = result.maxGain;
     const solved = { maxGainBb, iterations: result.iterations,
       model: { kind: modelKindOf(result.request.seats), maxIn: result.model.maxIn, tables: Object.fromEntries(Object.entries(result.model.tables).map(([name, { sha256 }]) => [name, sha256])) } };

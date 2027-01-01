@@ -154,14 +154,17 @@ for (const [seats, tuples, request, tables] of [
 ]) {
   test(`an answer about a decision of ${seats} seats builds its model once, and lets go of it`, () => {
     const { calls, open } = counted(tables);
-    const job = createPushFoldAnalysisJob(request, tables, { open });
+    const asked = structuredClone(request);
+    const job = createPushFoldAnalysisJob(asked, tables, { open });
     while (job.progress().phase === 'running') job.advance({ budgetMs: 200 });
     const node = job.result().nodes[0].key;
     calls.asked = 0;
     const first = job.grid({ node, cls: 1, action: 1 });
     assert.deepEqual([first.accurate, first.refused], [true, null], 'a decision that is compared, so both changed profiles are evaluated');
     assert.equal(calls.asked, tuples, 'one model for the evaluation of the profile and both of the changed ones');
-    // Nothing of it is kept for the next question: a decision is asked once, in a thread of its own.
+    // Nothing of it is kept for the next question: a decision is asked once, in a thread of its own. The model made again is
+    // of the game that was solved, whatever has become of the caller's request meanwhile.
+    asked.stacksBb[0] += 3;
     const again = job.grid({ node, cls: 1, action: 1 });
     assert.equal(calls.asked, 2 * tuples);
     assert.deepEqual(again, first);
