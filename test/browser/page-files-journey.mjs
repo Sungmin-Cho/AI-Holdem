@@ -143,13 +143,13 @@ export async function runPageFilesJourney(outDir) {
     await wait(() => evaluate("document.querySelector('#start')?.disabled === false"), 'the lobby is ready');
     Object.assign(fronts.app, { fault: { path: '/motion.js', name: 'diffViews' }, applied: 0 });
     await browser(['click', '#start']);
-    const framed = () => evaluate(`(() => { const frame = document.querySelector('#table'); if (!frame?.src) return null; const seen = ${NOTICES('frame.contentDocument')}; if (!seen?.count) return null;
-      const box = frame.getBoundingClientRect(); return { ...seen, frameSeen: box.top >= 0 && box.top < innerHeight / 2 && document.elementFromPoint(box.left + box.width / 2, box.top + 20) === frame }; })()`);
+    // The frame may have loaded while the lobby still hides the place it has for a game: what is looked at is the frame on the screen.
+    const framed = () => evaluate(`(() => { const frame = document.querySelector('#table'); if (!frame?.src) return null; const box = frame.getBoundingClientRect();
+      if (!(box.height > 0 && box.top >= 0 && box.top < innerHeight / 2 && document.elementFromPoint(box.left + box.width / 2, box.top + 20) === frame)) return null;
+      const seen = ${NOTICES('frame.contentDocument')}; return seen?.count ? seen : null; })()`);
     for (const [width, height] of [[390, 844], [1280, 900]]) {
       await browser(['set', 'viewport', String(width), String(height)]);
-      const { frameSeen, ...seen } = await wait(framed, `the table's notice at ${width}`, 60_000);
-      assertSaid(seen, `the table in the lobby's frame at ${width}`);
-      assert.equal(frameSeen, true, `the frame's top is on the screen at ${width}`);
+      assertSaid(await wait(framed, `the table's notice, in a frame on the screen, at ${width}`, 60_000), `the table in the lobby's frame at ${width}`);
       await browser(['screenshot', path.join(outDir, `table-in-lobby-${width}.png`)]);
     }
     checks.push('table-in-the-lobby-frame');
