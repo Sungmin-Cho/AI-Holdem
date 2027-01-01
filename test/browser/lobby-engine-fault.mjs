@@ -82,13 +82,16 @@ export async function pollResumedTurn({ evaluate, describe = () => "", budgetMs 
  * Host and Origin the app server checks, tools/app-server.js) but the host's event stream: that it hands over
  * a record (up to its blank line) at a time, in the relay's order. While it holds, a record stays here until
  * `release()`; the relay's heartbeats, which carry nothing, still go by, so the page's stream stays open.
+ * `cut()` ends the stream and drops each new one until `mend()`, as a network that is gone for a while does;
+ * from `mend()` on nothing is held.
  */
 export async function openStreamGate(target) {
   const to = new URL(target), streams = new Set();
-  let holding = false;
+  let holding = false, down = false;
   const kept = [];
   const hand = ({ record, res }) => { if (!res.destroyed) res.write(`${record}\n\n`); };
   const server = http.createServer((req, res) => {
+    if (down && new URL(req.url, to).pathname.endsWith("/events")) { req.socket.destroy(); return; }
     const headers = { ...req.headers, host: to.host };
     if (headers.origin) headers.origin = to.origin;
     const upstream = http.request({ hostname: to.hostname, port: to.port, method: req.method, path: req.url, headers, agent: false }, (answer) => {
@@ -123,6 +126,8 @@ export async function openStreamGate(target) {
     origin: `http://127.0.0.1:${server.address().port}`,
     get streams() { return streams.size; },
     hold() { holding = true; },
+    cut() { down = true; for (const res of streams) res.destroy(); },
+    mend() { down = false; holding = false; },
     /** The records held, oldest first. */
     held: () => kept.map(read),
     /** Hands over the oldest record held, and says what it was. */
@@ -141,11 +146,18 @@ export const DOCK_SCRIPT = `(()=>{const d=document.querySelector('#table').conte
 /**
  * The table's notice as the host sees it (#397), one evaluation: its words, whether no style of its own or of a
  * box around it hides it (display, visibility, opacity), whether it is laid out with a size inside the table's
- * frame, whether that frame is inside the page, and whether its words are painted where the host can see them:
+ * frame, whether that frame is inside the page, whether its words are painted where the host can see them:
  * the middle of their text is hit on the notice in the frame (a clip, an overlay or anything else that hides it
- * moves the hit away) and on the frame in the page.
+ * moves the hit away) and on the frame in the page; and how far their colour stands from what is behind them
+ * (#479): the WCAG contrast of the colour its glyphs are filled with over the backgrounds of the boxes around it,
+ * laid on each other. A gradient counts with each of its colour stops, and the worst of those is the answer. What is
+ * not worked out counts as no contrast: a picture that is no gradient, a gradient with a colour not written as rgb,
+ * and a box faded by its opacity; `unworked` then says which. A filter or a blend is not read. Read it once NOTICE_SETTLED holds.
  */
-export const NOTICE_SCRIPT = `(()=>{const f=document.querySelector('#table'),w=f?.contentWindow,d=f?.contentDocument,n=d?.getElementById('action-notice');if(!n)return JSON.stringify(null);let styled=true;for(let a=n;a&&a.nodeType===1;a=a.parentElement){const s=w.getComputedStyle(a);if(s.display==='none'||s.visibility!=='visible'&&a===n||Number(s.opacity)===0)styled=false;}const r=n.getBoundingClientRect(),o=f.getBoundingClientRect();const range=d.createRange();range.selectNodeContents(n);const t=range.getBoundingClientRect(),x=t.left+t.width/2,y=t.top+t.height/2,at=t.width>0&&t.height>0?d.elementFromPoint(x,y):null,top=at?document.elementFromPoint(o.left+x,o.top+y):null;return JSON.stringify({text:n.textContent,hidden:n.hidden,styled,inFrame:r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w.innerWidth&&r.top<w.innerHeight,frameInPage:o.width>0&&o.height>0&&o.right>0&&o.bottom>0&&o.left<innerWidth&&o.top<innerHeight,painted:Boolean(at&&n.contains(at)&&top===f),hit:at?(at.id||at.className||at.localName):null});})()`;
+export const NOTICE_SCRIPT = `(()=>{const f=document.querySelector('#table'),w=f?.contentWindow,d=f?.contentDocument,n=d?.getElementById('action-notice');if(!n)return JSON.stringify(null);let styled=true;for(let a=n;a&&a.nodeType===1;a=a.parentElement){const s=w.getComputedStyle(a);if(s.display==='none'||s.visibility!=='visible'&&a===n||Number(s.opacity)===0)styled=false;}const canvas=d.createElement('canvas');canvas.width=canvas.height=1;const paint=canvas.getContext('2d',{willReadFrequently:true});const boxes=[];let faded=false;for(let a=n;a&&a.nodeType===1;a=a.parentElement){const s=w.getComputedStyle(a);boxes.unshift([s.backgroundColor,s.backgroundImage]);faded=faded||Number(s.opacity)<1;}const over=(base,colour,opacity)=>{paint.globalAlpha=1;paint.fillStyle='rgb('+base+')';paint.fillRect(0,0,1,1);paint.globalAlpha=opacity;paint.fillStyle=colour;paint.fillRect(0,0,1,1);return [...paint.getImageData(0,0,1,1).data].slice(0,3);};let backs=[[255,255,255]],unread=false;for(const [colour,image] of boxes){backs=backs.map((base)=>over(base,colour,1));if(image==='none')continue;const stops=image.match(/rgba?\\([^()]*\\)/g);if(!stops||/url\\(|color\\(|lab\\(|lch\\(|hsl\\(|hwb\\(/.test(image))unread=true;else backs=backs.concat(backs.flatMap((base)=>stops.map((stop)=>over(base,stop,1))));}const ink=w.getComputedStyle(n),fill=ink.webkitTextFillColor||ink.color;const light=(rgb)=>rgb.reduce((sum,value,i)=>{const c=value/255;return sum+[0.2126,0.7152,0.0722][i]*(c<=0.04045?c/12.92:((c+0.055)/1.055)**2.4);},0);const ratio=(back)=>{const lights=[light(back),light(over(back,fill,1))].sort((a,b)=>b-a);return (lights[0]+0.05)/(lights[1]+0.05);};const unworked=faded?'a box of the notice is faded by its opacity':unread?'a background behind it is not a gradient of rgb colours':null;const contrast=unworked?1:Math.min(...backs.map(ratio));const r=n.getBoundingClientRect(),o=f.getBoundingClientRect();const range=d.createRange();range.selectNodeContents(n);const t=range.getBoundingClientRect(),x=t.left+t.width/2,y=t.top+t.height/2,at=t.width>0&&t.height>0?d.elementFromPoint(x,y):null,top=at?document.elementFromPoint(o.left+x,o.top+y):null;return JSON.stringify({text:n.textContent,hidden:n.hidden,styled,inFrame:r.width>0&&r.height>0&&r.right>0&&r.bottom>0&&r.left<w.innerWidth&&r.top<w.innerHeight,frameInPage:o.width>0&&o.height>0&&o.right>0&&o.bottom>0&&o.left<innerWidth&&o.top<innerHeight,contrast:Math.floor(contrast*100)/100,unworked,painted:Boolean(at&&n.contains(at)&&top===f),hit:at?(at.id||at.className||at.localName):null});})()`;
+
+/** Whether the notice is there and no animation or transition of it or of a box around it is still running. */
+export const NOTICE_SETTLED = `(()=>{const d=document.querySelector('#table')?.contentDocument,n=d?.getElementById('action-notice');return Boolean(n)&&!d.getAnimations().some((a)=>a.playState!=='finished'&&a.effect?.getComputedTiming().iterations!==Infinity&&a.effect?.target?.contains(n));})()`;
 
 /** The dock the engine's \`legal\` (engine/hand.js legalFor) asks for: the seat folds, checks or calls, and raises where it may. */
 export function dockOf({ canCheck, canRaise, minRaiseTo, maxRaiseTo }) {
