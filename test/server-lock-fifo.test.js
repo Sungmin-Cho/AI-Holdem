@@ -15,7 +15,8 @@ import { readRegularFile } from '../shared/platform-files.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const url = (relative) => JSON.stringify(pathToFileURL(path.resolve(HERE, relative)).href);
-const BOUND_MS = 20_000;
+// Above what may come before the swap is given: start-time reads (10s each), the listener check (5s), two requests (5s each).
+const BOUND_MS = 60_000;
 
 // Resumes the game and prints the code it was refused with. `swapAt` puts a FIFO at lock.json: 'before' the loop looks, once it has
 // pinned the file ('pinned': at the first start-time read of the relay it names), or between the lstat and the open of a later check ('lstat').

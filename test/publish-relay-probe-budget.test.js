@@ -494,8 +494,9 @@ test('a probe that fails after an accepted resend keeps the attempt', async (t) 
 });
 
 // #546: lock.json is read without waiting on what is at its path. A FIFO without a writer stops a plain read in open(2), and the
-// publisher with it, holding the publish lock; the bound here only ends such a publisher, a prompt refusal never comes near it.
-const FIFO_BOUND_MS = 15_000;
+// publisher with it, holding the publish lock. The bound only ends such a publisher: it is above what the probe (5s), the start-time read (10s) and
+// the POST (10s) that may come first are given.
+const FIFO_BOUND_MS = 45_000;
 const POSIX_ONLY = process.platform === 'win32' ? 'POSIX FIFO' : false;
 const makeFifo = (file) => { fs.rmSync(file, { force: true }); execFileSync('mkfifo', [file]); };
 
@@ -544,7 +545,7 @@ test('#546 a relay that ended before the probe and was not reaped yet retires no
   // The parent never returns to its event loop, so nothing collects the child that ended.
   const parent = spawn(process.execPath, ['-e', `
     const child = require('node:child_process').spawn(process.execPath, ['-e',
-      'const fs = require("node:fs"); setInterval(() => { if (fs.existsSync(process.argv[1])) process.exit(0); }, 20)', ${JSON.stringify(go)}], { stdio: 'ignore' });
+      'const fs = require("node:fs"); setInterval(() => { if (fs.existsSync(process.argv[1])) process.exit(0); }, 20); setTimeout(() => process.exit(1), 120_000)', ${JSON.stringify(go)}], { stdio: 'ignore' });
     require('node:fs').writeSync(1, child.pid + '\\n');
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 120_000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
   t.after(() => parent.kill('SIGKILL'));
@@ -575,12 +576,15 @@ test('#546 a retirement ended by the loop\'s bound between its two checks is fin
   const probeLog = path.join(dir, 'probes.log');
   let child;
   const running = runPublisher(dir, args, { holdProbe: 2, probeLog, onChild: (made) => { child = made; } });
-  for (let n = 0; n < 3_000 && !linesOf(probeLog).includes('held'); n += 1) await sleep(10);
+  for (let n = 0; n < 6_000 && !linesOf(probeLog).includes('held'); n += 1) await sleep(10);
   assert.ok(linesOf(probeLog).includes('held'), 'the relay has answered and the second check is out');
   child.kill('SIGTERM');
   const ended = await running;
   assert.equal(ended.ok, false);
-  assert.equal(fs.existsSync(path.join(dir, 'publish.lock.d')), true, 'it ended holding the publish lock');
+  const holder = path.join(dir, 'publish.lock.d', 'pid');
+  assert.equal(fs.readFileSync(holder, 'utf8').trim(), String(child.pid), 'it ended holding the publish lock');
+  // That pid may be handed out again at once, even to the next publisher; one that no process can have stands for the dead one.
+  fs.writeFileSync(holder, String(NO_SUCH_PID));
   untouched('ended between the checks');
 
   const reply = await runPublisher(dir, args);

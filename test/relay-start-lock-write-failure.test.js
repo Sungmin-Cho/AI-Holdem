@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { startServer } from '../server/server.js';
+import { writeJsonAtomic } from '../engine/state.js';
 import { createGameLoop } from '../tools/game-loop.js';
 import { createOwnedTempDir, registerOwnedProcess } from './helpers/owned-fixtures.mjs';
 import {
@@ -27,6 +28,8 @@ const deadline = (ms, value) => {
   const promise = new Promise((resolve) => { timer = setTimeout(() => resolve(value), ms); });
   return { promise, clear: () => clearTimeout(timer) };
 };
+
+const NO_SUCH_PID = 2_147_483_000;
 
 const freePort = () => new Promise((resolve, reject) => {
   const probe = net.createServer();
@@ -243,11 +246,14 @@ test('#563 a lock.json left by a relay that failed after the rename does not sto
   const init = await initGame(gameDir);
   writeLoopStateFixture(gameDir, init.sessionToken, { phase: 'bootstrap' });
   const failed = await runFailingRelay({
-    dir: createOwnedTempDir('relay-lock-write-552'), store: gameDir, port: await freePort(), token: init.sessionToken, renamed: true,
+    dir: createOwnedTempDir('relay-lock-write-552'), store: gameDir, port: 0, token: init.sessionToken, renamed: true,
   });
   assert.deepEqual(failed.ended, { code: 1, signal: null }, failed.stderr);
   const left = readJson(path.join(gameDir, 'lock.json'));
   assert.deepEqual([left.serverPid, left.sessionToken], [failed.pid, init.sessionToken], 'the failed relay left its lock');
+  // The system may hand that pid out again at once (Windows does), and a lock naming a live pid is rightly kept. A pid that no
+  // process can have stands for the dead one.
+  writeJsonAtomic(path.join(gameDir, 'lock.json'), { ...left, serverPid: NO_SUCH_PID });
 
   const loop = createGameLoop({ gameDir, resolver: resolverFor(makeAdapter()), opts: { port: 0, waitMs: 0 } });
   t.after(() => loop.requestStop().catch(() => {}));
@@ -297,8 +303,8 @@ test('#563 closing the relay ends an open long poll at once and clears its timer
 
 test('#563 startedAt is the clock to the millisecond', async (t) => {
   const at = '2026-03-04T05:06:07.089Z';
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(at) });
   const dir = createOwnedTempDir('relay-started-at-563');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(at) });
   const relay = await startServer({ gameDir: dir, port: 0, token: TOKEN });
   try { assert.equal(readJson(path.join(dir, 'lock.json')).startedAt, at); }
   finally { await relay.close(); }
@@ -316,7 +322,7 @@ test('#563 a start that fails leaves no unhandled rejection when the hint initia
   for (const [label, arrange] of cases) {
     const dir = createOwnedTempDir('relay-hint-563');
     arrange(dir);
-    const { outcome, uncaught, servers, fault } = await startFailing({ port: await freePort(), dir });
+    const { outcome, uncaught, servers, fault } = await startFailing({ port: 0, dir });
     servers.closeLeft();
     assert.equal(fault.thrown.length, 1, label);
     assert.equal(outcome.rejected, fault.thrown[0], `${label}: the start is rejected with the write failure`);
