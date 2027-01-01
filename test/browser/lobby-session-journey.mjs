@@ -363,7 +363,8 @@ export async function runLobbyJourney(outDir) {
     const notice=JSON.parse(await evaluate(NOTICE_SCRIPT));
     assert.ok(['차례가 바뀌었습니다. 현재 화면을 확인하세요.','이 차례는 이미 끝났습니다. 다음 차례를 기다려 주세요.'].includes(notice?.text)&&observed===`waiting: notice ${notice.text}`,`the notice's words: ${JSON.stringify(notice)}`);
     assert.deepEqual({hidden:notice.hidden,styled:notice.styled,inFrame:notice.inFrame,frameInPage:notice.frameInPage,painted:notice.painted},{hidden:false,styled:true,inFrame:true,frameInPage:true,painted:true},`the notice is there to see: ${JSON.stringify(notice)}`);
-    // Its words stand out from what is behind them, by WCAG's ratio for large text.
+    // Its words stand out from what is behind them: 3:1, WCAG's floor for large text. The notice is smaller than large
+    // text, so this holds that the words can be seen, not that they meet AA.
     assert.ok(notice.contrast>=3,`the notice's words can be read: ${JSON.stringify(notice)}`);
     // The probe tells words drawn in no colour from words that can be read: for one evaluation, they cannot.
     const unseen=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.transition='none';n.style.color='transparent';try{return ${NOTICE_SCRIPT};}finally{n.style.color='';n.style.transition='';}})()`));

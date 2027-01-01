@@ -9,6 +9,7 @@
 import { strict as assert } from 'node:assert';
 import fs from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { generatePersonas } from '../engine/personas.js';
 import { viewFor } from '../engine/views.js';
@@ -824,6 +825,20 @@ test('#479 a change of unit repaints the turn notice in the new unit, and no oth
     await table.showInFromAnotherTab('bb');
     assert.equal(status(), waiting);
   } finally { table.close(); }
+});
+
+// The phone's raise sheet covers the dock and repeats the status and the notice at its top: a turn notice repeated
+// there with a notice beside it is written again with the status line. The function alone, in a VM.
+test('#479 a change of unit rewrites the turn notice where the raise sheet repeats it, and leaves the notice beside it', () => {
+  const app = fs.readFileSync(new URL('../server/public/app.js', import.meta.url), 'utf8');
+  const from = app.indexOf('function changeUnit(unit){'), to = app.indexOf('\n}\n', from);
+  assert.ok(from > 0 && to > from);
+  const status = { textContent: '내 차례 · bb' };
+  const sheet = vm.runInNewContext(`let displayUnit='bb', sheetStatusText='내 차례 · bb · 알림', painted=0;
+    const ui={view:{}}, turnPrompt=()=>'내 차례 · '+displayUnit, $=()=>status, paintSheetStatus=()=>{painted+=1;};
+    ${app.slice(from, to + 2)}
+    changeUnit('chips'); JSON.stringify([sheetStatusText, painted])`, { status });
+  assert.deepEqual([status.textContent, ...JSON.parse(sheet)], ['내 차례 · chips', '내 차례 · chips · 알림', 1]);
 });
 
 // --- A decision that closed elsewhere ----------------------------------------------------------------------
