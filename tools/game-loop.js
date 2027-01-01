@@ -2720,7 +2720,6 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     }
     const study = ownsStore ? await ensureStudyForOwner() : null;
     if (recovery) d9Checkpoint('after-study-ensure');
-    const ownsPin = providedPin === null;
     let pin = providedPin ?? openServerLockPin();
     try {
       const existing = pin?.lock ?? null;
@@ -2900,7 +2899,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       }
       throw codedError('SERVER_START_TIMEOUT', '서버 health 확인 시간이 초과됐습니다.');
     } finally {
-      if (ownsPin) closeServerLockPin(pin);
+      // The caller closes the pin it lent. The one opened for a new relay above is closed here, whoever lent the first.
+      if (pin !== providedPin) closeServerLockPin(pin);
     }
   };
 
