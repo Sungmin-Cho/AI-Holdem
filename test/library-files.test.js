@@ -21,6 +21,8 @@ const [ICM] = bundleItems(bundleOf('icm-20'), labChart);
 const FAR = bundleItems(bundleOf('base'), labChart).find(({ spec }) => !spec.source.spotKeys.some((key) => [...BASE, ICM].some((item) => item.spec.source.spotKeys.includes(key))));
 const CONTENTS = new Map([...BASE, ICM, FAR].map((item, at) => [item.hash, madeUpItem(item, { seed: at + 1 })]));
 const errorOf = async (of) => { try { await (typeof of === 'function' ? of() : of); } catch (error) { return error; } throw new Error('nothing was refused'); };
+// (A path from one drive to another is no relative one: on Windows the temporary folder may be on another than the tests.)
+const inFolder = async (folder, run) => { const was = process.cwd(); process.chdir(folder); try { return await run(); } finally { process.chdir(was); } };
 
 let made = 0;
 function setting({ items = [...BASE, ICM] } = {}) {
@@ -161,7 +163,7 @@ test('nothing is put into the store, by whatever name it is called', async () =>
 
 test('the path is taken as the system takes it: from the folder the command is in, and up from where a link leads', async () => {
   const it = setting();
-  await filesLines('export', ['all', path.relative(process.cwd(), it.file), it.store], { dir: it.dir });
+  await inFolder(path.dirname(it.out), () => filesLines('export', ['all', path.join(path.basename(it.out), 'library.p8lx'), it.store], { dir: it.dir }));
   assert.deepEqual(it.left(), ['library.p8lx']);
   if (process.platform === 'win32') return;
   const far = path.join(root, 'far', 'sub');
@@ -191,7 +193,9 @@ test('what cannot be handed out is refused before anything is written', async ()
   const file = path.join(root, 'no-folder');
   fs.mkdirSync(file);
   fs.writeFileSync(path.join(file, '.training'), 'a file of that name');
-  for (const storeDir of [bare, file, path.join(bare, 'nothing'), path.relative(process.cwd(), it.store)]) assert.equal((await errorOf(it.take({ storeDir }))).code, 'LIBRARY_NO_STORE', storeDir);
+  for (const storeDir of [bare, file, path.join(bare, 'nothing')]) assert.equal((await errorOf(it.take({ storeDir }))).code, 'LIBRARY_NO_STORE', storeDir);
+  const near = await inFolder(path.dirname(it.store), () => errorOf(it.take({ storeDir: path.basename(it.store) })));
+  assert.equal(near.code, 'LIBRARY_NO_STORE', 'a store is named by its whole path');
   assert.deepEqual(fs.readdirSync(bare), [], 'a folder that is no store stays as it was');
   assert.equal((await errorOf(it.take({ dir: path.join(it.store, 'library') }))).code, 'LIBRARY_NO_STORE');
   assert.equal((await errorOf(it.take({ bundle: 'standard-20' }))).code, 'LIBRARY_EMPTY');
