@@ -188,18 +188,18 @@ test('a chip solve\'s init message is B2a\'s (no ICM field); a worker given the 
     createWorker: fakeWorkerFactory({
       onRequest: (m) => {
         if (m.type !== 'init') return;
-        Object.assign(m, { clip: { cells: new Float64Array([NaN]), keys: 'none' }, orderRows: { probs: 'none', scale: null } });
+        Object.assign(m, { clip: { cells: new Float64Array([NaN]), keys: 'none' }, orderRows: { probs: 'none', scale: null }, loops: { memory: 'none', at: NaN } });
       },
     }),
   });
   assert.deepEqual(given.bytes, expected);
-  // an ICM solve's init message adds exactly the two fields
+  // an ICM solve's init message adds exactly the three fields (#583: `loops`, its area of the memory of the loops)
   const icmInits = [];
   const { spec: icmSpecOf, tables: icmTables, model: icmModel } = CASES['four seats [1500, 1700, 1500, 1500], independent seats, clipping']();
   await solveWith({
     spec: icmSpecOf, tables: icmTables, model: icmModel(true), threads: 1, createWorker: fakeWorkerFactory({ onRequest: (m) => { if (m.type === 'init') icmInits.push(Object.keys(m).sort()); } }),
   });
-  assert.deepEqual(icmInits, [[...B2A_INIT, 'clip', 'orderRows'].sort()]);
+  assert.deepEqual(icmInits, [[...B2A_INIT, 'clip', 'loops', 'orderRows'].sort()]);
 });
 
 test('O18: the typed arrays each holder allocates are the estimate, byte for byte; the model, factors, clipping lists and ordering rows too', async () => {
@@ -231,6 +231,7 @@ test('O18: the typed arrays each holder allocates are the estimate, byte for byt
           assert.ok(copied, `${label}: an exact threaded solve copies the rows`);
           assert.ok(prep.orderRows.probs.buffer instanceof SharedArrayBuffer && prep.orderRows.scale.buffer instanceof SharedArrayBuffer, `${label}: on shared memory`);
         }
+        assert.equal(estimate.arrays.loops ?? 0, 0, `${label}: three or four classes, fewer than the terms the loops are made for (test/preflop-solver-loops.test.js)`);
         assert.equal(estimate.shared, estimate.arrays.model + estimate.arrays.factors + estimate.arrays.Ssym + estimate.arrays.eqr + estimate.arrays.clip + estimate.arrays.orderRows, `${label}: what is held once`);
       }
     }
@@ -477,7 +478,9 @@ test('B10 (DESIGN §13.6): a seven- to nine-seat ICM estimate covers the largest
 });
 
 // The estimates of 189b77e1 (before the workers' native bytes were counted), lab-scale: a chip estimate stays these bytes; an ICM
-// one is never below them, and above them only from seven seats.
+// one is never below them, and above them by the native bytes only from seven seats. Of independent seats it is above them by the
+// loops' working areas too (#583): 46,688 bytes for each thread and the coordinator, in whole pages with 33,032,064 of factors.
+const LOOPS_AREAS = { 1: 129152, 5: 325760 };
 const BEFORE_NATIVE = {
   'chip 100,100 100 t1': 98926626, 'chip 100,100 100 t5': 207112866, 'icm 100,100 100 t1': 100362018, 'icm 100,100 100 t5': 212209378,
   'chip 100,100,100 100 t1': 963938858, 'chip 100,100,100 100 t5': 1070707738, 'icm 100,100,100 100 t1': 1658896234, 'icm 100,100,100 100 t5': 1767551866,
@@ -507,17 +510,18 @@ test('B10 (DESIGN §13.6): a chip lab estimate keeps its bytes; an ICM one is ne
   })));
   assert.equal(cases.length, 16);
   // the totals first: a chip one the same bytes, an ICM one the same below seven seats and above from seven
-  for (const { stacksBb, chip, icm, name } of cases) {
+  for (const { stacksBb, threads, chip, icm, name } of cases) {
     assert.equal(chip.total, BEFORE_NATIVE[name('chip')], name('chip'));
     const before = BEFORE_NATIVE[name('icm')];
-    if (stacksBb.length < 7) assert.equal(icm.total, before, name('icm'));
-    else assert.ok(icm.total > before, `${name('icm')}: ${icm.total} against ${before}`);
+    if (stacksBb.length < 7) assert.equal(icm.total, before + (stacksBb.length > 3 ? LOOPS_AREAS[threads] : 0), name('icm'));
+    else assert.ok(icm.total > before + LOOPS_AREAS[threads], `${name('icm')}: ${icm.total} against ${before}`);
   }
   // then what the ICM ones add: their workers' native bytes, to the result phase (the run phase is part of it); a chip one has none
   const { ICM_WORKER_NATIVE } = footprint;
   assert.deepEqual(ICM_WORKER_NATIVE, { seats: 7, share: 0.65 });
   for (const { stacksBb, chip, icm, name } of cases) {
     assert.equal('native' in chip, false, `${name('chip')}: no native bytes`);
+    assert.equal('loops' in chip.arrays, false, `${name('chip')}: no working areas`);
     const workers = icm.holders.slice(1).reduce((s, x) => s + x, 0);
     assert.equal(icm.native, stacksBb.length < ICM_WORKER_NATIVE.seats ? 0 : Math.ceil(ICM_WORKER_NATIVE.share * workers), `${name('icm')}: its workers' native bytes`);
     assert.equal(icm.total, Math.max(icm.phases.prepare, icm.phases.decompose + icm.resident, icm.phases.result + icm.resident + icm.native), name('icm'));
@@ -532,6 +536,6 @@ test('B2b caps: six seats in prize money are estimated on icm-v1\'s tree, below 
     const given = labEstimate(Array(6).fill(100), 100, 'sng-50-30-20', threads, { caps: [3, 3, 3, 2] });
     assert.ok(lab.total < v1.total, `t${threads}: ${lab.total} against ${v1.total}`);
     assert.equal(lab.total, given.total, `t${threads}`);
-    assert.equal(v1.total, BEFORE_NATIVE[`icm 100,100,100,100,100,100 100 t${threads}`], `t${threads}: v1's tree as before`);
+    assert.equal(v1.total, BEFORE_NATIVE[`icm 100,100,100,100,100,100 100 t${threads}`] + LOOPS_AREAS[threads], `t${threads}: v1's tree as before`);
   }
 });
