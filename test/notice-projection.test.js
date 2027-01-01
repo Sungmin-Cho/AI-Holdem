@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { projectNotices, MAX_PROJECTED_NOTICES } from '../tools/notice-projection.js';
-import { JEV_ROLL_FORWARD_NOTICE, gtoEvalNotice, unresolvedEvidenceGuidance } from '../tools/game-loop.js';
+import { JEV_ROLL_FORWARD_NOTICE, annotationFlushAtFinalization, gtoEvalNotice, unresolvedEvidenceGuidance } from '../tools/game-loop.js';
 import { selfOpponentNotices } from '../tools/self-opponents.js';
 
 // Operator notices as the loop actually writes them (game-loop.js coach
@@ -141,5 +141,22 @@ test('items are capped; the remainder is reported as omitted', () => {
 test('missing or malformed input projects to an empty result', () => {
   for (const input of [undefined, null, 'x', {}]) {
     assert.deepEqual(projectNotices(input), { items: [], unclassified: 0, omitted: 0 });
+  }
+});
+
+test('#504 what the last annotation flush held back is said in the user\'s words, for every reason the loop gives', async () => {
+  const say = async (outcome) => {
+    const said = [];
+    await annotationFlushAtFinalization({ flush: async () => outcome, settle: async () => {}, notice: (text) => said.push(text) })();
+    return projectNotices(said);
+  };
+  const tail = '화면에 반영됐는지 확인하지 못했어요. 게임 기록은 그대로 남아 있어요.';
+  for (const [error, rows, text] of [
+    ['MACHINE_ROW_UNPUBLISHED', 3, `학습 정보 3건이 ${tail}`],
+    ['RELAY_ROW_ABSENT', 1, `학습 정보 1건이 ${tail}`],
+    ['AUTHORITY_UNREADABLE', 0, `일부 학습 정보가 ${tail}`],
+    ['RELAY_STATE_UNREADABLE', 0, `일부 학습 정보가 ${tail}`],
+  ]) {
+    assert.deepEqual(await say({ error, rows }), { items: [{ code: 'ANNOTATION_HELD', level: 'warn', text, count: 1 }], unclassified: 0, omitted: 0 }, error);
   }
 });

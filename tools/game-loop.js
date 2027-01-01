@@ -1159,70 +1159,76 @@ export function relaySavedRowProves(saved, item) {
   }
 }
 
-// What the annotation flush asks before it builds each envelope (#478): null to go on, or why to
-// hold. An annotation waits while its row is owed here and the relay's saved state does not prove the
-// relay keeps it (relaySavedRowProves). The row a publisher left behind when it died after the relay
-// answered, or the one this process published and could not mark, is owed here but is no reason to
-// wait: the relay has it, and its saved state proves it. Both the authority and the relay's state are
-// read afresh on every call — the flush rebuilds its envelope from the whole queue on every pass, and
-// an annotation sealed while an earlier pass was on the wire is in the next one. The relay's state is
-// read only when a row is owed, so the usual pass (every row published) reads the authority once more
-// than before and nothing else.
-export function annotationHoldCheck({ loadAuthority, loadRelayRows }) {
-  return () => {
-    let auth;
-    let owed;
-    try {
-      auth = loadAuthority();
-      owed = annotationRowsOwed(auth);
-    } catch {
-      // Not judged now, so nothing goes now: a later read may succeed and show the row owed.
-      return { reason: 'AUTHORITY_UNREADABLE', rows: 0 };
-    }
-    if (owed.length === 0) return null;
+// The items with an annotation still to send, whatever became of their rows.
+function annotationsToSend(auth) {
+  return Object.entries(auth?.annotationQueue ?? {})
+    .filter(([evaluationId, fields]) => auth.items?.[evaluationId]
+      && Object.values(fields ?? {}).some((queued) => !queued?.published))
+    .map(([evaluationId]) => evaluationId);
+}
+
+// What the annotation flush asks on every pass, with the authority it is about to build its envelope from (#478, #504):
+// null to send everything, or why something stays behind, how many items (`rows`) and which (`items`; null is all of them).
+//
+// A row that is owed here and that the relay's saved state does not prove (relaySavedRowProves) is stuck: its annotation
+// waits for the machine side. The row a publisher left behind when it died after the relay answered, or the one this process
+// published and could not mark, is owed too, but its saved row proves that the relay has it.
+// - While a row is stuck, the others go only on the same proof. A listed row is not enough: one the relay dropped when it
+//   reloaded stays listed until its next commit, and the refusal it earns would block the stuck row's own publish as well.
+// - Nothing goes past a stuck row while an attempt is recorded, or when the caller still has a machine flush to run
+//   (`rowsFirst`): the annotation publisher would resend that attempt, and only the machine flush marks its rows.
+// - With no row stuck, what waits is an item whose row the relay does not list at all: published here, lost there (the relay
+//   restarted from a state that was removed). Nothing sends such a row again, so the annotation stays queued.
+// What cannot be read cannot be judged, and nothing goes. The publisher reads the same saved state, and the recovery from one
+// it cannot read starts a relay without rows.
+export function annotationHoldCheck({ loadRelayRows, attemptRecorded = () => false }) {
+  return ({ auth, unreadable = false }, { rowsFirst = false } = {}) => {
+    if (unreadable) return { reason: 'AUTHORITY_UNREADABLE', rows: 0, items: null };
+    const waiting = annotationsToSend(auth);
+    if (waiting.length === 0) return null;
     let saved;
     try {
       saved = loadRelayRows();
     } catch {
-      return { reason: 'RELAY_STATE_UNREADABLE', rows: 0 };
+      return { reason: 'RELAY_STATE_UNREADABLE', rows: 0, items: null };
     }
-    const missing = owed.filter((evaluationId) => !relaySavedRowProves(saved, auth.items[evaluationId])).length;
-    return missing > 0 ? { reason: 'MACHINE_ROW_UNPUBLISHED', rows: missing } : null;
+    const proven = (evaluationId) => relaySavedRowProves(saved, auth.items[evaluationId]);
+    if (annotationRowsOwed(auth).every(proven)) {
+      const absent = waiting.filter((evaluationId) => !saved.some((row) => row?.evaluationId === evaluationId));
+      return absent.length > 0 ? { reason: 'RELAY_ROW_ABSENT', rows: absent.length, items: absent } : null;
+    }
+    if (rowsFirst || attemptRecorded()) return { reason: 'MACHINE_ROW_UNPUBLISHED', rows: waiting.length, items: null };
+    const held = waiting.filter((evaluationId) => !proven(evaluationId));
+    return { reason: 'MACHINE_ROW_UNPUBLISHED', rows: held.length, items: held };
   };
 }
 
-// The check as the loop wires it. The authority is the game directory's own — the one the machine flush owes its rows
-// from, not the store's and not the lock directory's — and the relay's state is the whole training list of the file the
-// relay saves in that directory before it answers a publish (the coach's snapshot file, `coachSnapshotPath`). `storeDir`
-// only opens the control.
-export function annotationHoldFor({ root, storeDir }) {
+// The check as the loop wires it: the relay's state is the whole training list of the file the relay saves in the game
+// directory before it answers a publish (the coach's snapshot file, `coachSnapshotPath`), and a recorded attempt is the
+// publisher's own file there.
+export function annotationHoldFor({ root }) {
   return annotationHoldCheck({
-    loadAuthority: () => createTrainingControl({ storeDir }).loadAuthority(root),
     loadRelayRows: () => relaySavedTraining(path.join(root, 'ui-snapshot.json')),
+    attemptRecorded: () => fs.existsSync(path.join(root, '.publish-attempt.json')),
   });
 }
 
-// The flush's stop test (#478), asked at the top of every pass, after the flush has its place in
-// the shared publish queue and right before it builds its envelope: the finalization deadline
-// first (it never reads the authority), then the hold. `held()` is what the last pass was held for.
-export function annotationFlushGuard({ publishStopped, hold }) {
-  let held = null;
-  return {
-    shouldStop: () => {
-      if (publishStopped()) return true;
-      held = hold();
-      return held !== null;
-    },
-    held: () => held,
-  };
+const HOLD_REASONS = new Set(['MACHINE_ROW_UNPUBLISHED', 'RELAY_ROW_ABSENT', 'AUTHORITY_UNREADABLE', 'RELAY_STATE_UNREADABLE']);
+
+// What a flush's answer says it held back: the hold itself, or the last judgment of a flush that then failed. A flush that
+// judged nothing (skipped, or failed before its first pass) says nothing about it: `before` stands.
+function heldIn(outcome, before = null) {
+  if (HOLD_REASONS.has(outcome?.error)) return { reason: outcome.error, rows: outcome.rows };
+  return outcome && !Object.hasOwn(outcome, 'held') ? before : outcome?.held ?? null;
 }
 
 // The last annotation flush of a game (the finalize drain, the review waiver's settle). An annotation
 // whose row the relay does not hold is held back, and nothing sends it later — a finished game is not
 // resumed into publishing — so the machine side gets one more ordinary flush here (`settle`: the call
 // finalize step 5.4 made) and the flush is asked again. That flush resends a machine attempt a failed
-// publish left recorded (ATTEMPT_PENDING, --retry) and a row that never went; before the hold, the
-// annotation flush's own publish did the first of those on its way to the annotation. What it latches
+// publish left recorded (ATTEMPT_PENDING, --retry), marks its rows, and sends a row that never went. It
+// comes before any annotation is sent past the row (`rowsFirst`), so it has the time that is left; the
+// second look then sends what it can (#504). What it latches
 // is the machine publisher's halt alone (the annotation flush still runs), and what the relay took
 // before it failed releases the hold at the second look. Out of time (`stopped`: the finalization's
 // deadline, or a stop request), the first look is the last one — and a second look that says nothing
@@ -1230,21 +1236,21 @@ export function annotationFlushGuard({ publishStopped, hold }) {
 // stands. What is still held then stays queued, and the game says so.
 export function annotationFlushAtFinalization({ flush, settle, stopped = () => false, notice }) {
   return async () => {
-    let outcome = await flush();
+    let outcome = await flush({ rowsFirst: true });
+    let held = heldIn(outcome);
     if (outcome?.error === 'MACHINE_ROW_UNPUBLISHED' && !stopped()) {
       try {
         await settle();
       } catch { /* the next look judges what the settlement did */ }
       if (!stopped()) {
         const second = await flush();
-        if (second !== null || !stopped()) outcome = second;
+        if (second !== null || !stopped()) {
+          outcome = second;
+          held = heldIn(second, held);
+        }
       }
     }
-    if (outcome?.error === 'MACHINE_ROW_UNPUBLISHED') {
-      notice(`training annotation publish held: MACHINE_ROW_UNPUBLISHED (${outcome.rows})`);
-    } else if (outcome?.error === 'AUTHORITY_UNREADABLE' || outcome?.error === 'RELAY_STATE_UNREADABLE') {
-      notice(`training annotation publish held: ${outcome.error}`);
-    }
+    if (held) notice(`training annotation publish held: ${held.reason}${held.rows > 0 ? ` (${held.rows})` : ''}`);
     return outcome;
   };
 }
@@ -1254,11 +1260,11 @@ export function annotationFlushAtFinalization({ flush, settle, stopped = () => f
 // last on purpose. They have no stop test of their own — a pass takes the training lock and rewrites the authority once
 // per item — so run in front of the flushes they would spend the time those flushes need, while a pass run after them
 // only ever spends what is left. (Everything per-hand consumption already took makes that last pass a rewrite.)
-export function trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow }) {
+export function trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingFinal }) {
   return [
     ['training', flushTrainingPublish],
     ['annotations', flushAnnotationPublishFinal],
-    ['training-consume', consumeTrainingNow],
+    ['training-consume', consumeTrainingFinal],
   ];
 }
 
@@ -4078,11 +4084,13 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
 
   // Failures are logged and returned (the review waiver reports them); callers that only
   // need the attempt ignore the result.
-  const consumeTrainingNow = async () => {
+  const consumeTrainingNow = async ({ final = false } = {}) => {
     if (!trainingOn || !storeDir) return null;
     try {
       const consumed = await createTrainingControl({ storeDir })
         .consumeTrainingItems(root, { storeDir });
+      // The pass that closes a game usually finds everything consumed already, so it leaves no other trace.
+      if (final) log('training-consume-final', { failed: consumed.failed ?? 0 });
       if ((consumed.failed ?? 0) > 0) {
         log('training-consume-failed', { failed: consumed.failed });
         return { error: `FAILED_${consumed.failed}` };
@@ -4143,18 +4151,22 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   // A machine flush that failed is swallowed above (logged, its rows stay queued), so the annotation
   // flush must not send an annotation ahead of its own row (#478). The annotations stay queued; the
   // next flush that finds the row published (the next hand's pipeline, the finalize drain) sends them.
-  const annotationHold = annotationHoldFor({ root, storeDir });
+  const annotationHold = annotationHoldFor({ root });
 
-  const flushAnnotationPublish = async () => {
+  // Answers null (everything queued went), `{ error: <reason>, rows }` (this much stayed behind, whatever else went), or
+  // `{ error: <code>, held }` when a publish failed, with what the flush's last judgment held back.
+  const flushAnnotationPublish = async ({ rowsFirst = false } = {}) => {
     if (!trainingOn) return null;
     if (annotationPublishHalt) return { error: annotationPublishHalt, skipped: true };
     const loop = readLoopState();
-    const guard = annotationFlushGuard({ publishStopped, hold: annotationHold });
+    let held;
+    const logHeld = () => { if (held) log('training-annotation-held', { reason: held.reason, rows: held.rows }); };
     try {
       await flushAnnotationEnvelope(root, {
         gameEpoch: loop?.gameEpoch,
         storeDir,
-        shouldStop: guard.shouldStop,
+        shouldStop: publishStopped,
+        hold: (read) => { held = annotationHold(read, { rowsFirst }); return held; },
         executePublish,
         retirePending: settleRejectedPendingAnnotation,
         onNotice: appendNotice,
@@ -4170,14 +4182,11 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         annotationPublishHalt = error.code;
         appendNotice(`training annotation publish halt: ${error.code}`);
       }
-      return { error: error.code ?? 'ERROR' };
+      logHeld();
+      return { error: error.code ?? 'ERROR', ...(held === undefined ? {} : { held }) };
     }
-    const held = guard.held();
-    if (held) {
-      log('training-annotation-held', { reason: held.reason, rows: held.rows });
-      return { error: held.reason, rows: held.rows };
-    }
-    return null;
+    logHeld();
+    return held ? { error: held.reason, rows: held.rows } : null;
   };
 
   const retryUnresolvedTrainingAttempt = async () => {
@@ -4204,6 +4213,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     }
     return null;
   };
+
+  const consumeTrainingFinal = () => consumeTrainingNow({ final: true });
 
   // The last annotation flush of a game: finalize step 5.5 and the review waiver's 'annotations' step.
   const flushAnnotationPublishFinal = annotationFlushAtFinalization({
@@ -8310,7 +8321,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         ['training-attempt', retryUnresolvedTrainingAttempt],
         ['game-over-view', ensureGameOverViewPublished],
         ['coach-queue', drainQueuedCoachPublications],
-        ...trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow }),
+        ...trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingFinal }),
       ]) {
         let outcome = null;
         try {
@@ -8531,7 +8542,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       await retryUnresolvedTrainingAttempt();
       await ensureGameOverViewPublished();
       await drainQueuedCoachPublications();
-      for (const [, settle] of trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow })) {
+      for (const [, settle] of trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingFinal })) {
         await settle();
       }
     } catch (error) {
