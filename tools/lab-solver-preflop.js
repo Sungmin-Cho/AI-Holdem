@@ -247,7 +247,6 @@ function localSolver({ prep, estimate, signal }) {
       });
     },
     async nodeLosses() {
-      if (signal?.aborted) onAbort();
       if (failure) throw refusal();
       return gatherLosses(prep.tree, core);
     },

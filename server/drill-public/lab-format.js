@@ -1876,7 +1876,7 @@ export function preflopLossView(node, summary = null) {
   }
   if (node.reach < PREFLOP_RARE) lines.push('거의 이르지 않는 자리입니다(100만 핸드에 한 번 미만). 풀이가 이런 자리의 빈도는 거의 다듬지 않습니다.');
   const note = known ? '이 결정 하나만 패마다 가장 나은 행동으로 바꾸고 나머지는 풀이대로 둘 때, 이 자리에 온 핸드 하나가 더 얻는 값입니다. 위의 좌석별 이득은 나눠 받은 핸드 하나당 값이라 서로 다른 수입니다.' : null;
-  return lines.length === 0 ? null : { lines, note };
+  return { lines, note };
 }
 /**
  * What a picked class shows: its action shares and its EV at this node (conditional on reaching it), or why there is none. `summary`:

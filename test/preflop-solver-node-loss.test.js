@@ -216,6 +216,14 @@ test('the sums are asked for one operation at a time, as the result is: while th
   await assert.rejects(local.nodeLosses(), (error) => error.code === 'PREFLOP_CLOSED');
 });
 
+test('a solver that broke gives the failure it broke with, not that it has not stopped', () => {
+  const { spec, tables } = PARTS();
+  const solver = createPreflopSolver(spec, tables, four.model({ icm: true }), { trace: () => { throw new Error('the trace broke'); } });
+  const broke = (error) => error.code === 'PREFLOP_INTERNAL' && /the trace broke/.test(error.message);
+  assert.throws(() => solver.step(1), broke);
+  assert.throws(() => solver.nodeLosses(), broke);
+});
+
 test('a calculation of the sums that throws, in a unit or outside the units, costs the sums alone', () => {
   const { spec, tables } = PARTS();
   const alone = createPreflopSolver(spec, tables, four.model({ icm: true }));
