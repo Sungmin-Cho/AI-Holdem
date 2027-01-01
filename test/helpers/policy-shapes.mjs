@@ -154,9 +154,10 @@ function foldSweep(kind, games) {
 
 // CI runs one test file at a time, so the games of a sweep are shared out over worker threads: worker `first` of
 // `step` plays every `step`-th game from `first`. A worker that throws, ends badly, or ends without its one answer
-// (none, or more than one) fails the sweep.
+// (none, or more than one) fails the sweep. `signal` (a test's own, which aborts at its time limit) ends the sweep and
+// its workers, so that a worker that never answers does not keep the test process up.
 export const SWEEP_WORKERS = 4;
-export async function sweepShapes(kind, seeds, { sessionToken, workers = SWEEP_WORKERS, script = new URL('./policy-sweep-worker.mjs', import.meta.url) } = {}) {
+export async function sweepShapes(kind, seeds, { sessionToken, workers = SWEEP_WORKERS, script = new URL('./policy-sweep-worker.mjs', import.meta.url), signal } = {}) {
   const threads = [];
   const part = (first) => new Promise((resolve, reject) => {
     const thread = new Worker(script, { workerData: { kind, sessionToken, first, step: workers, end: seeds * 6 } });
@@ -164,6 +165,7 @@ export async function sweepShapes(kind, seeds, { sessionToken, workers = SWEEP_W
     threads.push(thread);
     thread.on('message', (message) => answers.push(message));
     thread.once('error', reject);
+    signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
     thread.once('exit', (code) => (code === 0 && answers.length === 1 && Array.isArray(answers[0]) ? resolve(answers[0]) : reject(new Error(`sweep worker ${first} of ${workers} ended with ${code} after ${answers.length} answers`))));
   });
   try {
