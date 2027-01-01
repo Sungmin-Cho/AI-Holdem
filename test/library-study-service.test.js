@@ -2,6 +2,7 @@
 // service stopped in the middle of one, and what keeps a service that nobody asks anything from ending.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { labChart } from '../tools/drill-cli.js';
@@ -11,13 +12,27 @@ import { SOLVE, UNITS } from '../training/solver/library/item.js';
 import { madeUpItem } from './helpers/library-item.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { studyBudget } from './helpers/platform.js';
-import { descriptorPath, launch, lockPath, request, until, wait } from './helpers/study-service-fixtures.mjs';
+import { descriptorPath, launch, launchWithDiagnostics, lockPath, request, until, wait } from './helpers/study-service-fixtures.mjs';
 
 const ITEMS = bundleItems(bundleOf('base'), labChart);
 const missing = ['co-btn-3bp-20-light', 'co-btn-3bp-60-light'].map((id) => ITEMS.find(({ config }) => config === id)); // a short one, and one that takes a while
 const SOLVE_MS = 240_000;
 const absent = (file) => !fs.existsSync(file);
 const gone = (pid) => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
+/**
+ * Stops a service for `ms`, as a machine that sleeps does, between two looks at its own lock. Each look runs `ps` under a bound of three
+ * seconds (engine/state.js): a service stopped in the middle of one for longer than that finds the bound over as it wakes, cannot tell its
+ * own lock and ends, with a batch or without. That is not what is looked at here. Once it is stopped, whether it has a child does not change.
+ */
+async function sleepBetweenLooks(pid, ms) {
+  const looking = () => execFileSync('ps', ['-A', '-o', 'ppid='], { encoding: 'utf8' }).split('\n').some((parent) => Number(parent) === pid);
+  for (let tries = 1; ; tries += 1) {
+    process.kill(pid, 'SIGSTOP');
+    try { if (!looking()) { await wait(ms); return; } } finally { process.kill(pid, 'SIGCONT'); }
+    assert.ok(tries < 50, 'the service is always in the middle of a look');
+    await wait(25);
+  }
+}
 const asked = ({ handle, token }) => async (route, body) => {
   const { status, body: said } = await request(Number(new URL(handle.studyUrl).port), token, `/api/${route}`, { body, headers: body ? { 'content-type': 'application/json' } : {} });
   assert.equal(status, 200, JSON.stringify(said));
@@ -61,7 +76,7 @@ test('a service nobody asks anything stays while its batch waits for a game, and
   const libraryDir = path.join(createOwnedTempDir('library-study-idle'), 'library');
   const idleTimeoutMs = 3000;
   // (The bound on a solve nobody watches is not the batch's: with one of a moment it stays all the same.)
-  const service = await launch(t, { testOptions: { libraryDir, idleTimeoutMs, checkpointMs: 100, unwatchedWorkMs: 100 } });
+  const service = await launchWithDiagnostics(t, { testOptions: { libraryDir, idleTimeoutMs, checkpointMs: 100, unwatchedWorkMs: 100 } });
   const call = asked(service);
   const lock = path.join(service.storeDir, 'loop.lock.d');
   fs.mkdirSync(lock);
@@ -69,13 +84,13 @@ test('a service nobody asks anything stays while its batch waits for a game, and
   await call('lab/library-start', { bundle: 'base' });
   await until(async () => (await call('lab/library')).run.waiting === 'game');
   await wait(3 * idleTimeoutMs);
-  assert.equal(gone(service.handle.pid), false, 'it is needed for the batch');
+  const ended = (when) => `${when}: ${service.appended('log').slice(-1000)}`; // (with what it said as it ended)
+  assert.equal(gone(service.handle.pid), false, ended('it is needed for the batch'));
   // A machine that slept for longer than that, as over a night: the time counts as time in which nobody asked, and the batch goes on.
   if (process.platform !== 'win32') {
-    process.kill(service.handle.pid, 'SIGSTOP');
-    try { await wait(idleTimeoutMs + 1000); } finally { process.kill(service.handle.pid, 'SIGCONT'); }
+    await sleepBetweenLooks(service.handle.pid, idleTimeoutMs + 1000);
     await wait(2000);
-    assert.equal(gone(service.handle.pid), false, 'it is needed still');
+    assert.equal(gone(service.handle.pid), false, ended('it is needed still'));
     assert.equal((await call('lab/library')).run.waiting, 'game');
   }
   assert.equal((await call('lab/library-stop', {})).run.code, 'USER');
