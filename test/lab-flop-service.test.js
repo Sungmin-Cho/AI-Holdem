@@ -1726,6 +1726,13 @@ test('the memory a flop solve may take is the share asked for; it runs on the th
   await service.solve({ spotId, memoryShare: 0.6, iterations: 3 });
   assert.deepEqual([made[0].posted[0].workers, made[0].posted[0].maxBytes], [2, two.limit], 'the child is told what it was admitted with');
 
+  // A limit that takes the JavaScript kernel and no heap: what is said of an iteration is that kernel's number (#568).
+  total = Math.ceil(flopBytes(kernelSpot, 1, false) / 0.6);
+  const plain = await ask({ memoryShare: 0.6 });
+  assert.ok(flopBytes(kernelSpot, 1) > plain.limit, 'no heap fits');
+  assert.deepEqual([plain.fits, plain.threads, plain.bytes, plain.perIterationMs], [true, 1, flopBytes(kernelSpot, 1, false), perIterationMs(kernelSpot.layout.cells, 1, 'chip', false)]);
+  assert.ok(plain.perIterationMs > perIterationMs(kernelSpot.layout.cells, 1));
+
   // A turn or river spot: what its solve is admitted by now, and no time. Its limit is the lab's own, as before (40% of
   // this machine's memory, at most 16 GiB), not one computed from the total a flop's share is taken of.
   total = 48 * GIB;

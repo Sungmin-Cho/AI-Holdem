@@ -91,6 +91,24 @@ test('the same decision is the same bytes on one thread and on four, as the chil
   assert.equal(rows[0], rows[1]);
 });
 
+test('a run says how the flop solve it is at runs, and nothing of that is on record (#568)', async (t) => {
+  const first = { engine: 'js', engineReason: 'not-admitted' };
+  const { store, service, workers, start, over } = await lab(t, { solvers: [{ hold: true, first }, { hold: true }, {}] });
+  const run = await start();
+  const current = async () => (await service.analysisRun(run.id, () => {})).run.current;
+  await until(() => workers.length === 1 && workers[0].posted.length > 0, 'the flop solve begins');
+  await sleep(10);
+  assert.deepEqual(await current(), { id: '1:7', street: 'flop', kind: 'postflop', ...first });
+  workers[0].finish();
+  // (What the next solve says is its own: a turn says no engine.)
+  await until(() => workers.length === 2 && workers[1].posted.length > 0, 'the turn solve begins');
+  await sleep(10);
+  assert.deepEqual(await current(), { id: '1:10', street: 'turn', kind: 'postflop' });
+  workers[1].finish();
+  assert.equal((await over(run)).state, 'done');
+  assert.doesNotMatch(fs.readFileSync(path.join(store, FILE), 'utf8'), /engine/);
+});
+
 test('each decision is on record as it is solved, a stop keeps them, and a new start goes on from there', async (t) => {
   const { store, service, workers, start, over } = await lab(t, { solvers: [{}, { hold: true }, {}] });
   const run = await start();
