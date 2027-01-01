@@ -50,7 +50,7 @@ const REPLY_MS = 40_000;
 const GATE_MS = 30_000;
 // Content is shown for at most this long after the gate last said, conclusively, that it may be.
 // (A read that takes longer would be covered before its answer, and read again, for ever. None does: on the largest flops the lab takes
-// the longest read of a node took 28 s on one thread, of three players, and 21 s of two, and 6 s on five threads: an M5 Pro, #599.)
+// the longest read of a node took 28 s on one thread, of three players, and 21 s of two, and 6 s on five threads, all on one machine, #599.)
 const VIEW_LIMIT_MS = 2 * GATE_MS;
 // How many pairs of a game and a seat the tendency count takes (tools/lab-service.js TENDENCY_SEATS), and how many played games
 // the panel lists to add seats from (the replay library's page of games at its largest).

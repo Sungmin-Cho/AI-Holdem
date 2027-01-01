@@ -24,6 +24,17 @@ export function extendPlatformDeadline(deadline) {
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
+// #546: one read of a regular file, and of nothing else. The open does not wait (a FIFO without a writer stops a plain one),
+// and what it opened is judged before a byte is read (a FIFO that is being written to has no end).
+export function readRegularFile(file, { noFollow = false } = {}) {
+  const { O_RDONLY, O_NONBLOCK = 0, O_NOFOLLOW = 0 } = fs.constants;
+  const fd = fs.openSync(file, O_RDONLY | O_NONBLOCK | (noFollow ? O_NOFOLLOW : 0));
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw Object.assign(new Error('not a regular file'), { code: 'NOT_REGULAR_FILE' });
+    return fs.readFileSync(fd, 'utf8');
+  } finally { fs.closeSync(fd); }
+}
+
 // pwsh 7 exports its module search path to children. Windows PowerShell 5.1
 // cannot load those Core modules. Use the system modules of the executable's
 // root, never a custom payload environment's SystemRoot or inherited PSHOME.
