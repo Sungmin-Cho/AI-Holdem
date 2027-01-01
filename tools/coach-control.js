@@ -11,6 +11,7 @@ import {
   processAlive as defaultProcessAlive, coachProcessStartTime as defaultCoachProcessStartTime,
 } from './coach-evidence.js';
 import { readPersistedSolver } from './solver-runtime.js';
+import { readRegularFile } from '../shared/platform-files.js';
 import { readRecordedAttempt } from './rejection-audit.js';
 import {
   MAX_PUBLISH_BODY_BYTES,
@@ -182,7 +183,8 @@ export function hasLiveLockHolder(gameDir, {
 function sessionTokenOf(gameDir) {
   let lock;
   try {
-    lock = readJsonFile(path.join(gameDir, 'lock.json'));
+    // #546: the publisher settles the coach queue here with the publish lock held; a FIFO at this path must not stop it.
+    lock = JSON.parse(readRegularFile(path.join(gameDir, 'lock.json')));
   } catch (error) {
     // #215: the recovery commands need only a lock.json carrying this game's sessionToken
     // (no live or authenticated server); a missing one is that precondition, not INTERNAL.

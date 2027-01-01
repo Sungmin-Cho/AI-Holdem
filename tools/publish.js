@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { serverProcessStartTime, withNamedLock, writeJsonAtomic } from '../engine/state.js';
-import { recordDiagnosticEvent } from '../shared/platform-files.js';
+import { readRegularFile, recordDiagnosticEvent } from '../shared/platform-files.js';
 import { createListenerOwnedBy } from './listener-ownership.js';
 // #339: every network call of this one-shot process ends at its budget. A POST that never settled
 // used to exit 13 with no reply, so its caller never learned which recorded body it carried.
@@ -178,10 +178,10 @@ function parseArgs(argv) {
   return out;
 }
 
-function readJson(file, code, label) {
+function readJson(file, code, label, read = (name) => fs.readFileSync(name, 'utf8')) {
   let raw;
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    raw = read(file);
   } catch {
     bail(code, `${label}를 읽을 수 없습니다: ${file}`);
   }
@@ -193,8 +193,9 @@ function readJson(file, code, label) {
   return null;
 }
 
+// #546: a FIFO at lock.json is refused at once, instead of parking this process and the publish lock with it.
 function readLock(gameDir) {
-  const lock = readJson(path.join(gameDir, 'lock.json'), 'NO_LOCK', 'lock.json');
+  const lock = readJson(path.join(gameDir, 'lock.json'), 'NO_LOCK', 'lock.json', readRegularFile);
   const port = Number(lock?.port);
   if (!lock || typeof lock !== 'object' || Array.isArray(lock)
     || !Number.isInteger(port) || port < 1 || port > 65535
@@ -504,7 +505,7 @@ function refuseRelayBinding(code, message, reason, ms) {
 function assertRelayLock(gameDir, opts, lock) {
   let recorded;
   try {
-    recorded = JSON.parse(fs.readFileSync(path.join(gameDir, 'lock.json'), 'utf8'));
+    recorded = JSON.parse(readRegularFile(path.join(gameDir, 'lock.json')));
   } catch {
     refuseRelayBinding('RELAY_BINDING_UNVERIFIED', 'relay lock을 다시 확인할 수 없어 폐기하지 않았습니다.', 'lock-unreadable');
   }

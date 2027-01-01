@@ -237,6 +237,23 @@ test('Windows listener fallback consumes the original deadline and closes its tr
   assert.deepEqual(events, ['open', 'close']);
 });
 
+// #546: netstat.exe took most of the budget and failed; what runs after it is given the rest, not a budget of its own.
+test('Windows listener fallback is given only what netstat.exe left of the budget', async () => {
+  const given = [];
+  const adapter = createListenerOwnedBy({ platform: 'win32', timeoutMs: 5_000,
+    execFileFn: (exe, args, options, callback) => {
+      given.push([isNetstat(exe), options.timeout]);
+      setTimeout(() => callback(isNetstat(exe) ? cannotAnswer : null,
+        isNetstat(exe) ? '' : JSON.stringify({ OwningProcess: 42, LocalAddress: '127.0.0.1', LocalPort: 12345, State: 2 }), ''), 300);
+      return { pid: 123 };
+    },
+  });
+  assert.equal(await adapter(42, 12345), true);
+  assert.deepEqual(given.map(([native]) => native), [true, false]);
+  assert.ok(given[0][1] <= 5_000 && given[0][1] > given[1][1], JSON.stringify(given));
+  assert.ok(given[1][1] <= 4_710 && given[1][1] > 0, `the 300ms are taken off: ${JSON.stringify(given)}`);
+});
+
 test('Windows owned identity rejects noncanonical fractions before classifying a live PID', async () => {
   const { ownedIdentityStatus } = await import('../engine/state.js');
   const prefix = '2026-09-07T01:02:03';
