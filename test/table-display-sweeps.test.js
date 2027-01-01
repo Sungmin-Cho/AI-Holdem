@@ -38,4 +38,5 @@ test('#479 a sweep takes every game of its workers once, and fails where one is 
   const stop = new AbortController();
   setTimeout(() => stop.abort(new Error('the sweep was stopped')), 500);
   await assert.rejects(sweepOf('if (first === 1) setInterval(() => {}, 1000); else parentPort.postMessage(answer);', stop.signal), /the sweep was stopped/);
+  await assert.rejects(sweepOf('parentPort.postMessage(answer);', AbortSignal.abort(new Error('stopped before it began'))), /stopped before it began/);
 });

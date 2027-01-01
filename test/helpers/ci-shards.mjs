@@ -67,8 +67,8 @@ export const NAMED = {
   // #550 loop is in mixed-b and recovery in services.
   // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
   // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). #489 pinned it in study-b,
-  // #520 moved it to learning-a and #479 here, as learning-a reached 36.2 job minutes on Node 20 (the table at the top of
-  // test.yml); on Linux it is in mixed-b.
+  // #520 moved it to learning-a (the table at the top of test.yml) and #479 here, as learning-a reached 36.2 job minutes on
+  // Node 20 (run 52897843078); on Linux it is in mixed-b.
   loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js',
     'study-lock-permission.test.js'],
   // game-loop-finalize (13.7 / 14.6 min on Windows) went to study-c; participant-api joined (#470).

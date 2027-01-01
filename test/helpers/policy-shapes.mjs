@@ -158,6 +158,7 @@ function foldSweep(kind, games) {
 // its workers, so that a worker that never answers does not keep the test process up.
 export const SWEEP_WORKERS = 4;
 export async function sweepShapes(kind, seeds, { sessionToken, workers = SWEEP_WORKERS, script = new URL('./policy-sweep-worker.mjs', import.meta.url), signal } = {}) {
+  signal?.throwIfAborted();
   const threads = [];
   const part = (first) => new Promise((resolve, reject) => {
     const thread = new Worker(script, { workerData: { kind, sessionToken, first, step: workers, end: seeds * 6 } });
