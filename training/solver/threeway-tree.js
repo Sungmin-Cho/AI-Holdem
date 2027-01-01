@@ -1,8 +1,17 @@
 // The betting tree of a three-handed postflop subgame, as street templates (pure).
 //
-// Players 0, 1 and 2 act in this order on every street. `stack` is what each can still put in (the smallest of the three
-// stacks behind: no side pots), `commit` what a player has put in since the subgame started, and `alive` the players still
-// in the hand, as bits (7: all three). Amounts are big blinds, kept to four decimals.
+// Players 0, 1 and 2 act in this order on every street. `stacks` is what each can still put in, `commit` what a player has put in
+// since the subgame started, and `alive` the players still in the hand, as bits (7: all three). Amounts are big blinds, kept to
+// four decimals.
+//
+// The stacks need not be the same. Who has the least can be all in while the two others go on betting between themselves: what they
+// put in above it is a side pot (threeway-utility.js settle). The rules of who may act and how high are the engine's (engine/hand.js,
+// rules v2 on), and test/solver-threeway-engine.test.js plays the two against each other:
+//   - nobody puts in more than the largest stack that somebody else still in has: the rest would come back
+//   - who can put nothing more in is not asked again, and a street on which fewer than two could is dealt without a decision
+//   - a bet or raise to less than the least one is possible only all in. It does not open the betting again: who has acted since the
+//     last full raise may call it or fold. (The engine lets that player raise once several of them have added up to a full raise. That
+//     takes four: with two of three all in there is nobody left to raise.) It does count as one of the raises of the menu
 //
 // A template is one street from its first decision to its ends: a fold that leaves one player, the river's showdown, or an
 // exit to the next street. As in the heads-up kernel (kernel-spot.js) the tree below a card does not depend on the card, so
@@ -42,26 +51,37 @@ function coded(code, message) {
 }
 
 /**
- * The templates of a subgame: { street (index of the first), pot, stack, deck, root (template id), templates }.
+ * The templates of a subgame: { street (index of the first), pot, stacks, deck, root (template id), templates }.
  *   street   'flop', 'turn' or 'river'
  *   sizes    { 3: { bet, raise, maxRaises }, 2: {...} }, as in THREEWAY_TREES
  *   deck     the cards that can still be dealt (ints): with the board and nothing else, all 52
  *   alive    who is in at the start (oracle games; 7 in every spot of the lab)
+ *   stacks   what each player can put in; one who can put in nothing is all in already (oracle games)
  *   passive  a player who never bets and never calls (oracle games), or null
  */
-export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck, alive: start = 7, passive = null }) {
+export function buildThreewayTemplates({ street, pot, stacks, sizes: table, deck, alive: start = 7, passive = null }) {
   const first = STREETS.indexOf(street);
-  if (first < 0 || !(pot > 0) || !(stack >= 0) || !Number.isFinite(pot) || !Number.isFinite(stack)) throw coded('SOLVER_SPEC_INVALID', 'street, pot or stack');
+  if (first < 0 || !(pot > 0) || !Number.isFinite(pot) || !Array.isArray(stacks) || stacks.length !== 3 || !stacks.every((stack) => stack >= 0 && Number.isFinite(stack))) {
+    throw coded('SOLVER_SPEC_INVALID', 'street, pot or stacks');
+  }
   if (!(playersIn(start) >= 2 && start < 8)) throw coded('SOLVER_SPEC_INVALID', 'players');
   const templates = [];
   const exitsOf = [];
   let nodes = 0;
 
+  const inHand = (alive) => [0, 1, 2].filter((p) => (alive >> p) & 1);
+  // The most p can have put in with these players in.
+  const capOf = (p, alive) => Math.min(stacks[p], Math.max(...inHand(alive).filter((s) => s !== p).map((s) => stacks[s])));
+  // Who can still put something in.
+  const activeIn = (commit, alive) => inHand(alive).filter((p) => commit[p] < capOf(p, alive) - EPSILON);
+
   // What player p may raise the street to: commitment after the action -> kind. The rules of tree.js (presetTargets), with
   // the pot as it would be once the player had called: twice what it takes to be in, and what the third player has put in.
   // (Added up in this order: with nothing from a third player it is the sum tree.js makes, to the last bit, and so is the menu
-  // where a size lies exactly on one of the all-in rules' limits.)
+  // where a size lies exactly on one of the all-in rules' limits.) `lastRaise`: the last full raise of the street, or 0.
+  const leastRaise = (lastRaise) => Math.max(lastRaise, TREE_LIMITS.minBetBb);
   function targetsOf(p, commit, alive, lastRaise, raises) {
+    const stack = capOf(p, alive);
     const top = Math.max(...commit);
     const toCall = top - commit[p];
     const behind = stack - commit[p];
@@ -73,7 +93,7 @@ export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck,
     const other = [1, 2].map((step) => (p + step) % 3).find((s) => commit[s] === top); // (who folded has put in less)
     const called = pot + 2 * top + commit[3 - p - other];
     for (const fraction of facing ? raise : bet) {
-      const increment = Math.max(fraction * called, facing ? lastRaise : TREE_LIMITS.minBetBb);
+      const increment = Math.max(fraction * called, facing ? leastRaise(lastRaise) : TREE_LIMITS.minBetBb);
       let to = round4(top + increment);
       if (to - commit[p] >= DEFAULT_TREE.allInThreshold * behind || to >= stack - EPSILON) to = stack;
       targets.set(to, to >= stack ? 'allin' : facing ? 'raise' : 'bet');
@@ -82,7 +102,7 @@ export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck,
     return targets;
   }
 
-  // One street's block, nodes in preorder; `runout`: everyone in is all in, so that nobody acts.
+  // One street's block, nodes in preorder; `runout`: fewer than two of those in can put more in, so that nobody acts.
   function block(streetIndex, commit0, alive0, runout) {
     const list = [];
     const kids = [];
@@ -98,11 +118,12 @@ export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck,
       if (streetIndex === RIVER) return push(SHOWDOWN, commit, alive);
       const at = push(EXIT, commit, alive);
       list[at].exit = exits.length;
-      exits.push({ commit: [...commit], alive, runout: Math.max(...commit) >= stack - EPSILON });
+      exits.push({ commit: [...commit], alive, runout: activeIn(commit, alive).length < 2 });
       return at;
     };
-    // `queue`: the players still to act, in order; `raises`: the raises of this street so far, whoever is left.
-    const decide = (queue, commit, alive, lastRaise, raises) => {
+    // `queue`: the players still to act, in order; `raises`: the raises of this street so far, whoever is left; `acted`: the
+    // players (bits) who have since the last full raise.
+    const decide = (queue, commit, alive, lastRaise, raises, acted) => {
       if (playersIn(alive) === 1) return push(FOLD, commit, alive);
       if (queue.length === 0) return close(commit, alive);
       const [p, ...rest] = queue;
@@ -113,26 +134,30 @@ export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck,
       const toCall = top - commit[p];
       const facing = toCall > EPSILON;
       const actions = [];
-      const entry = { actions, pot: round4(pot + commit[0] + commit[1] + commit[2]), toCall: round4(Math.max(0, toCall)), commit: commit.map(round4),
-        // What everyone still in had put in when this street began: an amount on screen is read from there.
+      const entry = { actions, pot: round4(pot + commit[0] + commit[1] + commit[2]),
+        // What the player would pay, which is all it has where that is less than what was bet.
+        toCall: round4(Math.max(0, Math.min(top, stacks[p]) - commit[p])), commit: commit.map(round4),
+        // The most that somebody had put in when this street began: an amount on screen is read from there.
         base: round4(Math.max(...commit0)) };
       meta.push(entry);
       const children = [];
       const add = (kind, to, child) => { actions.push({ kind, to: to === null ? null : round4(to) }); children.push(child); };
+      const now = acted | (1 << p);
       if (facing) {
-        add('fold', null, decide(rest, commit, alive & ~(1 << p), lastRaise, raises));
+        add('fold', null, decide(rest, commit, alive & ~(1 << p), lastRaise, raises, now));
         if (p !== passive) {
           const called = [...commit];
-          called[p] = top;
-          add('call', top, decide(rest, called, alive, lastRaise, raises));
+          called[p] = Math.min(top, stacks[p]);
+          add('call', called[p], decide(rest, called, alive, lastRaise, raises, now));
         }
-      } else add('check', null, decide(rest, commit, alive, lastRaise, raises));
-      const targets = targetsOf(p, commit, alive, lastRaise, raises);
+      } else add('check', null, decide(rest, commit, alive, lastRaise, raises, now));
+      const targets = (acted >> p) & 1 ? new Map() : targetsOf(p, commit, alive, lastRaise, raises);
       for (const to of [...targets.keys()].sort((a, b) => a - b)) {
         const next = [...commit];
         next[p] = to;
-        const after = [(p + 1) % 3, (p + 2) % 3].filter((s) => (alive >> s) & 1);
-        add(targets.get(to), to, decide(after, next, alive, to - top, facing ? raises + 1 : raises));
+        const after = [(p + 1) % 3, (p + 2) % 3].filter((s) => ((alive >> s) & 1) && next[s] < stacks[s] - EPSILON);
+        const full = to - top >= leastRaise(lastRaise) - EPSILON;
+        add(targets.get(to), to, decide(after, next, alive, full ? to - top : lastRaise, facing ? raises + 1 : raises, full ? 1 << p : now));
       }
       list[at].childStart = kids.length;
       list[at].childCount = children.length;
@@ -140,7 +165,7 @@ export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck,
       return at;
     };
     if (runout) close(commit0, alive0);
-    else decide([0, 1, 2].filter((p) => (alive0 >> p) & 1), commit0, alive0, 0, 0);
+    else decide(activeIn(commit0, alive0), commit0, alive0, 0, 0, 0);
     const of = (Type, read) => Type.from(list, read);
     const commitAt = new Float64Array(3 * list.length);
     list.forEach((node, x) => commitAt.set(node.commit, 3 * x));
@@ -152,7 +177,7 @@ export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck,
     return templates.length - 1;
   }
 
-  const root = block(first, [0, 0, 0], start, stack <= EPSILON);
+  const root = block(first, [0, 0, 0], start, activeIn([0, 0, 0], start).length < 2);
   // The next streets, breadth first: a template's exits point at templates made after it.
   const byKey = new Map();
   for (let t = 0; t < templates.length; t += 1) {
@@ -162,7 +187,7 @@ export function buildThreewayTemplates({ street, pot, stack, sizes: table, deck,
       templates[t].exitTemplate[e] = byKey.get(key);
     });
   }
-  return { street: first, pot, stack, deck: Uint8Array.from(deck), root, templates };
+  return { street: first, pot, stacks: [...stacks], deck: Uint8Array.from(deck), root, templates };
 }
 
 /**
@@ -204,10 +229,10 @@ export function threewayLayout(set, counts) {
 }
 
 /** How large the tree of a spot is, whatever its ranges and board: { decisions, ends (folds and showdowns) }. */
-export function threewayShape({ street, pot, stack, tree }) {
+export function threewayShape({ street, pot, stacks, tree }) {
   if (!Object.hasOwn(THREEWAY_TREES, tree)) throw coded('SOLVER_SPEC_INVALID', 'tree');
   const cards = 52 - 3 - Math.max(0, STREETS.indexOf(street));
-  const set = buildThreewayTemplates({ street, pot, stack, sizes: THREEWAY_TREES[tree], deck: Array.from({ length: cards }, (_, card) => card) });
+  const set = buildThreewayTemplates({ street, pot, stacks, sizes: THREEWAY_TREES[tree], deck: Array.from({ length: cards }, (_, card) => card) });
   const { decisionInstances, ends } = threewayLayout(set, [0, 0, 0]);
   return { decisions: decisionInstances, ends };
 }

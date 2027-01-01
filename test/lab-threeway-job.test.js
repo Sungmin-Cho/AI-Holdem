@@ -13,6 +13,7 @@ import { threewayModel } from '../training/solver/threeway-utility.js';
 import { EXPLOIT_POLICY_IDS, seedPlan } from '../training/solver/exploit.js';
 import { fakes } from './helpers/fake-threeway-worker.mjs';
 import { presetSpec } from './helpers/solver-kernel-fixtures.mjs';
+import { even } from './helpers/solver-threeway-fixtures.mjs';
 
 const RIVER = normalizeThreewaySpot({ schemaVersion: 1, kind: 'threeway', street: 'river', board: ['Ks', '9d', '4c', '7h', '2s'], pot: 9, stacks: [6.5, 7.5, 7.5], tree: 'small', line: null, observed: null,
   ranges: [{ AA: 1, QJs: 0.3 }, { JTs: 0.2, KQs: 1 }, { 88: 1, A9s: 0.6 }] });
@@ -20,7 +21,7 @@ const TURN = normalizeThreewaySpot({ ...RIVER, street: 'turn', board: RIVER.boar
 // (Three stacks, so that the pot is worth another amount to each.)
 const ICM = normalizeThreewaySpot({ ...RIVER, stacks: [6.5, 7, 7.5],
   utility: { kind: 'icm', stacks: [6.5, 7, 7.5, 14, 3], starts: [9.5, 10, 10.5, 14, 3], payouts: [5000, 3000, 2000], seats: [0, 1, 2] } });
-const model = threewayModel({ pot: ICM.pot, stack: 6.5, utility: ICM.utility });
+const model = threewayModel({ pot: ICM.pot, stacks: even(6.5), utility: ICM.utility });
 const WORTH = [0, 1, 2].map((p) => model.potValue(p));
 const FOUND = ['gains', 'gainShares', 'maxGainShare', 'measuredAt', 'converged'];
 const turns = async (count = 40) => { for (let k = 0; k < count; k += 1) await new Promise((resolve) => { setImmediate(resolve); }); };

@@ -13,7 +13,7 @@
 //              with it. Every held hand counts: in the range, in how often each action is taken, in how often the line is
 //              played. The mass of those pairs is exact where it is small (threeway-terminals.js exactMass)
 //   valued     besides, that mass is not so small a share of the others' reaches that the rounding of the traversal's sums,
-//              divided by it, shows (THREEWAY_VIEW.facingShare). A hand below has no value here, and says so
+//              divided by it, shows (THREEWAY_VIEW). A hand below has no value here, and says so
 //
 // The value of an action is what the solve gives it when all three go on by their average strategies. Its zero is said by
 // `evZero`:
@@ -26,7 +26,8 @@ import { NODE } from './kernel-base.js';
 import { handCards, handIndex } from './ranges.js';
 import { SOLUTION_LIMITS } from './solution.js';
 import { atLeast, createTerminals } from './threeway-terminals.js';
-import { threewayModel } from './threeway-utility.js';
+import { playersIn } from './threeway-tree.js';
+import { hasSidePot, threewayModel } from './threeway-utility.js';
 import { STREETS } from './tree.js';
 
 export const THREEWAY_VIEW = Object.freeze({
@@ -51,7 +52,14 @@ export const THREEWAY_VIEW = Object.freeze({
   // divided by (so small a one is summed again: 1.5e-10 of itself), a value is off by at most 1.7e-8 D and 7.9e-8 D. Either D is at most
   // 8,000 BB: a pot and three stacks of 2,000 are the largest there can be, who wins has no more than those, and a seat that is out of
   // the hand has at most 2,000. So 0.00014 BB and 0.00063 BB. Values are shown to 0.001.
+  //
+  // Where a pot has a side pot. In chips the two parts together are no more than the pot, and with three left there is no part that is
+  // equal: no more than the above. Two left, of which one has put in less: an equal part is up to half of D away from the start, 2,933 for the
+  // third: 12,482 with the last products and sums, 1.8e-8 D over 1e-4. In prize money the pairs of which the one with less has the best hand
+  // are three parts more (19,449, 29,857 and 19,449: threeway-terminals.js), 122,595 with the rest: 1.8e-7 D over 1e-4, which could show.
+  // Such a spot, a tournament with a side pot at some end, asks twice the share: 0.00072 BB.
   facingShare: 1e-4,
+  sideFacingShare: 2e-4,
 });
 
 function coded(code, message) {
@@ -76,6 +84,7 @@ export function createThreewaySolution({ spot, solver }) {
   const size = hands.map((h) => h.c1.length);
   const terminals = createTerminals({ hands, board });
   const { bound } = threewayModel(spot);
+  const least = utility !== null && hasSidePot(spot) ? THREEWAY_VIEW.sideFacingShare : THREEWAY_VIEW.facingShare;
   // What cannot be came from the solve: it is broken by it, like by any answer that is found to be wrong.
   const wrong = (what) => { solver.breakWith(coded('SOLVER_INTERNAL', what)); solver.check(); };
   const holds = (p, i, cards) => cards.includes(hands[p].c1[i]) || cards.includes(hands[p].c2[i]);
@@ -138,7 +147,7 @@ export function createThreewaySolution({ spot, solver }) {
     // (A hand that holds a dealt card has a start of 0; it can meet others all the same.)
     const held = Array.from(facing, (m, i) => m > 0 && hands[p].weight[i] > 0 && !holds(p, i, at.dealt));
     const opposing = total(reach[q]) * total(reach[r]);
-    const valued = held.map((yes, i) => yes && atLeast(facing[i], THREEWAY_VIEW.facingShare * opposing));
+    const valued = held.map((yes, i) => yes && atLeast(facing[i], least * opposing));
     const weight = facing.map((m, i) => m * reach[p][i]);
     const sum = total(weight);
     const allowed = total(joint(p, start));
@@ -157,7 +166,7 @@ export function createThreewaySolution({ spot, solver }) {
       const below = await solver.valuesBelow(addressOf(at), p, [reach[q], reach[r]]);
       same();
       // Chips are counted from an equal share of the pot, with what the player has put in taken off: both are added back.
-      const offset = utility === null ? pot / 3 + meta.commit[p] : 0;
+      const offset = utility === null ? pot / playersIn(spot.alive) + meta.commit[p] : 0;
       const worth = (a, i) => {
         const value = below[a][i] / facing[i];
         // The answer was checked against all pairs of hands; for a hand that meets few of them this says more.
