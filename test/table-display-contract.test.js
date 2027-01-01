@@ -409,7 +409,7 @@ function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view)
   const hero = view.seats.find(({ playerId }) => playerId === HOST_ID), pot = view.pots.reduce((sum, { amount }) => sum + amount, 0);
   assert.equal($('action-bar').hidden, false, `${where}: the dock is there`);
   // The unit's control says the unit the amounts are in, wherever it was chosen.
-  assert.deepEqual(chosenUnit($('display-unit')), [UNIT_NAME[unit]], `${where}: the unit's control`);
+  assert.deepEqual([$('display-unit').value, ...chosenUnit($('display-unit'))], [unit, UNIT_NAME[unit]], `${where}: the unit's control`);
   assert.deepEqual({ fold: shown('btn-fold'), check: shown('btn-check'), call: shown('btn-call'), raise: shown('btn-raise'), allIn: shown('btn-allin-only') }, {
     fold: { text: armed ? '체크 가능 — 다시 누르면 폴드' : '폴드', disabled: !open },
     check: legal.canCheck && { text: '체크', disabled: !open },
@@ -773,6 +773,17 @@ test('#397 the table shows the same decision in the other unit when the host pic
       page.$('raise-amount').blur();
     } });
   assert.ok(switched > 20);
+});
+
+test("#479 the relay oracle waits by its own clock while a page's stands in for the global one", () => {
+  const held = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+  let read = 0;
+  Object.defineProperty(globalThis, 'performance', { value: { now: () => read++ }, configurable: true, writable: true });
+  try {
+    const oracle = createRelayOracle({ token: 'session-token-479', label: 'table start', startTimeoutMs: 50, fault: { stall: 'start' } });
+    assert.throws(() => oracle.output(oracle.root), /did not start/);
+    assert.equal(read, 0, "no wait of the oracle's reads the page's clock");
+  } finally { Object.defineProperty(globalThis, 'performance', held); }
 });
 
 test('#479 a change of unit repaints the turn notice in the new unit, and no other status', { timeout: 240_000 }, async () => {
