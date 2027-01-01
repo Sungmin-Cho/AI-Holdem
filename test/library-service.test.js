@@ -800,6 +800,8 @@ test('over HTTP: what is there, a report, a flop, a start and a stop', async (t)
   await solving(1);
   assert.deepEqual([await codeOf('lab/library-start', { bundle: 'base' }), handle.libraryNeeded()], ['409 LIBRARY_BUSY', true]);
   assert.equal((await json('lab/library-stop', {})).run.state, 'stopped');
+  const { run: next } = await json('lab/library-start', { bundle: 'base' });
+  assert.deepEqual([next.bundle, next.total, (await json('lab/library-stop', {})).run.bundle], ['base', 735, 'base'], 'the bundle that was asked for');
 });
 
 test('over HTTP: a report of no more flops than are asked for, with the errors of that set', async (t) => {

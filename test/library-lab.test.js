@@ -176,6 +176,10 @@ test('the batch: one at a time, of the code the service started with, by what th
   assert.equal(one.ready('base'), null);
   one.wanted(); one.stop();
   assert.deepEqual(at.told, ['wanted', 'stop']);
+  // Another bundle is begun as itself, and told of by its own numbers.
+  at.status = { ...RUNNING, state: 'failed', code: 'DISK', waiting: 'locked', done: 31, total: 735, failed: 2 };
+  assert.deepEqual(one.begin('base'), { bundle: 'base', state: 'failed', code: 'DISK', waiting: 'locked', done: 31, total: 735, failed: 2, leftMs: 5, basis: 'reference', skipped: [] });
+  assert.deepEqual(at.begun[1].items.map(({ hash }) => hash), bundleItems(bundleOf('base'), labChart).map(({ hash }) => hash));
   one.close();
   assert.deepEqual(at.told, ['wanted', 'stop', 'stop'], 'a lab that is closed ends it');
   // Stopped once it has ended, not when it was told.
@@ -243,8 +247,10 @@ test('a report is of the largest set that is whole, and says how many flops are 
   const { lab: one, put } = lab(t);
   await assert.rejects(one.report('nothing'), { code: 'LAB_SPEC_INVALID' });
   await assert.rejects(one.report(CONFIG, { most: 24 }), { code: 'LAB_SPEC_INVALID' }, 'whatever is solved');
-  put(ICM.slice(0, 24));
-  await assert.rejects(one.report(CONFIG), { code: 'LIBRARY_SET_MISSING', reason: 'flops', missing: 1 });
+  for (const there of [18, 24]) {
+    put(ICM.slice(0, there));
+    await assert.rejects(one.report(CONFIG), { code: 'LIBRARY_SET_MISSING', reason: 'flops', missing: 25 - there });
+  }
   put(ICM.slice(24));
   const { config, source, report } = await one.report(CONFIG);
   assert.deepEqual([config, source, report.set], [{ id: CONFIG, name: 'BTN 대 BB 싱글레이즈 20BB light 토너먼트(ICM)', depth: 20, tree: 'light', icm: true, positions: ['BB', 'BTN'], aggressor: 1,

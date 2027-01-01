@@ -209,6 +209,25 @@ test('one flop: where a decision is, what the whole range does there, and one cl
     { head: 'KK — 이 자리에 온 레인지의 3.0% · 값 1.50BB', rows: [['체크', '25.0%', '1.00BB'], ['벳 2.75', '75.0%', '1.67BB']] });
 });
 
+test('the numbers and names that are said are those that were given, whichever they are', () => {
+  const left = (hours, waiting) => /남은 시간 약 (.*)\(/.exec(libraryRunView({ bundle: 'base', state: waiting ? 'waiting' : 'running', code: null, waiting, done: 3, total: 735, skipped: [], failed: 0, leftMs: hours * 3600_000, basis: 'reference' }).line)[1];
+  assert.deepEqual([left(4.3, null), left(0.4, null), left(4.3, 'game')], ['4.3시간', '24분', '4.3시간']);
+  assert.deepEqual([['둘', { 25: 3, 49: 3, 95: 3 }], ['셋', { 25: 25, 49: 49, 95: 60 }]].map(([name, have]) => libraryConfigLabel({ name, have })), ['둘 · 아직 없음(25개 가운데 3개)', '셋 · 플랍 49개']);
+  const depths = [40, 100, 10, 20].map((depth) => ({ id: `sb-bb-srp-${depth}-light`, depth, have: { 25: 25 } }));
+  assert.deepEqual(libraryDepths(depths, depths[0].id).map(({ depth }) => depth), [10, 20, 40, 100]);
+  const small = { ...CONFIG, name: 'SB 대 BB 싱글레이즈 40BB light', positions: ['SB', 'BB'], aggressor: 0, depth: 40, pot: 5, stack: 37.5 };
+  assert.equal(libraryMeasures(small)[2].name, 'SB 체크레이즈(체크하고 레이즈할 수 있는 벳을 받은 뒤)');
+  const report = { ...REPORT, set: 'fs1-49', flops: 49, errors: { all: { usual: 1.4, worst: 3.5 }, groups: { usual: 1.8, worst: 6.3 }, value: 0.23 } };
+  const { title, lines } = libraryReportView({ ...TOLD, config: small, report });
+  assert.equal(title, 'SB 대 BB 싱글레이즈 40BB light · 플랍 49개');
+  assert.ok(lines.some((line) => line.includes('질감별 베팅 빈도의 차이는 이 묶음으로 보통 1.8%p, 클 때 6.3%p였습니다.')), lines.join());
+  assert.deepEqual(libraryCompareView([TOLD, { ...TOLD, config: small }]).rows.find(([name]) => name === '시작 팟 · 남은 스택'), ['시작 팟 · 남은 스택', '5.5 · 17.5BB', '5 · 37.5BB']);
+  assert.deepEqual([libraryNodeView({ ...NODES[1], reach: 0.254 }, CONFIG).reached, libraryNodeView({ ...NODES[2], reach: 0.0009 }, CONFIG).reached], ['이 자리에 이르는 몫 25.4%', '이 자리에 이르는 몫 0.1% — 거의 이르지 않아 전략을 싣지 않았습니다.']);
+  const classes = [1.5, 2.75].map((value, i) => ({ cls: ['KK', 'QQ'][i], share: 0.03, value, freq: [0.25, 0.75], ev: [1, 1.67] }));
+  assert.deepEqual(classes.map(({ cls }) => libraryClassView({ ...NODES[0], classes }, cls, CONFIG).head), ['KK — 이 자리에 온 레인지의 3.0% · 값 1.50BB', 'QQ — 이 자리에 온 레인지의 3.0% · 값 2.75BB']);
+  assert.match(libraryError('LIBRARY_SET_MISSING', { missing: 12 }), / 12개가 더 필요/);
+});
+
 test('a refusal in words: the library\'s own, how many flops are missing, and any other as the lab says it', () => {
   assert.match(libraryError('LIBRARY_SET_MISSING', { missing: 7 }), /25개가 다 풀리지 않아.* 7개가 더 필요/);
   assert.doesNotMatch(libraryError('LIBRARY_SET_MISSING'), /undefined|더 필요/);

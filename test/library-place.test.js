@@ -15,7 +15,7 @@ function lab({ stubborn = false } = {}) {
   };
   const made = createLibraryPlace({ owned: at.owned, retire, held: () => at.held, computing: () => at.computing, now: () => at.now,
     slots: () => Array.from({ length: at.slots }, (_, k) => ({ clear: async (reason) => { at.cleared.push(at.slots === 1 ? reason : `${reason} ${k}`); await at.clear(); } })),
-    admit: (spot) => { at.spot = spot; return { fits: true, threads: 4, bytes: 10, limit: 20, decisions: 3, hands: [1, 2] }; },
+    admit: (spot) => { at.spot = spot; return at.admitted ?? { fits: true, threads: 4, bytes: 10, limit: 20, decisions: 3, hands: [1, 2] }; },
     createWorker: () => { const worker = Object.assign(new EventEmitter(), { listening: null, unref() { this.listening = this.listenerCount('message'); } }); at.made.push(worker); return worker; } });
   return { at, ...made };
 }
@@ -201,4 +201,6 @@ test('what a spot gets of the machine, in the words of the batch', () => {
   const spot = {};
   assert.deepEqual(place.admit(spot), { fits: true, workers: 4, maxBytes: 20, needed: 10, limit: 20, decisions: 3, hands: [1, 2] });
   assert.equal(at.spot, spot, 'of that spot');
+  at.admitted = { fits: false, threads: 1, bytes: 31, limit: 30, decisions: 5, hands: [6, 7] };
+  assert.deepEqual(place.admit({}), { fits: false, workers: 1, maxBytes: 30, needed: 31, limit: 30, decisions: 5, hands: [6, 7] });
 });

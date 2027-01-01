@@ -505,6 +505,9 @@ test('what is told of a batch names no flop and no value', async () => {
   status.skipped.push(1);
   assert.equal(b.batch.status().skipped.length, 1, 'each asker has its own');
   await b.batch.stop();
+  const five = bench({ count: 5 });
+  assert.equal(five.batch.status().total, 5);
+  await five.batch.stop();
 });
 
 // ---- the solver child's own job, and files --------------------------------------------------------------------------
