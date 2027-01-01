@@ -1,9 +1,10 @@
 // The command line of the precomputed library (#577).
 //
 //   node tools/solver-library.js plan        what each bundle holds, how long it may take and what this machine allows
+//   node tools/solver-library.js status      where the library is on this machine, what it takes and what of each bundle is there
 //   node tools/solver-library.js flop-sets   prints training/solver/library/flop-sets.js, picked anew (it is committed)
 //
-// Neither writes anything or solves anything: a bundle is solved by the study service.
+// None writes anything or solves anything: a bundle is solved by the study service.
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { solverMemory } from './solver-resources.js';
@@ -45,10 +46,27 @@ export async function planLines({ total } = {}) {
   return lines;
 }
 
-const USAGE = 'usage: node tools/solver-library.js plan | flop-sets';
+/** What `status` says, line by line, of the library in `dir`. Every item is read: what is not whole is not there. */
+export async function statusLines({ dir } = {}) {
+  const { LIBRARY_STORE, createLibraryStore, libraryDir } = await import('./library-store.js');
+  const { labChart } = await import('./drill-cli.js');
+  const { BUNDLES, bundleItems } = await import('../training/solver/library/grid.js');
+  const folder = dir ?? libraryDir();
+  const store = createLibraryStore({ dir: folder });
+  const { items, bytes } = store.used();
+  const lines = [`폴더: ${folder}`, `쓴 용량: ${(bytes / 1e6).toFixed(1)}MB, 파일 ${items}개 (한도 ${LIBRARY_STORE.maxBytes / 1e9}GB)`, ''];
+  for (const bundle of BUNDLES) {
+    const wanted = bundleItems(bundle, labChart);
+    lines.push(`${bundle.name} (${bundle.id}): ${wanted.length}개 가운데 ${wanted.filter(({ hash }) => store.read(hash) !== null).length}개`);
+  }
+  return lines;
+}
+
+const USAGE = 'usage: node tools/solver-library.js plan | status | flop-sets';
 
 async function main(args) {
   if (args.length === 1 && args[0] === 'plan') { process.stdout.write(`${(await planLines()).join('\n')}\n`); return; }
+  if (args.length === 1 && args[0] === 'status') { process.stdout.write(`${(await statusLines()).join('\n')}\n`); return; }
   if (args.length === 1 && args[0] === 'flop-sets') { process.stdout.write(flopSetsSource()); return; }
   process.stderr.write(`${USAGE}\n`);
   process.exitCode = 2;
