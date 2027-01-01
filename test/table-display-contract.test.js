@@ -708,6 +708,22 @@ for (const how of ['keys', 'type']) {
   });
 }
 
+// A host types chips without the separators the table writes: past a thousand, a field written back between two keys
+// would put the next digit after a separator.
+test('#479 an amount of chips past a thousand, typed a key at a time with no separators, is kept and sent', { timeout: 240_000 }, async () => {
+  const game = newGame({ seed: 71, button: 2 }), table = await openTable({ game, unit: 'chips' }), { page } = table, { $ } = page;
+  try {
+    await toNextDecision(table, game, game.deal());
+    await table.load();
+    const { legal } = table.view, chips = 1250;
+    assert.ok(legal.canRaise && legal.minRaiseTo <= chips && chips <= legal.maxRaiseTo, `${chips} chips is a legal raise here: ${JSON.stringify(legal)}`);
+    page.keys($('raise-amount'), String(chips), { all: true, each: (value, so) => assert.equal(value, so, 'the field keeps what has been typed') });
+    const sent = table.posts.length;
+    page.press($('btn-raise')); await settle();
+    assert.deepEqual([table.posts.length, table.posts.at(-1).action, table.posts.at(-1).amount], [sent + 1, 'raise', chips]);
+  } finally { table.close(); }
+});
+
 test('#397 while an action is on its way and until the next decision, the dock keeps its words and takes no press', { timeout: 240_000 }, async () => {
   const seen = new Set();
   let turns = 0;

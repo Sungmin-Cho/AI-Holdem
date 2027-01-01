@@ -365,10 +365,11 @@ export async function runLobbyJourney(outDir) {
     assert.deepEqual({hidden:notice.hidden,styled:notice.styled,inFrame:notice.inFrame,frameInPage:notice.frameInPage,painted:notice.painted},{hidden:false,styled:true,inFrame:true,frameInPage:true,painted:true},`the notice is there to see: ${JSON.stringify(notice)}`);
     // Its words stand out from what is behind them by 4.5:1, WCAG's floor for small text.
     assert.ok(notice.contrast>=4.5,`the notice's words can be read: ${JSON.stringify(notice)}`);
-    // The ratio is of colours: the one background image behind the words is the stage's own faint glow.
-    assert.deepEqual(notice.images,['stage'],`no picture lies between the words and their colours: ${JSON.stringify(notice)}`);
+    // The ratio is of colours: behind the words the one background image is the stage's faint glow, one radial gradient.
+    assert.equal(notice.images.length,1,`no picture lies between the words and their colours: ${JSON.stringify(notice)}`);
+    assert.match(notice.images[0],/^stage radial-gradient\((?:[^()]|\([^()]*\))*\)$/,'the stage carries its glow and nothing over it');
     const pictured=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.backgroundImage='linear-gradient(currentColor, currentColor)';try{return ${NOTICE_SCRIPT};}finally{n.style.backgroundImage='';}})()`));
-    assert.deepEqual(pictured.images,['action-notice','stage'],`a picture behind the words is told: ${JSON.stringify(pictured)}`);
+    assert.deepEqual(pictured.images.map((image)=>image.split(' ')[0]),['action-notice','stage'],`a picture behind the words is told: ${JSON.stringify(pictured)}`);
     // The probe tells words drawn in no colour from words that can be read: for one evaluation, they cannot.
     for(const property of ['color','-webkit-text-fill-color']){
       const unseen=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.transition='none';n.style.setProperty('${property}','transparent');try{return ${NOTICE_SCRIPT};}finally{n.style.removeProperty('${property}');n.style.transition='';}})()`));
