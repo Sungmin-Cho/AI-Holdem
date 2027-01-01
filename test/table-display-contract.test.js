@@ -722,6 +722,8 @@ for (const [how, entered] of [['typed a key at a time with no separators', '1250
       assert.ok(legal.canRaise && legal.minRaiseTo <= chips && chips <= legal.maxRaiseTo, `${chips} chips is a legal raise here: ${JSON.stringify(legal)}`);
       if (entered.includes(',')) page.type($('raise-amount'), entered, { all: true });
       else page.keys($('raise-amount'), entered, { all: true, each: (value, so) => assert.equal(value, so, 'the field keeps what has been typed') });
+      // Left, the field is written as the table writes amounts.
+      $('raise-amount').blur();
       assertDock(table, table.view, { raiseTo: chips });
       const sent = table.posts.length;
       page.press($('btn-raise')); await settle();
