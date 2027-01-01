@@ -206,7 +206,8 @@ test('nothing of the sums is computed or answered before they are asked for, onc
         return asked === 1 ? change(message) : message;
       },
     });
-    const solver = await createPreflopWorkerSolver({ spec, tables, model: four.model({ shared: true, icm: true }), threads: 2, createWorker });
+    // (a short round trip: a change that fails in the worker's place is then a failure soon, not a wait of two minutes)
+    const solver = await createPreflopWorkerSolver({ spec, tables, model: four.model({ shared: true, icm: true }), threads: 2, createWorker, roundTripMs: 5_000 });
     try {
       await solver.step(30);
       assert.equal(sha(encodeResult(await solver.result())), bytes, name);
