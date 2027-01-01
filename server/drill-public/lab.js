@@ -3317,9 +3317,16 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state.lib, { error: code, errorAnswer: answer });
     if (libSaid(code)) opened();
   }
+  // How the batch stands was asked and not heard: the page stops looking by itself until it hears of it again, whatever it asks.
+  function libLost(code) {
+    lose(code);
+    libUnwatch();
+    state.lib.stalled = true;
+  }
   // The batch as an answer just said it, on a page that may show it.
   function libHear(run) {
     opened();
+    state.lib.stalled = false;
     if (state.lib.there) state.lib.there = { ...state.lib.there, run };
   }
   // (What the service says of the batch is newer than that a stop was asked for.)
@@ -3336,13 +3343,13 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (gen !== libGen) return undefined;
     if (answer.ok) {
       const { ok: _ok, ...there } = answer;
-      state.lib.there = there;
+      Object.assign(state.lib, { there, stalled: false });
       // The first with a report, unless the user picked one. (A service that has just begun knows of none until it has read the files.)
       const ready = there.configs.filter(({ have }) => libraryWhole(have) > 0).map(({ id }) => id);
       if (!state.lib.chosen && !ready.includes(state.lib.config)) state.lib.config = ready[0] ?? state.lib.config ?? there.configs[0].id;
       opened();
     // (The connection is gone: the page stops asking by itself. A busy service is asked again.)
-    } else if (serviceLost(answer.code)) { lose(answer.code); state.lib.stalled = true; }
+    } else if (serviceLost(answer.code)) libLost(answer.code);
     if (!state.lib.stalled && (!answer.ok || state.lib.live || state.lib.there.checking)) libWatch();
     return !unpainted && seen() === before && !state.lib.stalled ? NOTHING_NEW : undefined;
   }
@@ -3354,7 +3361,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   /** The looks stopped (the connection dropped): look again. */
   function libRecheck() {
     if (!libOpen() || !state.lib.stalled) return;
-    Object.assign(state.lib, { stalled: false, error: null, errorAnswer: null });
+    state.lib.stalled = false;
     emit();
     const gen = libGen;
     void enqueue(() => libLook(gen));
@@ -3389,11 +3396,11 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         if (holder && holder.solveId !== state.solve?.solveId) dropViews(answer);
         if (gen !== libGen) { if (serviceLost(answer.code)) lose(answer.code); return; }
         if (holder) { state.lib.occupied = { id: holder.solveId, kind: holder.kind ?? null, bundle }; opened(); return; }
+        // (Not heard: it may have begun all the same. As for a look that was not: what there is is looked at again when the user says so.)
+        if (serviceLost(answer.code)) { libLost(answer.code); return; }
         libFail(answer.code, answer);
         // (Another page has begun one since this page looked.)
         if (answer.code === 'LIBRARY_BUSY') libWatch();
-        // (Not heard: it may have begun all the same. What there is is looked at again when the user says so.)
-        if (serviceLost(answer.code)) { libUnwatch(); state.lib.stalled = true; }
       } finally { state.lib.starting = false; }
     });
   }

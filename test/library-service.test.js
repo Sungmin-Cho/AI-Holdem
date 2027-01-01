@@ -109,7 +109,8 @@ function lab(t, { library = true, store = fresh('store'), start = (given) => sta
   const files = createLibraryStore({ dir });
   const at = { playing: false, same: true };
   const pushFold = pushFoldLab(log);
-  const service = createLabService({ storeDir: store, threads: () => 4, memory: () => 2 ** 40, playing: () => at.playing, pushFold: pushFold.lab,
+  // (A result that whoever runs this has solved would be given for a start of a test.)
+  const service = createLabService({ storeDir: store, preflopCacheDir: fresh('results'), threads: () => 4, memory: () => 2 ** 40, playing: () => at.playing, pushFold: pushFold.lab,
     createWorker() { const worker = Object.assign(child(log), { name: `child ${made.length}` }); made.push(worker); log.push(`${worker.name} made`); return worker; },
     ...(library ? { library: { store: files, codeSame: () => at.same, start } } : {}), ...options });
   t.after(() => service.dispose().catch(() => {}));

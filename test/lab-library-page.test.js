@@ -465,6 +465,25 @@ test('a depth that made the set smaller and is gone as it is read again: that is
   assert.deepEqual(page.lib().compare.map(({ config, report }) => [config.id, report.set]), [CONFIG, OTHER].map((id) => [id, 'fs1-49']));
 });
 
+test('a depth that is gone as the depths are read is said to be, also when what there is was looked at again since the button was pressed', async (t) => {
+  const svc = libraryService();
+  for (const id of [CONFIG, OTHER]) svc.lib.fill(id, 25);
+  const page = await libraryTab(t, { svc });
+  await svc.lib.known();
+  await page.poll();
+  await page.begin('base'); // (so that it goes on looking)
+  page.pick('lib-config', CONFIG);
+  const look = svc.hold('/api/lab/library');
+  await page.poll({ wait: false });
+  await look.reached;
+  page.$('lib-compare').click();
+  svc.lib.lose(OTHER, 24);
+  look.go();
+  await page.settled();
+  assert.deepEqual([page.lib().compare, page.lib().error], [null, 'LIBRARY_SET_MISSING']);
+  assert.match(page.view(), /1개가 더 필요/);
+});
+
 test('a depth that has lost a flop since they were counted: all of them are read over the set they still have', async (t) => {
   const svc = libraryService();
   for (const id of [CONFIG, OTHER, 'btn-bb-srp-100-light']) svc.lib.fill(id, 95);
@@ -769,12 +788,12 @@ test('a connection that is gone: it stops looking and says so, and looks again w
   svc.answerWith = LOST;
   sent.go();
   await three.settled();
-  assert.match(three.view(), new RegExp(libraryError('CONNECTION')));
+  assert.deepEqual([three.$('lab-lost').hidden, three.lib().error], [false, null], 'the page says it, as of any look');
   assert.deepEqual([three.svc.lib.begun.length, three.lib().live, three.$('lib-stop').hidden, three.runLine(), three.$('lib-recheck').hidden, three.live().length], [1, false, true, LIBRARY_STALLED_KO, false, 0]);
   three.$('lib-recheck').click();
   await three.settled();
   assert.match(three.runLine(), /푸는 중/);
-  assert.doesNotMatch(three.view(), new RegExp(libraryError('CONNECTION')));
+  assert.equal(three.$('lab-lost').hidden, true);
   assert.deepEqual([three.$('lib-stop').hidden, three.$('lib-recheck').hidden, three.live().length], [false, true, 1]);
   // A busy service is asked again by itself.
   const two = await libraryTab(t);
@@ -782,6 +801,74 @@ test('a connection that is gone: it stops looking and says so, and looks again w
   two.svc.refusals['/api/lab/library'] = { ok: false, code: 'LAB_BUSY' };
   await two.poll();
   assert.equal(two.live().length, 1);
+  // So is one that is busy as the page is told to look again.
+  two.svc.refusals['/api/lab/library'] = LOST;
+  await two.poll();
+  two.svc.refusals['/api/lab/library'] = { ok: false, code: 'LAB_BUSY' };
+  two.$('lib-recheck').click();
+  await two.settled();
+  assert.deepEqual([two.$('lib-recheck').hidden, two.live().length], [true, 1]);
+});
+
+test('whatever the service says of the batch after an answer that was lost, the page goes on from there', async (t) => {
+  const goesOn = async (page, name) => {
+    assert.match(page.runLine(), /푸는 중/, name);
+    assert.deepEqual([page.$('lib-recheck').hidden, page.$('lib-stop').hidden, page.$('lab-lost').hidden, page.lib().error], [true, false, true, null], name);
+    for (const done of [7, 8]) {
+      page.svc.lib.to({ done });
+      await page.poll();
+      assert.match(page.runLine(), new RegExp(`735개 가운데 ${done}개 있음`), name);
+    }
+  };
+  // The start is pressed again, and that is heard.
+  const again = await libraryTab(t);
+  again.svc.refusals['/api/lab/library-start'] = LOST;
+  await again.begin('base');
+  assert.deepEqual([again.runLine(), again.live().length], [LIBRARY_STALLED_KO, 0]);
+  await again.begin('base');
+  await goesOn(again, 'started again');
+  // A look was due as the start was on its way, and has its turn after it.
+  const svc = libraryService();
+  svc.lib.fill(CONFIG, 3);
+  const queued = await libraryTab(t, { svc });
+  const start = svc.hold('/api/lab/library-start');
+  queued.bundle('base').click();
+  await start.reached;
+  await queued.poll({ wait: false });
+  svc.answerWith = LOST;
+  start.go();
+  await queued.settled();
+  await goesOn(queued, 'looked at');
+  // A stop is heard.
+  const stopped = await libraryTab(t);
+  await stopped.begin('base');
+  stopped.svc.refusals['/api/lab/library'] = LOST;
+  await stopped.poll();
+  stopped.$('lib-stop').click();
+  await stopped.settled();
+  assert.match(stopped.runLine(), /중단했습니다/);
+  assert.deepEqual([stopped.$('lib-recheck').hidden, stopped.$('lib-stop').hidden, stopped.live().length], [true, true, 0]);
+});
+
+test('what was read stays as the page looks again, and a start that is refused by a busy service takes no look away', async (t) => {
+  const page = await reported(t);
+  const before = page.svc.values();
+  page.svc.refusals['/api/lab/library-start'] = LOST;
+  await page.begin('base');
+  page.$('lib-recheck').click();
+  await page.settled();
+  assert.match(page.view(), /플랍 25개가 1,755개를 대신/);
+  assert.deepEqual([page.lib().report?.config.id, page.svc.values()], [CONFIG, before], 'nothing is read for it');
+  // (A batch of another page is going on, so that this one looks.)
+  const svc = libraryService();
+  svc.lib.fill(CONFIG, 3);
+  const busy = await libraryTab(t, { svc });
+  for (const code of ['LAB_BUSY', 'LOCKED']) {
+    svc.refusals['/api/lab/library-start'] = { ok: false, code };
+    assert.equal(busy.live().length, 1);
+    await busy.begin('base');
+    assert.deepEqual([busy.lib().error, busy.runLine() === LIBRARY_STALLED_KO, busy.$('lib-recheck').hidden, busy.live().length], [code, false, true, 1], code);
+  }
 });
 
 test('the tab opened again goes on looking as it did the first time; a reading that is refused to the whole page takes the tab’s content with it', async (t) => {

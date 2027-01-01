@@ -73,8 +73,17 @@ test('no share is more than all there is, however the reaches were rounded', () 
   const contents = contentsOf('btn-bb-srp-20-standard', (i, line) => (line.path.length === 0 ? [1, 0, 0] : null));
   const lines = flopLines(contents.get(FLOPS[0]).spec.spot);
   for (const { nodes } of contents.values()) for (const [path, reach] of [['0', 1_000_000], ['0,1', 495_001], ['0,2', 505_000]]) nodes[lines.findIndex(at(path))][0] = reach;
+  // (A raise of either of them.)
+  let raised = 0;
+  for (const [k, line] of lines.entries()) if (/^0,[12],\d+$/.test(line.path.join()) && !['fold', 'call'].includes(lines[line.from].actions[line.by].kind)) { raised += 200_000; for (const { nodes } of contents.values()) nodes[k][0] = 200_000; }
+  assert.ok(raised > 0);
   const { all, rows } = libraryReport('fs1-25', contents);
   for (const { checked, checkRaise } of [all, rows[0]]) assert.deepEqual([checked.reached, checked.rate, checked.sizes.map(({ reached }) => reached), checkRaise.reached], [1, 1, [1, 1], 1]);
+  // What is a share of something is one of all of it, the millionth too: the two sizes are all of the bets, and no more.
+  for (const { checked, checkRaise } of [all, rows[0]]) {
+    checked.sizes.forEach(({ rate }, i) => near(rate, [495_001, 505_000][i] / 1_000_001, 1e-10, 'of the bets'));
+    near(checkRaise.rate, raised / 1_000_001, 1e-10, 'of the decisions after them');
+  }
 });
 
 test('the sizes are shares of the bets, and a raise of a check is counted where one can be made', () => {

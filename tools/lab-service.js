@@ -2847,7 +2847,8 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         if (done !== null) return done;
         if (pre && pre.specHash === parsed.hash) return pre.solveId;
         preflopTablesThere(parsed.request.seats);
-        // (That wants a processor as the solve after it does: the library's batch leaves the machine from here on.)
+        // (That wants a processor as the solve after it does: the library's batch is told to go before it. That its child has gone is
+        // seen where the place is cleared, before the solve: waiting for it here would only begin both later.)
         shelf?.wanted();
         let refusal = null;
         const admitted = await preflopAdmit(parsed).catch((error) => { refusal = error; });
