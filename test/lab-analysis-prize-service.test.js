@@ -29,6 +29,27 @@ async function prized(t, options = {}) {
 const starts = (workers) => workers.map((worker) => worker.posted[0]).map(({ type, spec, active }) => [type, spec.street, spec.utility?.kind ?? 'chips', active]);
 const PAIRS = ['flop', 'turn', 'river'].flatMap((street) => [['start', street, 'chips', 2], ['start', street, 'icm', 2]]);
 
+test('a run says the JavaScript kernel while a flop is solved for the prizes, whose own solve says no engine (#568)', async (t) => {
+  const { store, service, workers, start } = await prized(t, { solvers: [{ hold: true, first: { engine: 'wasm' } }, { hold: true }, { hold: true }, { hold: true }] });
+  const run = await start();
+  const current = async () => (await service.analysisRun(run.id, () => {})).run.current;
+  const pass = async (count) => {
+    await until(() => workers.length === count && workers[count - 1].posted.length > 0, `solve ${count} begins`);
+    await sleep(10);
+    return current();
+  };
+  assert.deepEqual(await pass(1), { id: '1:7', street: 'flop', kind: 'postflop', engine: 'wasm' });
+  workers[0].finish();
+  assert.deepEqual(await pass(2), { id: '1:7', street: 'flop', kind: 'postflop', engine: 'js' });
+  workers[1].finish();
+  // (A turn's solves say none, in chips and for the prizes.)
+  assert.deepEqual(await pass(3), { id: '1:10', street: 'turn', kind: 'postflop' });
+  workers[2].finish();
+  assert.deepEqual(await pass(4), { id: '1:10', street: 'turn', kind: 'postflop' });
+  await service.analysisStop(run.id, () => {});
+  assert.doesNotMatch(fs.readFileSync(path.join(store, FILE), 'utf8'), /engine/);
+});
+
 test('every decision is solved in chips and then for the prizes, each with a solver of its own, and is one row', async (t) => {
   const { store, service, workers, start, over } = await prized(t, { solvers: [{ gap: 0.25 }, { gap: 0.5, status: { ...DONE, iteration: 90, exploitabilityShare: 0.002 } }, { gap: 0.25 }] });
   assert.equal((await over(await start())).state, 'done');

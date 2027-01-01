@@ -1641,11 +1641,13 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // fourth kind, and its id is a flop's, for flop solves are part of it: whatever names it is a request about a flop, and passes
   // the gate wherever one does. Its solves are this lab's own (`owned`: how long they may take, how they are ended, the one
   // thread while a game is played) but never `solve`: no request can ask for one of them.
-  // `current` says how the solve it is at runs, as that solve's own status does (`engine`, `engineReason`: a flop solve in
-  // chips only; a turn's, a river's and a tournament spot's say none).
-  // It is told with the run's progress and is no part of the record.
+  // `current` says how the flop solve it is at runs (`engine`, `engineReason`; of a turn's and a river's nothing): as that
+  // solve's own status does, and for the one in prize money, whose status says none, the only kernel there is for it
+  // (lab-solver-job.js createFlopSolve). It is told with the run's progress and is no part of the record.
   const runRecord = ({ id: runId, gameId, state, code, done, total, current, solving }) => {
-    const { engine, engineReason } = solving?.status ?? {};
+    const { status, entry } = solving ?? {};
+    const inPrizes = Boolean(status) && entry.spec.street === 'flop' && entry.spec.utility !== undefined;
+    const { engine = inPrizes ? 'js' : undefined, engineReason } = status ?? {};
     return { id: runId, gameId, state, code, done, total,
       current: current && { ...current, ...(engine ? { engine, ...(engineReason ? { engineReason } : {}) } : {}) } };
   };
