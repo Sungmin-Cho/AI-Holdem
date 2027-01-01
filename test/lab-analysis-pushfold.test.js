@@ -168,7 +168,7 @@ test('a fold that is made exactly once in two hundred times has a value, and one
   const triple = { bytes: new Uint8Array(4), sha256: 'f'.repeat(64) };
   const source = tripleSource(syntheticTriple());
   const others = { '1:0': 0.5, '1:1': 0.5, '2:01': 0.5, '2:10': 0.5, '2:11': 0.5 };
-  // Folding is what is left of going in: 1 - 0.995 in doubles comes out just under 0.005.
+  // Folding is what is left of going in (1 - taken / line): at a push of 0.995 that comes out just under 0.005.
   for (const [push, refused] of [[0.995, null], [1 - 0.005 * (1 - 1e-6), 'action-not-supported']]) {
     const job = createPushFoldAnalysisJob({ seats: 3, stacksBb: [10, 10, 10], ante: false, payouts: null }, { ...TABLES, triple },
       { open: { triple: syntheticTriple }, make: written(source, { '0:': push, ...others }) });

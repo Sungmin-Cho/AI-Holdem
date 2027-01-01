@@ -466,14 +466,23 @@ test('a share that is exactly the least counts, under every name of the suits, a
 });
 
 test('a share that is exactly the least counts where nearly all of a range is blocked: what is left is summed by itself', () => {
-  // The aces of the other player take away every hand of weight 1 of the first; 12 light hands are left. Subtracted from the
-  // sums over the whole range, what the aces can meet came out far enough off to move the share of the line across its least.
+  // The aces of the other player take away every hand of the first that holds one. What they can meet is what is left of the
+  // sums over the whole range, and came out far enough off to move the share of the line across its least: in the first spot
+  // in what reaches the line (9 light 32o hands), in the second in what the board deals (the kings there).
   const BLOCKING = ['Ac', 'Ad', 'Ks', 'Kc', '2d'];
-  const withAce = Object.fromEntries([...'QJT98765'].flatMap((rank) => [[`A${rank}s`, 1], [`A${rank}o`, 1]]));
-  const spot = oneBet(BLOCKING, [{ ...withAce, '32o': 0.0001 }, { AA: 1 }]);
-  for (const [other, reached] of [[999, true], [999 * (1 + 1e-6), false]]) {
-    writeSums(spot, spot.tree.root, (cls) => (cls[0] === 'A' ? [1, 0] : [1, other]));
-    const view = spot.solution.node([0]);
-    assert.deepEqual([view.lineShare, view.reached], [0.001, reached], `${other}`);
+  const withAce = (ranks, weight) => Object.fromEntries([...ranks].flatMap((rank) => [[`A${rank}s`, weight], [`A${rank}o`, weight]]));
+  for (const range of [{ ...withAce('QJT98765', 1), '32o': 0.0001 }, { ...withAce('KQJT98765432', 0.9), AA: 0.9, KK: 0.0001 }]) {
+    const spot = oneBet(BLOCKING, [range, { AA: 1 }]);
+    for (const [other, reached] of [[999, true], [999 * (1 + 1e-6), false]]) {
+      writeSums(spot, spot.tree.root, (cls) => (cls[0] === 'A' ? [1, 0] : [1, other]));
+      const view = spot.solution.node([0]);
+      assert.deepEqual([view.lineShare, view.reached], [0.001, reached], `${Object.keys(range).at(-1)} ${other}`);
+    }
+    // Only what is decided reads the sums made again: the weights shown, and those a lock is filled by, stay as they were.
+    const { p, weight, equity } = spot.solution.fillInput([0]);
+    const facing = (below) => spot.solver.compatibleExact(p, equity.reach[1 - p], new Float64Array(weight.length), below);
+    const plain = facing();
+    assert.notDeepEqual(facing(1e-3), plain);
+    assert.deepEqual(weight, plain.map((met, i) => (met > 0 ? equity.reach[p][i] * met : 0)));
   }
 });

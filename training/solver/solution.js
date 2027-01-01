@@ -159,16 +159,13 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
     const held = (i) => facing[i] > 0 && !dealt.includes(hands[p].c1[i]) && !dealt.includes(hands[p].c2[i]);
     const possible = (i) => held(i) && facing[i] > SOLUTION_LIMITS.facingShare * opposing;
     // A hand's share of the acting range here: its own reach times the opponent reach it can meet. Every pair of
-    // hands that can be dealt counts, the same pairs the opponent's side of the node is drawn from. The shares are held
-    // against a least one, so what a hand meets is summed again where little of the opponent's reach is left to it.
-    const meeting = solver.compatibleExact(p, reach[1 - p], new Float64Array(n), SHARE_SUMMED_BELOW);
+    // hands that can be dealt counts, the same pairs the opponent's side of the node is drawn from.
     const weight = new Float64Array(n);
     let total = 0;
-    for (let i = 0; i < n; i += 1) { if (held(i)) { weight[i] = reach[p][i] * meeting[i]; total += weight[i]; } }
+    for (let i = 0; i < n; i += 1) { if (held(i)) { weight[i] = reach[p][i] * facing[i]; total += weight[i]; } }
     // How often this line is played on this board: the deals that reach the node among the deals the board allows.
-    const allowed = mass(p, dealtRange[p], solver.compatibleExact(p, dealtRange[1 - p], new Float64Array(n), SHARE_SUMMED_BELOW));
+    const allowed = mass(p, dealtRange[p], solver.compatibleExact(p, dealtRange[1 - p], new Float64Array(n)));
     const lineShare = allowed > 0 ? total / allowed : 0;
-    const reached = atLeast(lineShare, SOLUTION_LIMITS.reachShare);
     const overall = new Float64Array(actions);
     if (total > 0) {
       for (let a = 0; a < actions; a += 1) {
@@ -177,10 +174,26 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
         overall[a] = sum / total;
       }
     }
+    // The two least shares (of the line, of an action) are held against the same sums, made again with what a hand meets
+    // summed by itself where little of the opponent's reach is left to it. Only what is decided is read from these: the
+    // shares and weights shown, and those a lock is filled by, are the ones above.
+    const meets = (opp) => solver.compatibleExact(p, opp, new Float64Array(n), SHARE_SUMMED_BELOW);
+    const meeting = meets(reach[1 - p]);
+    const taken = new Float64Array(actions);
+    let there = 0;
+    for (let i = 0; i < n; i += 1) {
+      if (!held(i)) continue;
+      const mine = reach[p][i] * meeting[i];
+      there += mine;
+      for (let a = 0; a < actions; a += 1) taken[a] += mine * average[a * n + i];
+    }
+    const dealable = mass(p, dealtRange[p], meets(dealtRange[1 - p]));
+    const reached = atLeast(dealable > 0 ? there / dealable : 0, SOLUTION_LIMITS.reachShare);
+    const often = (a) => there > 0 && atLeast(taken[a] / there, SOLUTION_LIMITS.supportShare);
     // An action is comparable when the range takes it often enough for the opponent's reply to have been trained,
     // or when the opponent has nothing left to decide below it (a fold, a call that ends the betting). Every action is
     // when that reply was given to the solve and the player's own play below is the best there is (`exact`).
-    const supported = node.children.map((child, a) => reached && (p === exact || atLeast(overall[a], SOLUTION_LIMITS.supportShare) || !opponentDecides(child, p)));
+    const supported = node.children.map((child, a) => reached && (p === exact || often(a) || !opponentDecides(child, p)));
     const values = node.children.map((child, a) => (supported[a] ? solver.valuesAt(child, p, reach[1 - p], dealt) : null));
     // Chips expected from here on: the zero-sum value is centred on half the starting pot and counts what the player
     // already put in as lost, so both are added back. Folding is exactly 0 at every node. With ICM, what folding now is
