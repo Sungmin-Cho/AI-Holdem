@@ -210,6 +210,12 @@ concurrency:
 # pull request runs, with the head commit's tree, so only from a branch that had main in it), then
 # `node scripts/ci-shard-timing.mjs table <dir> --header [--assume <file>=<minutes>]` prints the lines above for the tree's layout and
 # exits 1 over 35 minutes; `validate <dir>` compares the model with each job. The model is test/helpers/ci-shard-model.mjs.
+# #479: the table's two 1,000-seed sweeps left table-display-contract for table-display-sweeps (study-c; Linux loops), and
+# study-lock-permission moved learning-a -> loop (Linux mixed -> mixed-b). Over four pull request runs (53064378788,
+# 53068787059, 53078993679, 53085429869), with the sweeps' measured share of the file split off and before the worker
+# threads that now play them, max test minutes on Node 20 were: Linux services 34.6 -> 30.8, loops 24.8 -> 28.5; Windows
+# learning-a 33.9 -> 30.1, loop 28.3 -> 31.4, study-c 27.8 -> 31.5, loop-c 31.1 -> 26.8. A slow runner can still go past
+# what four runs show.
 # npm ci skips the audit request: on main ae74aaa a stalled bulk advisory call
 # held every install for up to 5 min (npm's fetch-timeout) and cancelled two jobs.
 jobs:

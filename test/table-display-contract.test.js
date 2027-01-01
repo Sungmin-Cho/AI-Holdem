@@ -20,13 +20,11 @@ import { HOST_ID } from '../shared/seat-roles.js';
 import { dockOf } from './browser/lobby-engine-fault.mjs';
 import { mulberry32 } from './helpers/fixtures.js';
 import { openPage } from './helpers/page-dom.mjs';
-import { POLICY_RUNS, POLICY_SHAPES, SWEPT_SEEDS, loopChoice, loopDecisions, policyGame, policySeats, sweepLoop, sweepPolicy, tableShape } from './helpers/policy-shapes.mjs';
+import { LOOP_RUNS, LOOP_SHAPES, POLICY_SHAPES, TABLE_TOKEN, loopChoice, loopDecisions, policyGame, policySeats, tableShape } from './helpers/policy-shapes.mjs';
 import { createRelayOracle } from './helpers/relay-oracle.mjs';
 
 const HTML = fs.readFileSync(new URL('../server/public/index.html', import.meta.url), 'utf8');
-// The session's token as init makes one, 16 random bytes in hex (engine/hand.js createGame): the loop's policy draws
-// from it (the game's epoch).
-const TOKEN = '03970397039703970397039703970397', EPOCH = gameEpochOf(TOKEN), GAME = '39700000-0000-4000-8000-000000000397';
+const TOKEN = TABLE_TOKEN, EPOCH = gameEpochOf(TOKEN), GAME = '39700000-0000-4000-8000-000000000397';
 // app-transport.js reads the address once, when it is first loaded: every page of this file has the same one.
 const URL_OF_PAGE = `http://127.0.0.1:8877/table.html?appGame=${GAME}&epoch=${EPOCH}`;
 const RESULT_HOLD_MS = 4000, LOOP_WAIT_MS = 60000;
@@ -561,58 +559,10 @@ test('#397 the games above meet each kind of view', () => {
     'a raise answered all-in only', 'a seat that is out', 'a seat that is out between the button and the big blind', 'a showdown', 'a side pot', 'an all-in the host cannot raise over', 'an amount of big blinds that two decimals do not hold', 'no raise to make though the host has the chips for one', 'two seats in play'].sort());
 });
 
-// The decisions the lobby's policy brings the host to, whatever the games above met. The sampler's sweep is the
-// list test/lobby-engine-fault.test.js reads; the table is held to the loop's, the decisions of the lobby's cash
-// game as the loop plays it (`loopDecisions`, with this file's session token).
-test(`#397 the shapes the table is held to are those ${SWEPT_SEEDS} seeds of the lobby's policy meet, the button on each seat`, { timeout: 900_000 }, () => {
-  const { runs, shapes } = sweepPolicy(SWEPT_SEEDS);
-  assert.deepEqual({ runs, shapes }, { runs: POLICY_RUNS, shapes: POLICY_SHAPES },
-    `test/helpers/policy-shapes.mjs holds another sweep's lists; this one's:\nPOLICY_RUNS = ${JSON.stringify(runs)}\nPOLICY_SHAPES = ${JSON.stringify(shapes)}`);
-});
-const LOOP_RUNS = [
-  [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [4, 2], [0, 3], [3, 4], [1, 5], [2, 5], [3, 5], [4, 6], [3, 7], [0, 10], [3, 12], [4, 12], [3, 17],
-  [4, 19], [0, 22], [5, 23], [4, 32], [2, 48], [0, 60], [3, 76], [5, 78], [3, 113], [4, 113], [3, 188], [2, 244], [0, 515], [4, 834], [5, 834]];
-const LOOP_SHAPES = [
-  "BB | all-in,below-max,below-max,folded,folded | canRaise=false short=true",
-  "BB | bb,bb,bb,folded,folded | canRaise=true short=false",
-  "BB | bb,bb,folded,folded,folded | canRaise=true short=false",
-  "BB | bb,folded,folded,folded,folded | canRaise=true short=false",
-  "BB | bb,folded,folded,folded,max | canRaise=true short=false",
-  "BB | below-max,folded,folded,folded,max | canRaise=true short=false",
-  "BB | folded,folded,folded,folded,max | canRaise=true short=false",
-  "BB | folded,folded,folded,max,max | canRaise=true short=false",
-  "BB | folded,folded,max,max,max | canRaise=true short=false",
-  "SB | bb,bb,bb,bb,folded | canRaise=true short=false",
-  "SB | bb,bb,bb,folded,folded | canRaise=true short=false",
-  "SB | bb,bb,folded,folded,folded | canRaise=true short=false",
-  "SB | bb,below-max,folded,folded,max | canRaise=true short=false",
-  "SB | bb,folded,folded,folded,folded | canRaise=true short=false",
-  "SB | bb,folded,folded,folded,max | canRaise=true short=false",
-  "SB | bb,folded,folded,max,max | canRaise=true short=false",
-  "SB | bb,folded,max,max,max | canRaise=true short=false",
-  "none | 0,0,0,bb,sb | canRaise=true short=false",
-  "none | 0,0,bb,bb,sb | canRaise=true short=false",
-  "none | 0,0,bb,folded,sb | canRaise=true short=false",
-  "none | 0,0,bb,max,sb | canRaise=true short=false",
-  "none | 0,bb,bb,bb,sb | canRaise=true short=false",
-  "none | 0,bb,bb,folded,sb | canRaise=true short=false",
-  "none | 0,bb,below-max,max,sb | canRaise=true short=false",
-  "none | 0,bb,folded,folded,sb | canRaise=true short=false",
-  "none | 0,bb,folded,max,sb | canRaise=true short=false",
-  "none | 0,bb,max,max,sb | canRaise=true short=false",
-  "none | bb,bb,bb,bb,sb | canRaise=true short=false",
-  "none | bb,bb,bb,folded,sb | canRaise=true short=false",
-  "none | bb,bb,folded,folded,sb | canRaise=true short=false",
-  "none | bb,below-max,folded,max,sb | canRaise=true short=false",
-  "none | bb,folded,folded,folded,sb | canRaise=true short=false",
-  "none | bb,folded,folded,max,sb | canRaise=true short=false",
-  "none | bb,folded,max,max,sb | canRaise=true short=false",
-];
-test(`#397 the shapes the table is held to are those ${SWEPT_SEEDS} seeds of the loop's play meet, the button on each seat`, { timeout: 900_000 }, () => {
-  const { runs, shapes } = sweepLoop(SWEPT_SEEDS, TOKEN);
-  assert.deepEqual({ runs, shapes }, { runs: LOOP_RUNS, shapes: LOOP_SHAPES },
-    `this file holds another sweep's lists; this one's:\nLOOP_RUNS = ${JSON.stringify(runs)}\nLOOP_SHAPES = ${JSON.stringify(shapes, null, 2)}`);
-});
+// The decisions the lobby's policy brings the host to, whatever the games above met. The table is held to the
+// loop's sweep, the decisions of the lobby's cash game as the loop plays it (`loopDecisions`, with this file's
+// session token); test/table-display-sweeps.test.js plays both sweeps and holds their lists
+// (test/helpers/policy-shapes.mjs) to what they find.
 // The sampler's shapes the loop's sweep does not meet: the loop meets each with another policy seed.
 const MORE_RUNS = [[2, 113, 'catalogue:113:2:1'], [4, 163, 'catalogue:163:4:1']];
 // The table shows each shape on both lists: each run of the sweep and those above, in the page.
