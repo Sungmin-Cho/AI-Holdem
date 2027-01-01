@@ -8,7 +8,7 @@ import { SPOT_LIMITS, normalizeSpec } from '../training/solver/spot.js';
 import { describeThreeway, makeThreeway, normalizeThreewaySpot, prepareThreewaySpot, threewaySpotOf } from '../training/solver/threeway-spot.js';
 import { MAX_TEMPLATE_NODES, THREEWAY_TREES, buildThreewayTemplates, threewayLayout, threewayShape } from '../training/solver/threeway-tree.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
-import { boardOn, decisionsOf, handsOf, ints } from './helpers/solver-threeway-fixtures.mjs';
+import { even, boardOn, decisionsOf, handsOf, ints } from './helpers/solver-threeway-fixtures.mjs';
 
 // ------------------------------------------------------------ the tree
 /** The actions of a street's first block along a line of action texts, as texts: 'check', 'fold', 'bet 4.5', ... */
@@ -28,7 +28,7 @@ function actionsAlong(set, line) {
 
 test('the amounts of a street are those worked out by hand', () => {
   // The pot is 9 and each has 100 behind; bets of a half, raises of 0.6 of the pot after the call; one raise.
-  const set = buildThreewayTemplates({ street: 'river', pot: 9, stack: 100, sizes: THREEWAY_TREES.medium, deck: [] });
+  const set = buildThreewayTemplates({ street: 'river', pot: 9, stacks: even(100), sizes: THREEWAY_TREES.medium, deck: [] });
   const at = (...line) => actionsAlong(set, line);
   assert.deepEqual(at(), { node: 0, kind: NODE.DECISION, alive: 7, commit: [0, 0, 0], player: 0, actions: ['check', 'bet 4.5'], pot: 9, toCall: 0 });
   const facing = at('check', 'bet 4.5');
@@ -50,7 +50,7 @@ test('the amounts of a street are those worked out by hand', () => {
 });
 
 test('with three in `small` has no raise, and with two it has one', () => {
-  const set = buildThreewayTemplates({ street: 'river', pot: 9, stack: 100, sizes: THREEWAY_TREES.small, deck: [] });
+  const set = buildThreewayTemplates({ street: 'river', pot: 9, stacks: even(100), sizes: THREEWAY_TREES.small, deck: [] });
   assert.deepEqual(actionsAlong(set, ['bet 4.5']).actions, ['fold', 'call 4.5']);
   assert.deepEqual(actionsAlong(set, ['bet 4.5', 'fold']).actions, ['fold', 'call 4.5', 'raise 15.3']);
   assert.deepEqual(actionsAlong(set, ['bet 4.5', 'call 4.5']).actions, ['fold', 'call 4.5'], 'the one who called is still in');
@@ -59,7 +59,7 @@ test('with three in `small` has no raise, and with two it has one', () => {
 test('a raise is at least as large as the bet or raise before it', () => {
   // A tenth of the pot, which is less than the bet: 5 more than 5, then 5 more than 10. (The named sizes never come to this.)
   const sizes = { bet: [0.5], raise: [0.1], maxRaises: 2 };
-  const set = buildThreewayTemplates({ street: 'river', pot: 10, stack: 1000, sizes: { 3: sizes, 2: sizes }, deck: [] });
+  const set = buildThreewayTemplates({ street: 'river', pot: 10, stacks: even(1000), sizes: { 3: sizes, 2: sizes }, deck: [] });
   assert.deepEqual(actionsAlong(set, ['bet 5']).actions, ['fold', 'call 5', 'raise 10']);
   assert.deepEqual(actionsAlong(set, ['bet 5', 'raise 10']).actions, ['fold', 'call 10', 'raise 15']);
 });
@@ -67,20 +67,20 @@ test('a raise is at least as large as the bet or raise before it', () => {
 test('an all-in takes the place of a size that comes near it, and is offered when the stacks are short', () => {
   // Two thirds of 6.7 is 4.489, so that a bet of 4.5 is all in; of 6.8 it is 4.556, and 4.5 stays a bet beside the all-in
   // that a stack of no more than two and a half pots offers.
-  const at = (stack) => actionsAlong(buildThreewayTemplates({ street: 'river', pot: 9, stack, sizes: THREEWAY_TREES.medium, deck: [] }), []).actions;
+  const at = (stack) => actionsAlong(buildThreewayTemplates({ street: 'river', pot: 9, stacks: even(stack), sizes: THREEWAY_TREES.medium, deck: [] }), []).actions;
   assert.deepEqual(at(6.7), ['check', 'allin 6.7']);
   assert.deepEqual(at(6.8), ['check', 'bet 4.5', 'allin 6.8']);
   assert.deepEqual(at(22.5), ['check', 'bet 4.5', 'allin 22.5']);
   assert.deepEqual(at(22.5001), ['check', 'bet 4.5']);
   // An all-in can be called and not raised.
-  assert.deepEqual(actionsAlong(buildThreewayTemplates({ street: 'river', pot: 9, stack: 6.7, sizes: THREEWAY_TREES.medium, deck: [] }), ['allin 6.7']).actions, ['fold', 'call 6.7']);
+  assert.deepEqual(actionsAlong(buildThreewayTemplates({ street: 'river', pot: 9, stacks: even(6.7), sizes: THREEWAY_TREES.medium, deck: [] }), ['allin 6.7']).actions, ['fold', 'call 6.7']);
   // The least bet is one big blind.
-  assert.deepEqual(actionsAlong(buildThreewayTemplates({ street: 'river', pot: 1, stack: 40, sizes: THREEWAY_TREES.medium, deck: [] }), []).actions, ['check', 'bet 1']);
+  assert.deepEqual(actionsAlong(buildThreewayTemplates({ street: 'river', pot: 1, stacks: even(40), sizes: THREEWAY_TREES.medium, deck: [] }), []).actions, ['check', 'bet 1']);
 });
 
 test('the next street is that of the players left, with what everyone put in', () => {
   const deck = Array.from({ length: 48 }, (_, card) => card);
-  const set = buildThreewayTemplates({ street: 'turn', pot: 9, stack: 40, sizes: THREEWAY_TREES.medium, deck });
+  const set = buildThreewayTemplates({ street: 'turn', pot: 9, stacks: even(40), sizes: THREEWAY_TREES.medium, deck });
   const root = set.templates[set.root];
   const nextOf = (...line) => { const { node, kind } = actionsAlong(set, line); assert.equal(kind, NODE.EXIT); return set.templates[root.exitTemplate[root.exitIndex[node]]]; };
   const three = nextOf('check', 'check', 'check');
@@ -93,7 +93,7 @@ test('the next street is that of the players left, with what everyone put in', (
   // The same money in the middle, put in by others, is another game: players 0 and 2 here, 1 and 2 there.
   assert.notEqual(two.id, others.id);
   // All in: the card is dealt and the hands are shown.
-  const short = buildThreewayTemplates({ street: 'turn', pot: 9, stack: 6, sizes: THREEWAY_TREES.medium, deck });
+  const short = buildThreewayTemplates({ street: 'turn', pot: 9, stacks: even(6), sizes: THREEWAY_TREES.medium, deck });
   const { node } = actionsAlong(short, ['allin 6', 'call 6', 'fold']);
   const T = short.templates[short.root];
   const runout = short.templates[T.exitTemplate[T.exitIndex[node]]];
@@ -101,19 +101,19 @@ test('the next street is that of the players left, with what everyone put in', (
 });
 
 test('the sizes of the trees the limits were set by', () => {
-  const ends = (street, tree, pot, stack) => threewayShape({ street, pot, stack, tree }).ends;
+  const ends = (street, tree, pot, stack) => threewayShape({ street, pot, stacks: even(stack), tree }).ends;
   // A blind of 2.5 called twice, with the big blind's ante (9) or without the small blind's fold (8.5 and less).
   assert.deepEqual(['small', 'medium'].map((tree) => ends('flop', tree, 9, 17.5)), [547143, 688563]);
   assert.deepEqual(['small', 'medium'].map((tree) => ends('flop', tree, 8.5, 17.5)), [943455, 1084875]);
   assert.deepEqual(['small', 'medium', 'large'].map((tree) => ends('flop', tree, 7.5, 2.5)), [73062, 73062, 73062], 'one game under three names');
-  assert.deepEqual(threewayShape({ street: 'river', pot: 9, stack: 17.5, tree: 'medium' }), { decisions: 42, ends: 55 });
-  assert.throws(() => threewayShape({ street: 'river', pot: 9, stack: 17.5, tree: 'toString' }), { code: 'SOLVER_SPEC_INVALID' });
+  assert.deepEqual(threewayShape({ street: 'river', pot: 9, stacks: even(17.5), tree: 'medium' }), { decisions: 42, ends: 55 });
+  assert.throws(() => threewayShape({ street: 'river', pot: 9, stacks: even(17.5), tree: 'toString' }), { code: 'SOLVER_SPEC_INVALID' });
 });
 
 test('what no tree can be made of, or addressed in, is refused', () => {
   const sizes = THREEWAY_TREES.small;
-  const river = { street: 'river', pot: 9, stack: 17.5, sizes, deck: [] };
-  for (const change of [{ street: 'preflop' }, { pot: 0 }, { pot: NaN }, { pot: Infinity }, { stack: -1 }, { stack: NaN }, { stack: Infinity }, { alive: 0 }, { alive: 1 }, { alive: 4 }, { alive: 8 }]) {
+  const river = { street: 'river', pot: 9, stacks: even(17.5), sizes, deck: [] };
+  for (const change of [{ street: 'preflop' }, { pot: 0 }, { pot: NaN }, { pot: Infinity }, { stacks: even(-1) }, { stacks: even(NaN) }, { stacks: even(Infinity) }, { stacks: [17.5, 17.5] }, { stacks: 17.5 }, { stacks: [17.5, 17.5, -1] }, { alive: 0 }, { alive: 1 }, { alive: 4 }, { alive: 8 }]) {
     assert.throws(() => buildThreewayTemplates({ ...river, ...change }), { code: 'SOLVER_SPEC_INVALID' }, String(Object.entries(change)));
   }
   // Offsets inside a street's block are 32-bit: the largest block that fits is addressed, one hand more for everybody is refused.
@@ -131,7 +131,7 @@ test('a tree is not built past the most nodes there may be', () => {
   // `alive` still to act and `left` raises to come, and those before anybody has bet.
   const facing = (next, alive, left) => (alive === 1 || next === 0 ? 1 : 1 + facing(next - 1, alive - 1, left) + facing(next - 1, alive, left) + (left > 0 ? 4 * facing(alive - 1, alive, left - 1) : 0));
   const nodes = (raises, next = 3) => (next === 0 ? 1 : 1 + nodes(raises, next - 1) + facing(2, 3, raises));
-  const build = (maxRaises) => { const sizes = { bet: [1], raise: [0.5, 1, 1.5, 2], maxRaises }; return buildThreewayTemplates({ street: 'river', pot: 1, stack: 1e7, sizes: { 3: sizes, 2: sizes }, deck: [] }); };
+  const build = (maxRaises) => { const sizes = { bet: [1], raise: [0.5, 1, 1.5, 2], maxRaises }; return buildThreewayTemplates({ street: 'river', pot: 1, stacks: even(1e7), sizes: { 3: sizes, 2: sizes }, deck: [] }); };
   for (const raises of [0, 1, 2, 3]) assert.equal(build(raises).templates[0].size, nodes(raises), `${raises}`);
   assert.deepEqual([MAX_TEMPLATE_NODES, nodes(5)], [1_000_000, 1_111_189]);
   assert.throws(() => build(5), { code: 'SOLVER_TOO_LARGE' });
@@ -148,7 +148,7 @@ test('a spot is its normal form, and comes back from its description', () => {
   const description = describeThreeway(normalized);
   const spot = threewaySpotOf(description);
   assert.deepEqual(threewaySpotOf(spot.description), spot);
-  assert.deepEqual([spot.stack, spot.pot, spot.street, spot.alive, spot.held, spot.utility, spot.approximate], [16.5, 9, 'turn', 7, 6, null, { sidePot: true }]);
+  assert.deepEqual([spot.stacks, spot.pot, spot.street, spot.alive, spot.held, spot.utility, spot.approximate], [even(16.5), 9, 'turn', 7, 6, null, { sidePot: true }]);
   assert.equal(spot.templateSet.deck.length, 48);
   assert.ok(spot.triples > 0 && spot.triples < 1e6);
   // Another string for the same game is not its description.
@@ -233,7 +233,7 @@ test('a tournament spot says where everyone sits, and its chips add up', () => {
   for (const rich of [0, 1, 2]) {
     const behind = [0, 1, 2].map((p) => (p === rich ? 1997.5 : 2.5));
     const change = { stacks: [...behind, ...Array(6).fill(10)], starts: [...behind.map((stack) => stack + 2.5), ...Array(6).fill(10)], payouts: Array(8).fill(1250), seats: [0, 1, 2] };
-    const model = threewayModel({ pot: 7.5, stack: 2.5, utility: { kind: 'icm', ...change } });
+    const model = threewayModel({ pot: 7.5, stacks: even(2.5), utility: { kind: 'icm', ...change } });
     assert.deepEqual([0, 1, 2].map((p) => model.potValue(p) > 1), [0, 1, 2].map((p) => p !== rich), `${rich}`);
     assert.equal(refused(change, { pot: 7.5, stacks: behind }), 'icm-flat', `${rich}`);
   }
@@ -258,7 +258,7 @@ function watched(value, name, seen) {
 test('the split and the addresses of the heads-up kernel hold for three players', () => {
   const small = [handsOf(['AsAh', 'QsQh']), handsOf(['JsJh', 'TsTh']), handsOf(['8s8h', '6s6h'])];
   for (const street of ['flop', 'turn', 'river']) {
-    const spot = makeThreeway({ street, board: ints(boardOn(street)), pot: 7.5, stack: 2.5, hands: small, sizes: THREEWAY_TREES.small });
+    const spot = makeThreeway({ street, board: ints(boardOn(street)), pot: 7.5, stacks: even(2.5), hands: small, sizes: THREEWAY_TREES.small });
     for (const threads of [0, 1, 2, 5]) {
       const plan = planSplit(spot, { threads });
       assert.equal(plan.split, street !== 'river' && threads >= 2);
@@ -282,7 +282,7 @@ test('the split and the addresses of the heads-up kernel hold for three players'
   }
   // What they read is what this repository's three-player spot has, by the same names; if the split comes to read more, this
   // says so before a solve goes wrong.
-  const spot = makeThreeway({ street: 'flop', board: ints(boardOn('flop')), pot: 7.5, stack: 2.5, hands: small, sizes: THREEWAY_TREES.small });
+  const spot = makeThreeway({ street: 'flop', board: ints(boardOn('flop')), pot: 7.5, stacks: even(2.5), hands: small, sizes: THREEWAY_TREES.small });
   const seen = new Set();
   const proxy = watched({ templateSet: spot.templateSet, layout: spot.layout }, 'spot', seen);
   const plan = planSplit(proxy, { threads: 2 });

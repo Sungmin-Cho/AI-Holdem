@@ -36,16 +36,35 @@ function prizes(stacks, starts, payouts) {
   return out;
 }
 
-/** The ends of a spot: utilities(commit, W) of the three players when W shares the pot, strengthOf(p, i, dealt). */
+/**
+ * What each player takes back at an end, by what it has put in and how strong its hand is (-1: folded), layer by layer: the starting
+ * pot is for everyone still in, and what was put in between one level and the next for those still in who went that far.
+ */
+export function takenBack(pot, commit, strength) {
+  const back = [0, 0, 0];
+  let reached = 0;
+  for (const level of [0, ...[...new Set(commit)].filter((put) => put > 0).sort((a, b) => a - b)]) {
+    const money = level === 0 ? pot : commit.reduce((sum, put) => sum + Math.max(0, Math.min(put, level) - reached), 0);
+    const eligible = [0, 1, 2].filter((p) => strength[p] >= 0 && commit[p] >= level);
+    if (eligible.length === 0) throw new Error(`nobody contends for ${money} of ${commit}`);
+    const best = Math.max(...eligible.map((p) => strength[p]));
+    const winners = eligible.filter((p) => strength[p] === best);
+    for (const p of winners) back[p] += money / winners.length;
+    reached = level;
+  }
+  return back;
+}
+
+/** The ends of a spot: utilities(commit, strength) of the three players (takenBack), strengthOf(p, i, dealt). */
 function endsOf({ hands, board, pot, utility }) {
   // ---- values of the ends, from the start: everyone with a third of the pot
   const memo = new Map();
-  function utilities(commit, W) {
-    const key = `${commit} ${W}`;
+  function utilities(commit, strength) {
+    const order = [...new Set(strength.filter((x) => x >= 0))].sort((a, b) => a - b);
+    const key = `${commit} ${strength.map((x) => (x < 0 ? -1 : order.indexOf(x)))}`;
     if (memo.has(key)) return memo.get(key);
-    const winners = [0, 1, 2].filter((p) => (W >> p) & 1);
-    const middle = pot + commit[0] + commit[1] + commit[2];
-    const chips = [0, 1, 2].map((p) => -commit[p] + (winners.includes(p) ? middle / winners.length : 0));
+    const back = takenBack(pot, commit, strength);
+    const chips = [0, 1, 2].map((p) => -commit[p] + back[p]);
     let out;
     if (utility === null) out = chips.map((change) => change - pot / 3);
     else {
@@ -65,13 +84,8 @@ function endsOf({ hands, board, pot, utility }) {
   }
   return { utilities, strengthOf };
 }
-/** The players who take the pot at an end, as bits. */
-function winnersOf(ends, alive, showdown, hand, dealt) {
-  if (!showdown) return alive;
-  const strength = [0, 1, 2].map((p) => ((alive >> p) & 1 ? ends.strengthOf(p, hand[p], dealt) : -1));
-  const best = Math.max(...strength);
-  return strength.reduce((set, s, p) => set | (s === best ? 1 << p : 0), 0);
-}
+/** How strong the hands of those still in are at an end, and -1 for the others. (Where nobody is left to beat, it does not matter.) */
+const strengthsAt = (ends, alive, showdown, hand, dealt) => [0, 1, 2].map((p) => (!((alive >> p) & 1) ? -1 : showdown ? ends.strengthOf(p, hand[p], dealt) : 0));
 
 export function slowThreeway(spot) {
   const { templates, root, deck } = spot.templateSet;
@@ -121,7 +135,7 @@ export function slowThreeway(spot) {
     if (kind === NODE.FOLD || kind === NODE.SHOWDOWN) {
       const commit = [0, 1, 2].map((p) => T.commitAt[3 * node + p]);
       return live.map((deal, d) => {
-        return others[d] * ends.utilities(commit, winnersOf(ends, alive, kind === NODE.SHOWDOWN, deal.hand, dealt))[pl];
+        return others[d] * ends.utilities(commit, strengthsAt(ends, alive, kind === NODE.SHOWDOWN, deal.hand, dealt))[pl];
       });
     }
     const out = new Array(live.length).fill(0);
@@ -206,7 +220,7 @@ export function playOut(spot, strategyAt) {
     const kind = T.kind[node];
     if (kind === NODE.FOLD || kind === NODE.SHOWDOWN) {
       const commit = [0, 1, 2].map((p) => T.commitAt[3 * node + p]);
-      return ends.utilities(commit, winnersOf(ends, T.aliveAt[node], kind === NODE.SHOWDOWN, hand, dealt));
+      return ends.utilities(commit, strengthsAt(ends, T.aliveAt[node], kind === NODE.SHOWDOWN, hand, dealt));
     }
     const out = [0, 0, 0];
     const add = (values, share) => values.forEach((value, p) => { out[p] += share * value; });

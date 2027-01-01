@@ -15,7 +15,7 @@ import { runoutKey } from './kernel.js';
 import { BASE_BYTES, planSplit, resolveAddress, sumSlot } from './kernel-split.js';
 import { createThreewayPart, partScratchBytes } from './threeway-kernel.js';
 import { TABLE_BYTES } from './threeway-terminals.js';
-import { threewayTables } from './threeway-utility.js';
+import { hasSidePot, tablesBytes, threewayTables } from './threeway-utility.js';
 
 const ROUNDING = 1 + 1e-9;
 
@@ -356,13 +356,13 @@ export function estimateThreewayBytes(spot, { threads }) {
   const general = spot.utility !== null;
   const { templates, root } = spot.templateSet;
   const table = TABLE_BYTES * hands;
-  const values = general ? 8 * 24 * templates.reduce((sum, T) => sum + T.size, 0) : 0;
-  const fixed = templateBytes(spot) + values;
+  const sided = hasSidePot(spot);
+  const fixed = templateBytes(spot) + tablesBytes(spot);
   const ownShowdown = templates[root].kind.includes(NODE.SHOWDOWN) ? table : 0;
-  const upper = partScratchBytes(spot, 'upper', general) + ownShowdown + 8 * plan.pageCells.upper
+  const upper = partScratchBytes(spot, 'upper', general, sided) + ownShowdown + 8 * plan.pageCells.upper
     // Reaches at the exits and their sums, for each player; a query's reaches and answers.
     + 8 * plan.slots * 3 * hands + 8 * 32 * Math.max(...size);
-  const parts = plan.entries.map((entries) => partScratchBytes(spot, 'shard', general) + table * runoutsBelow(spot, entries)
+  const parts = plan.entries.map((entries) => partScratchBytes(spot, 'shard', general, sided) + table * runoutsBelow(spot, entries)
     + entries.reduce((sum, { slot }) => sum + 8 * plan.pageCells.slot[slot], 0)
     // Its answers, a vector per player that goes back and forth.
     + 8 * entries.length * hands);

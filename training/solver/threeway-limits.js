@@ -67,11 +67,14 @@ function coded(code, message) {
   error.code = code;
   return error;
 }
+// The sizes of a tree. What was measured are spots without a side pot (threeway-spot.js version 1). An end with one takes longer, so a spot of
+// version 2 is of none of those sizes, whatever its ends and hands: its own would stand under `sidePots`, and there are none yet.
+const sizesOf = (classes, { street, tree, sidePots = false }) => (sidePots ? classes.sidePots : classes)?.[street]?.[tree] ?? [];
 const speedup = (street, threads) => THREEWAY_SPEEDUP[street][Math.min(threads, THREEWAY_SPEEDUP[street].length) - 1];
 
-/** The size a spot belongs to, or null: { maxEnds, maxWork, nanos, iterations, measured }. `hands`: of the three ranges together. */
-export function threewayClass({ street, tree, ends, hands }, classes = THREEWAY_CLASSES) {
-  return classes[street]?.[tree]?.find(({ maxEnds, maxWork }) => ends <= maxEnds && ends * hands <= maxWork) ?? null;
+/** The size a spot belongs to, or null: { maxEnds, maxWork, nanos, iterations, measured }. `hands`: of the three ranges together; `sidePots`: threeway-spot.js. */
+export function threewayClass({ street, tree, sidePots, ends, hands }, classes = THREEWAY_CLASSES) {
+  return sizesOf(classes, { street, tree, sidePots }).find(({ maxEnds, maxWork }) => ends <= maxEnds && ends * hands <= maxWork) ?? null;
 }
 
 /** Whether the lab solves a tree of this name with so many ends for ranges of so many hands. */
@@ -80,14 +83,14 @@ export function threewayTaken(shape, classes = THREEWAY_CLASSES) {
 }
 
 /** The most ends a tree of this name may have on a street; 0: no tree of this name is solved there. */
-export function threewayMostEnds({ street, tree }, classes = THREEWAY_CLASSES) {
-  return (classes[street]?.[tree] ?? []).reduce((most, { maxEnds, measured }) => (measured ? Math.max(most, maxEnds) : most), 0);
+export function threewayMostEnds({ street, tree, sidePots }, classes = THREEWAY_CLASSES) {
+  return sizesOf(classes, { street, tree, sidePots }).reduce((most, { maxEnds, measured }) => (measured ? Math.max(most, maxEnds) : most), 0);
 }
 
 /** How many hands the three ranges may have together for a tree of this name with so many ends; 0: the lab does not solve it. */
-export function threewayHands({ street, tree, ends }, classes = THREEWAY_CLASSES) {
+export function threewayHands({ street, tree, sidePots, ends }, classes = THREEWAY_CLASSES) {
   // Each size has room for more than the one before it.
-  const last = classes[street]?.[tree]?.findLast(({ maxEnds, measured }) => measured === true && ends <= maxEnds);
+  const last = sizesOf(classes, { street, tree, sidePots }).findLast(({ maxEnds, measured }) => measured === true && ends <= maxEnds);
   return last === undefined ? 0 : Math.floor(last.maxWork / ends);
 }
 
@@ -115,7 +118,7 @@ export const THREEWAY_TAKES = Object.freeze({
 export function threewayEstimate(spot, { threads }, classes = THREEWAY_CLASSES) {
   const { street, layout } = spot;
   const hands = spot.hands.reduce((sum, h) => sum + h.c1.length, 0);
-  const shape = { street, tree: spot.tree, ends: layout.ends, hands };
+  const shape = { street, tree: spot.tree, sidePots: spot.sidePots, ends: layout.ends, hands };
   const taken = threewayTaken(shape, classes);
   const { nanos, iterations } = threewayClass(shape, classes) ?? { nanos: THREEWAY_FASTEST[street] };
   const perIterationMs = (layout.ends * hands * nanos) / speedup(street, threads) / 1e6 * (taken && spot.utility !== null ? THREEWAY_ICM_FACTOR[street] : 1);
@@ -143,7 +146,7 @@ export function admitThreeway(spot, { threads, limit, playing = false }, classes
   while (count > 1 && estimateThreewayBytes(spot, { threads: count }).total > limit) count -= 1;
   const estimate = threewayEstimate(spot, { threads: count }, classes);
   const limitMs = THREEWAY_DEADLINES[spot.street];
-  const mostHands = threewayHands({ street: spot.street, tree: spot.tree, ends: estimate.ends }, classes);
+  const mostHands = threewayHands({ street: spot.street, tree: spot.tree, sidePots: spot.sidePots, ends: estimate.ends }, classes);
   const reason = mostHands === 0 ? 'threeway-tree'
     : playing && spot.street === 'flop' ? 'threeway-game'
       : estimate.bytes > limit ? 'memory'

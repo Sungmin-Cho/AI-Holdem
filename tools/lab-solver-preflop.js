@@ -116,6 +116,7 @@ function ownBuffers(reply) {
  *   threads               0 (this thread) or the number of workers (planSplit: at most one per unit)
  *   active                how many workers compute at once (all of them when omitted); see setActive
  *   exact, rank           the three-way mode (independent model)
+ *   factors               { key, bytes }: factors an earlier solve decomposed, or `bytes` null to be given them (solver.js prepareSolve)
  *   estimate              estimatePreflopBytes's answer (startPreflopSolve passes it); recomputed when omitted
  *   maxBytes              PREFLOP_TOO_LARGE when the estimate is above it (before any worker starts)
  *   signal                an AbortSignal: aborting closes the solver (PREFLOP_CLOSED)
@@ -125,7 +126,7 @@ function ownBuffers(reply) {
  * A start that fails ends the workers it started and rejects; the error carries `confirmed` and `close()`.
  */
 export async function createPreflopWorkerSolver({
-  spec, tables, model, threads = 0, active = Infinity, exact = false, rank = null, estimate = null, maxBytes = Infinity, signal = null,
+  spec, tables, model, threads = 0, active = Infinity, exact = false, rank = null, factors = null, estimate = null, maxBytes = Infinity, signal = null,
   roundTripMs = PREFLOP_WORKER_LIMITS.roundTripMs, terminateMs = PREFLOP_WORKER_LIMITS.terminateMs, createWorker = defaultCreateWorker,
 }) {
   if (!(maxBytes > 0)) throw coded('PREFLOP_SPEC_INVALID', 'maxBytes');
@@ -147,7 +148,7 @@ export async function createPreflopWorkerSolver({
   if (threads > 0 && !modelOnSharedMemory(model)) throw coded('PREFLOP_SPEC_INVALID', 'a threaded solve reads the model from shared memory (shared: true)');
   let plan;
   try {
-    prep = prepareSolve(spec, tables, model, { exact, rank, shared: threads > 0 });
+    prep = prepareSolve(spec, tables, model, { exact, rank, shared: threads > 0, factors });
     plan = planSplit(prep.tree, { threads });
   } catch (error) { throw asCoded(error); }
   return threads === 0
@@ -217,6 +218,8 @@ function localSolver({ prep, estimate, signal }) {
     estimate,
     broken,
     hash: prep.hash,
+    /** The factors this solve decomposed, for whoever gave their key (solver.js prepareSolve), or null. */
+    factors: prep.madeFactors,
     step(k) {
       if (!Number.isSafeInteger(k) || k < 1) return Promise.reject(coded('PREFLOP_SPEC_INVALID', 'step needs a whole number of iterations of at least 1'));
       return operate(() => {
@@ -505,6 +508,7 @@ async function workerSolver({
     estimate,
     broken,
     hash: prep.hash,
+    factors: prep.madeFactors,
     /** What each worker reported at its start: whether it reads the model, factors and S in place (shared memory). */
     sharedInputs: () => [...sharedInputs],
     step(k) {
