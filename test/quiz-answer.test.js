@@ -173,6 +173,29 @@ test('answering a due bank item on the end screen records one review and the stu
   assert.equal(after.bank.dueCount, 0, 'the study room counts one fewer due item');
 });
 
+test('#499 an epoch that changes or cannot be read while the questions are read is refused without them', async (t) => {
+  for (const [epoch, want] of [[null, { status: 503, body: { code: 'RELAY_UNAVAILABLE' } }], ['f'.repeat(64), { status: 409, body: { code: 'STALE_GAME' } }]]) {
+    const f = await fixture(t, { training: [trainingRow(evaluation(BTN, '72o', missOf(BTN, '72o'), { handNo: 4 }))] });
+    // Reading the questions takes the drill lock, which is the first thing that makes this folder.
+    const read = () => fs.existsSync(path.join(f.store, '.training'));
+    const real = f.manager.snapshot;
+    f.manager.snapshot = () => ({ ...real(), ...(read() ? { gameEpoch: epoch } : {}) });
+    assert.equal(read(), false);
+    assert.deepEqual(await f.open([{ spotKey: BTN, handClass: '72o' }]), want);
+    assert.equal(read(), true, 'the questions were read before the check that refused');
+  }
+});
+
+test('#499 an epoch that changes or cannot be read while the answer is recorded is refused without the reference', { timeout: 120_000 }, async (t) => {
+  for (const [epoch, want] of [[null, { status: 503, body: { code: 'RELAY_UNAVAILABLE' } }], ['f'.repeat(64), { status: 409, body: { code: 'STALE_GAME' } }]]) {
+    const f = await dueGame(t);
+    const real = f.manager.snapshot;
+    f.manager.snapshot = () => ({ ...real(), ...(exposureRows(f.store).length > 0 ? { gameEpoch: epoch } : {}) });
+    assert.deepEqual(await f.answer(BTN, '72o', 'fold'), want);
+    assert.equal(exposureRows(f.store).length, 1, 'the answer was recorded before the check that refused');
+  }
+});
+
 test('the same answer sent again, or another answer to the same question, counts once', async (t) => {
   const f = await dueGame(t);
   assert.equal((await f.answer(BTN, '72o', 'fold')).body.review.recorded, true);

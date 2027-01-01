@@ -3,7 +3,7 @@
 // one that does not (an older study service) is asked for nothing new, and the page is what it was.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_UNREAD_KO, categoryLabel, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, gradeView, labError } from '../server/drill-public/lab-format.js';
+import { ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_UNREAD_KO, categoryLabel, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_READ_AGAIN_KO, PRIZE_UNIT_KO, gradeView, labError } from '../server/drill-public/lab-format.js';
 import { ESTIMATE, GAME, PRESETS, open, service, stoppedFlop } from './helpers/lab-page-harness.mjs';
 import { treePreset } from '../training/solver/presets.js';
 
@@ -1868,4 +1868,363 @@ test('a preflop start that names the turn or river solve on screen: its views go
   await started;
   await page.settled();
   assert.equal(early, null);
+});
+
+test('the spot tab, a class open, whose views went with a failure: the opponent\'s view reads the node again, without the class, and so does its own "read again" (#574)', async (t) => {
+  // (That view has no class: a read asked with one is not sent, and the page stayed without the views.)
+  const page = await open(t, { svc: viewsService() });
+  await riverSolved(page);
+  const { state } = page.controller;
+  await page.controller.select('AA');
+  await page.settled();
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+  page.press('에퀴티');
+  await page.settled();
+  assert.deepEqual([state.more, state.detail], [null, 'AA'], 'its views went with the failure, the class did not');
+  const reads = () => page.svc.sent('/api/lab/node').map((request) => request.body);
+  let before = reads().length;
+  // Refused for now: the view says so, with a way to read again of its own, and that way works.
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_BUSY' };
+  page.press('상대 레인지');
+  await page.settled();
+  assert.deepEqual(reads().slice(before), [{ solveId: 'solve-1', revision: 40, path: [], extra: true }]);
+  assert.equal(state.more, null);
+  before = reads().length;
+  page.$('lab-retry').click();
+  await page.settled();
+  assert.deepEqual(reads().slice(before), [{ solveId: 'solve-1', revision: 40, path: [], extra: true }]);
+  assert.ok(state.more?.extra, 'its values are on the page again');
+  // The class is still the one open, with its combos: back on the strategy they are there, and what the views say of them is read.
+  before = reads().length;
+  page.press('전략');
+  assert.equal(state.detail, 'AA');
+  assert.ok(state.node.detail?.length > 0, 'its combos did not go');
+  await page.settled();
+  assert.deepEqual(reads().slice(before), [{ solveId: 'solve-1', revision: 40, path: [], detail: 'AA', extra: true }]);
+  assert.deepEqual([state.detail, Boolean(state.more?.extra?.detail)], ['AA', true]);
+  // (Closed by the user it is closed.)
+  await page.controller.select('AA');
+  await page.settled();
+  assert.deepEqual([state.detail, state.node.detail], [null, undefined]);
+  await page.controller.select('AA');
+  await page.settled();
+  // A node gone to from the opponent's view has no class open: it was open at the node that was left.
+  page.press('상대 레인지');
+  await page.settled();
+  await page.controller.descend(0);
+  await page.settled();
+  assert.deepEqual([state.path, state.detail], [[0], null]);
+});
+
+test('a class closed is closed, also when the opponent\'s view is picked before the answer: it is not open again after it, nor asked for (#574)', async (t) => {
+  for (const [views, svc] of [['without', service()], ['with', viewsService()]]) {
+    const page = await open(t, { svc });
+    await riverSolved(page);
+    await page.controller.select('AA');
+    await page.settled();
+    assert.equal(page.controller.state.detail, 'AA');
+    const held = page.svc.hold('/api/lab/node');
+    const closed = page.controller.select('AA');
+    await held.reached;
+    page.press('상대 레인지');
+    held.go();
+    await closed;
+    await page.settled();
+    const before = page.svc.sent('/api/lab/node').length;
+    page.press('전략');
+    await page.settled();
+    assert.deepEqual([page.controller.state.detail, page.svc.sent('/api/lab/node').length - before], [null, 0], `${views} the views`);
+    assert.doesNotMatch(page.view(), /AA 콤보별 전략과 값/);
+  }
+});
+
+test('a class open stays open when the opponent\'s read of its node is made later: its tab left and come back to, or the page covered meanwhile (#574)', async (t) => {
+  for (const how of ['tab', 'cover']) {
+    const page = await open(t, { svc: viewsService() });
+    await riverSolved(page);
+    const { state } = page.controller;
+    await page.controller.select('AA');
+    await page.settled();
+    page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+    page.press('에퀴티');
+    await page.settled();
+    assert.deepEqual([state.more, state.detail], [null, 'AA'], how);
+    const held = page.svc.hold('/api/lab/node');
+    page.press('상대 레인지');
+    await held.reached;
+    if (how === 'tab') page.$('tab-trainer').click(); else page.hide();
+    held.go();
+    await page.settled();
+    assert.equal(state.more, null, `${how}: not put on the page`);
+    if (how === 'tab') page.$('tab-spot').click(); else page.back();
+    await page.settled();
+    assert.deepEqual([Boolean(state.more?.extra), state.detail, state.node?.detail?.length > 0], [true, 'AA', true], how);
+  }
+});
+
+test('a played decision\'s comparison, a class open, whose views went with a failure: the opponent\'s view reads them without the class, and puts them on the page (#574)', async (t) => {
+  const page = await comparedPlayed(t, 'turn');
+  const { state } = page.controller;
+  await page.controller.select('AA');
+  await page.settled();
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+  page.press('에퀴티');
+  await page.settled();
+  assert.deepEqual([state.more, state.detail], [null, 'AA']);
+  page.press('상대 레인지');
+  await page.settled();
+  assert.equal(page.svc.sent('/api/lab/node').at(-1).body.detail, undefined);
+  assert.ok(state.more?.extra, 'what was read is on the page');
+  // The class is still the one open: another view has its combos.
+  page.press('EV');
+  await page.settled();
+  assert.deepEqual([state.detail, page.svc.sent('/api/lab/node').at(-1).body.detail, Boolean(state.more?.extra?.detail)], ['AA', 'AA', true]);
+});
+
+test('a played flop decision that is not compared, its node on screen without its views: the view\'s own "read again" reads the node (#574)', async (t) => {
+  const svc = playedService('flop');
+  svc.answers['/api/lab/grade'] = () => ({ ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-hand' });
+  const page = await comparedPlayed(t, 'flop', svc);
+  const { state } = page.controller;
+  // What a solve with other settings takes is asked for while the node is on screen, and that answer says the solve failed.
+  page.svc.refusals['/api/lab/estimate'] = { ok: false, code: 'LAB_FAILED' };
+  await page.controller.setFlop('threads', 2);
+  await page.settled();
+  assert.deepEqual([state.mineRefused?.reason, Boolean(state.node), state.mine, state.more], ['flop-hand', true, null, null], 'the node without its views');
+  const before = page.svc.sent('/api/lab/node').length;
+  await page.controller.readViews();
+  await page.settled();
+  assert.deepEqual(page.svc.sent('/api/lab/node').slice(before).map((request) => request.body), [{ solveId: 'solve-1', revision: 40, path: [0], extra: true }]);
+  assert.ok(state.more?.extra, 'its values are on the page again');
+});
+
+// ---- #596 -----------------------------------------------------------------------------------------------------------
+test('a played decision\'s comparison goes once another tab\'s solve is found in the place, whichever tab hears it, on a service with the views and on one without (#596)', async (t) => {
+  for (const views of [true, false]) for (const [mode, route, start] of [['pushfold', '/api/lab/pushfold-solve', (page) => page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null })],
+    ['preflop', '/api/lab/preflop-solve', (page) => page.controller.preStart(PREFLOP_INPUT)]]) for (const taken of [true, false]) {
+    const said = `${views} ${mode} ${taken}`;
+    const svc = playedService('turn');
+    svc.answers['/api/lab/presets'] = () => ({ ...PREFLOP_PRESETS, ...(views ? {} : { labViews: undefined }) });
+    const page = await comparedPlayed(t, 'turn', svc);
+    const { state } = page.controller;
+    assert.match(page.view(), /이 패의 행동별 값과 모델 빈도/, said);
+    // (Another tab started a solve in the place of this page's; or the place is this page's own still.)
+    svc.refusals[route] = { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: taken ? 'solve-9' : 'solve-1', spotId: 'spot-9', street: 'river' } };
+    await page.controller.setMode(mode);
+    await start(page);
+    await page.settled();
+    assert.deepEqual([Boolean(state.mine), Boolean(state.node)], [!taken, !taken], said);
+    if (taken) svc.refusals['/api/lab/grade'] = { ok: false, code: 'LAB_NOT_FOUND' };
+    await page.controller.setMode('mine');
+    await page.settled();
+    if (!taken) { assert.match(page.view(), /이 패의 행동별 값과 모델 빈도/, said); continue; }
+    assert.doesNotMatch(page.view(), /이 패의 행동별 값과 모델 빈도/, said);
+    assert.deepEqual([state.solve, page.status().includes(labError('LAB_NOT_FOUND'))], [null, true], said);
+  }
+});
+
+test('a played decision\'s comparison is off the screen as another solve is heard of in its place, or takes it, also when the paint after it fails (#596)', async (t) => {
+  for (const views of [true, false]) for (const taken of [true, false]) {
+    const svc = playedService('turn');
+    svc.answers['/api/lab/presets'] = () => ({ ...PREFLOP_PRESETS, ...(views ? {} : { labViews: undefined }) });
+    const page = await comparedPlayed(t, 'turn', svc);
+    if (taken) svc.refusals['/api/lab/pushfold-solve'] = { ok: false, code: 'LAB_OCCUPIED', solve: { solveId: 'solve-9', spotId: 'spot-9', street: 'river' } };
+    else svc.answers['/api/lab/pushfold-solve'] = () => ({ ok: true, pushfold: { id: 'pf-1', phase: 'running', iterations: 1, maxIterations: 100, converged: false, done: false } });
+    await page.controller.setMode('pushfold');
+    const start = svc.hold('/api/lab/pushfold-solve');
+    const started = page.controller.pfStart({ seats: 2, stacksBb: [10, 10], ante: false, payouts: null });
+    await start.reached;
+    // Back on its tab before the start is answered: the comparison is there, and stays while it is asked for again.
+    const back = page.controller.setMode('mine');
+    assert.match(page.view(), /이 패의 행동별 값과 모델 빈도/, String(views));
+    const mend = page.breakPaint();
+    start.go();
+    await started;
+    const left = page.view();
+    mend();
+    await back;
+    await page.settled();
+    assert.doesNotMatch(left, /이 패의 행동별 값과 모델 빈도/, `${views} ${taken}`);
+    if (!taken) assert.equal(page.controller.state.solve, null, 'its place is the new solve\'s');
+  }
+});
+
+test('a played decision\'s comparison goes with its tab also when the paint after it fails, on a service with the views and on one without (#596)', async (t) => {
+  for (const views of [true, false]) {
+    const svc = playedService('turn');
+    svc.answers['/api/lab/presets'] = () => ({ ...PREFLOP_PRESETS, ...(views ? {} : { labViews: undefined }) });
+    const page = await comparedPlayed(t, 'turn', svc);
+    assert.match(page.view(), /이 패의 행동별 값과 모델 빈도/, String(views));
+    const mend = page.breakPaint();
+    const gone = page.controller.setMode('spot');
+    const left = page.view();
+    mend();
+    await gone;
+    await page.settled();
+    assert.equal(left, '', String(views));
+  }
+});
+
+test('the button of a turn or river read that failed is off the screen under a cover also when the paint after it fails (#596)', async (t) => {
+  // (Held back, not let go of: it would do nothing until the cover is lifted.)
+  const page = await open(t, { svc: viewsService() });
+  await riverSolved(page);
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_BUSY' };
+  await page.controller.select('AA');
+  await page.settled();
+  const retry = page.$('lab-retry');
+  assert.equal(retry.hidden, false);
+  const mend = page.breakPaint('lab-retry');
+  page.hide();
+  const { hidden } = retry;
+  mend();
+  await page.settled();
+  assert.equal(hidden, true);
+});
+
+test('a played decision\'s comparison stays where a read of its views fails, and the page\'s button reads them again', async (t) => {
+  const page = await comparedPlayed(t, 'turn');
+  const { state } = page.controller;
+  page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+  page.press('에퀴티');
+  await page.settled();
+  assert.deepEqual([state.readError, Boolean(state.mine), page.$('lab-retry').hidden], ['LAB_FAILED', true, false]);
+  assert.match(page.view(), /이 패의 행동별 값과 모델 빈도/);
+  delete page.svc.refusals['/api/lab/node'];
+  page.$('lab-retry').click();
+  await page.settled();
+  assert.deepEqual([state.readError, Boolean(state.mine), Boolean(state.more?.equity)], [null, true, true]);
+});
+
+test('a service that says it has the views and leaves their values out of its answers is asked once for each view, and the page says it cannot do it (#596)', async (t) => {
+  // (Past `most` answers it gives them after all, so that a page that asks without end fails here and does not hang.)
+  const most = 12;
+  const words = `${LAB_VIEWS_MISSED_KO} ${labError('NOT_FOUND')}`;
+  for (const without of ['extra', 'equity']) for (const played of [false, true]) {
+    const said = `${without} ${played ? 'played' : 'spot'}`;
+    const svc = played ? playedService('turn') : viewsService();
+    const whole = svc.answers['/api/lab/node'];
+    let given = 0;
+    svc.answers['/api/lab/node'] = (body, query) => { const answer = whole(body, query); given += 1; if (given <= most) delete answer[without]; return answer; };
+    const page = played ? await comparedPlayed(t, 'turn', svc) : await open(t, { svc });
+    if (!played) await riverSolved(page);
+    const reads = () => page.svc.sent('/api/lab/node').length;
+    assert.equal(reads(), 1, said);
+    if (without === 'extra') {
+      assert.ok(page.view().includes(words), said);
+      // (The equities it does give are shown; what they came without is not asked for again.)
+      page.press('에퀴티');
+      await page.settled();
+      assert.deepEqual([reads(), page.view().includes(words)], [2, false], said);
+    }
+    const before = reads();
+    page.press(without === 'extra' ? 'EV' : '에퀴티');
+    await page.settled();
+    assert.equal(reads(), before + 1, `${said}: once`);
+    assert.ok(page.view().includes(words), said);
+    // The view's own button asks once more, each time it is pressed.
+    page.press(LAB_READ_AGAIN_KO);
+    await page.settled();
+    assert.equal(reads(), before + 2, said);
+  }
+  // Nor are the equities asked for again that it refused for what they take: once with them, once without.
+  const cost = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 3000, limit: 2000 };
+  for (const played of [false, true]) {
+    const svc = played ? playedService('turn') : viewsService();
+    const whole = svc.answers['/api/lab/node'];
+    let given = 0;
+    svc.answers['/api/lab/node'] = (body, query) => { given += 1; const answer = body.equity ? cost : whole(body, query); if (given <= most) delete answer.extra; return answer; };
+    const page = played ? await comparedPlayed(t, 'turn', svc) : await open(t, { svc });
+    if (!played) await riverSolved(page);
+    const before = given;
+    page.press('에퀴티');
+    await page.settled();
+    assert.equal(given, before + 2, played ? 'played' : 'spot');
+    assert.ok(page.view().includes(labError(cost.code, cost)));
+  }
+});
+
+test('a service that leaves out the values of the open class\'s combos alone: the classes\' are shown, and beside them that the rest is not there, with the way to ask again (#596)', async (t) => {
+  const words = `${LAB_VIEWS_MISSED_KO} ${labError('NOT_FOUND')}`;
+  for (const [view, part] of [['EV', 'extra'], ['에퀴티', 'equity']]) for (const line of ['spot', 'played', 'rare']) {
+    if (line === 'rare' && part === 'extra') continue; // (of a line that rare the EV view has nothing)
+    const said = `${view} ${line}`;
+    const svc = line === 'played' ? playedService('turn') : viewsService();
+    const whole = svc.answers['/api/lab/node'];
+    let given = 0;
+    let least = 0; // (from this answer on it gives them after all)
+    svc.answers['/api/lab/node'] = (body, query) => {
+      const answer = whole(body, query);
+      if (line === 'rare' && answer.node?.kind === 'decision') answer.node = { ...answer.node, reached: false, lineShare: 0.0004, overall: null, classes: [], opponent: [], actions: answer.node.actions.map((action) => ({ ...action, supported: false })) };
+      given += 1;
+      if (given < least && answer[part]) answer[part] = { ...answer[part], detail: undefined };
+      return answer;
+    };
+    const page = line === 'played' ? await comparedPlayed(t, 'turn', svc) : await open(t, { svc });
+    if (line !== 'played') await riverSolved(page);
+    page.press(view);
+    await page.settled();
+    assert.equal(page.view().includes(words), false, `${said}: all there`);
+    const before = given;
+    least = before + 3;
+    await page.controller.select('AA');
+    await page.settled();
+    assert.equal(given, before + 1, `${said}: asked once`);
+    assert.ok(page.$('lab-view').querySelector(`[data-lab-cell="node:${view === 'EV' ? 'ev' : 'equity'}:AA"]`), `${said}: the classes`);
+    assert.ok(page.view().includes(words), `${said}: ${page.view()}`);
+    page.press(LAB_READ_AGAIN_KO);
+    await page.settled();
+    assert.deepEqual([given, page.view().includes(words)], [before + 2, true], `${said}: asked again, once`);
+    page.press(LAB_READ_AGAIN_KO);
+    await page.settled();
+    assert.deepEqual([given, page.view().includes(words), Boolean(page.controller.state.more?.[part]?.detail)], [before + 3, false, true], `${said}: given`);
+  }
+  // With no class open there is nothing beside the classes' equities to miss, of a rare line either.
+  const svc = viewsService();
+  const whole = svc.answers['/api/lab/node'];
+  svc.answers['/api/lab/node'] = (body, query) => {
+    const answer = whole(body, query);
+    if (answer.node?.kind === 'decision') answer.node = { ...answer.node, reached: false, lineShare: 0.0004, overall: null, classes: [], opponent: [], actions: answer.node.actions.map((action) => ({ ...action, supported: false })) };
+    delete answer.extra;
+    return answer;
+  };
+  const page = await open(t, { svc });
+  await riverSolved(page);
+  page.press('에퀴티');
+  await page.settled();
+  assert.ok(page.$('lab-view').querySelector('[data-lab-cell="node:equity:AA"]'));
+  assert.equal(page.view().includes(words), false, page.view());
+});
+
+test('a view picked while its node is on its way still has what it asks for read after it (#596)', async (t) => {
+  const page = await open(t, { svc: viewsService() });
+  await riverSolved(page);
+  page.press('에퀴티');
+  await page.settled();
+  page.press('전략');
+  await page.settled();
+  const held = page.svc.hold('/api/lab/node');
+  const go = page.controller.select('AA');
+  await held.reached;
+  page.press('에퀴티');
+  held.go();
+  await go;
+  await page.settled();
+  assert.ok(page.controller.state.more?.equity?.detail);
+});
+
+test('what a hand played for part of the prizes is worth is said in what is still played for: every class of the EV view, and the open class\'s combos (#596)', async (t) => {
+  for (const [contested, unit] of [[4000, PRIZE_UNIT_KO], [10000, ICM_UNIT_KO]]) {
+    const svc = playedService('turn');
+    const made = svc.answers['/api/lab/hand-spot'];
+    svc.answers['/api/lab/hand-spot'] = (body, query) => { const said = made(body, query); return { ...said, spec: { ...said.spec, utility: { kind: 'icm', stacks: [37.5, 60, 20, 37.5], payouts: [3000, 1000], seats: [3, 0], contested } }, context: { ...said.context, prizes: { basis: 'icm', contested } } }; };
+    const page = await comparedPlayed(t, 'turn', svc);
+    await page.controller.select('AA');
+    await page.settled();
+    page.press('EV');
+    await page.settled();
+    const cell = [...page.$('lab-view').querySelectorAll('.lab-cell')].find((node) => node.textContent === 'AA');
+    assert.equal(cell.getAttribute('aria-label'), `AA: 전략의 값 +1.50${unit}`);
+    assert.ok(page.view().includes(`AA 콤보별 전략과 값(${unit.trim()})`), page.view());
+  }
 });

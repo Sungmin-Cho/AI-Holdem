@@ -7,9 +7,11 @@ import { fileURLToPath } from "node:url";
 import { timingSafeEqual } from "node:crypto";
 import os from "node:os";
 import { loadUiState, publicSnapshot } from "../server/server.js";
+import { endedGameState } from "../server/viewer-projection.js";
 import { ensureStudyService, inspectStudyService, stopStudyService } from "./study-service.js";
 import { studyVersionState } from "./study-code-version.js";
 import { createRoomManager } from "./room-manager.js";
+import { readPrivateJson } from "./app-files.js";
 import { createSessionSummaryCache } from "./session-summary.js";
 import { RelayDenied } from "./relay-access.js";
 import { readHud, readReport, readReveal } from "./host-insights.js";
@@ -392,6 +394,18 @@ export async function startAppServer({
   }
   room.addRevokeListener?.((event) => revokeParticipant(event.participantId));
   const summaries = summaryCache;
+  // #486, #499: why a request that names `gameId` and `epoch` is not for the current game, or null when it
+  // is. A null epoch is a state file that could not be read just now, not another game: the request is refused
+  // all the same, but told to ask again (503), where another game or a malformed epoch is refused for good (409).
+  const GAME_EPOCH_RE = /^[0-9a-f]{64}$/;
+  // manager.snapshot() can itself settle the end of an external game and select another one, so a request
+  // must name both the selection from before that call (`current`, what the caller goes on to use) and the one after.
+  const epochRefusal = (gameId, epoch, { current = manager.current, latest = manager.snapshot() } = {}) => {
+    if (current?.gameId !== gameId || manager.current?.gameId !== gameId) return "STALE_GAME";
+    if (latest.gameEpoch === epoch) return null;
+    return latest.gameEpoch === null && GAME_EPOCH_RE.test(epoch ?? "") ? "RELAY_UNAVAILABLE" : "STALE_GAME";
+  };
+  const refuse = (res, code) => json(res, code === "STALE_GAME" ? 409 : 503, { code });
   const summaryRequests = new Map();
   const summaryStates = new Set(['finalizing','completed','ended']);
   // What the current game's engine config shows spectators against the room's choice. An engine
@@ -418,9 +432,8 @@ export async function startAppServer({
   async function serveSummary(req,res,gameId,authenticate=null) {
     if (req.method !== 'GET') {json(res,405,{code:'METHOD_NOT_ALLOWED'});return;}
     const snapshot=manager.snapshot();
-    if(manager.current?.gameId!==gameId || req.headers['x-game-epoch']!==snapshot.gameEpoch) {
-      json(res,409,{code:'STALE_GAME'});return;
-    }
+    const refusal=epochRefusal(gameId,req.headers['x-game-epoch'],{latest:snapshot});
+    if(refusal){refuse(res,refusal);return;}
     if(!summaryStates.has(snapshot.state)){json(res,409,{code:'SESSION_ACTIVE'});return;}
     if(authenticate) {
       const key=req.headers.authorization,now=Date.now();
@@ -433,9 +446,8 @@ export async function startAppServer({
       // A cold build yields. Recheck room credentials and game identity before disclosure.
       if(authenticate)authenticate();
       const latest=manager.snapshot();
-      if(manager.current?.gameId!==gameId || latest.gameEpoch!==snapshot.gameEpoch || !summaryStates.has(latest.state)) {
-        json(res,409,{code:'STALE_GAME'});return;
-      }
+      const late=epochRefusal(gameId,snapshot.gameEpoch,{latest})??(summaryStates.has(latest.state)?null:'STALE_GAME');
+      if(late){refuse(res,late);return;}
       json(res,200,summary);
     } catch(error){const code=['UNAUTHORIZED','NOT_SEATED'].includes(error.code)?error.code:'SUMMARY_UNAVAILABLE';json(res,code==='UNAUTHORIZED'?401:code==='NOT_SEATED'?409:503,{code});}
   }
@@ -460,7 +472,8 @@ export async function startAppServer({
   async function serveInsight(req,res,gameId,kind) {
     if (req.method !== 'GET') {json(res,405,{code:'METHOD_NOT_ALLOWED'});return;}
     const snapshot=manager.snapshot(),current=manager.current;
-    if(current?.gameId!==gameId || req.headers['x-game-epoch']!==snapshot.gameEpoch) {json(res,409,{code:'STALE_GAME'});return;}
+    const refusal=epochRefusal(gameId,req.headers['x-game-epoch'],{latest:snapshot});
+    if(refusal){refuse(res,refusal);return;}
     try {
       let body;
       if(kind==='reveal') {
@@ -479,8 +492,8 @@ export async function startAppServer({
         body=key!==null&&insightCache.get(kind)?.key===key?insightCache.get(kind).body:null;
         if(!body){body=kind==='hud'?readHud(current.sessionDir):readReport(current.sessionDir);if(key!==null)insightCache.set(kind,{key,body});}
       }
-      const latest=manager.snapshot();
-      if(manager.current?.gameId!==gameId || latest.gameEpoch!==snapshot.gameEpoch) {json(res,409,{code:'STALE_GAME'});return;}
+      const late=epochRefusal(gameId,snapshot.gameEpoch);
+      if(late){refuse(res,late);return;}
       json(res,200,body);
     } catch(error) {
       json(res,error.code==='REVEAL_NOT_READY'?409:503,{code:error.code==='REVEAL_NOT_READY'?'REVEAL_NOT_READY':'INSIGHT_UNAVAILABLE'});
@@ -504,11 +517,15 @@ export async function startAppServer({
     const controller = new AbortController();
     const abandon = () => controller.abort();
     res.on("close", abandon);
-    const revalidate = () => {
+    // Another selection comes first: it is another game's directory, whatever its epoch reads as.
+    const selectionRefusal = () => {
       const latest = manager.snapshot();
-      if (manager.current?.gameId !== gameId || manager.current?.sessionDir !== sessionDir ||
-          manager.current?.selectionVersion !== selectionVersion || latest.gameEpoch !== epoch)
-        throw new RelayDenied("STALE_GAME", "STALE");
+      return manager.current?.sessionDir !== sessionDir || manager.current?.selectionVersion !== selectionVersion
+        ? "STALE_GAME" : epochRefusal(gameId, epoch, { latest });
+    };
+    const revalidate = () => {
+      const refusal = selectionRefusal();
+      if (refusal) throw new RelayDenied(refusal, refusal === "STALE_GAME" ? "STALE" : "EPOCH_UNREAD");
       if (res.destroyed || manager.current !== current || manager.session !== session || session.loop !== loop)
         throw new RelayDenied("RELAY_UNAVAILABLE", "CHANGED");
     };
@@ -538,9 +555,7 @@ export async function startAppServer({
     } catch (error) {
       // A game replaced meanwhile is reported as such, whatever failed first (the old relay may
       // have stopped with it).
-      const stale = (error instanceof RelayDenied && error.code === "STALE_GAME") || manager.current?.gameId !== gameId ||
-        manager.current?.sessionDir !== sessionDir || manager.current?.selectionVersion !== selectionVersion ||
-        manager.snapshot().gameEpoch !== epoch;
+      const stale = (error instanceof RelayDenied && error.code === "STALE_GAME") || selectionRefusal() === "STALE_GAME";
       throw quizError(stale ? "STALE_GAME" : "RELAY_UNAVAILABLE");
     } finally {
       res.off("close", abandon);
@@ -561,19 +576,21 @@ export async function startAppServer({
   async function quizHead(req, res, gameId, validBody) {
     if (req.method !== 'POST') {json(res,405,{code:'METHOD_NOT_ALLOWED'});return null;}
     const epoch=req.headers['x-game-epoch'];
-    const currentGame=()=>manager.current?.gameId===gameId && manager.snapshot().gameEpoch===epoch;
-    if(!currentGame()) {json(res,409,{code:'STALE_GAME'});return null;}
+    const refusal=()=>epochRefusal(gameId,epoch);
+    const early=refusal();
+    if(early) {refuse(res,early);return null;}
     const body=await bodyOf(req);
     // The body arrived over time: the game it was sent for must still be the current one.
-    if(!currentGame()) {json(res,409,{code:'STALE_GAME'});return null;}
+    const late=refusal();
+    if(late) {refuse(res,late);return null;}
     if(!body || Array.isArray(body) || typeof body!=='object' || !validBody(body)) {json(res,400,{code:'BAD_COMMAND'});return null;}
     // Only for a game that is over: while it is played the reference stays in the study room.
     let over=false;
     try {over=readCommitFile('state.json').gameOver===true;} catch {committedCache.clear();}
     if(!over) {json(res,409,{code:'GAME_NOT_OVER'});return null;}
-    return { body, epoch, currentGame };
+    return { body, epoch, refusal };
   }
-  const relayRefusal = (res, error) => json(res, error.code === 'STALE_GAME' ? 409 : 503, { code: error.code === 'STALE_GAME' ? 'STALE_GAME' : 'RELAY_UNAVAILABLE' });
+  const relayRefusal = (res, error) => refuse(res, error.code === 'STALE_GAME' ? 'STALE_GAME' : 'RELAY_UNAVAILABLE');
   async function serveQuiz(req,res,gameId) {
     const head=await quizHead(req,res,gameId,(body)=>Object.keys(body).length===1 && Array.isArray(body.items) &&
       body.items.length>=1 && body.items.length<=5 &&
@@ -588,7 +605,8 @@ export async function startAppServer({
       try {served=(await readQuizSpots(storeDir,asked)).items;}
       catch(error) {json(res,409,{code:error.code==='GRID_LOCKED'?'GRID_LOCKED':'STUDY_BUSY'});return;}
     }
-    if(!head.currentGame()) {json(res,409,{code:'STALE_GAME'});return;}
+    const late=head.refusal();
+    if(late) {refuse(res,late);return;}
     json(res,200,{ok:true,items:served});
   }
   async function serveQuizAnswer(req,res,gameId) {
@@ -609,7 +627,8 @@ export async function startAppServer({
     }
     // A view or review written for a game replaced meanwhile stays (the conservative side; the
     // answer was that game's); the reference is not sent.
-    if(!head.currentGame()) {json(res,409,{code:'STALE_GAME'});return;}
+    const late=head.refusal();
+    if(late) {refuse(res,late);return;}
     json(res,200,{ok:true,spotKey,handClass,reference:answer.reference,review:answer.review});
   }
   // Host-only comparable-hand progress for the lobby's training preset (#351): the play report's
@@ -706,7 +725,6 @@ export async function startAppServer({
     pruneJoinAttempts(joinAttempts, now);
     return row.count > 10;
   }
-  const GAME_EPOCH_RE = /^[0-9a-f]{64}$/;
   async function proxyGame({ req, res, url, gameId, endpoint, seat, recheck = null, remote = false }) {
     const expectedMethod = endpoint === "action" ? "POST" : "GET";
     if (req.method !== expectedMethod) {
@@ -715,17 +733,10 @@ export async function startAppServer({
     }
     const current = manager.current,
       snapshot = manager.snapshot();
-    if (
-      current?.gameId !== gameId ||
-      req.headers["x-game-epoch"] !== snapshot.gameEpoch
-    ) {
-      // #486: a null epoch is a state file that could not be read just now, not another game. The request is
-      // refused all the same, but a stream told STALE_GAME never asks again, so it is told to retry.
-      const unread =
-        current?.gameId === gameId &&
-        snapshot.gameEpoch === null &&
-        GAME_EPOCH_RE.test(req.headers["x-game-epoch"] ?? "");
-      json(res, unread ? 503 : 409, { code: unread ? "RELAY_UNAVAILABLE" : "STALE_GAME" });
+    // A stream told STALE_GAME never asks again (#486).
+    const refusal = epochRefusal(gameId, req.headers["x-game-epoch"], { current, latest: snapshot });
+    if (refusal) {
+      refuse(res, refusal);
       return;
     }
     for (const key of url.searchParams.keys())
@@ -752,11 +763,13 @@ export async function startAppServer({
         const engine = JSON.parse(
           fs.readFileSync(path.join(current.sessionDir, "state.json")),
         );
+        let gameToken = null;
+        try { gameToken = readPrivateJson(path.join(current.sessionDir, "loop-state.json"), 16 * 1024 * 1024, 1).sessionToken; } catch { /* not proven */ }
         json(
           res,
           200,
           publicSnapshot(
-            loadUiState(current.sessionDir, engine.sessionToken),
+            endedGameState(loadUiState(current.sessionDir, engine.sessionToken), engine, gameToken),
             seat === HOST_ID ? null : null,
             seat,
           ),
@@ -801,13 +814,11 @@ export async function startAppServer({
       if (
         manager.current?.gameId !== gameId ||
         manager.current?.sessionDir !== sessionDir ||
-        manager.current?.selectionVersion !== selectionVersion ||
-        (latest.gameEpoch !== null && latest.gameEpoch !== snapshot.gameEpoch)
+        manager.current?.selectionVersion !== selectionVersion
       )
         throw new RelayDenied("STALE_GAME", "STALE");
-      // #486: the same selection, and an epoch that could not be read just now.
-      if (latest.gameEpoch === null)
-        throw new RelayDenied("RELAY_UNAVAILABLE", "EPOCH_UNREAD");
+      const late = epochRefusal(gameId, snapshot.gameEpoch, { latest });
+      if (late) throw new RelayDenied(late, late === "STALE_GAME" ? "STALE" : "EPOCH_UNREAD");
       // A failure reconciliation can replace these objects while keeping the selected
       // game/epoch. Refuse this request, but let the transport retry the same game.
       if (res.destroyed || manager.current !== current || manager.session !== session || session.loop !== loop)
@@ -1024,22 +1035,21 @@ export async function startAppServer({
         typeof body.decisionId!=='string' || !body.decisionId || !Number.isSafeInteger(body.generation) || body.generation<1) {
         json(res,400,{code:'BAD_COMMAND'});return;
       }
-      const snapshot=manager.snapshot();
-      if(manager.current?.gameId!==body.expectedGameId || snapshot.gameEpoch!==body.gameEpoch || !manager.session) {
-        json(res,409,{code:'STALE_GAME'});return;
-      }
+      const refusal=epochRefusal(body.expectedGameId,body.gameEpoch)??(manager.session?null:'STALE_GAME');
+      if(refusal){refuse(res,refusal);return;}
       const {gameEpoch,decisionId,generation}=body;
       json(res,200,await manager.session.loop.interruptDecision({gameEpoch,decisionId,generation}));return;
     }
     const skipMatch = /^\/api\/game\/([0-9a-f-]{36})\/skip-result$/.exec(pathname);
     if (skipMatch) {
       if (req.method !== "POST") { json(res, 405, {code:"METHOD_NOT_ALLOWED"}); return; }
-      const snapshot = manager.snapshot();
-      if (manager.current?.gameId !== skipMatch[1] ||
-          req.headers["x-game-epoch"] !== snapshot.gameEpoch || !manager.session) {
-        json(res, 409, {code:"STALE_GAME"}); return;
-      }
+      const refusal = () => epochRefusal(skipMatch[1], req.headers["x-game-epoch"]) ?? (manager.session ? null : "STALE_GAME");
+      const early = refusal();
+      if (early) { refuse(res, early); return; }
       const body = await bodyOf(req);
+      // The body arrived over time: only the game it was sent for may have its wait skipped.
+      const late = refusal();
+      if (late) { refuse(res, late); return; }
       if (!body || Array.isArray(body) || Object.keys(body).length !== 1 ||
           !Number.isSafeInteger(body.handNo) || body.handNo < 1) {
         json(res, 400, {code:"BAD_COMMAND"}); return;

@@ -815,3 +815,154 @@ test('a lock filled from a tendency is said to be of it only while that tendency
   gone(page.$('lab-view').querySelector('[data-lab="tendency-table"]'), 'the table of a reading refused again');
   assert.doesNotMatch(page.view(), FROM);
 });
+
+test('why a lock was refused goes with a cover also when the paint after it fails (#574)', async (t) => {
+  for (const refusal of [{ ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-unreached' }, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'equity-cost', needed: 9000, limit: 4000 }]) {
+    const page = await open(t, { svc: lockService() });
+    await riverSolved(page);
+    lockButton(page).click();
+    await page.settled();
+    write(page, ['100', '0']);
+    page.svc.refusals['/api/lab/solve'] = refusal;
+    page.press('고정하고 다시 풀기');
+    await page.settled();
+    const words = labError(refusal.code, refusal);
+    const line = page.$('lab-status'); // (read off the element itself: the page is kept from finding it)
+    assert.ok(line.textContent.includes(words), refusal.reason);
+    const mend = page.breakPaint('lab-status');
+    page.hide();
+    await page.settled();
+    assert.equal(line.textContent.includes(words), false, `${refusal.reason}: gone though no paint got through`);
+    mend();
+  }
+  // So it does once another change let go of it, when no paint since has taken it off the screen: what is painted counts.
+  {
+    const refusal = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-unreached' };
+    const page = await open(t, { svc: lockService() });
+    await riverSolved(page);
+    lockButton(page).click();
+    await page.settled();
+    write(page, ['100', '0']);
+    page.svc.refusals['/api/lab/solve'] = refusal;
+    page.press('고정하고 다시 풀기');
+    await page.settled();
+    const line = page.$('lab-status');
+    const words = labError(refusal.code, refusal);
+    delete page.svc.refusals['/api/lab/solve'];
+    const held = page.svc.hold('/api/lab/solve');
+    const mend = page.breakPaint('lab-status');
+    page.$('solve-more').click();
+    await held.reached;
+    assert.deepEqual([page.controller.state.spotRefused, line.textContent.includes(words)], [null, true]);
+    page.hide();
+    assert.equal(line.textContent.includes(words), false, 'gone with the cover');
+    held.go();
+    await page.settled();
+    mend();
+  }
+  // What else the status says stays: a refused authorization written over it since, by a paint or by what took the content down alone,
+  // and another failure said beside it.
+  for (const after of ['authorization painted', 'authorization not painted', 'beside it']) {
+    const refusal = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-unreached' };
+    const page = await open(t, { svc: lockService() });
+    await riverSolved(page);
+    lockButton(page).click();
+    await page.settled();
+    write(page, ['100', '0']);
+    page.svc.refusals['/api/lab/solve'] = refusal;
+    page.press('고정하고 다시 풀기');
+    await page.settled();
+    const line = page.$('lab-status');
+    let mend = after === 'authorization not painted' ? page.breakPaint('lab-status') : null;
+    if (after === 'beside it') {
+      page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+      await page.controller.select('AA');
+    } else page.controller.heard('UNAUTHORIZED');
+    await page.settled();
+    const stays = labError(after === 'beside it' ? 'LAB_FAILED' : 'UNAUTHORIZED');
+    assert.equal(line.textContent, after === 'beside it' ? `${labError(refusal.code, refusal)} ${stays}` : stays, after);
+    mend ??= page.breakPaint('lab-status');
+    page.hide();
+    await page.settled();
+    assert.equal(line.textContent, stays, `${after}: still said under the cover`);
+    mend();
+  }
+  // A refusal that stays under a cover stays where it is, whatever the paint does.
+  const page = await open(t, { svc: lockService() });
+  await riverSolved(page);
+  lockButton(page).click();
+  await page.settled();
+  write(page, ['100', '0']);
+  const blocking = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'lock-blocking' };
+  page.svc.refusals['/api/lab/solve'] = blocking;
+  page.press('고정하고 다시 풀기');
+  await page.settled();
+  const line = page.$('lab-status');
+  const mend = page.breakPaint('lab-status');
+  page.hide();
+  await page.settled();
+  assert.ok(line.textContent.includes(labError(blocking.code, blocking)));
+  mend();
+});
+
+test('why a tendency filled nothing goes with the reading it was said of; what is wrong with the numbers written stays (#574)', async (t) => {
+  const told = { n: 19 };
+  const page = await open(t, { svc: lockService({ presets: { ...LOCKS, tendency: true }, answers: {
+    '/api/lab/tendency-seats': () => ({ ok: true, seats: [{ playerId: 'p2', name: '봇 2' }], hands: 12, running: false }),
+    '/api/lab/tendency': (body) => ({ ok: true, seats: body.seats.map((seat) => ({ ...seat, name: '봇 2' })), games: 1, hands: 12, skipped: 0,
+      streets: { flop: { first: { headsUp: cellOf(told.n, { check: 0.6, bet: 0.4 }), all: cellOf(told.n, { check: 0.6, bet: 0.4 }) } } } }),
+  } }) });
+  await riverSolved(page);
+  inTendency(page, 'tendency-game').value = GAME;
+  inTendency(page, 'tendency-seats').click();
+  await page.settled();
+  const seat = tendencyOf(page).querySelector('.lab-tendency-seat').querySelector('input');
+  seat.checked = true;
+  seat.dispatch('change');
+  const read = async () => { inTendency(page, 'tendency-read').click(); await page.settled(); };
+  await read();
+  lockButton(page).click();
+  await page.settled();
+  page.press('관측 성향으로 채우기');
+  await page.settled();
+  assert.match(page.view(), /관측이 20번보다 적어/);
+  told.n = 25;
+  await read();
+  assert.doesNotMatch(page.view(), /관측이 20번보다 적어/, 'said of the reading before');
+  // The sum of the numbers written is of the numbers, also after a reading that filled nothing: another one does not take that away.
+  told.n = 19;
+  await read();
+  page.press('관측 성향으로 채우기');
+  await page.settled();
+  assert.match(page.view(), /관측이 20번보다 적어/);
+  write(page, ['90', '0']);
+  page.press('고정하고 다시 풀기');
+  await page.settled();
+  assert.match(page.view(), /빈도의 합이 100%여야 합니다/);
+  await read();
+  assert.match(page.view(), /빈도의 합이 100%여야 합니다/);
+});
+
+test('a selection made after a read that failed takes that failure off the screen as it is made, not when its own answer comes (#574)', async (t) => {
+  for (const paints of [true, false]) {
+    const { page } = await heldHand(t);
+    const { state } = page.controller;
+    await page.controller.select('AA');
+    await page.settled();
+    page.svc.refusals['/api/lab/node'] = { ok: false, code: 'LAB_FAILED' };
+    await page.controller.back(0);
+    await page.settled();
+    assert.deepEqual([state.readError, page.$('lab-retry').hidden], ['LAB_FAILED', false]);
+    assert.ok(page.status().includes(labError('LAB_FAILED')));
+    const button = page.$('lab-retry');
+    const held = page.svc.hold('/api/lab/node');
+    const mend = paints ? null : page.breakPaint('lab-retry');
+    page.press('상대 레인지');
+    await held.reached;
+    assert.deepEqual([page.status().includes(labError('LAB_FAILED')), button.hidden], [false, true], `the failure before, and a button that would do nothing, painted: ${paints}`);
+    mend?.({ paint: false });
+    held.go();
+    await page.settled();
+    assert.ok(state.more?.extra);
+  }
+});

@@ -160,7 +160,7 @@ test('the depth that alone keeps an ante hand from being solved is said with it,
   // One chip less than 25 big blinds is less than 25: the depth is said as it is, and not rounded to one that is covered.
   const [least] = (await at(999_999, { blinds0: [20_000, 40_000], preflop: { BTN: [['raise', 100_000]], BB: [['call']] } }));
   assert.deepEqual(least, ['no-preflop-range', 999_999 / 40_000, true]);
-  assert.match(decisionRow({ decisionId: 'd', street: 'turn', action: 'check', amount: 0, eligible: false, reason: least[0], depthBb: least[1] }, 40_000).reason, / 24\.99BB인데/);
+  assert.match(decisionRow({ decisionId: 'd', street: 'turn', action: 'check', amount: 0, eligible: false, reason: least[0], depthBb: least[1] }, 40_000).reason, / 24\.99998BB인데/);
   // It is that of the shorter of the two, whoever of them that is.
   const big = Object.entries((await played(100)).positions[0]).find(([, label]) => label === 'BB')[0];
   for (const stacks of [{ user: 900 }, { [big]: 900 }]) assert.deepEqual(await at(5000, { stacks }), three(['no-preflop-range', 18, true]), JSON.stringify(stacks));

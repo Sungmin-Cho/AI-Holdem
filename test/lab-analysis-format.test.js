@@ -451,3 +451,16 @@ test('the reasons of the ante and of the prizes say no more than is so now, and 
   assert.match(analysisDecisionView(before(excluded('ante'))).result[0], /^값 없음 — 앤티가 있는 핸드\.$/);
   for (const reason of ANALYSIS_REASONS.filter((name) => name !== 'ante' && name !== 'payouts')) assert.equal(words(reason, true), words(reason), reason);
 });
+
+test('a loss under a hundredth is said in the thousandths it is on record in: half a hundredth is not a whole one (#596)', () => {
+  for (const [loss, text] of [[0.005, '0.005BB'], [0.009, '0.009BB'], [0.001, '0.001BB'], [0, '0BB'], [0.01, '0.01BB'], [0.014, '0.01BB'], [1.25, '1.25BB']]) {
+    const row = solvedRow({ hand: 1, at: 1, loss, best: 'bet' });
+    const { loss: summed } = analysisSummaryView({ totals: totalsOf([row]) });
+    assert.ok(summed.includes(`칩 EV 손실 ${text} · $EV 손실 ${text}`), summed);
+    const [cell] = analysisLeakRows(leaksOf([row]), 'street', [row]);
+    assert.equal(cell.loss, `칩 EV 손실 ${text} · $EV 손실 ${text}`);
+    if (loss > 0) assert.ok(analysisDecisionView(row).result.some((line) => line.includes(`${text}`)), analysisDecisionView(row).result.join('\n'));
+  }
+  // (One that is less than the thousandths of the record is still said to be that.)
+  assert.equal(analysisOutcome(solvedRow({ loss: 0.0004, chosen: 'check', best: 'bet' })), '칩 EV 손실 0.001BB 미만 · $EV 손실 0.001BB 미만');
+});

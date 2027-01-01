@@ -30,7 +30,8 @@ export function writePrivateJson(file, value) {
 // through every check: a regular file with at most its one link, and at its name another regular file with one link.
 // Anything else is refused where it is first seen, and so is a name that never holds still.
 const READ_ATTEMPTS = 5;
-export function readPrivateJson(file, maxBytes = 2 * 1024 * 1024) {
+// `attempts` 1 is for a caller that does as well without the file: it is looked at once and never waited for.
+export function readPrivateJson(file, maxBytes = 2 * 1024 * 1024, attempts = READ_ATTEMPTS) {
   for (let attempt = 1; ; attempt += 1) {
     const fd = fs.openSync(
       file,
@@ -53,7 +54,7 @@ export function readPrivateJson(file, maxBytes = 2 * 1024 * 1024) {
       // Mid-rename the name can still give the opened file with its link gone: it is that file all the same.
       if (safe && same && stat.nlink === 1)
         return JSON.parse(fs.readFileSync(fd, "utf8"));
-      if (!safe || current.nlink !== 1 || attempt === READ_ATTEMPTS)
+      if (!safe || current.nlink !== 1 || attempt >= attempts)
         throw Object.assign(new Error("Unsafe JSON file"), {
           code: "APP_FILE_INVALID",
         });
