@@ -296,16 +296,25 @@ test('pinned outputs: the whole serialized result of an exact, a sampled and a c
   const sampled = estimateFieldIcm({ ...A, field: { model: 'spread', cv: 1, bands: 4 }, samples: 8000, seed: 11 });
   assert.deepEqual(sampled.seats.map((s) => s.equity.value), [36.815, 22.4425, 15.85375]);
   assert.equal(sampled.bubble[0].bf, 1.102668360864039);
-  // #472 PR-C added one field to the answer, `fieldEquity.excess` (the part of the field's value above the guaranteed prize); nothing else
-  // changed: the bytes without it are the ones this test pinned before (first hash of each pair), and the bytes with it are pinned too.
-  const withoutExcess = (result) => { const copy = JSON.parse(JSON.stringify(result)); delete copy.fieldEquity.excess; return copy; };
+  // #472 PR-C added one field to the answer, `fieldEquity.excess` (the part of the field's value above the guaranteed prize), and #536 one
+  // to each 'ok' bubble row, `source`; nothing else changed: the bytes without both are the ones this test pinned first, the bytes without
+  // `source` the ones it pinned next (first two hashes of each request), and the bytes with both are pinned too.
+  const without = (result, { excess = false } = {}) => {
+    const copy = JSON.parse(JSON.stringify(result));
+    if (excess) delete copy.fieldEquity.excess;
+    for (const row of copy.bubble) delete row.source;
+    return copy;
+  };
   const closed = estimateFieldIcm({ ...A, prizes: [500] });
-  assert.equal(sha(withoutExcess(estimateFieldIcm(A))), 'c93de96beec659bf76d597d4dc57681f97a0ec8539509f000d1e43110243bfc8');
-  assert.equal(sha(withoutExcess(sampled)), 'c82a83b978d809863fc760d75ecbbcda7b36759084cd167fda38045ac71ee992');
-  assert.equal(sha(withoutExcess(closed)), '085e8cdbaad3de3ce2568a1de1a26e785e33231e383484f339b43f3d569d3edf');
-  assert.equal(sha(estimateFieldIcm(A)), '73118ec5a4f05886f8a0dbf99353f120e26f1ff8a3fdedfc056e67a6a1409751');
-  assert.equal(sha(sampled), 'd63c0f0405cfe494612cfec5e015d9201048345dbde7db391d8c3f655155e1ad');
-  assert.equal(sha(closed), '345980e0599aba31adc1c83b022ab4f6467150cecea33f24731788f9a85c79b3');
+  assert.equal(sha(without(estimateFieldIcm(A), { excess: true })), 'c93de96beec659bf76d597d4dc57681f97a0ec8539509f000d1e43110243bfc8');
+  assert.equal(sha(without(sampled, { excess: true })), 'c82a83b978d809863fc760d75ecbbcda7b36759084cd167fda38045ac71ee992');
+  assert.equal(sha(without(closed, { excess: true })), '085e8cdbaad3de3ce2568a1de1a26e785e33231e383484f339b43f3d569d3edf');
+  assert.equal(sha(without(estimateFieldIcm(A))), '73118ec5a4f05886f8a0dbf99353f120e26f1ff8a3fdedfc056e67a6a1409751');
+  assert.equal(sha(without(sampled)), 'd63c0f0405cfe494612cfec5e015d9201048345dbde7db391d8c3f655155e1ad');
+  assert.equal(sha(without(closed)), '345980e0599aba31adc1c83b022ab4f6467150cecea33f24731788f9a85c79b3');
+  assert.equal(sha(estimateFieldIcm(A)), '62979645549ca1f3703afc3b0d2a0eeff38d0d73ee1dc8ba7a2e478b3c07b729');
+  assert.equal(sha(sampled), '37b9b0cd0b6df28be647bdb0e28fa1c25a59639676a08079680d41c65b19d2e0');
+  assert.equal(sha(closed), '23984f301facf2d937cd9ff11af1bde65b234b5c02f875b18db9061ef20ed98a');
   const table = buildErrorTable({
     cells: [{ name: 'g', players: 30, totalChips: 3000, stacks: [160, 90, 70, 120], hero: 0, prizes: [500, 300, 200, 120, 80] }], reps: 5, samples: 1500, seed: 9,
   });
