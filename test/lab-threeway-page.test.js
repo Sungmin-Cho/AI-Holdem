@@ -449,6 +449,10 @@ test('the fields of the form: each number of players has its own, and the names 
   assert.deepEqual(typable(), [0, 6]);
   page.pick('f-utility', 'chip');
   assert.deepEqual([typable(), ...seats()], [[0, 0], [0, 0], [0, 0]]);
+  // (Of two in chips too: neither list is typed in, whichever was made last, #602.)
+  page.pick('f-players', '2');
+  assert.deepEqual([typable(), ...seats()], [[0, 0], [0, 0], [0, 0]]);
+  page.pick('f-players', '3');
   page.pick('f-utility', 'icm');
   assert.equal(page.$('f-three-depth-label').textContent, '시작 스택(세 사람 가운데 가장 작은 쪽)');
   threeForm(page, { street: 'flop', depth: 5 });
@@ -980,6 +984,65 @@ test('where a solve of three stands, and the gains of each', async (t) => {
   assert.deepEqual(await at(3, 'running', { ...none, elapsedMs: 3000 }), ['푸는 중 · 반복 3/300 · 플레이어별 최적 대응 이득 측정 전 · 3.0초/5분 · 지금 속도로 길어야 4분 57초 남음', null]);
 });
 
+test('the scripted solve of three stands as a real one can: measured where the solver measures, over once a look on the way finds the goal reached, and told to go on with what it had until the next look (#602)', async (t) => {
+  const page = await open(t, { svc: await scripted() });
+  const within = { gains: [0.012, 0.0224, 0.004], gainShares: [0.0015, 0.0028, 0.0005], maxGainShare: 0.0028 };
+  const past = { gains: [0.012, 0.096, 0.004], gainShares: [0.0015, 0.012, 0.0005], maxGainShare: 0.012 };
+  const anew = async (street = 'turn') => { await makeThree(page, { street, depth: 5 }); await start(page); };
+  const no = (...at) => assert.throws(() => page.svc.stand(...at), /no solve stands like this/, JSON.stringify(at));
+  const says = () => { const { iteration, state, measuredAt, maxGainShare, converged } = page.svc.solve; return [iteration, state, measuredAt, maxGainShare, converged]; };
+  // The goal reached on the way is the end of it, and nothing else is.
+  for (const at of [[40, 'running', within], [47, 'running', within], [240, 'done', { ...within, stopped: 'stopped' }], [300, 'done', { ...within, stopped: 'target' }], [300, 'done', { ...within, stopped: 'deadline' }],
+    [240, 'done', { ...past, stopped: 'goal' }], [247, 'done', { ...within, stopped: 'goal' }], [47, 'running', { ...past, measuredAt: 20 }]]) {
+    await anew();
+    no(...at);
+  }
+  // What was measured is said as it was measured, and nothing is said before that: not other gains, nor others at the same place.
+  await anew();
+  no(3, 'running', past);
+  no(3, 'running', { measuredAt: 0 });
+  no(20, 'running', { ...past, maxGainShare: 0.02 });
+  no(20, 'running', { ...past, converged: true });
+  // A solve that runs has not stopped, one that is done has, and where it is is said once.
+  no(40, 'running', { ...within, stopped: 'goal' });
+  no(40, 'done', { ...past, stopped: null });
+  no(40, 'running', { ...past, iteration: 3 });
+  for (const target of [null, undefined]) no(40, 'running', { ...past, target });
+  no(240, 'done', { stopped: 'goal', maxGainShare: undefined });
+  // One that did its last iteration has not been stopped: it is at its target.
+  no(300, 'done', { ...past, stopped: 'stopped' });
+  page.svc.stand(20, 'running', past);
+  no(24, 'running', { gains: [1, 1, 1], gainShares: [0.125, 0.125, 0.125], maxGainShare: 0.125 });
+  page.svc.stand(24, 'running');
+  assert.deepEqual([says(), page.svc.solve.gains], [[24, 'running', 20, 0.012, null], past.gains]);
+  no(19, 'running');
+  page.svc.stand(40, 'running', past);
+  page.svc.stand(40, 'done');
+  assert.deepEqual([says(), page.svc.solve.gains], [[40, 'done', 40, 0.012, false], past.gains]);
+  // (As it ends it is measured once more, off the twentieths: found within the goal then, it was stopped all the same.)
+  await anew();
+  page.svc.stand(47, 'done', { ...within, stopped: 'stopped' });
+  assert.deepEqual(says(), [47, 'done', 47, 0.0028, true]);
+  // Told to go on: what was measured as it stood, until iteration 60.
+  await anew();
+  page.svc.stand(47, 'done', { ...past, stopped: 'stopped' });
+  for (const [iteration, measuredAt] of [[47, 47], [48, 47], [59, 47], [60, 60], [61, 60]]) {
+    if (iteration === 48) no(48, 'running', { gains: [0.012, 0.08, 0.004], gainShares: [0.0015, 0.01, 0.0005], maxGainShare: 0.01 });
+    page.svc.stand(iteration, 'running', iteration === 60 ? past : {});
+    assert.deepEqual(says(), [iteration, 'running', measuredAt, 0.012, iteration === measuredAt ? false : null]);
+  }
+  // One that reached the goal and goes on has it still, until the next look.
+  await anew();
+  page.svc.stand(240, 'done', { ...within, stopped: 'goal' });
+  page.svc.stand(259, 'running');
+  assert.deepEqual(says(), [259, 'running', 240, 0.0028, null]);
+  no(260, 'running', within);
+  // What was recorded of the turn is within the goal: a solve that is not said to have reached it does not say that.
+  await anew();
+  page.svc.stand(40, 'running');
+  assert.ok(page.svc.solve.maxGainShare > 0.003 && page.svc.solve.gains.every((gain) => gain > 0));
+});
+
 test('what time a solve of three may take: half an hour on a flop, five minutes on the others, as often as it is asked about; told to go on, as much again', async (t) => {
   for (const [form, first, more] of [[{ street: 'river', depth: 20 }, '5분', '9분'], [{ street: 'turn', depth: 5 }, '5분', '9분'], [{ street: 'flop', depth: 5 }, '30분', '34분']]) {
     const page = await open(t, { svc: await scripted() });
@@ -1071,7 +1134,7 @@ test('a start that found the solve before it still going down: that one is gone 
   await page.settled();
   nothingSaid(page, 'gone');
   assert.deepEqual([page.controller.state.spot, page.$('solve-panel').hidden, page.$('flop-panel').hidden], [null, true, true]);
-  assert.notEqual(page.status(), '');
+  assert.equal(page.status(), format.labError('LAB_STUCK'), 'what to do about it, not only that it is gone (#601)');
 });
 
 test('another window\'s solve in the way of a start of three: that is said, and it is replaced only when told', async (t) => {
