@@ -155,6 +155,8 @@ test('nothing is put into the store, by whatever name it is called', async () =>
   const places = [path.join(it.store, 'library.p8lx'), path.join(training, 'grid-exposures.json'), path.join(training, 'drill-session.json')];
   fs.mkdirSync(path.join(it.store, 'deep', 'er'), { recursive: true });
   places.push(path.join(it.store, 'deep', 'er', 'library.p8lx'));
+  // (Nor into the library's own folder, where one of these names would be taken for an item of it, and go when room is made.)
+  places.push(path.join(it.dir, 'mine.p8lx'), path.join(it.dir, 'v1', 'items', ICM.hash.slice(0, 2), `${ICM.hash.slice(0, 2)}${'0'.repeat(62)}.bin`));
   if (process.platform !== 'win32') { fs.symlinkSync(training, path.join(it.out, 'link')); places.push(path.join(it.out, 'link', 'library.p8lx'), `${it.out}/link/../library.p8lx`); }
   for (const file of places) assert.equal((await errorOf(it.take({ file }))).code, 'LIBRARY_FILE_IN_STORE', file);
   assert.deepEqual([it.views(), fs.readdirSync(training).filter((name) => /p8lx|session|exposures/.test(name)), fs.existsSync(places[0])], [[], [], false]);
@@ -197,7 +199,8 @@ test('a place where no file can be put is said to be that, and nothing is left t
   const it = setting();
   const plain = path.join(root, 'plain');
   fs.writeFileSync(plain, 'mine');
-  for (const folder of [path.join(it.out, 'nothing'), plain]) assert.equal((await errorOf(it.take({ file: path.join(folder, 'library.p8lx') }))).code, 'LIBRARY_FILE_NOT_WRITTEN', folder);
+  // (The last two name a folder, and there is none.)
+  for (const file of [path.join(it.out, 'nothing', 'library.p8lx'), path.join(plain, 'library.p8lx'), `${it.out}/new/`, `${it.out}${path.sep}new${path.sep}`]) assert.equal((await errorOf(it.take({ file }))).code, 'LIBRARY_FILE_NOT_WRITTEN', file);
   assert.deepEqual([it.left(), it.views(), fs.readFileSync(plain, 'utf8')], [[], [], 'mine']);
   // A folder that goes before the file is made: what it was to hold counts as seen by then.
   const gone = (...given) => { fs.rmdirSync(it.out); return labGate(...given); };

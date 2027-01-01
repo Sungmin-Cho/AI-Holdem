@@ -74,7 +74,7 @@ const FAULTS = {
   LIBRARY_NO_BUNDLE: '그런 묶음이 없습니다. `plan`이 묶음의 이름을 보여 줍니다. 모두 내보내려면 all이라고 적어 주세요.',
   LIBRARY_NO_STORE: '학습실을 연 적이 있는 store의 절대 경로를 적어 주세요.',
   LIBRARY_FILE_EXISTS: '그 이름의 파일이 이미 있습니다. 덮어쓰지 않습니다.',
-  LIBRARY_FILE_IN_STORE: '게임 기록이 있는 store 안에는 쓰지 않습니다. 다른 폴더를 적어 주세요.',
+  LIBRARY_FILE_IN_STORE: '게임 기록이 있는 store나 라이브러리 폴더 안에는 쓰지 않습니다. 다른 폴더를 적어 주세요.',
   LIBRARY_EMPTY: '그 묶음에 푼 것이 없습니다.',
   LIBRARY_FILE_NOT_WRITTEN: '그 자리에 파일을 쓰지 못했습니다. 폴더가 있는지, 쓸 수 있는지, 디스크에 자리가 있는지 확인해 주세요.',
   GRID_LOCKED: '평가·재평가·일반화 연습이 진행 중이라 내보내지 않았습니다. 끝난 뒤에 다시 해 주세요.',

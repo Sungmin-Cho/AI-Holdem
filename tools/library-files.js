@@ -95,9 +95,10 @@ export async function exportLibrary({ storeDir: named, bundle, file, dir, lockRe
   if (storeDir === null || !isFolder(path.join(storeDir, '.training'))) throw coded('LIBRARY_NO_STORE', 'no such store');
   const library = serviceLibrary({ storeDir, dir });
   if (library === null) throw coded('LIBRARY_NO_STORE', 'the store and the library are in one another');
-  const folder = folderAt(path.dirname(file));
+  // (A name that ends as a folder's does is no file's.)
+  const folder = file.endsWith('/') || file.endsWith(path.sep) ? null : folderAt(path.dirname(file));
   if (folder === null) throw unwritten();
-  if (isWithin(folder, storeDir)) throw coded('LIBRARY_FILE_IN_STORE', 'that is in the store');
+  if (isWithin(folder, storeDir) || isWithin(folder, dir)) throw coded('LIBRARY_FILE_IN_STORE', 'that is in the store, or in the library');
   const target = path.join(folder, path.basename(file));
   const isThere = () => fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined;
   if (isThere()) throw occupied();

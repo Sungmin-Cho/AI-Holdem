@@ -50,6 +50,17 @@ test('a file larger than any one item is kept and read like any other', () => {
   assert.ok(store.readImport(packId(large)).equals(large));
 });
 
+test('a file that is cut off while it is read is not there, though what is missing would have been nothing but zeros', () => {
+  const { dir, store } = fresh();
+  const bytes = Buffer.from([...Buffer.from('any bytes at all'), 0, 0]);
+  const id = store.keepImport(bytes);
+  assert.ok(store.readImport(id).equals(bytes));
+  let cut = false;
+  const cutting = { ...fs, readSync: (...given) => { if (!cut) { cut = true; fs.truncateSync(fileOf(dir, id), bytes.length - 2); } return fs.readSync(...given); } };
+  assert.equal(createLibraryStore({ dir, fsApi: cutting }).readImport(id), null);
+  assert.equal(cut, true);
+});
+
 test('they are told the latest first, whatever they are called, and those of one time by their names', () => {
   const { dir, store } = fresh();
   const packs = [1, 2, 3, 4, 5].map((seed) => packItems([[A.hash, madeUpItem(A, { seed })]]));
