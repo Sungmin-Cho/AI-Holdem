@@ -25,7 +25,9 @@ const PAGES = [
   { page: 'lab', at: 'study', path: '/lab.html', name: ['/spot-chart.js', 'chartClassAt'], behind: true, file: '/replay-library-state.js' },
 ];
 export const requiredJourneyChecks = [...PAGES.flatMap(({ page }) => [`${page}-whole`, `${page}-name`, `${page}-file`]),
-  'other-file-silent', 'lobby-says-it-once', 'table-in-the-lobby-frame', 'real-user-store-unchanged', 'owned-cleanup'];
+  'other-file-silent', 'later-failure-silent', 'lobby-says-it-once', 'table-in-the-lobby-frame', 'real-user-store-unchanged', 'owned-cleanup'];
+// The browser speaks plain HTTP to the fronts, so the login page, whole, tells of an unsafe address and keeps its form shut; its modules are joined
+// before that.
 const FIXTURES = fileURLToPath(new URL('../fixtures/remote-host-tls/', import.meta.url));
 const CERT = path.join(FIXTURES, 'a.crt'), KEY = path.join(FIXTURES, 'a.key');
 
@@ -89,10 +91,13 @@ export async function runPageFilesJourney(outDir) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   };
-  // Opens a page with the fault in place, and returns what it says once it has loaded.
+  // Opens a page with the fault in place, and returns what it says once it has loaded. An address that differs from the open one in its
+  // fragment only, or not even there, would not be loaded again: each opening has a query of its own.
+  let openings = 0;
+  const address = (front, target) => { const url = new URL(target, front.origin); url.searchParams.set('opening', String(openings += 1)); return url.href; };
   const open = async (front, target, fault, label) => {
     Object.assign(front, { fault, applied: 0 });
-    await browser(['open', `${front.origin}${target}`]);
+    await browser(['open', address(front, target)]);
     const seen = await wait(() => evaluate(NOTICES('document')), `${label} loads`);
     if (fault) assert.ok(front.applied > 0, `${label}: the page asked for the changed file`);
     return seen;
@@ -118,6 +123,11 @@ export async function runPageFilesJourney(outDir) {
     }
     assert.deepEqual(await open(fronts.app, '/table', { gone: '/table.css' }, 'table without a stylesheet'), { count: 0 });
     checks.push('other-file-silent');
+    assert.deepEqual(await open(fronts.app, '/table', null, 'table once more'), { count: 0 });
+    await evaluate("(() => { const late = document.createElement('script'); late.type = 'module'; late.src = '/no-such-module.js'; late.onerror = () => { window.__lateFailed = true; }; document.head.append(late); return true; })()");
+    await wait(() => evaluate('window.__lateFailed === true'), 'a module asked for later fails');
+    assert.deepEqual(await evaluate(NOTICES('document')), { count: 0 }, 'a failure after the page is up is not told');
+    checks.push('later-failure-silent');
 
     // The lobby catches the failure itself (lobby-bootstrap.js) and says it in its own words: there is no second notice.
     for (const fault of [{ path: '/invite.js', name: 'copyText' }, { gone: '/uuid.js' }]) {
@@ -129,7 +139,7 @@ export async function runPageFilesJourney(outDir) {
 
     // A game started from a lobby that is whole, its table's files are not: seen inside the frame, at a phone's and at a desktop's size.
     Object.assign(fronts.app, { fault: null });
-    await browser(['open', `${fronts.app.origin}/${lobby.hash}`]);
+    await browser(['open', address(fronts.app, `/${lobby.hash}`)]);
     await wait(() => evaluate("document.querySelector('#start')?.disabled === false"), 'the lobby is ready');
     Object.assign(fronts.app, { fault: { path: '/motion.js', name: 'diffViews' }, applied: 0 });
     await browser(['click', '#start']);
