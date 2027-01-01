@@ -2259,9 +2259,20 @@ document.querySelector('.tabs').addEventListener('keydown',ev=>{
   else if(ev.key==='Home')index=0;else if(ev.key==='End')index=tabs.length-1;else return;
   ev.preventDefault();selectTab(tabs[index]);$(`tab-${tabs[index]}`).focus();
 });
+// The turn notice in the status line has its amounts in the display unit: a change of unit writes it again, and no
+// other words the line may show by then.
+function changeUnit(unit){
+  const shown=turnPrompt(ui.view);
+  displayUnit=unit==='chips'?'chips':'bb';
+  if($('action-status').textContent!==shown)return;
+  const prompt=turnPrompt(ui.view);
+  $('action-status').textContent=prompt;
+  // The lifted raise sheet repeats the line where the notice beside it is news.
+  sheetStatusText=sheetStatusText.replace(shown,()=>prompt);paintSheetStatus();
+}
 $('display-unit').value=displayUnit;
 $('display-unit').addEventListener('change',ev=>{
-  displayUnit=ev.target.value==='chips'?'chips':'bb';saveDisplaySetting('unit',displayUnit);
+  changeUnit(ev.target.value);saveDisplaySetting('unit',displayUnit);
   paintTop(ui.view);paintPots(ui.view);paintSeats(ui.view);paintHandResult();paintActionBar(ui.view);paintLog();if(openReplayHandNo!==null)paintReplay();
 });
 $('seat-close').addEventListener('click',()=>dialogs.close());
@@ -2299,7 +2310,7 @@ document.addEventListener('keydown', (ev) => {
 });
 // Display settings changed here or in another document of this origin.
 const followUnit = (value) => {
-  displayUnit = value === 'chips' ? 'chips' : 'bb';
+  changeUnit(value);
   if ($('display-unit')) $('display-unit').value = displayUnit;
   paint();
 };

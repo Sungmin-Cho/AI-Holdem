@@ -775,6 +775,46 @@ test('#397 the table shows the same decision in the other unit when the host pic
   assert.ok(switched > 20);
 });
 
+test('#479 a change of unit repaints the turn notice in the new unit, and no other status', { timeout: 240_000 }, async () => {
+  const game = newGame({ seed: 71, button: 2 }), table = await openTable({ game, unit: 'bb' }), { page } = table, { $ } = page;
+  const status = () => textOf($('action-status')), field = () => $('raise-amount');
+  try {
+    await toNextDecision(table, game, game.deal());
+    await table.load();
+    const { legal } = table.view;
+    assert.ok(legal.callAmount > 0 && legal.canRaise, 'a notice with an amount in it, and a field to type in');
+    assert.equal(status(), promptOf(table.view, 'bb'));
+    await table.showIn('chips');
+    assert.equal(status(), promptOf(table.view, 'chips'));
+    await table.showInFromAnotherTab('bb');
+    assert.equal(status(), promptOf(table.view, 'bb'));
+    // Text the host has left in the raise field, which is no amount, stays; the notice follows the unit all the same.
+    page.type(field(), 'abc'); await settle();
+    await table.showIn('chips');
+    assert.deepEqual([field().value, status()], ['abc', promptOf(table.view, 'chips')]);
+    // While an action is on its way, and once it is taken, the line says that and keeps saying it.
+    const go = table.hold();
+    page.press($('btn-call')); await settle();
+    const sending = status();
+    assert.equal(sending, '액션을 보내는 중…');
+    await table.showIn('bb');
+    assert.equal(status(), sending);
+    await go();
+    const taken = status();
+    assert.notEqual(taken, promptOf(table.view, 'chips'));
+    await table.showIn('chips');
+    assert.equal(status(), taken);
+    // Nor once the turn has gone to another seat.
+    const events = game.act(HOST_ID, 'call');
+    await table.publish(viewFor(game.state, HOST_ID), events);
+    assert.ok(!table.view.legal, 'another seat is to act');
+    const waiting = status();
+    assert.equal(waiting, '다른 플레이어의 차례를 기다리고 있습니다.');
+    await table.showInFromAnotherTab('bb');
+    assert.equal(status(), waiting);
+  } finally { table.close(); }
+});
+
 // --- A decision that closed elsewhere ----------------------------------------------------------------------
 
 // The host's next open decision, with nothing on the way shown to the page but what `publish` does.
