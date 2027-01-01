@@ -13,7 +13,7 @@
 // vals[a * r + h] (sigma, or lambda of a symmetric family whose single factor U is both).
 import { WEAK_ORDERINGS } from '../pushfold/allin-format.js';
 import { endState } from './endstate.js';
-import { decompose, topEigen, topSingular } from './lowrank.js';
+import { allocOn, decompose, topEigen, topSingular } from './lowrank.js';
 import { internal, invalid } from './errors.js';
 import { LOWRANK_ICM_VERSION } from './versions.js';
 
@@ -127,12 +127,12 @@ export function icmEndsOf(tree) {
  * [A1 L, A1 R, A2 L, A2 R, A3 L, A3 R, A4 U, T1 U], vals [A1, A2, A3 sigma; A4, T1 lambda] } (null without orders).
  */
 export function decomposeIcm(model, rows, {
-  rank, S = false, orders = false, shared = false, owners = null,
+  rank, S = false, orders = false, shared = false, owners = null, alloc = allocOn(shared),
 }) {
   if (model.kind !== 'independent') throw internal('only the independent-seats model is decomposed');
   const C = model.classes;
   const r = rank;
-  const chip = S ? decompose(model, { rank, families: { S: true, Q: false }, owners, shared }) : null;
+  const chip = S ? decompose(model, { rank, families: { S: true, Q: false }, owners, alloc }) : null;
   if (!orders) {
     return {
       version: chip?.version ?? null, r, classes: C, owners: chip?.owners ?? [0, C], U: chip?.U ?? null, lam: chip?.lam ?? null, P: null, Qr: null, sig: null, icm: null,
@@ -146,7 +146,6 @@ export function decomposeIcm(model, rows, {
   for (let c = 0; c < C; c += 1) if (model.m[c] > 0) active.push(c);
   const n = active.length;
   const root = active.map((c) => Math.sqrt(model.m[c]));
-  const alloc = shared ? (length) => new Float64Array(new SharedArrayBuffer(length * 8)) : (length) => new Float64Array(length);
   const mats = [];
   const vals = [];
   for (const family of FAMILIES) {

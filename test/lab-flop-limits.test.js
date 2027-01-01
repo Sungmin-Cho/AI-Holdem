@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { parsePreflopKeyV3 } from '../shared/preflop-key.js';
 import { chartForKey } from '../training/ranges/charts-v3.js';
 import { admitFlop, FLOP_CHILD_BYTES, FLOP_HOT, FLOP_DEEP_FROM, FLOP_MAX_ACTIONS, flopActions, flopBytes, flopQueryBytes, flopShape, perIterationMs } from '../training/solver/flop-limits.js';
+import { hotChoice } from '../training/solver/kernel-heap.js';
 import { buildTemplates } from '../training/solver/kernel-spot.js';
 import { estimateKernelBytes, kernelBudget, queryArenaVectors, queryTableBytes } from '../training/solver/kernel-split.js';
 import { expandTemplates, prepareKernelSpot } from '../training/solver/kernel-tree.js';
@@ -191,10 +192,23 @@ test('what a flop solve holds: its solver, what its queries hold on the main thr
       // A chip spot's solve may have its hot loops in WebAssembly (#502): the larger of the two for each holder. A tournament spot's never.
       const budget = kernelBudget(spot, { threads, hot: FLOP_HOT });
       assert.equal(budget.hot === null, general);
-      assert.equal(flopBytes(spot, threads), general ? plain : budget.total + FLOP_CHILD_BYTES + flopQueryBytes(spot, threads, budget.hot.workers));
+      assert.equal(flopBytes(spot, threads), general ? plain : budget.total + FLOP_CHILD_BYTES + flopQueryBytes(spot, threads));
       if (!general) assert.ok(flopBytes(spot, threads) > plain && flopBytes(spot, threads) < 1.02 * plain, `${threads}: ${flopBytes(spot, threads)} ${plain}`);
     }
   }
+});
+
+test('the hot loops walk in lanes the blocks the ordinary ones do: what a shard in heaps keeps for its queries is no more (#568)', () => {
+  // flopQueryBytes counts one number for a shard, in heaps or not, on this. (The two differ in whether folds are batched
+  // too, which takes no vector of a query.)
+  let walked = 0;
+  for (const [depth, tree] of [[5, 'minimal'], [10, 'light'], [20, 'big'], [40, 'standard'], [100, 'minimal']]) {
+    const { templates } = spotOf({ depth, tree }).templateSet;
+    const choice = laneChoice(templates, null, false);
+    assert.deepEqual(hotChoice(templates).map(Boolean), choice.map(Boolean), `${tree} at ${depth}BB`);
+    walked += choice.filter(Boolean).length;
+  }
+  assert.ok(walked > 0);
 });
 
 test('a tournament flop is estimated as the solve it is, and admitted or refused by that estimate to the byte', () => {

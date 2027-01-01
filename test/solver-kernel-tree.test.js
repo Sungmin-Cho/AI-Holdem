@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildTree, normalizeTreeConfig } from '../training/solver/tree.js';
-import { TREE_PRESETS } from '../training/solver/presets.js';
+import { FLOP_TREE_PRESETS, TREE_PRESETS } from '../training/solver/presets.js';
 import { focusOf, normalizeSpec, prepareSpot } from '../training/solver/spot.js';
 import { buildTemplates, expandTemplates, layoutOf, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { NODE } from '../training/solver/kernel-base.js';
@@ -392,4 +392,47 @@ test('rootState starts the first street at another decision (an oracle game), an
   // A river with nothing behind is one showdown, for which nobody has put anything in.
   const [only] = shown.templateSet.templates;
   assert.deepEqual([only.size, only.commit, [...only.kind], [...only.terminalCommit]], [1, 0, [NODE.SHOWDOWN], [0, 0]]);
+});
+
+// The order a block's siblings stand in, which the kernel takes as it is: fold, then call or check, then the sizes from
+// the smallest up, each child's subtree whole before the next child's (a template's nodes are in that preorder). A spare
+// lane of the hot loops' terminals has no answer that would tell where it writes: that it lands on no node of the block
+// comes from this order, not from anything the kernel does (#568).
+test('siblings stand in one order in every flop preset: fold, call or check, then the sizes from the smallest up, in preorder', () => {
+  let sized = 0;
+  for (const [pot, stack] of [[5.5, 2.5], [5.5, 17.5], [5.5, 97.5], [17.5, 91.5]]) {
+    for (const [name, tree] of Object.entries(FLOP_TREE_PRESETS)) {
+      const { templates } = buildTemplates({ street: 'flop', pot, stack, config: normalizeTreeConfig(tree), deck: Array.from({ length: 49 }, (_, card) => card) });
+      for (const T of templates) {
+        const end = new Array(T.size); // the node after the last of each node's subtree
+        for (let node = T.size - 1; node >= 0; node -= 1) {
+          end[node] = T.kind[node] === NODE.DECISION ? end[T.kids[T.childStart[node] + T.childCount[node] - 1]] : node + 1;
+        }
+        for (let node = 0; node < T.size; node += 1) {
+          if (T.kind[node] !== NODE.DECISION) continue;
+          const where = `${name}, pot ${pot}, stack ${stack}, template ${T.id}, node ${node}`;
+          const { actions, toCall } = T.meta[T.decisionIndex[node]];
+          const passive = toCall > 0 ? ['fold', 'call'] : ['check'];
+          assert.deepEqual(actions.slice(0, passive.length).map(({ kind }) => kind), passive, where);
+          const sizes = actions.slice(passive.length);
+          for (const [i, { kind, to }] of sizes.entries()) assert.ok(['bet', 'raise', 'allin'].includes(kind) && (i === 0 || to > sizes[i - 1].to), where);
+          sized += sizes.length;
+          let next = node + 1;
+          for (let a = 0; a < T.childCount[node]; a += 1) {
+            const kid = T.kids[T.childStart[node] + a];
+            assert.equal(kid, next, where);
+            next = end[kid];
+            // The node in that place is the one its action leads to: a fold ends the hand, a check or a call leaves nothing to
+            // call, and a size leaves the other player to answer that much.
+            const { kind, to } = actions[a];
+            const answering = T.kind[kid] === NODE.DECISION ? T.meta[T.decisionIndex[kid]] : null;
+            if (kind === 'fold') assert.equal(T.kind[kid], NODE.FOLD, where);
+            else if (kind === 'check' || kind === 'call') assert.ok(T.kind[kid] !== NODE.FOLD && !(answering?.toCall > 0), where);
+            else assert.ok(answering?.toCall > 0 && answering.commit[T.player[node]] === to, where);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(sized > 0);
 });

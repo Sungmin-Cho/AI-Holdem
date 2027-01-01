@@ -91,6 +91,31 @@ test('the same decision is the same bytes on one thread and on four, as the chil
   assert.equal(rows[0], rows[1]);
 });
 
+test('a run says how the flop solve it is at runs, and nothing of that is on record (#568)', async (t) => {
+  srp ??= (await scripted([SRP]))[0];
+  const first = { engine: 'js', engineReason: 'not-admitted' };
+  const threads = [];
+  // (The flop, the turn, the river, then a push/fold that does not come to an end. The river's solver says an engine as it ends.)
+  const { store, service, workers, start } = await lab(t, { hands: [srp, pushed(PUSH)], solvers: [{ hold: true, first }, { hold: true }, { first, status: { ...DONE, ...first } }],
+    makeAnalysisThread: () => { threads.push(thread({ hangs: true })); return threads.at(-1); } });
+  const run = await start();
+  const current = async () => (await service.analysisRun(run.id, () => {})).run.current;
+  await until(() => workers.length === 1 && workers[0].posted.length > 0, 'the flop solve begins');
+  await sleep(10);
+  assert.deepEqual(await current(), { id: '1:7', street: 'flop', kind: 'postflop', ...first });
+  workers[0].finish();
+  // (What the next solve says is its own: this turn's says no engine.)
+  await until(() => workers.length === 2 && workers[1].posted.length > 0, 'the turn solve begins');
+  await sleep(10);
+  assert.deepEqual(await current(), { id: '1:10', street: 'turn', kind: 'postflop' });
+  workers[1].finish();
+  // A push/fold decision has no flop solve: nothing of the solves before it is told with it.
+  await until(() => threads.length === 1 && threads[0].asked.includes('start'), 'the push/fold solve begins');
+  assert.deepEqual(await current(), { id: '2:0', street: 'preflop', kind: 'pushfold' });
+  await service.analysisStop(run.id, () => {});
+  assert.doesNotMatch(fs.readFileSync(path.join(store, FILE), 'utf8'), /engine/);
+});
+
 test('each decision is on record as it is solved, a stop keeps them, and a new start goes on from there', async (t) => {
   const { store, service, workers, start, over } = await lab(t, { solvers: [{}, { hold: true }, {}] });
   const run = await start();
