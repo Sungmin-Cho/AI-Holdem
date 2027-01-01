@@ -319,6 +319,8 @@ jobs:
         run: npm run test:multiplayer:browser
       - name: Remote host login browser journey
         run: node test/browser/remote-host-journey.mjs --out-dir output/playwright/ui-journey/remote-host
+      - name: Page files of two versions browser journey
+        run: node test/browser/page-files-journey.mjs --out-dir output/playwright/ui-journey/page-files
       - name: Preserve UI check results and screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
