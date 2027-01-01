@@ -366,8 +366,10 @@ export async function runLobbyJourney(outDir) {
     // Its words stand out from what is behind them by 4.5:1, WCAG's floor for small text.
     assert.ok(notice.contrast>=4.5,`the notice's words can be read: ${JSON.stringify(notice)}`);
     // The probe tells words drawn in no colour from words that can be read: for one evaluation, they cannot.
-    const unseen=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.transition='none';n.style.color='transparent';try{return ${NOTICE_SCRIPT};}finally{n.style.color='';n.style.transition='';}})()`));
-    assert.deepEqual([unseen.text,unseen.styled,unseen.painted,unseen.contrast<4.5],[notice.text,true,true,true],`words in no colour cannot be read: ${JSON.stringify(unseen)}`);
+    for(const property of ['color','-webkit-text-fill-color']){
+      const unseen=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.transition='none';n.style.setProperty('${property}','transparent');try{return ${NOTICE_SCRIPT};}finally{n.style.removeProperty('${property}');n.style.transition='';}})()`));
+      assert.deepEqual([unseen.text,unseen.styled,unseen.painted,unseen.contrast<4.5],[notice.text,true,true,true],`words in no ${property} cannot be read: ${JSON.stringify(unseen)}`);
+    }
     console.log(`closed-decision notice checks: ${Date.now()-noticeStarted} ms`);
     // The probe tells a notice clipped away from one painted: clipped for one evaluation, it is not painted.
     const clipped=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.clipPath='inset(50%)';try{return ${NOTICE_SCRIPT};}finally{n.style.clipPath='';}})()`));
@@ -400,8 +402,11 @@ export async function runLobbyJourney(outDir) {
     assert.equal(await said(),'','connected, the header says nothing of the connection');
     gate.cut();
     await wait(()=>evaluate("/연결 재연결 중/.test(document.querySelector('#shell-context')?.textContent??'')"));
+    // Every painting of the header while the stream is gone, by the table's report or by the lobby's own, says so.
+    await evaluate("(()=>{const node=document.querySelector('#shell-context');window.__said=[];window.__saidWatch=new MutationObserver(()=>window.__said.push(node.querySelector('.shell-conn')?.textContent??''));window.__saidWatch.observe(node,{childList:true,subtree:true});})()");
     await lobbyPainted();
-    assert.equal(await said(),'재연결 중','while the stream is gone the header goes on saying so');
+    const painted=await evaluate("(window.__saidWatch.disconnect(),window.__said)");
+    assert.ok(painted.length>0&&painted.every((words)=>words==='재연결 중'),`while the stream is gone the header goes on saying so: ${JSON.stringify(painted)}`);
     gate.mend();
     await wait(()=>evaluate("document.querySelector('#table').contentDocument.getElementById('conn-text').textContent==='연결됨'"),60000);
     await wait(async()=>!(await said()));

@@ -59,7 +59,9 @@ const line = (chips, bb, unit) => both(chips, bb, unit).join(' / ');
 // The unit's control by the words the host reads on it, not by the values behind them.
 const UNIT_NAME = { bb: 'BB 중심', chips: '칩 중심' };
 const UNIT_WORD = { bb: 'BB', chips: '칩' };
-const chosenUnit = (select) => named(select, 'option').filter((option) => option.value === select.value).map(textOf);
+// An option says its label attribute where it has one, and its text otherwise.
+const optionName = (option) => option.getAttribute('label') || textOf(option);
+const chosenUnit = (select) => named(select, 'option').filter((option) => option.value === select.value).map(optionName);
 const label = (word, chips, bb, unit) => `${word} ${both(chips, bb, unit).join('')}`;
 const RANK = (code) => (code[0] === 'T' ? '10' : code[0]);
 const SUIT = { s: '스페이드', h: '하트', d: '다이아몬드', c: '클럽' };
@@ -187,7 +189,7 @@ async function openTable({ game, unit = 'bb', parent = null }) {
     page, posts, log, errors, unknown, unit,
     // The host picks the other unit in the table's own control.
     async showIn(next) {
-      const option = named(page.$('display-unit'), 'option').find((node) => textOf(node) === UNIT_NAME[next]);
+      const option = named(page.$('display-unit'), 'option').find((node) => optionName(node) === UNIT_NAME[next]);
       page.set(page.$('display-unit'), option.value); table.unit = next; await settle();
     },
     // Or in another tab of the same origin: this page hears of it wherever its focus is.
@@ -778,8 +780,11 @@ test('#397 the table shows the same decision in the other unit when the host pic
 
 test("#479 the relay oracle waits by its own clock while a page's stands in for the global one", () => {
   const held = Object.getOwnPropertyDescriptor(globalThis, 'performance');
-  let read = 0;
-  Object.defineProperty(globalThis, 'performance', { value: { now: () => read++ }, configurable: true, writable: true });
+  // The stand-in moves on at every read, so a wait that does read it still ends. Only the oracle's own reads are counted:
+  // its fixtures time what they make too.
+  let ticks = 0, read = 0;
+  const now = () => { if (new Error().stack.split('\n')[2].includes('relay-oracle.mjs')) read += 1; return ticks++; };
+  Object.defineProperty(globalThis, 'performance', { value: { now }, configurable: true, writable: true });
   try {
     const oracle = createRelayOracle({ token: 'session-token-479', label: 'table start', startTimeoutMs: 50, fault: { stall: 'start' } });
     assert.throws(() => oracle.output(oracle.root), /did not start/);
