@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { axpyRows, crossInto, LOOPS_TERMS, loopsBytes, loopsRoom, openLoops, roomBytes } from '../training/preflop-solver/loops.js';
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
-import { encodeFactors, factorsKey, factorsWanted } from '../training/preflop-solver/factors.js';
+import { encodeFactors, factorsBytes, factorsKey, factorsWanted } from '../training/preflop-solver/factors.js';
 import { BASE_BYTES, estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
 import { independentModel } from '../training/preflop-solver/model.js';
@@ -81,28 +81,31 @@ test('the loops give the bits of the JavaScript ones for a support of every size
 });
 
 test('the room: arrays of zeros one after another, from the start and of zeros again at the next take; an area for each thread, apart', () => {
-  const C = 20;
-  const bytes = 8 * (C * C * r + C * r);
-  const room = loopsRoom({ bytes, areas: 3, classes: C });
-  const first = room.take();
-  const [M, v] = [first(C * C * r), first(C * r)];
-  assert.ok(M.buffer instanceof SharedArrayBuffer && M.buffer === v.buffer, 'one shared memory');
-  assert.deepEqual([M.byteOffset, v.byteOffset], [0, M.byteLength]);
-  assert.ok([...M, ...v].every((x) => Object.is(x, 0)));
-  assert.throws(() => first(1), /larger than their room/);
-  const areas = [0, 1, 2].map((k) => room.area(k));
-  new Float64Array(M.buffer, areas[0].at, 4).fill(7);
-  new Float64Array(M.buffer, 0, bytes / 8).fill(3);
-  const again = room.take()(bytes / 8);
-  assert.equal(again.byteOffset, 0);
-  assert.ok(again.every((x) => Object.is(x, 0)), 'what the first take left is gone, to the last number');
-  assert.deepEqual([...new Float64Array(M.buffer, areas[0].at, 4)], [7, 7, 7, 7], 'an area is no part of it');
-  const size = areas[1].at - areas[0].at;
-  assert.ok(areas[0].at === bytes && areas[2].at - areas[1].at === size && size % 8 === 0);
-  assert.ok(size >= 8 * (2 * C * r + 4 + 2 * C) + 4 * C, 'what a thread writes fits in its area');
-  assert.ok(areas[2].at + size <= M.buffer.byteLength);
-  assert.equal(M.buffer.byteLength, roomBytes(bytes, 3, C));
-  assert.throws(() => room.area(3), /more than the room/);
+  // (an area of 20 classes is a whole number of 16 bytes as it is; one of 169 is not, and is filled up to one)
+  for (const [C, each] of [[20, 5552], [169, 46688]]) {
+    const bytes = 8 * (C * C * r + C * r);
+    const room = loopsRoom({ bytes, areas: 3, classes: C });
+    const first = room.take();
+    const [M, v] = [first(C * C * r), first(C * r)];
+    assert.ok(M.buffer instanceof SharedArrayBuffer && M.buffer === v.buffer, 'one shared memory');
+    assert.deepEqual([M.byteOffset, v.byteOffset], [0, M.byteLength]);
+    assert.ok([...M, ...v].every((x) => Object.is(x, 0)));
+    assert.throws(() => first(1), /larger than their room/);
+    const areas = [0, 1, 2].map((k) => room.area(k));
+    new Float64Array(M.buffer, areas[0].at, 4).fill(7);
+    new Float64Array(M.buffer, 0, bytes / 8).fill(3);
+    const again = room.take()(bytes / 8);
+    assert.equal(again.byteOffset, 0);
+    assert.ok(again.every((x) => Object.is(x, 0)), 'what the first take left is gone, to the last number');
+    assert.deepEqual([...new Float64Array(M.buffer, areas[0].at, 4)], [7, 7, 7, 7], 'an area is no part of it');
+    const size = areas[1].at - areas[0].at;
+    assert.ok(areas[0].at === bytes && areas[2].at - areas[1].at === size && size % 8 === 0);
+    assert.ok(size >= 8 * (2 * C * r + 4 + 2 * C) + 4 * C, 'what a thread writes fits in its area');
+    assert.equal(size, each);
+    assert.ok(areas[2].at + size <= M.buffer.byteLength);
+    assert.equal(M.buffer.byteLength, roomBytes(bytes, 3, C));
+    assert.throws(() => room.area(3), /more than the room/);
+  }
 });
 
 test('a thread whose loops are wrong anywhere they are looked at, or cannot be made, has none; one that is right everywhere does', () => {
@@ -223,8 +226,10 @@ test('on worker threads too, each in its own area; and with threads that have no
   assert.deepEqual(areas, [1, 2, 3].map((k) => had.area(k).at), 'the first area is the coordinator\'s');
   const local = await solvedOn(0, game);
   assert.deepEqual([local.loops, local.sha], [[true], expected], 'no workers');
-  const none = await solvedOn(2, game, inJavaScript);
-  assert.deepEqual([none.loops, none.sha], [[false, false, false], expected]);
+  for (const threads of [0, 2]) {
+    const none = await solvedOn(threads, game, inJavaScript);
+    assert.deepEqual([none.loops, none.sha], [new Array(threads + 1).fill(false), expected], `${threads} workers, no memory`);
+  }
 });
 
 test('a solve on worker threads that is closed, or loses a worker, while the loops run gives no value, and its workers end', async (t) => {
@@ -283,16 +288,27 @@ test('kept factors are read into the same room; ones that are refused leave noth
   const want = factorsWanted({ kind: 'independent', icm: true, families: made.families, rank: r, classes: C20 });
   const key = factorsKey(want, model().identity);
   const bytes = encodeFactors(made.factors, want);
+  // every array of the factors is in the memory of the loops, one after another, and they fill what the estimate counts for them
+  const fillTheRoom = (prep, name) => {
+    const { U, lam, icm } = prep.factors;
+    const arrays = [U, lam, ...icm.mats, ...icm.vals].sort((a, b) => a.byteOffset - b.byteOffset);
+    const { buffer } = prep.loopsArea(0).memory;
+    let at = 0;
+    for (const x of arrays) { assert.ok(x.buffer === buffer && x.byteOffset === at, `${name}: an array at ${x.byteOffset}, not at ${at}`); at += x.byteLength; }
+    assert.equal(at, factorsBytes(want), name);
+  };
+  fillTheRoom(made, 'decomposed');
   const given = prepareSolve(spec, tables, model(), { factors: { key, bytes } });
   assert.equal(given.madeFactors() === null, true, 'they were taken');
-  assert.ok(given.shared.loops !== null && given.factors.U.buffer === given.loopsArea(0).memory.buffer);
+  assert.ok(given.shared.loops !== null);
+  fillTheRoom(given, 'kept');
   assert.equal(shaOf(encodeFactors(given.factors, want)), shaOf(bytes));
   const other = Uint8Array.from(bytes);
   new Float64Array(other.buffer).fill(0.25);
   const again = prepareSolve(spec, tables, model(), { factors: { key, bytes: other } });
   const anew = again.madeFactors();
   assert.deepEqual([anew.key, shaOf(anew.bytes)], [key, shaOf(bytes)]);
-  assert.equal(again.factors.U.buffer, again.loopsArea(0).memory.buffer);
+  fillTheRoom(again, 'decomposed after a refusal');
 });
 
 test('the estimate counts the memory as it is: the factors, an area for this thread and each worker, whole pages', () => {
@@ -305,7 +321,7 @@ test('the estimate counts the memory as it is: the factors, an area for this thr
     assert.equal(shared, arrays.model + arrays.factors + arrays.loops + arrays.Ssym + arrays.eqr + arrays.clip + arrays.orderRows);
     assert.equal(phases.decompose, BASE_BYTES.process + arrays.model + arrays.eqr + arrays.treeObjects + arrays.factors + arrays.loops + arrays.Ssym + arrays.decomposing + arrays.clip + arrays.orderRows);
   }
-  assert.equal(estimatePreflopBytes(spec, tables, descriptorOf(model()), { rank: 15 }).arrays.loops, 0);
+  for (const rank of [15, 20]) assert.equal(estimatePreflopBytes(spec, tables, descriptorOf(model()), { rank }).arrays.loops, 0, `${rank} terms`);
   assert.equal(estimatePreflopBytes(spec, tables, descriptorOf(model()), { exact: true }).arrays.loops, 0);
 });
 

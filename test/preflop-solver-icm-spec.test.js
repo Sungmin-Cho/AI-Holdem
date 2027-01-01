@@ -191,6 +191,7 @@ test('caps: v1 with another hash or other values, a table that is not there and 
   const withCaps = (caps, options) => messageOf(() => resolveSpec({ ...six, tree: { ...six.tree, caps } }, options));
   assert.match(withCaps({ ...six.tree.caps, tableHash: 'c'.repeat(64) }), /^PREFLOP_SPEC_INVALID: .*caps table v1 has another hash/);
   assert.match(withCaps({ ...six.tree.caps, values: [3, 3, 3, 2] }), /^PREFLOP_SPEC_INVALID: .*caps table v1 gives other values/);
+  assert.match(withCaps(null), /^PREFLOP_SPEC_INVALID: /, 'no table is not the table of a spec that names none');
   assert.match(withCaps('icm-v1'), /^PREFLOP_SPEC_INVALID: .*caps table icm-v1 is not known/);
   assert.match(withCaps('five', { capsTable: { id: 'five', rows: [{ seats: [5, 5], caps: [3, 3, 2, 2] }] } }), /^PREFLOP_SPEC_INVALID: .*caps table five has no row for 6 seats/);
   assert.match(withCaps('v1', { capsTable: { id: 'v1', rows: [{ seats: [6, 6], caps: [3, 3, 2, 2] }] } }), /^PREFLOP_SPEC_INVALID: .*needs an id other than v1/);
