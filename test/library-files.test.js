@@ -203,13 +203,13 @@ test('the store is the one the system finds by that name: its gate is asked, its
 test('a library’s file is called one: what ends otherwise, as a folder does or in a stream of another file, is refused wherever it is', async () => {
   const it = setting();
   // (A colon parts a file from a stream of it on Windows: that name would put the library into the folder `study`, which may be the store.)
-  for (const name of ['new', 'new/', 'new\\', 'library.p8lx/', 'library.p8lx\\', 'library.p8lx2', 'drill-session.json', '.p8lx', 'study:backup.p8lx', 'study:.p8lx', 'library.p8lx:more']) {
+  for (const name of ['new', 'new/', 'new\\', 'library.p8lx/', 'library.p8lx\\', 'library.p8lx2', 'library-p8lx', 'drill-session.json', '.p8lx', 'new\\.p8lx', 'study:backup.p8lx', 'study:.p8lx', 'library.p8lx:more']) {
     assert.equal((await errorOf(it.take({ file: `${it.out}/${name}` }))).code, 'LIBRARY_FILE_NAME', name);
   }
   for (const file of ['', '\\\\nas\\backups', 'C:library.p8lx', 'C:\\study:backup.p8lx']) assert.equal((await errorOf(it.take({ file }))).code, 'LIBRARY_FILE_NAME', file);
   assert.deepEqual([it.left(), it.views()], [[], []]);
-  await it.take({ file: `${it.out}/A b.1.P8LX` });
-  assert.deepEqual(it.left(), ['A b.1.P8LX']);
+  for (const name of ['A b.1.P8LX', 'a.p8lx']) await it.take({ file: `${it.out}/${name}` });
+  assert.deepEqual(it.left().sort(), ['A b.1.P8LX', 'a.p8lx']);
 });
 
 test('a place where no file can be put is said to be that, and nothing is left there', async () => {
