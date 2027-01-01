@@ -78,6 +78,7 @@ const CLIENT_ERRORS = new Map([
   ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503],
   ['LAB_TIMEOUT', 504], ['LAB_ICM_INVALID', 400], ['LAB_ICM_LIMIT', 413], ['LAB_FGS_OUT_OF_RANGE', 422], ['LAB_FGS_UNREACHED', 422],
   ['LAB_ANALYSIS_UNSUPPORTED', 409], ['LAB_ANALYSIS_TOO_LARGE', 413], ['LAB_ANALYSIS_NEWER', 409], ['LAB_ANALYSIS_CORRUPT', 409], ['LAB_ANALYSIS_UNAVAILABLE', 503],
+  ['LIBRARY_BUSY', 409], ['LIBRARY_CODE_CHANGED', 409], ['LIBRARY_ITEM_MISSING', 404], ['LIBRARY_SET_MISSING', 409],
   ['PFLAB_INVALID', 400], ['ICM_INVALID', 400], ['PAYOUTS_INVALID', 400], ['PREFLOP_UNSUPPORTED', 422], ['PFLAB_TOO_LARGE', 413], ['PFLAB_TABLE_MISSING', 409], ['PFLAB_TABLE_MISMATCH', 409], ['PFLAB_NOT_READY', 409], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
@@ -151,6 +152,8 @@ const LAB_REASONS = Object.freeze({
   LAB_NOT_FOUND: Object.freeze({ gone: [] }),
   // (#487 PR-C) the solve locks set by hand were to be made from is no longer as the request saw it
   LAB_STALE: Object.freeze({ 'lock-basis': [] }),
+  // (#577) a report over flops that are not all solved: how many of the smallest set are not
+  LIBRARY_SET_MISSING: Object.freeze({ flops: ['missing'] }),
 });
 const saidOf = (name, value) => value === null || Number.isFinite(value) || (name === 'solveBound' && (value === 'about' || value === 'at-least'));
 function labReason(code, error) {
@@ -337,6 +340,9 @@ const LAB_FIELDS = {
   // The analysis of a finished tournament (#545): its run's id is a flop's, named where a flop solve's is.
   'analysis-start': [{ gameId: string(64), replace: anySolveId }, ['gameId']],
   'analysis-stop': [{ solveId: labId }, ['solveId']],
+  // The precomputed library (#577). A flop is named by its cards (`board`): each of its routes is about flops whatever it names.
+  'library-start': [{ bundle: string(32), replace: anySolveId }, ['bundle']],
+  'library-stop': [{}, []],
   // The periods of the trainer record's trends (tools/lab-trainer-log.js TRAINER_PERIODS; a test holds the two equal).
   'trainer-history': [{ period: (value) => ['7d', '30d', 'all'].includes(value) }, ['period']],
 };
@@ -361,6 +367,10 @@ const LAB_THREEWAY_SPOT = [{ ...THREEWAY_SHARED, players: (value) => value === 3
 const LAB_FLOP_FIELDS = new Set(['spotId', 'solveId', 'replace', 'street', 'questionId']);
 // The routes of a tournament's analysis are about flops whatever they name, for flop solves are part of it.
 const LAB_ANALYSIS_ROUTES = new Set(['analyses', 'analysis', 'analysis-run', 'analysis-start', 'analysis-stop']);
+// So are those of the precomputed library, on a service that has one; on any other there are no such routes.
+const LAB_LIBRARY_ROUTES = new Set(['library', 'library-report', 'library-flop', 'library-start', 'library-stop']);
+// What wants the lab's place for a solve, or the machine: from when it has been read the library's batch makes no solver.
+const LAB_COMPUTING_ROUTES = new Set(['solve', 'pushfold-solve', 'preflop-solve', 'analysis-start', 'field-icm', 'fgs']);
 const ANSWER_FIELDS = {
   action: string(16), sizeBb: (value) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1e9,
   sessionId: string(128), questionId: string(256),
@@ -375,7 +385,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
   // #446: the version of the code this process loaded (tools/study-code-version.js), said in the health answer only - never in
   // `health`, which the study service also writes into its descriptor. `startGuard` is called (synchronously) right before a start
   // takes the drill lock, and may throw to refuse it.
-  codeVersion, startGuard } = {}) {
+  codeVersion, startGuard,
+  // #577: the precomputed library of the lab, { store, codeSame() } (tools/library-lab.js serviceLibrary); the study service gives one.
+  labLibrary = null } = {}) {
   if (typeof storeDir !== 'string' || !storeDir || typeof token !== 'string' || !token) {
     throw new TypeError('storeDir and token required');
   }
@@ -401,7 +413,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
       const reader = await library();
       return reader.readReportGame(gameId, { budget: { used: 0, limit: reader.reportReadBytes }, signal });
     } : null,
-    readTerms: replayEnabled ? async (gameId) => (await library()).readTournamentTerms(gameId) : null }));
+    readTerms: replayEnabled ? async (gameId) => (await library()).readTournamentTerms(gameId) : null, library: labLibrary }));
   const handler = async (req, res) => {
     // #586: a check that waited can outlast its client. Nothing is done then in its name, nor a body read whose end was missed.
     const left = (waited) => typeof waited?.then === 'function' && req.socket.destroyed;
@@ -457,9 +469,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // `labAnalysis`: the analysis of a finished tournament, #545, whose hands the replay library reads. 2: its losses of prize
         // money are not always those of chips, which the pages of 1 say they are. `labHandPrizes`: a played tournament hand's spot can be
         // asked for with the prizes, `prizes: true`. `labHandAnte`: so can a hand with a big-blind ante be, `ante: true`, and its lists, `ante=1`.)
-        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, labHandPrizes: _ignoredPrizes, labHandAnte: _ignoredAnte, ...inherited } = health.capabilities ?? {};
+        const { solverLab: _ignored, pushFoldLab: _ignoredPushFold, labViews: _ignoredViews, labAnalysis: _ignoredAnalysis, labHandPrizes: _ignoredPrizes, labHandAnte: _ignoredAnte, labLibrary: _ignoredLibrary, ...inherited } = health.capabilities ?? {};
         sendJson(res, 200, { ok: true, protocolVersion: 1, ...health, ...(typeof codeVersion === 'string' && /^[0-9a-f]{16}$/.test(codeVersion) ? { studyCodeVersion: codeVersion } : {}), capabilities: { ...inherited, study: true, playReport: 1, ...(replayEnabled ? { replayLibrary: 1 } : {}), ...(labOffered ? { solverLab: 1, pushFoldLab: 1, labViews: 1 } : {}),
-          ...(labOffered && replayEnabled ? { labAnalysis: 2, labHandPrizes: 1, labHandAnte: 1 } : {}) } }); return;
+          ...(labOffered && replayEnabled ? { labAnalysis: 2, labHandPrizes: 1, labHandAnte: 1 } : {}), ...(labOffered && labLibrary ? { labLibrary: 1 } : {}) } }); return;
       }
       if (url.pathname === '/api/lab' || url.pathname.startsWith('/api/lab/')) {
         if (!labOffered) fail('NOT_FOUND');
@@ -472,7 +484,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
         // request says which spot or solve it is about, or whose place it asks for; anywhere else it is a form no route has,
         // refused before anything is done.
         const query = [...url.searchParams];
-        const named = LAB_ANALYSIS_ROUTES.has(route) || saysFlop(query) || (req.method === 'GET' && asksSolve(route, query));
+        const ofLibrary = LAB_LIBRARY_ROUTES.has(route);
+        const named = LAB_ANALYSIS_ROUTES.has(route) || (ofLibrary && labLibrary !== null) || saysFlop(query) || (req.method === 'GET' && asksSolve(route, query));
         send.flop = named;
         const tell = (payload) => { if (!send.flop) send(payload); };
         const nowhereElse = (fields) => { if (saysFlop(fields)) fail('USAGE'); };
@@ -485,8 +498,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           if (!send.flop) return;
           const service = labOf();
           service.arrive(send);
-          if (route !== 'stop' && route !== 'analysis-stop') await service.enter(send);
+          if (route !== 'stop' && route !== 'analysis-stop' && route !== 'library-stop') await service.enter(send);
         };
+        let settled = null;
         try {
           if (req.method === 'GET') {
             await enter();
@@ -540,11 +554,22 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
               if (!labId(id)) fail('USAGE');
               await labOf().analysisRun(id, send); return;
             }
+            if (ofLibrary && labLibrary) {
+              const only = (...keys) => (query.length === keys.length ? keys.map(one) : fail('USAGE'));
+              if (route === 'library') { only(); await labOf().library(send); return; }
+              if (route === 'library-flop') { const [config, board] = only('config', 'board'); await labOf().libraryFlop({ config, board }, send); return; }
+              if (route === 'library-report') {
+                // (`most`: over a set of so many flops at the most, to set beside another configuration's.)
+                const [config, most = null] = url.searchParams.has('most') ? only('config', 'most') : only('config');
+                if (most !== null && !/^[1-9][0-9]{0,3}$/.test(most)) fail('USAGE');
+                await labOf().libraryReport({ config, ...(most === null ? {} : { most: Number(most) }) }, send); return;
+              }
+            }
             fail('NOT_FOUND');
           }
           // A method or route no lab request has: a flop named in its query is a form no route has (USAGE, as a GET's), told
           // inside the gate by the catch below; its body is not read (no route reads one).
-          if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route)) { nowhereElse(query); fail('NOT_FOUND'); }
+          if (req.method !== 'POST' || !Object.hasOwn(LAB_FIELDS, route) || (ofLibrary && !labLibrary)) { nowhereElse(query); fail('NOT_FOUND'); }
           // (A body that cannot be read is refused as it is, whatever else the request says.)
           send.flop = false;
           const read = await readJson(req, res); if (read === undefined) return;
@@ -555,6 +580,9 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // said of it, before it is looked at. (Another route's `players` are not those of a spot.)
           const ofPlayers = (route === 'spot' || route === 'spot-edit') && fields.some(([key]) => key === 'players');
           if (ofPlayers) send.flop = true;
+          // (Of a service with a library the first request makes the lab here: it may wait at the gate, and a batch be started meanwhile.
+          // One that is closing makes none.)
+          if (LAB_COMPUTING_ROUTES.has(route)) settled = (labLibrary && !disposed ? labOf() : lab)?.expect?.() ?? null;
           await enter();
           const body = objectBody(read);
           nowhereElse(query);
@@ -591,6 +619,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           else if (route === 'stop') tell({ solve: await service.stop(body.solveId, send) });
           else if (route === 'analysis-start') await service.analysisStart(body, send);
           else if (route === 'analysis-stop') await service.analysisStop(body.solveId, send);
+          else if (route === 'library-start') await service.libraryStart(body, send);
+          else if (route === 'library-stop') await service.libraryStop(send);
           else if (route === 'spot') await service.spot(body, send);
           else if (route === 'hand-spot') await service.handSpot(body, send);
           else if (route === 'spot-edit') await service.editSpot(body, send);
@@ -603,7 +633,7 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
           // (A listener that is closing has no lab, so no gate: whether a run is open cannot be known.)
           if (disposed) fail('STUDY_BUSY');
           await labOf().refuse(error, send);
-        }
+        } finally { settled?.(); }
         return;
       }
       if (url.pathname === '/api/replays' || url.pathname.startsWith('/api/replays/')) {
@@ -682,6 +712,8 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
   handler.working = () => lab?.working() === true;
   /** Ends what the handler started on its own: the lab's worker and timers. */
   handler.dispose = async () => { disposed = true; await lab?.dispose(); };
+  /** Whether the service is needed for the library's sake, though nobody asks it anything (#577). */
+  handler.libraryNeeded = () => lab?.libraryNeeded?.() ?? false;
   return handler;
 }
 
@@ -706,7 +738,7 @@ export async function startDrillServer({ port = 0, ...options } = {}) {
   };
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, '127.0.0.1', () => resolve({ server, port: server.address().port, token: options.token, close, closeListener, working: handler.working }));
+    server.listen(port, '127.0.0.1', () => resolve({ server, port: server.address().port, token: options.token, close, closeListener, working: handler.working, libraryNeeded: handler.libraryNeeded }));
   });
 }
 const isDirect = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

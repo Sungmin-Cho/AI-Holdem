@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireOwnedLock, releaseOwnedLock, ownedIdentityStatus, ownedProcessStartTime, parseOwnedLockIdentity, isReclaimAsideName, isDeadReclaimAsideName, sweepDeadReclaimAsides, DELETE_PENDING_WAIT_MS } from '../engine/state.js';
 import { startDrillServer } from './drill-server.js';
+import { serviceLibrary } from './library-lab.js';
 import { restartGuard } from './drill-cli.js';
 import { studyCodeVersion, studyVersionState, STUDY_CODE_VERSION } from './study-code-version.js';
 import { lstatExact, fstatExact, plainIdOf } from '../shared/exact-stat.js';
@@ -888,7 +889,7 @@ function optionsForChild(options) {
   if (options.port !== undefined && options.port !== 0) throw new TypeError('study port must be 0');
   const testOptions = options.testOptions ?? {};
   if (!testOptions || typeof testOptions !== 'object' || Array.isArray(testOptions)
-    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents','lockDirectoryError','codeVersion','restartHoldFile','releaseHoldFile','disposeHoldFile','lockFault','unwatchedWorkMs','settleReads'].includes(key))) throw new TypeError('invalid study test options');
+    || Object.keys(testOptions).some((key) => !['idleTimeoutMs','checkpointMs','publishDelayMs','reclaimHoldFile','clearHoldFile','closeFailure','noteParents','lockDirectoryError','codeVersion','restartHoldFile','releaseHoldFile','disposeHoldFile','lockFault','unwatchedWorkMs','settleReads','libraryDir'].includes(key))) throw new TypeError('invalid study test options');
   const idleTimeoutMs = testOptions.idleTimeoutMs ?? 10 * 60 * 1000;
   const checkpointMs = testOptions.checkpointMs ?? 1000;
   // #256 test seam: hold the first descriptor publish, so a client provably meets the new
@@ -936,6 +937,9 @@ function optionsForChild(options) {
   const { unwatchedWorkMs } = testOptions;
   if (unwatchedWorkMs !== undefined && (!Number.isSafeInteger(unwatchedWorkMs) || unwatchedWorkMs < 1 || unwatchedWorkMs > UNWATCHED_WORK_MS)) throw new TypeError('invalid study test options');
   if (noteParents !== undefined && noteParents !== false && noteParents !== true) throw new TypeError('invalid study test options');
+  // #577 test seam (`libraryDir`): the folder of the precomputed library, instead of the user's. Carried to the child only when set.
+  const { libraryDir } = testOptions;
+  if (libraryDir !== undefined && (typeof libraryDir !== 'string' || !path.isAbsolute(libraryDir))) throw new TypeError('invalid study test options');
   if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 100 || idleTimeoutMs > 600000
     || !Number.isSafeInteger(checkpointMs) || checkpointMs < 25 || checkpointMs > 1000
     || !Number.isSafeInteger(publishDelayMs) || publishDelayMs < 0 || publishDelayMs > 5000
@@ -943,7 +947,7 @@ function optionsForChild(options) {
     || (clearHoldFile !== undefined && (typeof clearHoldFile !== 'string' || !path.isAbsolute(clearHoldFile)))) throw new TypeError('invalid study lifetime');
   return { idleTimeoutMs, checkpointMs, ...(publishDelayMs && { publishDelayMs }), ...(reclaimHoldFile && { reclaimHoldFile }), ...(clearHoldFile && { clearHoldFile }),
     ...(closeFailure && { closeFailure }), ...(noteParents && { noteParents }), ...(lockDirectoryError && { lockDirectoryError }),
-    ...(codeVersion !== undefined && { codeVersion }), ...(restartHoldFile && { restartHoldFile }), ...(releaseHoldFile && { releaseHoldFile }), ...(disposeHoldFile && { disposeHoldFile }), ...(lockFault && { lockFault }), ...(settleReads && { settleReads }), ...(unwatchedWorkMs && { unwatchedWorkMs }) };
+    ...(codeVersion !== undefined && { codeVersion }), ...(restartHoldFile && { restartHoldFile }), ...(releaseHoldFile && { releaseHoldFile }), ...(disposeHoldFile && { disposeHoldFile }), ...(lockFault && { lockFault }), ...(settleReads && { settleReads }), ...(unwatchedWorkMs && { unwatchedWorkMs }), ...(libraryDir && { libraryDir }) };
 }
 
 // #306: on Windows a name deleted while another process reads it stays pending — before libuv 1.49
@@ -1510,6 +1514,8 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
   let restartCommitted = false;
   // The version of the code this process loaded, computed once now and said in the health answer from here on.
   const codeVersion = config.codeVersion === false ? null : (config.codeVersion ?? studyCodeVersion());
+  // The precomputed library (#577), with what the code of this process looked like as it was noted, now.
+  const labLibrary = serviceLibrary({ storeDir: ctx.root, dir: config.libraryDir });
   const parents = new Map();
   // #384: the lines the test option `noteParents` asks for; none without it.
   const parentNotes = config.noteParents ? {
@@ -1615,6 +1621,9 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
             catch (error) { if (momentsOf === 'win32' && ['EPERM', 'EBUSY'].includes(error?.code)) failFs(error); throw error; }
           }
           const liveParent = checkParents(parents, () => readLock(ctx, true), parentNotes);
+          // (A bundle of the library that is being solved is a use of the service, though nobody asks it anything. It takes hours: the bound
+          // on work nobody watches would cut it short. What it waits for a game is bounded by the library itself.)
+          if (server.libraryNeeded()) idle.asked();
           due = idle.due({ parent: liveParent || hadLiveParent, working: server.working() });
           hadLiveParent = liveParent;
         });
@@ -1636,7 +1645,7 @@ async function runService(storeDir, config, expectedStore, expectedTraining) {
     const drillToken = randomBytes(32).toString('hex'), controlToken = randomBytes(32).toString('hex');
     instanceId = randomUUID();
     const health = { pid: own.pid, startTime: own.startTime, instanceId, storeIdentity: ctx.storeIdentity };
-    server = await startDrillServer({ storeDir: ctx.root, token: drillToken, health, codeVersion: codeVersion ?? undefined,
+    server = await startDrillServer({ storeDir: ctx.root, token: drillToken, health, codeVersion: codeVersion ?? undefined, labLibrary,
       startGuard() { if (restartCommitted) throw Object.assign(new Error('STUDY_RESTARTING'), { code: 'STUDY_RESTARTING' }); },
       beforeRequest: () => check.admit(),
       proof: () => { check.proveNow(); },

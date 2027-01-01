@@ -25,9 +25,9 @@ const over = (state, code) => Object.assign(new Error(code), { over: { state, co
  *   measuring()  'open', 'clear' or 'unknown', of a measurement run
  *   codeSame()   whether the code on the disk is the service's (tools/library-code.js)
  * free, playing, measuring and codeSame throw nothing. Returns
- *   status()     { state, code, waiting, done, total, skipped: [{ config, items, needed, limit }], failed, leftMs, basis, solving }
+ *   status()     { state, code, waiting, done, solved, total, skipped: [{ config, items, needed, limit }], failed, leftMs, basis, solving }
  *                `state` running | waiting (`waiting`: locked, game, place) | done | stopped (`code`: USER, CODE_CHANGED) | failed (`code`: SOLVER, STUCK,
- *                DISK, FULL); `done` counts the items that are there. No flop and no value is told.
+ *                DISK, FULL); `done` counts the items that are there, `solved` those it solved itself. No flop and no value is told.
  *   wanted()     something of the user's needs the place: its child is told to go now. Whoever asked waits for the child's end.
  *   stop()       ends it for the user. Resolves as `ended` does.
  *   ended        resolves with the last status, always
@@ -114,6 +114,8 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
       const begun = clock.now();
       const result = await attempt(item, admitted, held.worker);
       try { await held.release(); } catch { throw over('failed', 'STUCK'); }
+      // (Something of the user's may have waited for that child, too: it begins before the folder is looked through.)
+      await new Promise((resolve) => { setImmediate(resolve); });
       goOn();
       if (result.ended) continue; // what it gave way to is waited for there
       if (result.failed) { fail(); return; }
@@ -129,6 +131,12 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
     }
   }
   async function run() {
+    // (It is begun inside the lab's gate, which waits for nothing: what is in the way is told at once, and the folder is looked
+    // through once the gate has been left.)
+    waiting = obstacle();
+    if (waiting !== null) state = 'waiting';
+    await new Promise((resolve) => { setImmediate(resolve); });
+    goOn();
     if (!store.makeRoom({ keep, incoming: 0 })) throw over('failed', 'FULL');
     for (const item of items) {
       await bring(item);
@@ -143,7 +151,7 @@ export function startLibraryBatch({ items, store, place, playing, measuring, cod
     const past = done + failed + [...skipped.values()].reduce((sum, { items: count }) => sum + count, 0);
     const work = items.slice(past).reduce((sum, item) => sum + item.work, 0);
     const measured = spent.items >= limits.basisAfter;
-    return { state, code, waiting, done, total: items.length, skipped: [...skipped.values()], failed,
+    return { state, code, waiting, done, solved: spent.items, total: items.length, skipped: [...skipped.values()], failed,
       leftMs: Math.round(measured ? work * spent.ms / spent.work : work * 1000), basis: measured ? 'measured' : 'reference', solving: giveWay !== null };
   }
   const ended = run().then(() => ({ state: 'done', code: null }), (error) => error.over ?? { state: 'failed', code: 'SOLVER' }).then((last) => {

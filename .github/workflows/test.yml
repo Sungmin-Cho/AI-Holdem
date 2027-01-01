@@ -366,6 +366,9 @@ jobs:
       # #545: a finished heads-up tournament of three hands, analysed on the lab's own tab (push/fold solves, seconds).
       - name: Tournament analysis browser journey
         run: node test/browser/lab-analysis-journey.mjs --out-dir output/playwright/ui-journey/lab-analysis
+      # #577: the precomputed library's tab, over made-up items and one flop that is solved (seconds, 0.3 GB).
+      - name: Precomputed library browser journey
+        run: node test/browser/lab-library-journey.mjs --out-dir output/playwright/ui-journey/lab-library
       # #487 PR-C: a node of a river solve locked by hand and solved again, and an opponent's counts from a played game.
       - name: Solver lab lock browser journey
         run: node test/browser/lab-lock-journey.mjs --out-dir output/playwright/ui-journey/lab-lock
