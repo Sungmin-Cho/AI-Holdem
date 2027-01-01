@@ -1513,10 +1513,23 @@ test('#606 a file missing while its writer renames over it is a retry once it is
   const long = fakeClock(() => { if (long.now() === 250) fs.renameSync(state + suffix, state); });
   await rejectCode(read(long).readHand(game.gameId, 2), 'REPLAY_BUSY');
   assert.equal(long.now(), 250);
-  // An archive is written once: one missing at the first look is not waited for, whatever stands beside it.
+  // A hand archive is not written over at every step: one missing at the first look is not waited for, whatever
+  // stands beside it.
   const older = gap(handPath(game.dir, 1), suffix);
   await rejectCode(read(older).readHand(game.gameId, 1), 'REPLAY_UNAVAILABLE');
   assert.equal(older.waits, 0);
+  // Its first recheck counts all the same: back by then, it is a retry without a wait.
+  let misses = 1;
+  const once = fakeClock();
+  const archive = (file) => { if (file.endsWith('hand-0001.json') && misses > 0) { misses -= 1; throw enoent(); } return fs.lstatSync(file); };
+  await rejectCode(read(once, { lstat: archive }).readHand(game.gameId, 1), 'REPLAY_BUSY');
+  assert.equal(once.waits, 0);
+  // The catalogue saw state.json as an inode with no link, and the name is then missing for some looks: it was
+  // there a moment ago, so it is waited for without a temporary beside it.
+  const seen = fakeClock();
+  const catalogued = stateLooks([unlinked, missing, missing, missing, missing]);
+  const [listed] = await read(seen, { lstat: catalogued }).listReportGames({ budget: scanBudget() });
+  assert.deepEqual([listed.code, seen.waits], ['REPLAY_BUSY', 2]);
   // The newest hand is also in the state, so a gap at its archive answers in full, without waiting.
   const newest = gap(handPath(game.dir, 2), suffix);
   assert.equal((await read(newest).readHand(game.gameId, 2)).handNo, 2);
@@ -1528,7 +1541,8 @@ test('#606 a file that is gone at the look after its read is a retry only if it 
   const game = buildGame(store, { hands: 2, seed: 607 });
   // The refusal #606 failed with: the bytes are read, and the name answers ENOENT at the next looks. No
   // temporary file is there: a file seen a moment ago is waited for anyway. `open` 'ENOENT': the open misses too.
-  const goneAfterSeen = (fileName, misses, { stale = false, open = null } = {}) => {
+  // `replaced`: the name comes back as another file of another size, as after a writer's rename.
+  const goneAfterSeen = (fileName, misses, { stale = false, open = null, replaced = false } = {}) => {
     let opened = false;
     let left = misses;
     return {
@@ -1537,6 +1551,11 @@ test('#606 a file that is gone at the look after its read is a retry only if it 
         if (opened && path.basename(file) === fileName) {
           if (stale) { stale = false; const stat = fs.lstatSync(file); return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { nlink: 0 }); }
           if (left > 0) { left -= 1; throw enoent(); }
+          if (replaced) {
+            replaced = false;
+            fs.writeFileSync(`${file}.next`, `${fs.readFileSync(file)}\n`);
+            fs.renameSync(`${file}.next`, file);
+          }
         }
         return fs.lstatSync(file);
       },
@@ -1550,7 +1569,8 @@ test('#606 a file that is gone at the look after its read is a retry only if it 
       },
     };
   };
-  for (const [fileName, options] of [[STATE_FILE, {}], [STATE_FILE, { stale: true }], [STATE_FILE, { open: 'ENOENT' }], ['hand-0001.json', {}], ['hand-0002.json', {}]]) {
+  for (const [fileName, options] of [[STATE_FILE, {}], [STATE_FILE, { stale: true }], [STATE_FILE, { open: 'ENOENT' }], ['hand-0001.json', {}], ['hand-0002.json', {}],
+    [STATE_FILE, { replaced: true }], ['hand-0001.json', { replaced: true }]]) {
     const handNo = fileName === 'hand-0001.json' ? 1 : 2;
     await rejectCode(library(store, goneAfterSeen(fileName, 3, options)).lib.readHand(game.gameId, handNo), 'REPLAY_BUSY');
     const never = goneAfterSeen(fileName, Infinity, options);
@@ -1615,6 +1635,11 @@ test('#606 a missing file stays a refusal: none coming, a dead writer\'s tempora
   const other = path.join(game.dir, 'other.json');
   fs.writeFileSync(other, kept);
   if (HARDLINKS) await refused(gap(state, suffix, () => fs.linkSync(other, state)), 3);
+  // A symbolic link or a pipe at the name is not the file back either (the looks are made to show them).
+  for (const odd of [{ isFile: () => false, isSymbolicLink: () => true }, { isFile: () => false, isFIFO: () => true }]) {
+    const shown = (file) => Object.assign(fs.lstatSync(file), odd);
+    await rejectCode(library(store, { clock: fakeClock(), lstat: stateLooks([missing, missing], shown) }).lib.readHand(game.gameId, 2), 'REPLAY_UNAVAILABLE');
+  }
   // The file that appears is in another directory than the one the read started in.
   const aside = `${game.dir}-aside`;
   await refused(gap(state, suffix, () => {
