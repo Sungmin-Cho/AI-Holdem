@@ -1119,6 +1119,34 @@ test('#504 one hand\'s stuck machine row does not keep another hand\'s annotatio
   assertEverythingPublished(gameDir);
 });
 
+test('#504 a final flush that could not send the one annotation it may still says how many wait for their row', { timeout: 120_000 }, async (t) => {
+  const gameDir = tmpGame();
+  // Hand 2's row is never taken and no annotation is: the first look leaves both to the settlement, and the second holds
+  // hand 2's and fails to send hand 1's.
+  const publisher = writeHoldPublisher(gameDir, { failHand: 2, failTimes: 1_000, failAnnotationTimes: 1_000 });
+  const logs = [];
+  const secondHand = handGate(2);
+  const explain = (evaluation) => {
+    if (/^d-1-/.test(evaluation?.decisionId ?? '')) secondHand.release('hand-1-explainer');
+    return handleOf(VALID_EXPLAIN);
+  };
+  const loop = holdLoop(gameDir, { publisher, logs, gates: [secondHand], explain });
+  t.after(() => secondHand.release('cleanup'));
+  t.after(() => loop.requestStop().catch(() => {}));
+  await startHoldGame(loop, gameDir, 2);
+  const { running } = await playUntil(loop, gameDir, { timeoutMs: 90_000, until: RUN_ENDED, observeRun: true });
+  const outcome = await running.then((state) => ({ state }), (error) => ({ error }));
+
+  assertNoRefusal(logs, outcome);
+  const last = logs.slice(logs.findIndex((row) => row.event === 'finalize-cutoff'))
+    .filter((row) => ['training-annotation-held', 'training-annotation-publish-error'].includes(row.event))
+    .map((row) => row.rows ?? row.code);
+  assert.deepEqual(last, [2, 'LOCK_TIMEOUT', 1]);
+  const notices = (readJson(path.join(gameDir, 'loop-state.json')).notices ?? []).filter((text) => text.includes('publish held'));
+  assert.deepEqual(notices, ['training annotation publish held: MACHINE_ROW_UNPUBLISHED (1)'], 'the last judgment, not the first');
+  assert.equal(Object.keys(createTrainingControl().loadAuthority(gameDir).annotationQueue).length, 2, 'neither is lost');
+});
+
 test('#504 the final flush settles the machine side before it sends any annotation past a stuck row', { timeout: 120_000 }, async (t) => {
   const gameDir = tmpGame();
   // Hand 1's row is published and its annotation could go; hand 2's row is refused until the settlement. No annotation is
@@ -1669,6 +1697,69 @@ test('#478 time left after the result-wait cutoff is time for the final flush: i
   const relay = readJson(path.join(gameDir, 'ui-snapshot.json'));
   assert.equal(relay.training.length, 1);
   assert.ok(JSON.stringify(relay.trainingAnnotations ?? {}).includes(relay.training[0].evaluationId), 'the relay holds the row and its annotation');
+});
+
+// The waiver's final flush with two annotations that travel one at a time (as after a refusal of a body they shared),
+// behind a row the publisher refuses until the first look has held both. `onQueued` hears how many are still queued each
+// time the loop reads its clock once the row can go: the flush reads it before every envelope.
+async function waiverWithTwoEnvelopes(t, onQueued) {
+  let gameDir = null;
+  let skewNs = 0n;
+  let held = false;
+  let stop = null;
+  const queued = () => Object.keys(createTrainingControl().loadAuthority(gameDir)?.annotationQueue ?? {}).length;
+  const setup = await waiverWithOwedRow(t, ({ publisher, logs }) => ({
+    monotonicNs: () => {
+      if (held) onQueued(queued(), { stop, expire: () => { skewNs = 3_600_000_000_000n; } });
+      return process.hrtime.bigint() + skewNs;
+    },
+    log: (record) => {
+      logs.push(record);
+      if (record.event === 'training-annotation-held' && !held) { publisher.release(); held = true; }
+    },
+  }));
+  gameDir = setup.gameDir;
+  stop = () => { setup.loop.requestStop().catch(() => {}); };
+  const { tc } = setup;
+  const state = readJson(path.join(gameDir, 'loop-state.json'));
+  const { gameEpoch } = tc.loadAuthority(gameDir);
+  const second = cannedEvaluation('d-1-preflop-90', gameEpoch);
+  await tc.acceptEvaluations(gameDir, { gameEpoch, owner: state.ownerSessionId, handNo: 1, evaluations: [second] });
+  assert.equal((await tc.sealAnnotation(gameDir, second.evaluationId, 'explanation', VALID_EXPLAIN)).ok, true);
+  const file = path.join(gameDir, 'training', '.training-authority.json');
+  const auth = readJson(file);
+  for (const fields of Object.values(auth.annotationQueue)) fields.explanation.solo = true;
+  fs.writeFileSync(file, JSON.stringify(auth));
+  assert.equal(queued(), 2);
+  const sent = () => setup.publisher.entries().filter((row) => row.kind === 'annotation').map((row) => [row.ids.length, row.answer]);
+  const notices = () => (readJson(path.join(gameDir, 'loop-state.json')).notices ?? []).filter((text) => text.includes('publish held'));
+  return { ...setup, queued, sent, notices };
+}
+
+test('#504 a stop requested while the final flush is sending starts no publisher for the next envelope, and what is left is said', { timeout: 120_000 }, async (t) => {
+  let stopped = false;
+  const { loop, sent, queued, notices } = await waiverWithTwoEnvelopes(t, (left, { stop }) => {
+    if (left === 1 && !stopped) { stopped = true; stop(); }
+  });
+  await loop.run().catch(() => {});
+  assert.equal(stopped, true, 'the stop came once the first envelope was marked');
+  assert.deepEqual(sent(), [[1, 'ok']]);
+  assert.equal(queued(), 1);
+  assert.deepEqual(notices(), ['training annotation publish held: MACHINE_ROW_UNPUBLISHED (1)']);
+});
+
+test('#504 a final flush whose time runs out just after its last envelope was marked says nothing stayed behind', { timeout: 120_000 }, async (t) => {
+  let expired = false;
+  const { gameDir, loop, sent, queued, notices } = await waiverWithTwoEnvelopes(t, (left, { expire }) => {
+    if (left === 0 && !expired) { expired = true; expire(); }
+  });
+  await loop.run();
+  assert.equal(expired, true, 'the time was gone before the flush asked again');
+  assert.deepEqual(sent(), [[1, 'ok'], [1, 'ok']]);
+  assert.equal(queued(), 0);
+  assert.deepEqual(notices(), []);
+  const waiver = readJson(path.join(gameDir, 'loop-state.json')).reviewWaiver;
+  assert.equal(waiver.failedSteps.some((step) => step.startsWith('annotations:')), false, JSON.stringify(waiver));
 });
 
 test('#478 when the finalization\'s time is already gone at the final flush\'s first look, the flush looks at nothing, holds nothing and sends nothing', { timeout: 120_000 }, async (t) => {

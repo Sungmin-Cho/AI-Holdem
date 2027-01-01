@@ -591,13 +591,14 @@ test('#478 the two places that close a finalization run the one list, handed the
 });
 
 // The last annotation flush of a game.
-function finalFlush(outcomes, { settle = async () => {}, stopped = () => false } = {}) {
+function finalFlush(outcomes, { settle = async () => {}, stopped = () => false, waiting } = {}) {
   const calls = [];
   const notices = [];
   const run = annotationFlushAtFinalization({
     flush: async () => { calls.push('flush'); return outcomes.shift() ?? null; },
     settle: async () => { calls.push('settle'); return settle(); },
     stopped: () => stopped(calls),
+    ...(waiting ? { waiting } : {}),
     notice: (text) => notices.push(text),
   });
   return { run, calls, notices };
@@ -692,13 +693,29 @@ test('#478 a second look that judged something is believed, whatever the time', 
 
 test('#504 the first look leaves everything behind a stuck row to the settlement; the second sends what it can', async () => {
   const asked = [];
+  const stopped = () => false;
   const run = annotationFlushAtFinalization({
     flush: async (options) => { asked.push(options ?? null); return HELD(); },
     settle: async () => { asked.push('settle'); },
+    stopped,
     notice: () => {},
   });
   await run();
-  assert.deepEqual(asked, [{ rowsFirst: true }, 'settle', null]);
+  assert.deepEqual(asked, [{ rowsFirst: true }, 'settle', { shouldStop: stopped }]);
+});
+
+test('#504 a second look cut short says what is still queued, and nothing when everything went', async () => {
+  const cut = async (second, left) => {
+    const done = finalFlush([HELD(3), second], { stopped: secondLookTimeGone, waiting: () => left });
+    return [await done.run(), done.notices];
+  };
+  const said = (rows) => [`training annotation publish held: MACHINE_ROW_UNPUBLISHED (${rows})`];
+  assert.deepEqual(await cut(null, 0), [null, []], 'the last envelope went and was marked before the time was gone');
+  assert.deepEqual(await cut(null, 1), [HELD(3), said(1)], 'stopped between two envelopes: what is left is said');
+  assert.deepEqual(await cut(null, null), [HELD(3), said(3)], 'a queue that cannot be read takes nothing back');
+  assert.deepEqual(await cut(HELD(1), 2), [HELD(1), said(2)], 'one waits for its row, another was not reached');
+  const inTime = finalFlush([HELD(3), HELD(1)], { waiting: () => assert.fail('a look that was not cut short is believed as it is') });
+  assert.deepEqual([await inTime.run(), inTime.notices], [HELD(1), said(1)]);
 });
 
 test('#504 a flush that failed after it held something back still says what it held', async () => {

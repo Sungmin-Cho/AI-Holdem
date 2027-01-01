@@ -1231,10 +1231,12 @@ function heldIn(outcome, before = null) {
 // second look then sends what it can (#504). What it latches
 // is the machine publisher's halt alone (the annotation flush still runs), and what the relay took
 // before it failed releases the hold at the second look. Out of time (`stopped`: the finalization's
-// deadline, or a stop request), the first look is the last one — and a second look that says nothing
-// once the time is gone may have been stopped before it judged anything, so the first look's word
-// stands. What is still held then stays queued, and the game says so.
-export function annotationFlushAtFinalization({ flush, settle, stopped = () => false, notice }) {
+// deadline, or a stop request), the first look is the last one, and a second look starts no further
+// publisher. One that says nothing once the time is gone was stopped before it judged anything, between
+// two envelopes, or after the last one went: what is still queued (`waiting`, null when that cannot be
+// read) tells which. Nothing left is nothing to say; otherwise the first look's word stands, for what is
+// left. What is still held then stays queued, and the game says so.
+export function annotationFlushAtFinalization({ flush, settle, stopped = () => false, waiting = () => null, notice }) {
   return async () => {
     let outcome = await flush({ rowsFirst: true });
     let held = heldIn(outcome);
@@ -1243,11 +1245,14 @@ export function annotationFlushAtFinalization({ flush, settle, stopped = () => f
         await settle();
       } catch { /* the next look judges what the settlement did */ }
       if (!stopped()) {
-        const second = await flush();
-        if (second !== null || !stopped()) {
+        const second = await flush({ shouldStop: stopped });
+        const cut = stopped();
+        const left = cut ? waiting() : null;
+        if (second !== null || !cut || left === 0) {
           outcome = second;
-          held = heldIn(second, held);
+          held = left === 0 ? null : heldIn(second, held);
         }
+        if (held && left !== null) held = { ...held, rows: left };
       }
     }
     if (held) notice(`training annotation publish held: ${held.reason}${held.rows > 0 ? ` (${held.rows})` : ''}`);
@@ -2905,7 +2910,8 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       }
       throw codedError('SERVER_START_TIMEOUT', '서버 health 확인 시간이 초과됐습니다.');
     } finally {
-      // The caller closes the pin it lent. The one opened for a new relay above is closed here, whoever lent the first.
+      // A lent pin is the caller's to close (a replacement above closed it already, and closing twice does nothing).
+      // The one opened for a new relay is closed here.
       if (pin !== providedPin) closeServerLockPin(pin);
     }
   };
@@ -4155,7 +4161,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
 
   // Answers null (everything queued went), `{ error: <reason>, rows }` (this much stayed behind, whatever else went), or
   // `{ error: <code>, held }` when a publish failed, with what the flush's last judgment held back.
-  const flushAnnotationPublish = async ({ rowsFirst = false } = {}) => {
+  const flushAnnotationPublish = async ({ rowsFirst = false, shouldStop = () => false } = {}) => {
     if (!trainingOn) return null;
     if (annotationPublishHalt) return { error: annotationPublishHalt, skipped: true };
     const loop = readLoopState();
@@ -4165,7 +4171,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
       await flushAnnotationEnvelope(root, {
         gameEpoch: loop?.gameEpoch,
         storeDir,
-        shouldStop: publishStopped,
+        shouldStop: () => publishStopped() || shouldStop(),
         hold: (read) => { held = annotationHold(read, { rowsFirst }); return held; },
         executePublish,
         retirePending: settleRejectedPendingAnnotation,
@@ -4222,6 +4228,13 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     settle: flushTrainingPublish,
     // Out of time: the deadline, or a stop requested meanwhile (neither starts another publisher).
     stopped: () => publishStopped() || stopRequested,
+    waiting: () => {
+      try {
+        return annotationsToSend(createTrainingControl().loadAuthority(root)).length;
+      } catch {
+        return null;
+      }
+    },
     notice: (text) => appendNotice(text),
   });
 
