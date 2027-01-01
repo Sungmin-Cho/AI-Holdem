@@ -3,7 +3,7 @@
 //   node tools/solver-library.js plan        what each bundle holds, how long it may take and what this machine allows
 //   node tools/solver-library.js status      where the library is on this machine, what it takes and what of each bundle is there
 //   node tools/solver-library.js verify      whether what is there is whole; `verify <file>` looks at a file as `import` would
-//   node tools/solver-library.js export <bundle | all> <file> '/abs/store'   writes what is solved to a file, through the gate of that store
+//   node tools/solver-library.js export <bundle | all> <file>.p8lx '/abs/store'   writes what is solved to a file, through the gate of that store
 //   node tools/solver-library.js import <file>   keeps such a file beside what this machine solved
 //   node tools/solver-library.js flop-sets   prints training/solver/library/flop-sets.js, picked anew (it is committed)
 //
@@ -73,6 +73,7 @@ const FAULTS = {
   LIBRARY_NOT_WRITTEN: '라이브러리 폴더에 쓰지 못했습니다. 디스크의 빈 자리와 권한을 확인해 주세요.',
   LIBRARY_NO_BUNDLE: '그런 묶음이 없습니다. `plan`이 묶음의 이름을 보여 줍니다. 모두 내보내려면 all이라고 적어 주세요.',
   LIBRARY_NO_STORE: '학습실을 연 적이 있는 store의 절대 경로를 적어 주세요.',
+  LIBRARY_FILE_NAME: '파일의 이름은 .p8lx로 끝나야 하고 이름에 `:`을 쓸 수 없습니다.',
   LIBRARY_FILE_EXISTS: '그 이름의 파일이 이미 있습니다. 덮어쓰지 않습니다.',
   LIBRARY_FILE_IN_STORE: '게임 기록이 있는 store나 라이브러리 폴더 안에는 쓰지 않습니다. 다른 폴더를 적어 주세요.',
   LIBRARY_EMPTY: '그 묶음에 푼 것이 없습니다.',
@@ -110,7 +111,7 @@ export async function filesLines(command, args, { dir } = {}) {
 }
 
 const USAGE = `usage: node tools/solver-library.js plan | status | verify [<file>] | flop-sets
-       node tools/solver-library.js export <bundle | all> <file> '/abs/store'
+       node tools/solver-library.js export <bundle | all> <file>.p8lx '/abs/store'
        node tools/solver-library.js import <file>`;
 const FILES = { verify: [0, 1], export: [3, 3], import: [1, 1] };
 

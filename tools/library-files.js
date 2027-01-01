@@ -15,6 +15,8 @@ const everything = { has: () => true };
 const isFolder = (at) => { try { return fs.statSync(at).isDirectory(); } catch { return false; } };
 /** The folder a path leads to as the system takes it (the `..` after a link is over where the link leads), or null. */
 const folderAt = (at) => { try { const real = fs.realpathSync.native(at); return isFolder(real) ? real : null; } catch { return null; } };
+/** What a library's file may be called, on every system: a name of its own (not a folder's, nor after a colon, which on Windows is a stream of another file). */
+const FILE_NAME = /(?:^|[\\/])[^\\/:]+\.p8lx$/i;
 const occupied = () => coded('LIBRARY_FILE_EXISTS', 'there is a file of that name');
 // (No such folder, no right to it, no space on it: to who asked for the file it is one thing.)
 const unwritten = () => coded('LIBRARY_FILE_NOT_WRITTEN', 'the file cannot be put there');
@@ -85,7 +87,7 @@ export function importLibrary({ file, store }) {
  * store whose gate it passes: GRID_LOCKED, STUDY_BUSY or LOCKED when that keeps it from being written, and then neither a file nor a view
  * is left. (Views that were recorded for a file that could not be written stay: more are on record than were seen, never fewer. A
  * command that is ended while it writes leaves a part of the file, which is no library.) LIBRARY_NO_BUNDLE, LIBRARY_NO_STORE,
- * LIBRARY_FILE_EXISTS, LIBRARY_FILE_IN_STORE, LIBRARY_EMPTY and LIBRARY_FILE_NOT_WRITTEN are its own.
+ * LIBRARY_FILE_NAME, LIBRARY_FILE_EXISTS, LIBRARY_FILE_IN_STORE, LIBRARY_EMPTY and LIBRARY_FILE_NOT_WRITTEN are its own.
  */
 export async function exportLibrary({ storeDir: named, bundle, file, dir, lockRetries = 20, retryMs = 150, gate = labGate }) {
   const bundles = bundle === 'all' ? BUNDLES : [bundleOf(bundle)].filter(Boolean);
@@ -95,8 +97,8 @@ export async function exportLibrary({ storeDir: named, bundle, file, dir, lockRe
   if (storeDir === null || !isFolder(path.join(storeDir, '.training'))) throw coded('LIBRARY_NO_STORE', 'no such store');
   const library = serviceLibrary({ storeDir, dir });
   if (library === null) throw coded('LIBRARY_NO_STORE', 'the store and the library are in one another');
-  // (A name that ends as a folder's does is no file's.)
-  const folder = file.endsWith('/') || file.endsWith(path.sep) ? null : folderAt(path.dirname(file));
+  if (!FILE_NAME.test(file)) throw coded('LIBRARY_FILE_NAME', 'that is not what such a file is called');
+  const folder = folderAt(path.dirname(file));
   if (folder === null) throw unwritten();
   if (isWithin(folder, storeDir) || isWithin(folder, dir)) throw coded('LIBRARY_FILE_IN_STORE', 'that is in the store, or in the library');
   const target = path.join(folder, path.basename(file));

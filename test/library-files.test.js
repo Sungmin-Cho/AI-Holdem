@@ -152,11 +152,12 @@ test('a file that is cut short as it is written is taken away again, and its vie
 test('nothing is put into the store, by whatever name it is called', async () => {
   const it = setting();
   const training = path.join(it.store, '.training');
-  const places = [path.join(it.store, 'library.p8lx'), path.join(training, 'grid-exposures.json'), path.join(training, 'drill-session.json')];
+  const places = [path.join(it.store, 'library.p8lx'), path.join(training, 'library.p8lx')];
   fs.mkdirSync(path.join(it.store, 'deep', 'er'), { recursive: true });
   places.push(path.join(it.store, 'deep', 'er', 'library.p8lx'));
-  // (Nor into the library's own folder, where one of these names would be taken for an item of it, and go when room is made.)
-  places.push(path.join(it.dir, 'mine.p8lx'), path.join(it.dir, 'v1', 'items', ICM.hash.slice(0, 2), `${ICM.hash.slice(0, 2)}${'0'.repeat(62)}.bin`));
+  // (Nor into the library's own folder, where the last of these names would be taken for an imported file's.)
+  fs.mkdirSync(path.join(it.dir, 'v1', 'imports'));
+  places.push(path.join(it.dir, 'mine.p8lx'), path.join(it.dir, 'v1', 'items', ICM.hash.slice(0, 2), 'mine.p8lx'), path.join(it.dir, 'v1', 'imports', `${ICM.hash}.p8lx`));
   if (process.platform !== 'win32') { fs.symlinkSync(training, path.join(it.out, 'link')); fs.symlinkSync(it.store, path.join(it.out, 'side')); places.push(path.join(it.out, 'link', 'library.p8lx'), `${it.out}/link/../library.p8lx`, `${it.out}/side/../library/mine.p8lx`); }
   for (const file of places) assert.equal((await errorOf(it.take({ file }))).code, 'LIBRARY_FILE_IN_STORE', file);
   assert.deepEqual([it.views(), fs.readdirSync(training).filter((name) => /p8lx|session|exposures/.test(name)), fs.existsSync(places[0])], [[], [], false]);
@@ -169,16 +170,17 @@ test('nothing is put into the store, by whatever name it is called', async () =>
 test('the path is taken as the system takes it: from the folder the command is in, and up from where a link leads', async () => {
   const it = setting();
   await inFolder(path.dirname(it.out), () => filesLines('export', ['all', path.join(path.basename(it.out), 'library.p8lx'), it.store], { dir: it.dir }));
-  assert.deepEqual(it.left(), ['library.p8lx']);
+  await inFolder(it.out, () => it.take({ file: 'here.p8lx' }));
+  assert.deepEqual(it.left().sort(), ['here.p8lx', 'library.p8lx']);
   if (process.platform === 'win32') return;
   const far = path.join(root, 'far', 'sub');
   fs.mkdirSync(far, { recursive: true });
   fs.symlinkSync(far, path.join(it.out, 'link'));
   await filesLines('export', ['all', `${it.out}/link/../up.p8lx`, it.store], { dir: it.dir });
-  assert.deepEqual([fs.readdirSync(path.join(root, 'far')).sort(), it.left().sort()], [['sub', 'up.p8lx'], ['library.p8lx', 'link']]);
-  // (Here a name may end in what parts folders elsewhere.)
-  await it.take({ file: `${it.out}/odd\\` });
-  assert.ok(it.left().includes('odd\\'));
+  assert.deepEqual([fs.readdirSync(path.join(root, 'far')).sort(), it.left().sort()], [['sub', 'up.p8lx'], ['here.p8lx', 'library.p8lx', 'link']]);
+  // (Here a name may have in it what parts folders elsewhere, where a whole path is one that is taken.)
+  await it.take({ file: `${it.out}/C:\\far\\one.p8lx` });
+  assert.ok(it.left().includes('C:\\far\\one.p8lx'));
 });
 
 test('the store is the one the system finds by that name: its gate is asked, its views are recorded, and nothing is put into it', { skip: process.platform === 'win32' }, async () => {
@@ -198,12 +200,23 @@ test('the store is the one the system finds by that name: its gate is asked, its
   assert.deepEqual([it.left(), inside(near), inside(far).length > 0], [['library.p8lx'], [], true]);
 });
 
+test('a library’s file is called one: what ends otherwise, as a folder does or in a stream of another file, is refused wherever it is', async () => {
+  const it = setting();
+  // (A colon parts a file from a stream of it on Windows: that name would put the library into the folder `study`, which may be the store.)
+  for (const name of ['new', 'new/', 'new\\', 'library.p8lx/', 'library.p8lx\\', 'library.p8lx2', 'drill-session.json', '.p8lx', 'study:backup.p8lx', 'study:.p8lx', 'library.p8lx:more']) {
+    assert.equal((await errorOf(it.take({ file: `${it.out}/${name}` }))).code, 'LIBRARY_FILE_NAME', name);
+  }
+  for (const file of ['', '\\\\nas\\backups', 'C:library.p8lx', 'C:\\study:backup.p8lx']) assert.equal((await errorOf(it.take({ file }))).code, 'LIBRARY_FILE_NAME', file);
+  assert.deepEqual([it.left(), it.views()], [[], []]);
+  await it.take({ file: `${it.out}/A b.1.P8LX` });
+  assert.deepEqual(it.left(), ['A b.1.P8LX']);
+});
+
 test('a place where no file can be put is said to be that, and nothing is left there', async () => {
   const it = setting();
   const plain = path.join(root, 'plain');
   fs.writeFileSync(plain, 'mine');
-  // (The last two name a folder, and there is none.)
-  for (const file of [path.join(it.out, 'nothing', 'library.p8lx'), path.join(plain, 'library.p8lx'), `${it.out}/new/`, `${it.out}${path.sep}new${path.sep}`]) assert.equal((await errorOf(it.take({ file }))).code, 'LIBRARY_FILE_NOT_WRITTEN', file);
+  for (const file of [path.join(it.out, 'nothing', 'library.p8lx'), path.join(plain, 'library.p8lx')]) assert.equal((await errorOf(it.take({ file }))).code, 'LIBRARY_FILE_NOT_WRITTEN', file);
   assert.deepEqual([it.left(), it.views(), fs.readFileSync(plain, 'utf8')], [[], [], 'mine']);
   // A folder that goes before the file is made: what it was to hold counts as seen by then.
   const gone = (...given) => { fs.rmdirSync(it.out); return labGate(...given); };
@@ -342,14 +355,15 @@ test('the command line in words: what was handed out and taken, what is whole, a
   const text = path.join(it.out, 'text');
   fs.writeFileSync(text, 'x'.repeat(100));
   const said = [];
-  for (const args of [['export', 'all', it.file, it.store], ['export', 'none', `${it.file}2`, it.store], ['export', 'all', `${it.file}2`, it.out], ['export', 'standard-20', `${it.file}2`, it.store], ['import', it.out], ['import', text], ['verify', text]]) said.push(faultLine(await errorOf(lines(...args))));
+  const second = path.join(it.out, 'second.p8lx');
+  for (const args of [['export', 'all', it.file, it.store], ['export', 'none', second, it.store], ['export', 'all', second, it.out], ['export', 'standard-20', second, it.store], ['import', it.out], ['import', text], ['verify', text]]) said.push(faultLine(await errorOf(lines(...args))));
   assert.match(said[0], /이미 있습니다/); assert.match(said[1], /그런 묶음이 없습니다/); assert.match(said[2], /절대 경로/); assert.match(said[3], /푼 것이 없습니다/); assert.match(said[4], /읽을 수 없습니다/);
   assert.equal(said[5], '받지 않았습니다: 이 프로그램의 라이브러리 파일이 아닙니다.');
   assert.equal(said[6], said[5]);
   assert.equal(faultLine(Object.assign(new Error(''), { code: 'LIBRARY_FILE_INVALID', why: 'content', item: 7 })), '받지 않았습니다: 7번째 항목 — 항목이 온전하지 않습니다.');
   assert.match(faultLine(await errorOf(lines('export', 'all', path.join(it.out, 'nothing', 'library.p8lx'), it.store))), /그 자리에 파일을 쓰지 못했습니다/);
-  const codes = ['LIBRARY_FULL', 'LIBRARY_NOT_WRITTEN', 'LIBRARY_FILE_NOT_WRITTEN', 'LIBRARY_FILE_IN_STORE', 'GRID_LOCKED', 'STUDY_BUSY', 'LOCKED'].map((code) => faultLine(Object.assign(new Error(''), { code })));
-  assert.equal(new Set(codes).size, 7);
+  const codes = ['LIBRARY_FULL', 'LIBRARY_NOT_WRITTEN', 'LIBRARY_FILE_NOT_WRITTEN', 'LIBRARY_FILE_IN_STORE', 'LIBRARY_FILE_NAME', 'GRID_LOCKED', 'STUDY_BUSY', 'LOCKED'].map((code) => faultLine(Object.assign(new Error(''), { code })));
+  assert.equal(new Set(codes).size, 8);
   for (const odd of [new TypeError('a fault of the program'), Object.assign(new Error('no'), { code: 'toString' })]) assert.throws(() => faultLine(odd), odd);
 });
 
@@ -358,16 +372,20 @@ test('the command as it is run: what it says is its output, and a refusal goes w
   await it.take();
   const text = path.join(it.out, 'text');
   fs.writeFileSync(text, 'x'.repeat(100));
-  // (A file that is only looked at: nothing here comes near the library of whoever runs the tests.)
-  const run = (...args) => { const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL('../tools/solver-library.js', import.meta.url)), ...args], childSpawnOptions({ encoding: 'utf8', timeout: 60_000 })); return [status, stdout, stderr]; };
+  // (Its account lives in a folder of this test: nothing here comes near the library of whoever runs it.)
+  const home = `import os from 'node:os'; os.userInfo = () => (${JSON.stringify({ homedir: path.join(it.out, 'home') })});`;
+  const run = (...args) => { const { status, stdout, stderr } = spawnSync(process.execPath, ['--import', `data:text/javascript;base64,${Buffer.from(home).toString('base64')}`, fileURLToPath(new URL('../tools/solver-library.js', import.meta.url)), ...args], childSpawnOptions({ encoding: 'utf8', timeout: 60_000 })); return [status, stdout, stderr]; };
   assert.deepEqual(run('verify', it.file), [0, '항목 3개가 모두 온전합니다. 값이 맞는지는 다시 풀어 보아야 압니다.\n', '']);
   assert.deepEqual(run('verify', text), [1, '', '받지 않았습니다: 이 프로그램의 라이브러리 파일이 아닙니다.\n']);
-  // (Each with as few words as it takes: what is refused here is refused before any library is looked at.)
+  // (Each with as few words as it takes.)
+  assert.deepEqual(run('verify'), [0, '푼 항목: 파일 0개 가운데 0개가 온전합니다.\n', '']);
   assert.deepEqual(run('import', text), [1, '', '받지 않았습니다: 이 프로그램의 라이브러리 파일이 아닙니다.\n']);
   const [end, out, said] = run('export', 'none', path.join(it.out, 'new'), it.store);
   assert.deepEqual([end, out], [1, '']);
   assert.match(said, /^그런 묶음이 없습니다/);
+  assert.equal(run('import', it.file)[0], 0);
+  assert.match(run('verify')[1], /0개 가운데 0개가 온전합니다\.\n가져온 파일 [0-9a-f]{12}: 항목 3개가 모두 온전합니다/);
   const [status, , usage] = run('verify', text, text);
   assert.equal(status, 2);
-  for (const command of ['plan', 'status', 'verify [<file>]', 'flop-sets', "export <bundle | all> <file> '/abs/store'", 'import <file>']) assert.ok(usage.includes(command), command);
+  for (const command of ['plan', 'status', 'verify [<file>]', 'flop-sets', "export <bundle | all> <file>.p8lx '/abs/store'", 'import <file>']) assert.ok(usage.includes(command), command);
 });
