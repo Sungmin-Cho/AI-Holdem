@@ -20,7 +20,14 @@ import { icmSpec, syntheticEqr } from './helpers/preflop-icm.mjs';
 const r = LOOPS_TERMS;
 const MODULE = '9b9e9fcb5855ae999efeb588b6bd7c6d6542594ae08845617a23d2b8505dd3a8';
 const bitsOf = (x) => new BigUint64Array(Float64Array.from(x).buffer);
-const sameBits = (a, b, message) => assert.deepEqual(bitsOf(a), bitsOf(b), message);
+// (the long arrays are compared here and the bytes of results by their hash: a deepEqual that fails on them takes minutes to word it)
+function sameBits(a, b, message) {
+  const [these, those] = [bitsOf(a), bitsOf(b)];
+  assert.equal(these.length, those.length, message);
+  const at = these.findIndex((bits, k) => bits !== those[k]);
+  assert.equal(at, -1, `${message}: number ${at} of ${these.length} is ${a[at]}, not ${b[at]}`);
+}
+const shaOf = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 // numbers of both signs and many sizes, among them 0, -0 and ones too small for a full mantissa
 const numbers = (rand, length) => Float64Array.from({ length }, () => {
@@ -133,13 +140,13 @@ const inJavaScript = { room: () => null };
 function solved({ spec, tables }, options = {}) {
   const solver = createPreflopSolver(spec, tables, model(), options);
   while (!solver.step(9).done);
-  return { bytes: encodeResult(solver.result()), loops: solver.loops() };
+  return { sha: shaOf(encodeResult(solver.result())), loops: solver.loops() };
 }
 async function solvedOn(threads, { spec, tables }, options = {}) {
   const solver = await createPreflopWorkerSolver({ spec, tables, model: model(true), threads, ...options });
   try {
     await solver.step(spec.maxIterations);
-    return { bytes: encodeResult(await solver.result()), loops: solver.loops() };
+    return { sha: shaOf(encodeResult(await solver.result())), loops: solver.loops() };
   } finally { await solver.close(); }
 }
 /** `run` with `globalThis.WebAssembly` as `other` makes it. */
@@ -154,7 +161,7 @@ test('a solve in prize money runs the loops, and its bytes are those of the Java
     const here = solved(game, inJavaScript);
     const there = solved(game);
     assert.deepEqual([here.loops, there.loops], [[false], [true]], name);
-    assert.deepEqual(there.bytes, here.bytes, name);
+    assert.equal(there.sha, here.sha, name);
   }
 });
 
@@ -194,10 +201,10 @@ test('a machine that is wrong on any one of the factor matrices of a solve does 
 
 test('on worker threads too, each in its own area; and with threads that have none, or cannot use theirs, beside ones that do', async () => {
   const [, game] = GAMES[0];
-  const expected = solved(game, inJavaScript).bytes;
+  const expected = solved(game, inJavaScript).sha;
   const real = await solvedOn(2, game);
   assert.deepEqual(real.loops, [true, true, true]);
-  assert.deepEqual(real.bytes, expected);
+  assert.equal(real.sha, expected);
   const areas = [];
   let had = null;
   const onRequest = (m) => {
@@ -208,12 +215,12 @@ test('on worker threads too, each in its own area; and with threads that have no
   };
   const mixed = await solvedOn(3, game, { room: (wanted) => { had = loopsRoom(wanted); return had; }, createWorker: fakeWorkerFactory({ onRequest }) });
   assert.deepEqual(mixed.loops, [true, true, false, false]);
-  assert.deepEqual(mixed.bytes, expected);
+  assert.equal(mixed.sha, expected);
   assert.deepEqual(areas, [1, 2, 3].map((k) => had.area(k).at), 'the first area is the coordinator\'s');
   const local = await solvedOn(0, game);
-  assert.deepEqual([local.loops, local.bytes], [[true], expected], 'no workers');
+  assert.deepEqual([local.loops, local.sha], [[true], expected], 'no workers');
   const none = await solvedOn(2, game, inJavaScript);
-  assert.deepEqual([none.loops, none.bytes], [[false, false, false], expected]);
+  assert.deepEqual([none.loops, none.sha], [[false, false, false], expected]);
 });
 
 test('a solve on worker threads that is closed, or loses a worker, while the loops run gives no value, and its workers end', async () => {
@@ -237,12 +244,12 @@ test('a solve on worker threads that is closed, or loses a worker, while the loo
 
 test('without WebAssembly, without the memory, or with a module that cannot be compiled or opened, a solve runs in JavaScript: the same bytes', () => {
   const [, game] = GAMES[0];
-  const expected = solved(game, inJavaScript).bytes;
+  const expected = solved(game, inJavaScript).sha;
   const without = (name) => (real) => new Proxy(real, { get: (target, key) => (key === name ? class { constructor() { throw new RangeError(`no ${name}`); } } : target[key]) });
   for (const [name, other] of [['no WebAssembly', () => undefined], ...['Memory', 'Module', 'Instance'].map((part) => [`no ${part}`, without(part)])]) {
-    const { bytes, loops } = withWebAssembly(other, () => solved(game));
+    const { sha, loops } = withWebAssembly(other, () => solved(game));
     assert.deepEqual(loops, [false], name);
-    assert.deepEqual(bytes, expected, name);
+    assert.equal(sha, expected, name);
   }
   // (a module that is not there is found out after the memory was had: the factors stay where they are and are read there)
   const prep = withWebAssembly(without('Module'), () => prepareSolve(game.spec, game.tables, model()));
@@ -271,11 +278,12 @@ test('kept factors are read into the same room; ones that are refused leave noth
   const given = prepareSolve(spec, tables, model(), { factors: { key, bytes } });
   assert.equal(given.madeFactors(), null, 'they were taken');
   assert.ok(given.shared.loops !== null && given.factors.U.buffer === given.loopsArea(0).memory.buffer);
-  assert.deepEqual(encodeFactors(given.factors, want), bytes);
+  assert.equal(shaOf(encodeFactors(given.factors, want)), shaOf(bytes));
   const other = Uint8Array.from(bytes);
   new Float64Array(other.buffer).fill(0.25);
   const again = prepareSolve(spec, tables, model(), { factors: { key, bytes: other } });
-  assert.deepEqual(again.madeFactors(), { key, bytes });
+  const anew = again.madeFactors();
+  assert.deepEqual([anew.key, shaOf(anew.bytes)], [key, shaOf(bytes)]);
   assert.equal(again.factors.U.buffer, again.loopsArea(0).memory.buffer);
 });
 
@@ -296,8 +304,7 @@ test('the estimate counts the memory as it is: the factors, an area for this thr
 test('the module is the bytes that were looked at, every time: four functions over a shared memory it is given', () => {
   // (a thread looks at what its module gives, in the memory the factors are in: that finds a machine that runs it wrongly, not a
   // module that writes elsewhere. Another module than this one is to be read, and its loops tested, before it is pinned.)
-  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
-  assert.deepEqual([sha(loopsBytes()), sha(loopsBytes())], [MODULE, MODULE]);
+  assert.deepEqual([shaOf(loopsBytes()), shaOf(loopsBytes())], [MODULE, MODULE]);
   const module = new WebAssembly.Module(loopsBytes());
   assert.deepEqual(WebAssembly.Module.imports(module).map(({ module: from, name, kind }) => [from, name, kind]), [['m', 'memory', 'memory']]);
   assert.deepEqual(WebAssembly.Module.exports(module).map(({ name }) => name), ['axpy4', 'axpy1', 'cross4', 'cross1']);
