@@ -154,7 +154,8 @@ test('nothing of a decision is on record until both of its solves are over, and 
     const kept = fs.readFileSync(path.join(store, FILE));
     assert.deepEqual(states(recorded(store).decisions)[1], '1:7 pending');
     const { run: now } = await service.analysisRun(run.id, () => {});
-    assert.deepEqual([now.done, now.current], [1, { id: '1:7', street: 'flop', kind: 'postflop' }]);
+    // (The second solve of a flop is named as the JavaScript kernel's, #568; this stub says nothing of the first.)
+    assert.deepEqual([now.done, now.current], [1, { id: '1:7', street: 'flop', kind: 'postflop', ...(nth === 2 ? { engine: 'js' } : {}) }]);
     assert.deepEqual([(await service.analysisStop(run.id, () => {})).run.state], ['stopped']);
     workers[nth - 1].finish();
     await until(() => workers[nth - 1].terminated > 0, 'its solver is ended');
