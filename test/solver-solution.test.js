@@ -487,8 +487,9 @@ test('a share that is exactly the least counts where nearly all of a range is bl
 });
 
 test('an action taken exactly as often as the least is compared where nearly all of a range is blocked', () => {
-  // The first player checks every ace and 1 of 20 of its 32o; the second bets its aces only, so the bet is all but that hand,
-  // 0.005 of the range when it bets the aces 1,432,081 times in 2,000,000 (whole sums: the store holds them exactly).
+  // The first player checks every ace and 1 of 20 of its 32o. The second player's aces meet only those 32o, and are all that
+  // bets; its kings, which never bet, are most of its range. The bet is 0.005 of the range when the aces bet 1,432,081 times
+  // in 2,000,000 (whole sums: the store holds them exactly).
   const aces = Object.fromEntries([...'QJT98765'].flatMap((rank) => [[`A${rank}s`, 0.9999], [`A${rank}o`, 0.9999]]));
   const spot = oneBet(['Ac', 'Ad', 'Ks', 'Kc', '2d'], [{ ...aces, '32o': 0.0001 }, { AA: 1, KK: 0.0001 }]);
   writeSums(spot, spot.tree.root, (cls) => (cls[0] === 'A' ? [1, 0] : [1, 19]));

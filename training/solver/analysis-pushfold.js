@@ -28,8 +28,9 @@ const SHARE = Float64Array.from(HAND_CLASSES, (name) => (name.length === 2 ? 6 :
 /**
  * How far below the least a push/fold share may come out and still count (solution.js atLeast; its count is not this one's). u = 2^-53.
  * A line is a sum of 169 classes' share x reach. A reach is, for 2 or 3 seats, one sum over another, each of at most 169^2
- * cells of the class (3.2e-12 of itself each, 6.4e-12 together), and for 4 or more seats a product of at most 8 sums of 169,
- * one of them a difference that is off by at most 170 u, no more than 1.9e-11 of one that is 0.001 or more (1.5e-10 together).
+ * cells of the class (3.2e-12 of itself each, 6.4e-12 together), and for 4 or more seats a product of at most 8 sums of 169.
+ * A fold's sum is of differences (a class's weight less what of it goes in) and is off by at most 170 u of the whole weight,
+ * no more than 1.9e-11 of a sum that is 0.001 or more (1.5e-10 for all 8).
  * So a line is off by at most 2e-10 of itself, and so is the share of going in. The share of folding is 1 less that one, which
  * multiplies its error by up to 199 near the least share: 2.6e-9 for 2 and 3 seats (with 4 and more the reach is the same for
  * every class and cancels, and this is far less). 1e-8 is allowed.
