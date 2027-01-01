@@ -624,7 +624,9 @@ export function estimateKernelBytes(given, { threads = 0, lanes = null, general 
   const estimate = { total: coordinator.total + workers.reduce((sum, share) => sum + share.total, 0) + lockBytes, storage: spot.layout.cells * 8, coordinator, workers,
     ...(locks === null ? {} : { locks: lockBytes }) };
   if (heaped) {
-    // What the parts keep of queries: the upper part's, and each shard's.
+    // What the parts keep of queries: the upper part's, and each shard's. (Every worker has the same slots, so all of them
+    // have heaps or none does, and a shard holds more than the upper page: "larger than it" is then "has a shard". Should
+    // workers ever get different slots, count over the holders exportNeed counts over instead.)
     estimate.kept = keptBytes(spot, choice, false) + [coordinator, ...workers].reduce((sum, share) => sum + (share.hot ? share.hot.kept : 0), 0)
       + [coordinator, ...workers].filter((share) => share.storage > plan.pageCells.upper * 8 && !share.hot).length * keptBytes(spot, choice, true);
     estimate.exportBytes = exportNeed(estimate, estimate.total, () => true);
