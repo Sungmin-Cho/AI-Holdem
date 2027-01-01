@@ -520,6 +520,29 @@ for (const [name, request] of [['fieldIcm', FIELD], ['fgs', FGS]]) test(`a compu
   assert.deepEqual([it.made.length, (await it.status()).waiting], [1, 'place']);
 });
 
+test('what waits for the child of an item that is solved begins before the folder is looked through, and the item is kept', async (t) => {
+  for (const ask of [(it) => it.service.fgs(FGS, () => {}), async (it) => it.service.solve({ spotId: (await it.service.spot(RIVER, () => {})).spotId }, () => {}), (it) => it.service.pushfoldSolve(PUSH_FOLD, () => {})]) {
+    const it = lab(t, { icmSlot: { busy: () => false, unconfirmed: () => false, dispose: async () => {}, run: async () => { it.log.push('a computation'); return { result: { kind: 'fgs', shares: [1] } }; } } });
+    it.fill(48);
+    await it.begin();
+    await it.solving(1);
+    const { makeRoom } = it.files;
+    it.files.makeRoom = (given) => { it.log.push('the folder'); return makeRoom(given); };
+    let end;
+    it.made[0].ending = new Promise((resolve) => { end = resolve; });
+    it.made[0].finish();
+    await until(() => it.log.includes('child 0 told to go'), 'its solve is over');
+    const answer = ask(it);
+    await sleep(LOOK);
+    end();
+    await answer;
+    await until(() => it.log.includes('the folder'), 'the folder is looked through');
+    const [gone, next] = it.log.slice(it.log.indexOf('child 0 gone'));
+    assert.deepEqual([gone, ['a computation', 'child 1 made', 'thread made'].includes(next)], ['child 0 gone', true], next);
+    await until(() => it.files.read(ITEMS[48].hash) !== null, 'the item is there');
+  }
+});
+
 test('a computation whose child was not seen to end keeps the batch from the place for as long as that is so', async (t) => {
   const it = lab(t, { icmSlot: { busy: () => true, unconfirmed: () => true, dispose: async () => {}, run: async () => { throw new Error('none is asked for'); } } });
   await it.begin();
@@ -783,13 +806,14 @@ test('a library on a drive that is not connected is none, and is not looked for 
     import fs from 'node:fs';
     const [module, store, dir] = process.argv.slice(1);
     const { serviceLibrary } = await import(module);
-    const real = fs.realpathSync;
+    const real = fs.realpathSync.native;
     let asked = 0;
-    fs.realpathSync = (at, ...rest) => {
+    const look = (at, ...rest) => {
       if (at === store) return real(at, ...rest);
       asked += 1;
       throw Object.assign(new Error('not there'), { code: 'ENOENT' });
     };
+    fs.realpathSync = Object.assign(look, { native: look });
     process.stdout.write(JSON.stringify([serviceLibrary({ storeDir: store, dir }), asked > 2]));
   `;
   const { status, signal, stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', script,
@@ -820,5 +844,10 @@ test('a service has a library unless one of the two folders is in the other', (t
   if (process.platform !== 'win32') {
     fs.symlinkSync(at('cache'), at('way'));
     assert.deepEqual([has(at('way/library/v1'), at('cache/library')), has(at('cache'), at('way/library'))], [false, false], 'by what it is, not by how it is spelled');
+    // The parent of a folder that is a link is that of the folder it leads to: here `.cache` is what is beside `data/profile`, not beside the link.
+    for (const name of ['cache', 'data/profile', 'data/cache/store']) fs.mkdirSync(at('user', name), { recursive: true });
+    fs.symlinkSync(at('user/data/profile'), at('user/current'));
+    fs.symlinkSync('current/../cache', at('user/.cache'));
+    assert.deepEqual([has(at('user/data/cache/store'), at('user/.cache/store/library')), has(at('user/data/cache'), at('user/.cache/none/library')), has(at('user/cache'), at('user/.cache/none/library'))], [false, false, true], 'and by where the system finds it');
   }
 });

@@ -3273,8 +3273,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
         const answer = usable(await ask('/api/lab/library-start', { method: 'POST', ...patience('river', { queued: true }), body: { bundle, ...(replace === null ? {} : { replace }) } }));
         if (answer.code === 'DISPOSED') return;
         if (answer.ok) {
-          // (What was named was closed for it. Without a name nothing of this page's was in the place, or the batch was there already.)
-          if (replace !== null) { placeTaken(); if (preHeld !== null || state.pre.solve) preReplaced(); }
+          // (What was named was closed for it. Without a name nothing of this page's was in the place, or the batch was there already.
+          // A preflop solve that was not the one named was over, or that one had not had the place: its result stays.)
+          if (replace !== null) { placeTaken(); if (replace === state.pre.solve?.solveId) preReplaced(); else preHeld = null; }
           libLives(answer.run);
           if (gen === libGen) { libHear(answer.run); libWatch(); }
           return;
@@ -3292,8 +3293,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     });
   }
   // Whether there is a batch to stop; or there may be one, while the gate keeps that from being said: another page may have begun it
-  // since this one heard of none. (Once it was told to go there is none: none is begun behind the gate.)
-  const libMayStop = () => state.lib.live === true || (state.locked && !state.lib.stopSent);
+  // since this one heard of none, or since it stopped one. (The gate may have been open meanwhile without this page seeing it.)
+  const libMayStop = () => state.lib.live === true || state.locked;
   /** Ends the batch. It works through a cover and a lock; what comes of it is told once it may be. */
   function libStop() {
     if (!libMayStop() || state.lib.stopping || disposed || authLost()) return Promise.resolve();
@@ -3354,15 +3355,17 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     const { config, there } = state.lib;
     const depths = there ? libraryDepths(there.configs, config) : [];
     if (depths.length < 2) return Promise.resolve();
-    return libReading({ compare: null }, async (still) => {
+    return libReading({ compare: null, flop: null }, async (still) => {
       // Each over the largest set it has, and all again over the smallest of those where they are not the same.
       for (let most = '';;) {
         const reports = [];
-        for (const { id } of depths) {
-          const answer = await libAsk(`library-report?config=${encodeURIComponent(id)}${most}`);
-          if (!answer.ok) return { answer };
+        for (const depth of libraryDepths(there.configs, config, { all: true })) {
+          const answer = await libAsk(`library-report?config=${encodeURIComponent(depth.id)}${most}`);
+          // (One that was short of flops when they were counted may have them by now: another service writes to the library as well.)
+          const short = answer.code === 'LIBRARY_SET_MISSING' && !depths.includes(depth);
+          if (!answer.ok && !short) return { answer };
           if (!still()) return {};
-          reports.push(answer);
+          if (!short) reports.push(answer);
         }
         const least = Math.min(...reports.map(({ report }) => report.flops));
         if (reports.every(({ report }) => report.flops === least)) return { put: { compare: reports } };

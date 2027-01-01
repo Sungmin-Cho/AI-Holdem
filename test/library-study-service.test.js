@@ -47,6 +47,16 @@ test('a batch is solved by the service’s own solver child, item after item; a 
   assert.equal((await next('lab/library')).run, null);
 });
 
+test('a service whose library would be in its store has none: it says so of no library, starts nothing and makes no folder', { timeout: studyBudget({ coldStarts: 1, warmCalls: 5 }) }, async (t) => {
+  const storeDir = createOwnedTempDir('library-study-store');
+  const libraryDir = path.join(storeDir, 'cache', 'library');
+  const service = await launch(t, { testOptions: { libraryDir } }, storeDir);
+  const { capabilities } = await asked(service)('health');
+  assert.deepEqual([capabilities.solverLab, 'labLibrary' in capabilities], [1, false]);
+  const { status } = await request(Number(new URL(service.handle.studyUrl).port), service.token, '/api/lab/library-start', { body: { bundle: 'base' }, headers: { 'content-type': 'application/json' } });
+  assert.deepEqual([status, absent(path.dirname(libraryDir))], [404, true]);
+});
+
 test('a service nobody asks anything stays while its batch waits for a game, and ends by itself once there is no batch; looking makes no folder', { timeout: studyBudget({ coldStarts: 1, warmCalls: 20, extraMs: 60_000 }) }, async (t) => {
   const libraryDir = path.join(createOwnedTempDir('library-study-idle'), 'library');
   const idleTimeoutMs = 3000;
@@ -60,6 +70,14 @@ test('a service nobody asks anything stays while its batch waits for a game, and
   await until(async () => (await call('lab/library')).run.waiting === 'game');
   await wait(3 * idleTimeoutMs);
   assert.equal(gone(service.handle.pid), false, 'it is needed for the batch');
+  // A machine that slept for longer than that, as over a night: the time counts as time in which nobody asked, and the batch goes on.
+  if (process.platform !== 'win32') {
+    process.kill(service.handle.pid, 'SIGSTOP');
+    try { await wait(idleTimeoutMs + 1000); } finally { process.kill(service.handle.pid, 'SIGCONT'); }
+    await wait(2000);
+    assert.equal(gone(service.handle.pid), false, 'it is needed still');
+    assert.equal((await call('lab/library')).run.waiting, 'game');
+  }
   assert.equal((await call('lab/library-stop', {})).run.code, 'USER');
   await until(() => gone(service.handle.pid) && absent(descriptorPath(service.storeDir)), 30_000 + idleTimeoutMs);
   assert.equal(absent(libraryDir), true);

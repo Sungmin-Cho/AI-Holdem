@@ -130,7 +130,10 @@ test('the value of a decision: what each hand gets with its own mix, or the one 
   // The bet has no value, so that no hand that ever bets has one of its own: every hand's value of a check then.
   assert.deepEqual(nodeValue([1e6, [9960, 40], [row(0, 250_000, null, [3000, null]), row(1, 750_000, 1000, [1000, null])]]), { how: 'one', action: 0, value: 1500 });
   assert.deepEqual(nodeValue([1e6, [40, 9960], [row(0, 500_000, null, [null, 3000]), row(1, 500_000, null, [null, 1000])]]), { how: 'one', action: 1, value: 2000 });
+  // (Each class is looked at, not the first of them.)
+  assert.deepEqual(nodeValue([1e6, [9960, 40], [row(0, 250_000, 3000, [3000, null]), row(1, 750_000, null, [1000, null])]]), { how: 'one', action: 0, value: 1500 });
   for (const [why, classes] of [
+    ['an action that the first class has no value for has one for another', [row(0, 500_000, null, [3000, null]), row(1, 500_000, null, [1000, 2000])]],
     ['two actions have values', [row(0, 500_000, null, [3000, 2000, null]), row(1, 500_000, 100, [1000, 100, null])]],
     ['the only action that has one lacks it for a class', [row(0, 500_000, null, [3000, null]), row(1, 500_000, null, [null, null])]],
     ['one has a value for all, another for some', [row(0, 500_000, null, [3000, 2000]), row(1, 500_000, null, [1000, null])]],
@@ -281,7 +284,11 @@ test('how well the flops were solved is said with them', () => {
   // And how much of the whole each of them is.
   const weights = weightsOf(contents);
   const { rows } = libraryReport('fs1-25', contents);
-  rows.forEach(({ flop, share }, i) => { assert.equal(flop, FLOPS[i]); near(share, weights[i] / weights.reduce((sum, w) => sum + w, 0), 1e-12); });
+  rows.forEach(({ flop, share, gapShare, iterations }, i) => {
+    assert.equal(flop, FLOPS[i]);
+    near(share, weights[i] / weights.reduce((sum, w) => sum + w, 0), 1e-12);
+    assert.deepEqual([gapShare, iterations], i < 2 ? [(5000 + i) / 1e6, 1000] : [0.002, 120], flop);
+  });
 });
 
 test('whatever the numbers of an item are, those of the report are finite', () => {

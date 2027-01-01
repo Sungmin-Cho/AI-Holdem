@@ -38,8 +38,9 @@ function overlaps(one, other) {
     let at = path.resolve(folder);
     let there = true;
     for (;;) {
-      // (Above the uppermost there is nothing more to look for: a drive or a share that is not connected is not there itself.)
-      try { at = fs.realpathSync(at); break; } catch (error) { if (error?.code !== 'ENOENT' || path.dirname(at) === at) throw error; there = false; at = path.dirname(at); }
+      // (Above the uppermost there is nothing more to look for: a drive or a share that is not connected is not there itself. Where it
+      // is, the system says: Node's own way of looking takes the `..` of a link for the folder the link is in, not the one it came to.)
+      try { at = fs.realpathSync.native(at); break; } catch (error) { if (error?.code !== 'ENOENT' || path.dirname(at) === at) throw error; there = false; at = path.dirname(at); }
     }
     const ids = [];
     for (let up = at; ; up = path.dirname(up)) {
@@ -73,7 +74,7 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
   yieldTurn = () => new Promise((resolve) => { setImmediate(resolve); }), now = () => performance.now(), limits = LIBRARY_LAB_LIMITS }) {
   let batch = null; // { bundle, run }: the last one, over or not
   let neededAt = 0; // when it was last seen to solve or to have solved something, or was started
-  let solved = 0; // how many it had then
+  let solved = 0; // how many it had solved then
   let closed = false;
   let checking = null;
   const known = new Map(); // hash -> { stamp, whole }: what a file was found to be, while it is that file
@@ -170,6 +171,7 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
       const bundle = bundleOf(id);
       batch = { bundle, run: start({ items: itemsOf(bundle), store, place, playing, measuring, codeSame }) };
       neededAt = now();
+      solved = 0;
       return runOf();
     },
     run: runOf,
@@ -180,10 +182,10 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
     /** Whether the service is needed for it, asked again and again: while it solves, and for some hours of a game it waits for. */
     needed() {
       if (live() === null) return false;
-      const { solving, waiting, done } = batch.run.status();
-      // (A small item may be begun and done between two times this is asked.)
-      if (solving || done !== solved) neededAt = now();
-      solved = done;
+      const { solving, waiting, solved: count } = batch.run.status();
+      // (A small item may be begun and done between two times this is asked. One that was there already is no work.)
+      if (solving || count !== solved) neededAt = now();
+      solved = count;
       return solving || (waiting === 'game' && now() - neededAt < limits.gameMs);
     },
 

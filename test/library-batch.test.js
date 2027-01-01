@@ -110,6 +110,7 @@ test('an item that is there already is not solved; one that came meanwhile is no
   await b.batch.ended;
   assert.deepEqual(b.did('start', 'write'), ['start 1', 'write 1']);
   assert.deepEqual(told(b), { state: 'done', code: null, waiting: null, done: 4, failed: 0 });
+  assert.equal(b.batch.status().solved, 1, 'what it solved itself');
   // Going through those that are there, it is stopped as soon as at any other time.
   const all = bench({ count: 50, have: Array.from({ length: 50 }, (_, k) => k) });
   await turns(5);
@@ -498,7 +499,7 @@ test('what is told of a batch names no flop and no value', async () => {
   const b = bench({ look: { fits: (k) => k > 0 } });
   await turns();
   const status = b.batch.status();
-  assert.deepEqual(Object.keys(status).sort(), ['basis', 'code', 'done', 'failed', 'leftMs', 'skipped', 'solving', 'state', 'total', 'waiting']);
+  assert.deepEqual(Object.keys(status).sort(), ['basis', 'code', 'done', 'failed', 'leftMs', 'skipped', 'solved', 'solving', 'state', 'total', 'waiting']);
   assert.equal(status.total, 3);
   assert.equal(JSON.stringify(status).includes('flop'), false);
   status.skipped.push(1);

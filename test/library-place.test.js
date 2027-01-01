@@ -6,7 +6,7 @@ import { createLibraryPlace } from '../tools/library-place.js';
 
 /** A lab's worth of children whose end the test decides. */
 function lab({ stubborn = false } = {}) {
-  const at = { owned: new Set(), held: false, computing: false, now: 1e6, cleared: [], made: [], ended: [], clear: async () => {} };
+  const at = { owned: new Set(), held: false, computing: false, now: 1e6, slots: 1, cleared: [], made: [], ended: [], clear: async () => {} };
   const retire = async (entry, reason) => {
     entry.retired = true;
     at.ended.push(reason);
@@ -14,7 +14,7 @@ function lab({ stubborn = false } = {}) {
     if (!stubborn && !entry.stubborn) at.owned.delete(entry);
   };
   const made = createLibraryPlace({ owned: at.owned, retire, held: () => at.held, computing: () => at.computing, now: () => at.now,
-    slots: () => [{ clear: async (reason) => { at.cleared.push(reason); await at.clear(); } }],
+    slots: () => Array.from({ length: at.slots }, (_, k) => ({ clear: async (reason) => { at.cleared.push(at.slots === 1 ? reason : `${reason} ${k}`); await at.clear(); } })),
     admit: (spot) => { at.spot = spot; return { fits: true, threads: 4, bytes: 10, limit: 20, decisions: 3, hands: [1, 2] }; },
     createWorker: () => { const worker = Object.assign(new EventEmitter(), { listening: null, unref() { this.listening = this.listenerCount('message'); } }); at.made.push(worker); return worker; } });
   return { at, ...made };
@@ -32,6 +32,10 @@ test('the place is free while nothing of the user\'s is in it or was asked for',
   assert.equal(place.free(), false, 'a solve that failed and still has its child has the place');
   child.retired = true;
   assert.equal(place.free(), true, 'one that was told to go is waited for, not in the way');
+  const beside = { retired: false };
+  at.owned.add(beside);
+  assert.equal(place.free(), false, 'another that was not told to');
+  at.owned.delete(beside);
   const request = held();
   const answered = during(() => request.until);
   assert.equal(place.free(), false);
@@ -124,6 +128,11 @@ test('before a child is made everything that left the place is seen to have ende
   await settled;
   assert.deepEqual([at.owned.size, at.ended, at.cleared], [0, ['library'], ['library']]);
   assert.ok(place.take(ticket).worker === at.made[0]);
+  // Every slot there is.
+  const two = lab();
+  two.at.slots = 2;
+  await two.place.settle();
+  assert.deepEqual(two.at.cleared, ['library 0', 'library 1']);
 });
 
 test('one whose end is not seen: no ticket, whosever it was', async () => {

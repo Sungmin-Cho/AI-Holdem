@@ -17,7 +17,7 @@ import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
 const ICM = bundleItems(bundleOf('icm-20'), labChart); // 49 items of one configuration
 const CONFIG = 'btn-bb-srp-20-light-icm';
-const RUNNING = { state: 'running', code: null, waiting: null, done: 0, total: 9, skipped: [], failed: 0, leftMs: 5, basis: 'reference', solving: true };
+const RUNNING = { state: 'running', code: null, waiting: null, done: 0, solved: 0, total: 9, skipped: [], failed: 0, leftMs: 5, basis: 'reference', solving: true };
 
 /** A lab on a folder of its own, with a batch that does what the test says. */
 function lab(t, options = {}) {
@@ -220,13 +220,20 @@ test('the service is needed while it solves, and for four hours of a game since 
   at.status = { ...RUNNING, solving: false };
   assert.equal(one.needed(), false, 'running is not solving');
   // An item that was begun and done since this was last asked: the hours are from now.
-  at.status = { ...RUNNING, state: 'waiting', waiting: 'game', solving: false, done: RUNNING.done + 1 };
+  at.status = { ...RUNNING, state: 'waiting', waiting: 'game', solving: false, done: 1 };
+  assert.equal(one.needed(), false, 'one that was there already is no work');
+  at.status = { ...at.status, done: 2, solved: 1 };
   assert.equal(one.needed(), true);
   at.now += 4 * hour - 1;
   assert.equal(one.needed(), true);
   at.now += 1;
   assert.equal(one.needed(), false);
   at.status = { ...RUNNING, state: 'done', solving: false };
+  assert.equal(one.needed(), false);
+  // The next one has solved nothing yet, whatever the last one had.
+  one.begin('icm-20');
+  at.status = { ...RUNNING, state: 'waiting', waiting: 'game', solving: false };
+  at.now += 4 * hour;
   assert.equal(one.needed(), false);
 });
 
@@ -269,8 +276,10 @@ test('a flop of the library, by its cards in any order and suits, or why there i
   const [first] = seldom.nodes[0][2];
   first[2] = null;
   first[4][1] = null;
+  seldom.nodes[0][2].forEach((row, at) => { row[1] = [500_000, 300_000, 200_000][at]; });
   assert.ok(store.write(ICM[2].hash, seldom));
   const { nodes: shown } = one.flop(CONFIG, ICM[2].flop);
+  assert.deepEqual(shown[0].classes.map(({ share }) => share), [0.5, 0.3, 0.2]);
   assert.deepEqual([shown[0].classes[0].value, shown[0].classes[0].ev[1], shown[0].worth], [null, null, null]);
   const { overall, classes: nobody, worth } = shown.find(({ reach }) => reach === 0);
   assert.deepEqual([overall, nobody, worth], [null, [], null]);

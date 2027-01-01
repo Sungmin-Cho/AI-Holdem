@@ -2255,11 +2255,11 @@ export function libraryConfigLabel({ name, have }) {
   const least = Math.min(...Object.keys(have).map(Number));
   return `${name} · ${whole > 0 ? `플랍 ${whole}개` : `아직 없음(${least}개 가운데 ${have[least]}개)`}`;
 }
-/** The configurations of the same situation, tree and prizes at other depths, and itself, the shallowest first: those there is a report of. */
-export function libraryDepths(configs, id) {
+/** The configurations of the same situation, tree and prizes at other depths, and itself, the shallowest first: those there is a report of, or `all`. */
+export function libraryDepths(configs, id, { all = false } = {}) {
   const kind = (config) => config.id.replace(`-${config.depth}-`, '-*-');
   const own = configs.find((config) => config.id === id);
-  return own ? configs.filter((config) => kind(config) === kind(own) && libraryWhole(config.have) > 0).sort((a, b) => a.depth - b.depth) : [];
+  return own ? configs.filter((config) => kind(config) === kind(own) && (all || libraryWhole(config.have) > 0)).sort((a, b) => a.depth - b.depth) : [];
 }
 
 const unitOf = (config) => (config.icm ? ' 상금 등가 BB' : 'BB');
