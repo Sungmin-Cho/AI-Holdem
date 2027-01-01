@@ -186,7 +186,7 @@ test('#626: no number where no average can be had: nobody comes there, next to n
 
 test('#626: losses are a double for each node, finite and none below 0', () => {
   assert.equal(nodeLossesOk(Float64Array.of(0, 0.5), 2), true);
-  for (const [bad, nodes] of [[Float64Array.of(0, 0.5), 3], [Float64Array.of(0, 0.5), undefined], [Float64Array.of(0, NaN), 2], [Float64Array.of(0, -1e-9), 2], [Float64Array.of(0, Infinity), 2], [[0, 0.5], 2], [Float32Array.of(0, 0.5), 2], [null, 0], [undefined, undefined]]) {
+  for (const [bad, nodes] of [[Float64Array.of(0, 0.5), 3], [Float64Array.of(0, 0.5), 1], [Float64Array.of(0, 0.5), undefined], [Float64Array.of(0, NaN), 2], [Float64Array.of(0, -1e-9), 2], [Float64Array.of(0, Infinity), 2], [[0, 0.5], 2], [Float32Array.of(0, 0.5), 2], [null, 0], [undefined, undefined]]) {
     assert.equal(nodeLossesOk(bad, nodes), false, `${bad} ${nodes}`);
   }
 });

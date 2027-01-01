@@ -31,6 +31,7 @@ export const requiredJourneyChecks = Object.freeze([
   'preflop-flat-prizes-refused-in-its-words',
   'preflop-solve-finishes',
   'preflop-stacks-per-seat-said',
+  'preflop-loss-of-a-decision',
   'preflop-node-after-an-action',
   'preflop-result-cached',
   'preflop-cache-hit-from-disk',

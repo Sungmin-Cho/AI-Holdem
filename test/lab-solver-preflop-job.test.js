@@ -531,6 +531,13 @@ test('#626 the losses of the nodes go beside the bytes of the result, as the run
   const whole = await solved(async () => given);
   assert.deepEqual(Object.keys(whole), ['bytes', 'nodeLosses']);
   assert.deepEqual(whole.nodeLosses, given);
+  // the deadline is the result's: the losses had after it, or on their way as it passes, fail nothing
+  const late = harness({ steps: 1, nodeLosses: async () => { late.clock.ms += 120_000; return given; } });
+  late.begin();
+  await late.prepare();
+  assert.equal((await late.runOut()).event, 'done', 'past the deadline of a minute once the result was made in time');
+  late.ask(7, 'result');
+  assert.deepEqual(answerTo(late.said, 7).result.nodeLosses, given);
   for (const [name, none] of Object.entries({
     'the runner has none': async () => null, 'refused later': async () => { throw new RangeError('Array buffer allocation failed'); }, 'refused at once': () => { throw new Error('no'); }, 'a runner that knows of none': undefined,
   })) assert.deepEqual(Object.keys(await solved(none)), ['bytes'], name);

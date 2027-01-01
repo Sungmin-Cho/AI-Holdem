@@ -7,7 +7,7 @@
 //   (little endian) for each of its nodes, in its order.
 //
 // The numbers are of the result whose bytes they name and of no other: one read for other bytes, or with other numbers than a loss
-// for each node, is none. Nothing waits for this file: a result without it is whole.
+// for each node, is none. A result without this file is whole.
 import { contentFileOf, readContent, writeContent } from './solver-cache-files.js';
 import { nodeLossesOk } from '../training/preflop-solver/lab-view.js';
 
@@ -22,9 +22,12 @@ export const nodeLossFileOf = (hash, options) => contentFileOf(NODE_LOSSES, hash
 /** Keeps the losses of the result of that spec hash whose bytes have that SHA-256: true when the file is in place. Never throws. */
 export function writeCachedNodeLosses(hash, losses, { resultSha256, ...options } = {}) {
   if (!isSha(resultSha256) || !nodeLossesOk(losses, losses?.length)) return false;
-  const content = Buffer.alloc(SHA_BYTES + losses.length * 8);
-  content.write(resultSha256, 0, 'hex');
-  losses.forEach((loss, k) => content.writeDoubleLE(loss, SHA_BYTES + k * 8));
+  let content;
+  try {
+    content = Buffer.alloc(SHA_BYTES + losses.length * 8);
+    content.write(resultSha256, 0, 'hex');
+    losses.forEach((loss, k) => content.writeDoubleLE(loss, SHA_BYTES + k * 8));
+  } catch { return false; }
   return writeContent(NODE_LOSSES, hash, content, options);
 }
 

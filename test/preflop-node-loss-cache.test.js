@@ -61,6 +61,15 @@ test('numbers that are no losses are neither written nor read back; nor a file b
     assert.equal(writeCachedNodeLosses(KEY, LOSSES, { dir, resultSha256: sha }), false, String(sha));
   }
   assert.equal(writeCachedNodeLosses(KEY, LOSSES), false, 'nothing said of the result');
+  // what is too large is not written; nor what cannot be put into bytes, and nothing is thrown
+  assert.equal(NODE_LOSS_CACHE.maxContentBytes, 4_194_304);
+  const most = (4_194_304 - 32) / 8;
+  const large = fresh();
+  assert.equal(writeCachedNodeLosses(KEY, new Float64Array(most + 1), { dir: large, resultSha256: RESULT }), false);
+  const odd = Object.assign(Float64Array.of(1), { forEach: () => { throw new RangeError('Array buffer allocation failed'); } });
+  assert.equal(writeCachedNodeLosses(KEY, odd, { dir: large, resultSha256: RESULT }), false);
+  assert.deepEqual(there(large), []);
+  assert.equal(writeCachedNodeLosses(KEY, new Float64Array(most), { dir: large, resultSha256: RESULT }), true);
   // a file whose envelope is whole and whose numbers are not losses
   for (const bad of [NaN, -1, Infinity]) {
     const dir = fresh();

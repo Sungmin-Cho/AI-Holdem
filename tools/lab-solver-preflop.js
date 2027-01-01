@@ -102,8 +102,9 @@ function ownBuffers(reply) {
   const seen = new Set();
   for (const unit of reply.units) {
     if (unit === null || typeof unit !== 'object') return false;
-    for (const value of Object.values(unit)) {
-      if (!ArrayBuffer.isView(value)) continue;
+    for (const [name, value] of Object.entries(unit)) {
+      // (#626: what the decisions lose is no part of the solve: whatever it lies on fails nothing)
+      if (name === 'nodeLoss' || !ArrayBuffer.isView(value)) continue;
       if (!(value.buffer instanceof ArrayBuffer) || seen.has(value.buffer)) return false;
       seen.add(value.buffer);
     }

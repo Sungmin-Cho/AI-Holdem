@@ -2135,6 +2135,10 @@ test('#626: each node of a finished solve says what its decision loses and how l
     assert.equal(first.nodes.length, sums.length);
     first.nodes.forEach((node, k) => { assert.ok(node.reach > 0 && node.reach <= 1 + 1e-12); assert.equal(node.loss, sums[k] / node.reach); });
     assert.deepEqual([cacheFiles(it.cache).length, lossFiles(it.cache).length], [1, 1]);
+    // what is held is the service's own, not the message's: that may be one with the result's bytes, and would be held with them
+    const message = it.made[0].said.find(({ result }) => result?.nodeLosses !== undefined);
+    message.result.nodeLosses.fill(9);
+    assert.deepEqual(await nodesOf(it, solveId), first);
     // another service, from the disk alone: the same answers
     const other = lab(t, { preflopCacheDir: it.cache });
     assert.deepEqual(await nodesOf(other, await solvedOn(other, body)), first);
@@ -2147,6 +2151,7 @@ test('#626: a child that says no losses, or something else in their place, has i
   for (const [name, change] of Object.entries({
     'none (a child of before)': (result) => { delete result.nodeLosses; },
     'one short': (result) => { result.nodeLosses = result.nodeLosses.slice(1); },
+    'one long': (result) => { result.nodeLosses = Float64Array.of(...result.nodeLosses, 0); },
     'not a number': (result) => { result.nodeLosses = result.nodeLosses.slice(); result.nodeLosses[3] = NaN; },
     'below 0': (result) => { result.nodeLosses = result.nodeLosses.slice(); result.nodeLosses[3] = -1; },
     'of another kind': (result) => { result.nodeLosses = 'losses'; },

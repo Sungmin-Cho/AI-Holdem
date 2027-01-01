@@ -2153,8 +2153,9 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     const seen = {};
     writeCachedResult(entry.specHash, bytes, { seen, ...cacheOptions() });
     keepResult(entry.specHash, result);
-    const { nodeLosses } = answer;
-    if (nodeLossesOk(nodeLosses, result.nodes.length)) {
+    if (nodeLossesOk(answer.nodeLosses, result.nodes.length)) {
+      // (a copy: what came may lie in the memory of the whole message, the result's bytes with it, and is held as long as the result)
+      const nodeLosses = answer.nodeLosses.slice();
       preLosses.set(result, nodeLosses);
       // (a result that was not written has told no hash: nothing is written for it)
       writeCachedNodeLosses(entry.specHash, nodeLosses, { resultSha256: seen.sha256, ...cacheOptions() });

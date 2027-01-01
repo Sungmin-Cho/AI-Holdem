@@ -173,10 +173,11 @@ export function createPreflopJob({
       say('progress');
       const encoding = now();
       const encoded = preflopResultBytes(await solver.result());
-      // (Whatever keeps them from being had is no failure of the solve's.)
-      const losses = await Promise.resolve().then(() => solver.nodeLosses()).catch(() => null);
       times.encodeMs = now() - encoding;
       inTime();
+      // (#626: after the last look at the deadline, which is the result's: whatever keeps these from being had, or takes its time, is
+      // no failure of the solve's.)
+      const losses = await Promise.resolve().then(() => solver.nodeLosses()).catch(() => null);
       activeUsed = solver.active;
       close();
       bytes = encoded;

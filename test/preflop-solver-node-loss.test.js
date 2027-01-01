@@ -75,6 +75,10 @@ for (const game of GAMES) {
     const got = solver.nodeLosses();
     assert.ok(got instanceof Float64Array);
     assert.ok(maxDiff(got, want.sums) <= TOL, `sums differ by ${maxDiff(got, want.sums)}`);
+    const reach = Float64Array.from(tree.nodes, (_, k) => Array.from({ length: C }, (_x, c) => result.ownReach[k * C + c] * result.cfMass[k * C + c]).reduce((a, b) => a + b, 0));
+    assert.ok(maxDiff(reach, want.reach) <= 1e-12, `reaches differ by ${maxDiff(reach, want.reach)}`);
+    // (and so what a hand that comes there loses, wherever one in a thousand does)
+    want.reach.forEach((x, k) => { if (x > 1e-3) assert.ok(Math.abs(got[k] / reach[k] - want.sums[k] / x) <= 1e-6, `node ${k}`); });
     assert.ok(Math.max(...want.sums) > 1e-3, 'a strategy of seven iterations loses something somewhere');
     assert.ok(got.every((x) => x >= 0));
     // the same strategy given to the evaluator: the same sums
@@ -178,8 +182,11 @@ test('an answer without the sums, or with something else in their place, costs t
   const changes = {
     'none (a thread file of before)': (unit) => { delete unit.nodeLoss; },
     'one short': (unit) => { unit.nodeLoss = new Float64Array(unit.nodeLoss.length - 1); },
+    'one long': (unit) => { unit.nodeLoss = new Float64Array(unit.nodeLoss.length + 1); },
     'not doubles': (unit) => { unit.nodeLoss = new Float32Array(unit.nodeLoss.length); },
     'a plain list': (unit) => { unit.nodeLoss = [...unit.nodeLoss]; },
+    'short, on the memory of another array of the answer': (unit) => { unit.nodeLoss = new Float64Array(unit.cfMass.buffer, 0, 0); },
+    'short, on shared memory': (unit) => { unit.nodeLoss = new Float64Array(new SharedArrayBuffer(0)); },
   };
   for (const [name, change] of Object.entries(changes)) {
     let changed = 0;
