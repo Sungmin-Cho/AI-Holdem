@@ -12,7 +12,8 @@
 // ordering and tie tensors, the independent model without its Q), the ordering families' factors in place of Q's, the
 // clipping lists counted at their bound (CLIP_CELLS_MAX cells for every key of the tree: the lists are made from the
 // tables, after the estimate), each thread's value table and pair matrices, each part's V - B rows and scratch, the
-// threads' working areas beside the factors (#583, loops.js), and the result header's utility and clipping figures. A chip spec's estimate is the estimate of PR-B2a.
+// threads' working areas beside the factors (#583, loops.js), and the result header's utility and clipping figures. A chip
+// spec's estimate is the estimate of PR-B2a.
 import { BB } from './spec.js';
 import { buildTree } from './tree.js';
 import { createPart, prepareShared } from './kernel.js';
