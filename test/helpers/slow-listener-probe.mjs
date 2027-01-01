@@ -11,7 +11,10 @@
 //   for HOLDEM_TEST_RELAY_PID from then on is another one (HOLDEM_TEST_RELAY_IDENTITY=changed) or
 //   cannot be read at all (=gone);
 // - with HOLDEM_TEST_LOCK_AT=identity, lock.json is overwritten instead while that start time is
-//   read, after the probe has answered.
+//   read, after the probe has answered;
+// - the HOLDEM_TEST_HOLD_PROBE-th probe writes "held" to the log and never answers: the test ends the process there (it ends
+//   itself after a minute);
+// - with HOLDEM_TEST_LOCK_FIFO=1 (POSIX), lock.json becomes a FIFO without a writer instead of being overwritten.
 // A probe is one primary command (lsof or netstat.exe) with its fallback. HOLDEM_TEST_PROBE_LOG
 // receives "probe <command> <timeoutMs>" per probe command and "post <path>" per request sent —
 // never the URL, which carries the session token.
@@ -24,12 +27,18 @@ const env = process.env;
 const delayMs = Number(env.HOLDEM_TEST_PROBE_DELAY_MS ?? 0);
 const breakProbe = env.HOLDEM_TEST_PROBE_BREAK ?? '';
 const afterProbe = Number(env.HOLDEM_TEST_AFTER_PROBE ?? 1);
+const holdProbe = Number(env.HOLDEM_TEST_HOLD_PROBE ?? 0);
 const lockFile = env.HOLDEM_TEST_LOCK_FILE;
 const lockText = env.HOLDEM_TEST_LOCK_TEXT;
 const relayPid = env.HOLDEM_TEST_RELAY_PID;
 const identityFault = env.HOLDEM_TEST_RELAY_IDENTITY;
 const lockAtIdentity = env.HOLDEM_TEST_LOCK_AT === 'identity';
-const writeLock = () => { if (lockFile && lockText !== undefined) fs.writeFileSync(lockFile, lockText); };
+const lockFifo = env.HOLDEM_TEST_LOCK_FIFO === '1';
+const mkfifo = childProcess.execFileSync;
+const writeLock = () => {
+  if (lockFile && lockFifo) { fs.rmSync(lockFile, { force: true }); mkfifo('mkfifo', [lockFile]); }
+  else if (lockFile && lockText !== undefined) fs.writeFileSync(lockFile, lockText);
+};
 const log = env.HOLDEM_TEST_PROBE_LOG;
 const note = (line) => { if (log) fs.appendFileSync(log, `${line}\n`); };
 
@@ -60,6 +69,11 @@ childProcess.execFile = function execFileInjected(file, args, ...rest) {
   const probe = probes;
   const [options, callback] = rest;
   note(`probe ${name} ${options?.timeout}`);
+  if (probe === holdProbe) {
+    note('held');
+    setTimeout(() => process.exit(3), 60_000);
+    return undefined;
+  }
   const broken = breakProbe === 'all' || Number(breakProbe) === probe;
   const [run, runArgs] = broken ? [process.execPath, ['-e', WAIT_THEN_FAIL, '--', String(delayMs)]]
     : delayMs > 0 ? [process.execPath, ['-e', WAIT_THEN_RUN, '--', String(delayMs), String(file), ...args]]
