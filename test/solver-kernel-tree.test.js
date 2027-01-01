@@ -418,7 +418,18 @@ test('siblings stand in one order in every flop preset: fold, call or check, the
           for (const [i, { kind, to }] of sizes.entries()) assert.ok(['bet', 'raise', 'allin'].includes(kind) && (i === 0 || to > sizes[i - 1].to), where);
           sized += sizes.length;
           let next = node + 1;
-          for (let a = 0; a < T.childCount[node]; a += 1) { const kid = T.kids[T.childStart[node] + a]; assert.equal(kid, next, where); next = end[kid]; }
+          for (let a = 0; a < T.childCount[node]; a += 1) {
+            const kid = T.kids[T.childStart[node] + a];
+            assert.equal(kid, next, where);
+            next = end[kid];
+            // The node in that place is the one its action leads to: a fold ends the hand, a check or a call leaves nothing to
+            // call, and a size leaves the other player to answer that much.
+            const { kind, to } = actions[a];
+            const answering = T.kind[kid] === NODE.DECISION ? T.meta[T.decisionIndex[kid]] : null;
+            if (kind === 'fold') assert.equal(T.kind[kid], NODE.FOLD, where);
+            else if (kind === 'check' || kind === 'call') assert.ok(T.kind[kid] !== NODE.FOLD && !(answering?.toCall > 0), where);
+            else assert.ok(answering?.toCall > 0 && answering.commit[T.player[node]] === to, where);
+          }
         }
       }
     }
