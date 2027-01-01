@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { labChart } from '../tools/drill-cli.js';
 import { createLibraryLab } from '../tools/library-lab.js';
+import { packId, packItems } from '../tools/library-pack.js';
 import { createLibraryStore } from '../tools/library-store.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
 import { BUNDLES, CONFIGS, bundleItems, bundleOf, bundleReference, configOf, configSpot } from '../training/solver/library/grid.js';
@@ -28,7 +29,8 @@ function lab(t, options = {}) {
   const made = createLibraryLab({ store: counted, place: 'the place', playing: 'playing', measuring: 'measuring', codeSame: () => at.same, chartOf: labChart, now: () => at.now,
     start: (given) => { at.begun.push(given); return { status: () => at.status, wanted: () => at.told.push('wanted'), stop: async () => { at.told.push('stop'); } }; }, ...options });
   t.after(() => made.close());
-  return { at, store, lab: made, fileOf: (hash) => path.join(dir, 'v1', 'items', hash.slice(0, 2), `${hash}.bin`), put: (items) => { for (const item of items) assert.ok(store.write(item.hash, madeUpItem(item))); } };
+  at.files = counted;
+  return { at, store, lab: made, fileOf: (hash) => path.join(dir, 'v1', 'items', hash.slice(0, 2), `${hash}.bin`), packOf: (id) => path.join(dir, 'v1', 'imports', `${id}.p8lx`), put: (items) => { for (const item of items) assert.ok(store.write(item.hash, madeUpItem(item))); } };
 }
 const settled = async (one) => { for (let i = 0; i < 5000; i += 1) { const said = one.overview(); if (!said.checking) return said; await new Promise(setImmediate); } throw new Error('it never settles'); };
 const of = (said, list, id) => said[list].find((one) => one.id === id);
@@ -257,6 +259,62 @@ test('a report is of the largest set that is whole, and says how many flops are 
     pot: ICM[0].spec.spot.pot, stack: ICM[0].spec.spot.stack }, ICM[0].spec.source, 'fs1-49']);
   assert.equal((await one.report(CONFIG, { most: 25 })).report.set, 'fs1-25');
   await assert.rejects(one.report(CONFIG, { most: 24 }), { code: 'LAB_SPEC_INVALID' }, 'no set is so small, and no flop is missing');
+});
+
+test('what came from elsewhere is told apart, and is a source of its own: never put together with what this machine solved', async (t) => {
+  const { lab: one, put, store, packOf, at } = lab(t);
+  put(ICM.slice(0, 24));
+  const [base] = bundleItems(bundleOf('base'), labChart);
+  const pack = packItems([...ICM.slice(10, 25), base].map((item) => [item.hash, madeUpItem(item, { seed: 77 })]));
+  const whole = packItems(ICM.slice(0, 25).map((item) => [item.hash, madeUpItem(item, { seed: 78 })]));
+  // (None of these is among the 25 that go first.)
+  const late = packItems(ICM.slice(25, 28).map((item) => [item.hash, madeUpItem(item, { seed: 79 })]));
+  const [id, wholeId, lateId] = [pack, whole, late].map((bytes) => store.keepImport(bytes));
+  const first = one.overview();
+  assert.deepEqual([first.imports, first.checking], [[], true], 'said to be there only once it was read');
+  const said = await settled(one);
+  assert.deepEqual(new Map(said.imports.map(({ id: which, items, have }) => [which, { items, have }])), new Map([
+    [id, { items: 16, have: { [CONFIG]: { 25: 15, 49: 15, 95: 15 }, [base.config]: { 25: 1, 49: 1, 95: 1 } } }], [wholeId, { items: 25, have: { [CONFIG]: { 25: 25, 49: 25, 95: 25 } } }], [lateId, { items: 3, have: { [CONFIG]: { 25: 0, 49: 3, 95: 3 } } }]]));
+  assert.deepEqual(said.imports.map(({ at: came }) => came), store.imports().map(({ at: came }) => came));
+  // The batch and the counts of this machine know nothing of it.
+  assert.deepEqual([of(said, 'bundles', 'icm-20').have, of(said, 'configs', CONFIG).have[25]], [24, 24]);
+  // Each by itself: 24 here and 15 there make no set of 25, though every flop is somewhere.
+  await assert.rejects(one.report(CONFIG), { code: 'LIBRARY_SET_MISSING', missing: 1 });
+  await assert.rejects(one.report(CONFIG, { from: id }), { code: 'LIBRARY_SET_MISSING', missing: 10 });
+  const theirs = await one.report(CONFIG, { from: wholeId });
+  assert.deepEqual([theirs.from, theirs.report.set, theirs.source], [wholeId, 'fs1-25', ICM[0].spec.source]);
+  put(ICM.slice(24));
+  const ours = await one.report(CONFIG, { most: 25 });
+  assert.equal(ours.from, null);
+  assert.notDeepEqual(ours.report.rows, theirs.report.rows, 'other values at the same addresses');
+  assert.deepEqual(await one.report(CONFIG, { from: wholeId }), theirs, 'and what this machine solves changes nothing of it');
+  const cards = ICM[12].flop;
+  assert.deepEqual([one.flop(CONFIG, cards, { from: id }).from, one.flop(CONFIG, cards).from], [id, null]);
+  assert.notDeepEqual(one.flop(CONFIG, cards, { from: id }).nodes, one.flop(CONFIG, cards).nodes);
+  assert.throws(() => one.flop(CONFIG, ICM[3].flop, { from: id }), { code: 'LIBRARY_ITEM_MISSING' }, 'though this machine has it');
+  // A file is read once while it stays as it is; damaged, or gone, it is not there.
+  const reads = [];
+  const { readImport } = at.files;
+  at.files.readImport = (which) => { reads.push(which); return readImport(which); };
+  assert.equal(one.overview().checking, false);
+  assert.deepEqual(reads, []);
+  const bytes = fs.readFileSync(packOf(id));
+  bytes[300] ^= 1;
+  fs.writeFileSync(packOf(id), bytes);
+  fs.utimesSync(packOf(id), new Date(0), new Date(0));
+  assert.deepEqual((await settled(one)).imports.map(({ id: which }) => which).sort(), [wholeId, lateId].sort());
+  assert.deepEqual(reads, [id]);
+  for (const which of [wholeId, lateId]) fs.rmSync(packOf(which));
+  assert.deepEqual([one.overview().imports, one.overview().checking], [[], false]);
+  for (const from of [id, wholeId, 'f'.repeat(64), '../items', '']) {
+    await assert.rejects(one.report(CONFIG, { from }), { code: 'LIBRARY_IMPORT_MISSING' });
+    assert.throws(() => one.flop(CONFIG, cards, { from }), { code: 'LIBRARY_IMPORT_MISSING' });
+  }
+  // One that is whole by its name, and no library: it does not stop the rest from being told.
+  const odd = store.keepImport(Buffer.from('whole by its name only'.repeat(9)));
+  assert.equal(odd, packId(Buffer.from('whole by its name only'.repeat(9))));
+  assert.deepEqual((await settled(one)).imports, []);
+  await assert.rejects(one.report(CONFIG, { from: odd }), { code: 'LIBRARY_IMPORT_MISSING' });
 });
 
 test('a configuration is said with who acts first and who raised last before the flop, and what is in the pot', (t) => {

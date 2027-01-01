@@ -2218,6 +2218,7 @@ export const LIBRARY_HONESTY_KO = '미리 푼 라이브러리는 추정 레인�
 export const LIBRARY_SLEEP_KO = '컴퓨터가 잠들면 멈춥니다. 게임이 돌거나 연구실에서 다른 것을 풀면 비켰다가 이어서 풉니다. 이 화면을 닫아도 계속 풀고, 학습 서비스가 꺼지면 멈춥니다(푼 것은 남습니다).';
 export const LIBRARY_EXPOSURE_KO = '리포트와 플랍을 보면 그 레인지의 기준표를 본 것으로 기록됩니다.';
 export const LIBRARY_WEIGHT_KO = '플랍 하나의 "대표하는 몫"은 전체를 근사하도록 맞춘 무게이지 그 플랍이 깔릴 확률이 아닙니다.';
+export const LIBRARY_UNCHECKED_KO = '가져온 파일의 값은 다시 풀어 확인하지 않았습니다.';
 export const LIBRARY_STALLED_KO = '라이브러리의 상태를 확인하지 못해 읽기를 멈췄습니다.';
 export const LIBRARY_STOP_SENT_KO = '중단을 요청했습니다. 상태는 연구실 내용을 다시 볼 수 있을 때 보입니다.';
 export const LIBRARY_REPLACE_KO = '연구실에 풀이가 열려 있습니다. 계속하면 그 풀이를 닫고 라이브러리를 풉니다.';
@@ -2226,6 +2227,7 @@ const LIBRARY_ERRORS = {
   LIBRARY_BUSY: '다른 묶음을 풀고 있습니다. 그것을 중단하거나 끝난 뒤에 시작해 주세요.',
   LIBRARY_CODE_CHANGED: '학습 서비스가 뜬 뒤 프로그램 파일이 바뀌었습니다. 학습 서비스를 다시 시작한 뒤 풀어 주세요.',
   LIBRARY_ITEM_MISSING: '이 플랍은 아직 풀지 않았거나 파일을 읽을 수 없습니다.',
+  LIBRARY_IMPORT_MISSING: '가져온 파일이 없거나 온전하지 않습니다. 다시 가져와 주세요.',
   LIBRARY_SET_MISSING: '이 구성은 플랍 25개가 다 풀리지 않아 리포트를 내지 않습니다.',
   LAB_SPEC_INVALID: '이 학습 서비스가 아는 구성이나 묶음이 아닙니다. 화면을 새로 열어 주세요.',
 };
@@ -2268,6 +2270,20 @@ export function libraryRunView(run, { bundles = [], configs = [] } = {}) {
 
 /** How many flops the report of a configuration can be of now (0: none yet), of `have` { [set size]: how many of it are there }. */
 export const libraryWhole = (have) => Math.max(0, ...Object.entries(have).map(([size, n]) => (n === Number(size) ? n : 0)));
+/** Where what is reported on was solved, as [id, name]: this machine (''), then each file that came from elsewhere. */
+export function libraryOrigins(imports) {
+  const two = (n) => String(n).padStart(2, '0');
+  return [['', '이 컴퓨터에서 푼 것'], ...imports.map(({ id, at, items }) => {
+    const when = new Date(at);
+    return [id, `가져온 파일 · ${day(at)} ${two(when.getHours())}:${two(when.getMinutes())} · 항목 ${items}개`];
+  })];
+}
+/** The configurations with what one origin has of them (`from`: an imported file's id, or null for this machine). */
+export function libraryConfigs({ configs, imports = [] }, from) {
+  if (from === null) return configs;
+  const held = imports.find(({ id }) => id === from)?.have ?? {};
+  return configs.map((config) => ({ ...config, have: held[config.id] ?? Object.fromEntries(Object.keys(config.have).map((size) => [size, 0])) }));
+}
 /** A configuration as one to choose. */
 export function libraryConfigLabel({ name, have }) {
   const whole = libraryWhole(have);
@@ -2307,7 +2323,7 @@ const gapText = (share) => pct(share, 2);
 /** What says how well a flop was solved: in a tournament it is no share of the pot. */
 const gapName = (config) => (config.icm ? '균형까지의 거리(두 사람의 이득을 저마다 시작 팟의 자기 상금 가치로 나눈 것의 평균)' : '착취 가능성(시작 팟 대비)');
 /** How well one flop was solved. */
-export const libraryFlopEnd = ({ config, end }) => `${gapName(config)} ${gapText(end.gapShare)} · 반복 ${end.iterations}번`;
+export const libraryFlopEnd = ({ config, end, from = null }) => `${gapName(config)} ${gapText(end.gapShare)} · 반복 ${end.iterations}번${from === null ? '' : `. ${LIBRARY_UNCHECKED_KO}`}`;
 // What is said of a report wherever its numbers are: how far so few flops may be from all of them, and where the ranges come from.
 const flopsLine = ({ flops, errors }, more) => `플랍 ${flops}개가 1,755개를 대신합니다. 그 차이는 1,755개를 모두 푼 작은 게임 둘(BTN 대 BB 싱글레이즈 5BB, 3벳 20BB)에서만 재었습니다. 플랍의 일부에서 다시 고르기를 열여섯 번 하니 베팅 빈도의 차이가 보통 ${
   errors.all.usual}%p, 클 때 ${errors.all.worst}%p였고, 이 묶음으로 낸 BB의 값은 팟의 ${errors.value}% 안에서 맞았습니다. ${more}`;
@@ -2318,7 +2334,7 @@ const PRIZES_LINE = '6인이 같은 스택으로 남아 상금 50·30·20%를 �
 /** A flop's name ('Kc9d4h') as its three cards. */
 export const flopCards = (flop) => flop.match(/../g) ?? [];
 /** The report of a configuration as text: what it is of and what it is not (`lines`), and its three tables. */
-export function libraryReportView({ config, source, report }) {
+export function libraryReportView({ config, source, from = null, report }) {
   const { all, groups, rows, accuracy, errors, flops } = report;
   const measures = libraryMeasures(config);
   // (Where there is more than one size to bet, which were chosen has a column of its own beside how often a bet was made.)
@@ -2329,6 +2345,7 @@ export function libraryReportView({ config, source, report }) {
     title: `${config.name} · 플랍 ${flops}개`,
     lines: [
       flopsLine(report, `질감별 베팅 빈도의 차이는 이 묶음으로 보통 ${errors.groups.usual}%p, 클 때 ${errors.groups.worst}%p였습니다. 체크레이즈와 크기의 차이는 재지 않았습니다.`),
+      from === null ? '이 컴퓨터에서 푼 것으로 냈습니다.' : `가져온 파일 하나로 냈습니다. ${LIBRARY_UNCHECKED_KO}`,
       `푼 정확도: ${gapName(config)} 가장 큰 플랍 ${gapText(accuracy.most)}, 평균 ${gapText(accuracy.mean)}.${accuracy.unconverged > 0 ? ` 덜 풀린 플랍이 ${accuracy.unconverged}개 있습니다.` : ''}`,
       rangesLine(source, [config.depth]),
       `시작 팟 ${bb(config.pot)}BB, 남은 스택 ${bb(config.stack)}BB. ${treeLine(config.tree)}`,
@@ -2364,6 +2381,7 @@ export function libraryCompareView(reports) {
     title: `스택 깊이별 비교 · 플랍 ${flops}개`,
     lines: [
       `모든 깊이를 같은 플랍 묶음으로 냈습니다. ${flopsLine(reports[0].report, '체크레이즈와 크기의 차이, 깊이를 견준 차이가 얼마나 맞는지는 재지 않았습니다.')}`,
+      ...(reports.some(({ from = null }) => from !== null) ? [LIBRARY_UNCHECKED_KO] : []),
       `${first.icm ? '값은 상금 등가 BB를 저마다의 시작 팟(칩, BB)으로 나눈 것입니다.' : '값은 저마다의 시작 팟에 대한 비율입니다.'} 값이 있는 플랍이 무게의 90%보다 적으면 내지 않습니다.`,
       rangesLine(source, reports.map(({ config }) => config.depth)),
       treeLine(first.tree),

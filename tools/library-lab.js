@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { startLibraryBatch } from './library-batch.js';
 import { createCodeWatch } from './library-code.js';
+import { openPack } from './library-pack.js';
 import { createLibraryStore, libraryDir } from './library-store.js';
 import { flopOf } from '../training/solver/library/flops.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
@@ -78,6 +79,7 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
   let closed = false;
   let checking = null;
   const known = new Map(); // hash -> { stamp, whole }: what a file was found to be, while it is that file
+  const packs = new Map(); // the id of an imported file -> { stamp, hashes }: the items it holds, null when it is not as it came
   const made = new Map();
   const once = (key, make) => { if (!made.has(key)) made.set(key, make()); return made.get(key); };
   const itemsOf = (bundle) => once(`bundle ${bundle.id}`, () => bundleItems(bundle, chartOf));
@@ -109,15 +111,33 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
     const found = known.get(hash);
     return found?.stamp === stamp ? found.whole : null;
   }
+  const packStamp = ({ size, at }) => `${size},${at}`;
+  /** An imported file, opened (library-pack.js openPack), or null when it is not there as it came. */
+  function openImport(id) {
+    const bytes = store.readImport(id);
+    try { return bytes && openPack(bytes); } catch { return null; }
+  }
   /** Reads what has not been read, one file after another. */
-  function check(hashes) {
+  function check(hashes, imports) {
     checking ??= (async () => {
       for (const hash of hashes) {
         if (closed) return;
         read(hash);
         await yieldTurn();
       }
+      for (const one of imports) {
+        if (closed) return;
+        packs.set(one.id, { stamp: packStamp(one), hashes: openImport(one.id)?.hashes ?? null });
+        await yieldTurn();
+      }
     })().finally(() => { checking = null; });
+  }
+  /** What reads an item of what is to be reported on: of what this machine solved, or of the imported file `from`. Never of both. */
+  function readerOf(from) {
+    if (from === null) return read;
+    const pack = openImport(from);
+    if (pack === null) throw coded('LIBRARY_IMPORT_MISSING', 'the imported file is not there');
+    return pack.read;
   }
 
   const live = () => (batch !== null && ['running', 'waiting'].includes(batch.run.status().state) ? batch : null);
@@ -141,6 +161,7 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
     },
     /** What there is: no value, and no flop. */
     overview() {
+      const sets = (config, count) => Object.fromEntries(SIZES.map(([, size]) => [size, count(LARGEST.slice(0, size).map((flop) => addresses(config).get(flop)))]));
       const said = new Map();
       const has = (hash) => { if (!said.has(hash)) said.set(hash, isThere(hash)); return said.get(hash); };
       const count = (hashes) => hashes.filter((hash) => has(hash) === true).length;
@@ -149,12 +170,24 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
           total: itemsOf(bundle).length, have: count(itemsOf(bundle).map(({ hash }) => hash)) })),
         // (`form`: what the lab's own preset spot of it is asked for with, but for the board.)
         configs: CONFIGS.map((config) => ({ id: config.id, name: config.name, depth: config.depth, form: formOf(config),
-          have: Object.fromEntries(SIZES.map(([, size]) => [size, count(LARGEST.slice(0, size).map((flop) => addresses(config).get(flop)))])) })),
+          have: sets(config, count) })),
+        // The files that came from elsewhere, each by itself: when it came, and what it has of each configuration it has something of.
+        imports: [],
         run: runOf(),
       };
       const unread = [...said].filter(([, there]) => there === null).map(([hash]) => hash);
-      if (unread.length > 0) check(unread);
-      return { ...out, checking: unread.length > 0 };
+      const unopened = [];
+      for (const one of store.imports()) {
+        const found = packs.get(one.id);
+        if (found?.stamp !== packStamp(one)) { unopened.push(one); continue; }
+        if (found.hashes === null) continue;
+        const holds = new Set(found.hashes);
+        const have = CONFIGS.map((config) => [config.id, sets(config, (hashes) => hashes.filter((hash) => holds.has(hash)).length)]).filter(([, counts]) => Object.values(counts).some((n) => n > 0));
+        out.imports.push({ id: one.id, at: one.at, items: holds.size, have: Object.fromEntries(have) });
+      }
+      const checks = unread.length + unopened.length > 0;
+      if (checks) check(unread, unopened);
+      return { ...out, checking: checks };
     },
 
     /** Whether a bundle may be started now: throws what keeps it from that, or says the run it is already. */
@@ -189,30 +222,34 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
       return solving || (waiting === 'game' && now() - neededAt < limits.gameMs);
     },
 
-    /** The report of a configuration over the largest set that is whole, or over `most` flops at the most: { config, source, report }. */
-    async report(id, { most = Infinity } = {}) {
+    /**
+     * The report of a configuration over the largest set that is whole, or over `most` flops at the most: { config, source, from, report }. `from`:
+     * the imported file it is made of alone, or null for what this machine solved.
+     */
+    async report(id, { most = Infinity, from = null } = {}) {
       const config = configFor(id);
       if (wholeSet(() => true, most).set === null) throw coded('LAB_SPEC_INVALID', 'no set is of so few flops');
+      const readFrom = readerOf(from);
       const contents = new Map();
       for (const [flop, hash] of addresses(config)) {
-        const content = read(hash);
+        const content = readFrom(hash);
         if (content !== null) contents.set(flop, content);
         await yieldTurn();
         if (closed) throw coded('LAB_NOT_FOUND', 'the lab is closed');
       }
       const { set, missing } = wholeSet((flop) => contents.has(flop), most);
       if (set === null) throw coded('LIBRARY_SET_MISSING', 'not all flops of the smallest set are solved', { reason: 'flops', missing });
-      return { config: about(config), source: contents.values().next().value.spec.source, report: libraryReport(set, contents) };
+      return { config: about(config), source: contents.values().next().value.spec.source, from, report: libraryReport(set, contents) };
     },
 
     /** One solved flop of a configuration: its decisions with what they are asked, and how it ended. */
-    flop(id, board) {
+    flop(id, board, { from = null } = {}) {
       const config = configFor(id);
       const hash = addresses(config).get(flopFor(board));
-      const content = hash === undefined ? null : read(hash);
+      const content = hash === undefined ? null : readerOf(from)(hash);
       if (content === null) throw coded('LIBRARY_ITEM_MISSING', 'the flop is not solved');
       const { spec, end, nodes } = content;
-      return { config: about(config), source: spec.source, board: spec.spot.board, end: { iterations: end.iterations, gapShare: end.gapShare / UNITS.share },
+      return { config: about(config), source: spec.source, from, board: spec.spot.board, end: { iterations: end.iterations, gapShare: end.gapShare / UNITS.share },
         nodes: flopLines(spec.spot).map((line, at) => decisionOf(line, nodes[at])) };
     },
 

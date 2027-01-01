@@ -27,7 +27,7 @@ const { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_KO
   ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
   ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisAxes, analysisBounds, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
   LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STAR_KO, LIBRARY_STOP_SENT_KO, LIBRARY_WEIGHT_KO, flopCards, libraryBundleRows,
-  libraryClassView, libraryCompareView, libraryConfigLabel, libraryDepths, libraryError, libraryFlopEnd, libraryNodeView, libraryPlace, libraryReportView, libraryRunView, libraryWhole,
+  libraryClassView, libraryCompareView, libraryConfigLabel, libraryConfigs, libraryOrigins, libraryDepths, libraryError, libraryFlopEnd, libraryNodeView, libraryPlace, libraryReportView, libraryRunView, libraryWhole,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
   LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows,
@@ -110,13 +110,13 @@ function newAn() {
 }
 // What the tab of the precomputed library holds (#577). `there` (which items there are, and the batch), a `report`, the reports set
 // side by side (`compare`), one `flop`, `occupied` (whose solve keeps a batch from starting) and an `error` said inside the gate are
-// content. The page goes on with the configuration picked and with whether there is a batch to stop (`live`; `stopSent`: it was told
+// content. The page goes on with the configuration and the origin (`from`) picked and with whether there is a batch to stop (`live`; `stopSent`: it was told
 // to end, and how it did could not be shown; `live` is null until the service has said). `at` and `picked` are the decision of the flop, and the class, that are looked at.
 const LIB_POLL_MS = 5000;
 const LIB_READ = Object.freeze({ report: null, compare: null, flop: null, at: 0, picked: null, reading: false });
 const LIB_EMPTY = Object.freeze({ there: null, ...LIB_READ, occupied: null, error: null, errorAnswer: null, stalled: false });
 // (`chosen`: the configuration is the user's pick, or one that was read.)
-function newLib() { return { offered: false, config: null, chosen: false, live: null, stopSent: false, starting: false, stopping: false, ...LIB_EMPTY }; }
+function newLib() { return { offered: false, config: null, from: null, chosen: false, live: null, stopSent: false, starting: false, stopping: false, ...LIB_EMPTY }; }
 // The items of the help that are about postflop solves (their values count a fold as 0, their distance is a share of the pot): not
 // shown on the preflop tab.
 const POSTFLOP_HELP = ['help-post-solve', 'help-post-edit', 'help-post-flop', 'help-post-distance', 'help-post-value', 'help-post-gap', 'help-post-novalue', 'help-post-mine'];
@@ -3331,6 +3331,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // (What the service says of the batch is newer than that a stop was asked for.)
   const libLives = (run) => { state.lib.live = run !== null && ['running', 'waiting'].includes(run.state); state.lib.stopSent = false; };
+  function libPick() {
+    const { there, from, chosen, config } = state.lib;
+    if (chosen || !there) return;
+    const ready = libraryConfigs(there, from).filter(({ have }) => libraryWhole(have) > 0).map(({ id }) => id);
+    if (!ready.includes(config)) state.lib.config = ready[0] ?? config ?? there.configs[0].id;
+  }
   // One look at what there is. It is made again while there is something to wait for: a batch, or files the service has not read yet.
   async function libLook(gen) {
     if (gen !== libGen || !libOpen()) return NOTHING_NEW;
@@ -3345,8 +3351,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       const { ok: _ok, ...there } = answer;
       Object.assign(state.lib, { there, stalled: false });
       // The first with a report, unless the user picked one. (A service that has just begun knows of none until it has read the files.)
-      const ready = there.configs.filter(({ have }) => libraryWhole(have) > 0).map(({ id }) => id);
-      if (!state.lib.chosen && !ready.includes(state.lib.config)) state.lib.config = ready[0] ?? state.lib.config ?? there.configs[0].id;
+      // (An imported file that is gone: what was read of it goes with it.)
+      if (state.lib.from !== null && !(there.imports ?? []).some(({ id }) => id === state.lib.from)) { libReads += 1; Object.assign(state.lib, LIB_READ, { from: null }); }
+      libPick();
       opened();
     // (The connection is gone: the page stops asking by itself. A busy service is asked again.)
     } else if (serviceLost(answer.code)) libLost(answer.code);
@@ -3433,6 +3440,15 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     Object.assign(state.lib, LIB_READ, { config, chosen: true, error: null, errorAnswer: null });
     emit();
   }
+  /** Picks where what is reported on was solved: an imported file, or null for this machine. The two are never put together. */
+  function libChooseFrom(from) {
+    if (disposed || authLost() || from === state.lib.from) return;
+    libReads += 1;
+    Object.assign(state.lib, LIB_READ, { from, error: null, errorAnswer: null });
+    libPick();
+    emit();
+  }
+  const libFrom = (from) => (from === null ? '' : `&from=${from}`);
   // One reading: `read()` asks and says { answer } of what failed, or { put } what is shown of it. `gone` goes as it is asked for.
   function libReading(gone, read) {
     if (!libOpen()) return Promise.resolve();
@@ -3455,25 +3471,26 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   const libAsk = async (route) => usable(await ask(`/api/lab/${route}`));
   /** The report of the configuration picked. */
   function libRead() {
-    const { config } = state.lib;
+    const { config, from } = state.lib;
     if (config === null) return Promise.resolve();
     return libReading(LIB_READ, async () => {
-      const answer = await libAsk(`library-report?config=${encodeURIComponent(config)}`);
+      const answer = await libAsk(`library-report?config=${encodeURIComponent(config)}${libFrom(from)}`);
       return answer.ok ? { put: { report: answer } } : { answer };
     });
   }
   /** The reports of the same situation at every depth there is one of, all over the largest set they all have. */
   function libCompare() {
-    const { config, there } = state.lib;
-    let depths = there ? libraryDepths(there.configs, config) : []; // those a report is to come of
+    const { config, there, from } = state.lib;
+    const configs = there ? libraryConfigs(there, from) : [];
+    let depths = libraryDepths(configs, config); // those a report is to come of
     if (depths.length < 2) return Promise.resolve();
     return libReading({ compare: null, flop: null }, async (still) => {
       // Each over the largest set it has, and all again over the smallest of those where they are not the same.
       // (One that was short of flops when they were counted may have them by now: another service writes to the library as well.)
-      for (let most = '', asked = libraryDepths(there.configs, config, { all: true });; asked = depths) {
+      for (let most = '', asked = libraryDepths(configs, config, { all: true });; asked = depths) {
         const [reports, had] = [[], []];
         for (const depth of asked) {
-          const answer = await libAsk(`library-report?config=${encodeURIComponent(depth.id)}${most}`);
+          const answer = await libAsk(`library-report?config=${encodeURIComponent(depth.id)}${most}${libFrom(from)}`);
           const short = answer.code === 'LIBRARY_SET_MISSING' && !depths.includes(depth);
           if (!answer.ok && !short) return { answer };
           if (!still()) return {};
@@ -3492,7 +3509,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (!libOpen() || !report) return Promise.resolve();
     if (flop === null) { libReads += 1; Object.assign(state.lib, { flop: null, at: 0, picked: null, reading: false, error: null, errorAnswer: null }); emit(); return Promise.resolve(); }
     return libReading({ flop: null, at: 0, picked: null }, async () => {
-      const answer = await libAsk(`library-flop?config=${encodeURIComponent(report.config.id)}&board=${encodeURIComponent(flop)}`);
+      const answer = await libAsk(`library-flop?config=${encodeURIComponent(report.config.id)}&board=${encodeURIComponent(flop)}${libFrom(report.from ?? null)}`);
       return answer.ok ? { put: { flop: answer } } : { answer };
     });
   }
@@ -3605,7 +3622,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     preStart, preStop, preDescend, preBack, prePick, preRecheck, preAgain,
     solvedOn, relistSolved, pickSolved, linkSolve, startLinked, linkedSolve, linkReady, returnLinked, takeSource, clearSource,
     anChoose, anMoreGames, anRead, anReadAll, anView, anStart, anStop, anRecheck,
-    libChoose, libStart, libStop, libMayStop, libRead, libCompare, libFlop, libView, libSpot, libRecheck,
+    libChoose, libChooseFrom, libStart, libStop, libMayStop, libRead, libCompare, libFlop, libView, libSpot, libRecheck,
     // The large-field lane: one computation at a time, on a lane of its own (FIELD_ROUTE, FGS_ROUTE).
     icmRun, FIELD_ROUTE, FGS_ROUTE,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
@@ -3648,7 +3665,7 @@ export function mountLab({ doc = document, location = window.location, history =
   const solveBoxes = { panel: $('solve-panel'), line: $('solve-line'), note: $('solve-note'), occupied: $('occupied') };
   const flopBoxes = { panel: $('flop-panel'), estimate: $('flop-estimate') };
   const anBoxes = { games: $('an-games'), list: $('an-list'), line: $('an-line'), stop: $('an-stop') };
-  const libBoxes = { panel: $('lib-panel'), bundles: $('lib-bundles'), line: $('lib-line'), notes: $('lib-notes'), stop: $('lib-stop'), config: $('lib-config') };
+  const libBoxes = { panel: $('lib-panel'), bundles: $('lib-bundles'), line: $('lib-line'), notes: $('lib-notes'), stop: $('lib-stop'), config: $('lib-config'), from: $('lib-from') };
   const controlBoxes = { status: $('lab-status'), retry: $('lab-retry'), retryChange: $('lab-retry-change'), submit: $('spot-submit') };
   // A paint going on, one asked for meanwhile, and what was taken down meanwhile (see render()).
   let rendering = false;
@@ -3749,11 +3766,12 @@ export function mountLab({ doc = document, location = window.location, history =
       () => hideNode(flopBoxes.panel),
       () => emptyBox(flopBoxes.estimate),
       () => emptyBox(anBoxes.line),
-      () => { bundlesDrawn = null; configsDrawn = null; },
+      () => { bundlesDrawn = null; configsDrawn = null; originsDrawn = null; },
       () => emptyBox(libBoxes.bundles),
       () => emptyBox(libBoxes.line),
       () => emptyBox(libBoxes.notes),
       () => emptyBox(libBoxes.config),
+      () => emptyBox(libBoxes.from),
       deadRetry,
     ];
     // (Not when something else was written there since: a refused authorization, by a scrub.)
@@ -4285,6 +4303,7 @@ export function mountLab({ doc = document, location = window.location, history =
   $('tab-library').addEventListener('click', () => controller.setMode('library'));
   libBoxes.stop.addEventListener('click', () => controller.libStop());
   libBoxes.config.addEventListener('change', () => { if (libBoxes.config.value) controller.libChoose(libBoxes.config.value); });
+  libBoxes.from.addEventListener('change', () => controller.libChooseFrom(libBoxes.from.value || null));
   $('lib-read').addEventListener('click', () => controller.libRead());
   $('lib-compare').addEventListener('click', () => controller.libCompare());
   $('lib-recheck').addEventListener('click', () => controller.libRecheck());
@@ -5642,13 +5661,15 @@ export function mountLab({ doc = document, location = window.location, history =
   // The left column: the bundles and the batch, and what a report is asked for with. All of it but the stop was said inside the gate.
   let bundlesDrawn = null;
   let configsDrawn = null;
+  let originsDrawn = null;
   function paintLibForm(on, asking) {
     libBoxes.panel.hidden = !on;
     $('help-lib').hidden = !on;
     if (!on) return;
     const { lib } = state;
     const usable = asking && !state.locked && !state.veiled;
-    const { bundles = [], configs = [], run = null, checking = false } = lib.there ?? {};
+    const { bundles = [], imports = [], run = null, checking = false } = lib.there ?? {};
+    const configs = lib.there ? libraryConfigs(lib.there, lib.from) : [];
     // (Drawn anew only when they say something else: the page is painted every few seconds, and a button may have the focus.)
     const drawn = JSON.stringify([bundles, usable, lib.starting, lib.live]);
     if (bundlesDrawn !== drawn) {
@@ -5672,6 +5693,11 @@ export function mountLab({ doc = document, location = window.location, history =
     libBoxes.stop.hidden = !controller.libMayStop();
     libBoxes.stop.disabled = !asking || lib.stopping;
     $('lib-recheck').hidden = !lib.stalled || !usable;
+    const origins = libraryOrigins(imports);
+    const from = JSON.stringify(origins);
+    if (originsDrawn !== from) { libBoxes.from.replaceChildren(...origins.map(([id, text]) => option(id, text))); originsDrawn = from; }
+    libBoxes.from.value = lib.from ?? '';
+    $('lib-from-field').hidden = imports.length === 0;
     const entries = configs.map((config) => [config.id, libraryConfigLabel(config)]);
     const listed = JSON.stringify(entries);
     if (configsDrawn !== listed) { libBoxes.config.replaceChildren(...entries.map(([id, text]) => option(id, text))); configsDrawn = listed; }

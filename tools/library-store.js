@@ -4,15 +4,18 @@
 //
 //   <libraryDir()>/v1/items/<first two characters of the hash>/<hash>.bin
 //   'P8L1', the hash (32 bytes), the SHA-256 of the content (32), the content's length (u32 LE), the content (item.js encodeItem)
+//   <libraryDir()>/v1/imports/<the SHA-256 of its bytes>.p8lx
+//   a library somebody solved elsewhere (tools/library-pack.js), as it came: never mixed with the items, and removed only whole
 //
-// Nothing outside the folder is read, written or removed: a name is made of a hash alone, `library`, `v1`, `items` and the folder of two
-// characters are used only while each is a folder and not a link, and an item is a plain file. A read writes nothing: what is not whole
+// Nothing outside the folder is read, written or removed: a name is made of a hash alone, the folders above it are used only while each is
+// a folder and not a link, and what is read is a plain file. A read writes nothing: what is not whole
 // is not there, and is replaced when it is written.
 // Several services may share the folder. A file appears by a rename, whole; one removed while it is read is whole or not there.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PACK_LIMITS, packId } from './library-pack.js';
 import { solverCacheDir } from './solver-cache-dir.js';
 import { LIBRARY_LIMITS, decodeItem, encodeItem } from '../training/solver/library/item.js';
 
@@ -54,52 +57,71 @@ function open(bytes, hash) {
   return decodeItem(new Uint8Array(content.buffer, content.byteOffset, content.length), hash);
 }
 
+/** The bytes of a plain file of at most `most`, whole; throws otherwise. */
+export function readPlain(file, most, fsApi = fs) {
+  const plain = (stat) => stat.isFile() && stat.size <= most;
+  const before = fsApi.lstatSync(file, { bigint: true });
+  if (!plain(before)) throw new Error('not a plain file');
+  const fd = fsApi.openSync(file, READ);
+  try {
+    const stat = fsApi.fstatSync(fd, { bigint: true });
+    // Looked at again: where a link cannot be refused, one put there meanwhile was followed. (Not by its device: Windows may name
+    // another for a path than for a descriptor.)
+    const after = fsApi.lstatSync(file, { bigint: true });
+    if (!plain(stat) || !plain(after) || before.ino !== stat.ino || after.ino !== stat.ino) throw new Error('not one plain file');
+    const size = Number(stat.size);
+    const bytes = Buffer.alloc(size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const read = fsApi.readSync(fd, bytes, length, bytes.length - length, length);
+      if (read === 0) break;
+      length += read;
+    }
+    if (length !== size) throw new Error('it changed while it was read');
+    return bytes.subarray(0, size);
+  } finally { try { fsApi.closeSync(fd); } catch { /* nothing more to do */ } }
+}
+
 /**
  * The library in `dir`:
  *   read(hash)            the content (item.js), or null when there is none that is whole. Throws nothing.
  *   stamp(hash)           what tells the file at the address from any other, and from itself once it was written to; null when there is none.
  *                         Reads no content, and throws nothing.
- *   used()                how many files are named as items here, and their bytes: { items, bytes }. They are not opened. Throws nothing.
+ *   used()                how many files are named as items and as imported ones here, and the bytes of all: { items, imports, bytes }. They are not
+ *                         opened. Throws nothing.
  *   write(hash, content)  whether a whole item stood at the address when this was done. One that is there already stays. Throws nothing.
  *   makeRoom({ keep, hash, incoming, maxBytes })  removes the items written longest ago, but none in the Set `keep`, until `incoming` bytes
  *                         more are within `maxBytes`; false when they cannot be. What stands at `hash` is about to be replaced: it is
- *                         neither counted nor removed.
+ *                         neither counted nor removed. Imported files count too, and go like items do.
+ *   imports()             the imported files there are, [{ id, size, at }] (`at`: when it came, ms since the epoch), the latest first. Throws nothing.
+ *   readImport(id)        the bytes of one, or null when there is none that is as it came. Throws nothing.
+ *   keepImport(bytes)     the id under which those bytes stand now, or null when they could not be put there. Throws nothing. What they are
+ *                         is the caller's to look at first (library-pack.js checkPack).
  */
 export function createLibraryStore({ dir, fsApi = fs } = {}) {
-  const items = path.join(dir, 'v1', 'items');
-  const levels = [dir, path.join(dir, 'v1'), items];
+  const version = path.join(dir, 'v1');
+  const items = path.join(version, 'items');
+  const levels = [dir, version, items];
+  const imported = path.join(version, 'imports');
+  const importLevels = [dir, version, imported];
+  const importOf = (id) => path.join(imported, `${id}.p8lx`);
   const folderOf = (hash) => path.join(items, hash.slice(0, 2));
   const fileOf = (hash) => path.join(folderOf(hash), `${hash}.bin`);
   const isHash = (hash) => HASH.test(hash);
   const isFolder = (folder) => { try { return fsApi.lstatSync(folder).isDirectory(); } catch { return false; } };
 
-  /** The content of a file that is `hash`'s item, whole; throws otherwise. */
-  function readFile(file, hash) {
-    const plain = (stat) => stat.isFile() && stat.size <= MOST;
-    const before = fsApi.lstatSync(file, { bigint: true });
-    if (!plain(before)) throw new Error('not a plain file');
-    const fd = fsApi.openSync(file, READ);
-    try {
-      const stat = fsApi.fstatSync(fd, { bigint: true });
-      // Looked at again: where a link cannot be refused, one put there meanwhile was followed. (Not by its device: Windows may name
-      // another for a path than for a descriptor.)
-      const after = fsApi.lstatSync(file, { bigint: true });
-      if (!plain(stat) || !plain(after) || before.ino !== stat.ino || after.ino !== stat.ino) throw new Error('not one plain file');
-      const size = Number(stat.size);
-      const bytes = Buffer.alloc(size + 1);
-      let length = 0;
-      while (length < bytes.length) {
-        const read = fsApi.readSync(fd, bytes, length, bytes.length - length, length);
-        if (read === 0) break;
-        length += read;
-      }
-      if (length !== size) throw new Error('it changed while it was read');
-      return open(bytes.subarray(0, size), hash);
-    } finally { try { fsApi.closeSync(fd); } catch { /* nothing more to do */ } }
+  const readItem = (file, hash) => open(readPlain(file, MOST, fsApi), hash);
+  function readPack(file, id) {
+    const bytes = readPlain(file, PACK_LIMITS.bytes, fsApi);
+    if (packId(bytes) !== id) throw new Error('not the file that came');
+    return bytes;
   }
 
   function read(hash) {
-    try { return isHash(hash) && [...levels, folderOf(hash)].every(isFolder) ? readFile(fileOf(hash), hash) : null; } catch { return null; }
+    try { return isHash(hash) && [...levels, folderOf(hash)].every(isFolder) ? readItem(fileOf(hash), hash) : null; } catch { return null; }
+  }
+  function readImport(id) {
+    try { return isHash(id) && importLevels.every(isFolder) ? readPack(importOf(id), id) : null; } catch { return null; }
   }
 
   function stamp(hash) {
@@ -110,20 +132,23 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
     } catch { return null; }
   }
 
-  /** Puts the bytes in place; false when the file was taken away before it could be. */
-  function put(hash, bytes) {
+  /**
+   * Puts the bytes in place, at `file` in the last of `folders`, once `look(file)` reads them back without throwing; false when the file was
+   * taken away before it could be.
+   */
+  function put(folders, file, bytes, look) {
     fsApi.mkdirSync(path.dirname(dir), { recursive: true });
-    for (const folder of [...levels, folderOf(hash)]) {
+    for (const folder of folders) {
       try { fsApi.mkdirSync(folder); } catch (error) { if (error?.code !== 'EEXIST') throw error; }
       if (!isFolder(folder)) throw new Error('not a folder');
     }
-    const temporary = path.join(folderOf(hash), `.${hash}.${crypto.randomBytes(8).toString('hex')}.tmp`);
+    const temporary = path.join(path.dirname(file), `.${path.parse(file).name}.${crypto.randomBytes(8).toString('hex')}.tmp`);
     const fd = fsApi.openSync(temporary, 'wx');
     try {
       try { for (let at = 0; at < bytes.length;) at += fsApi.writeSync(fd, bytes, at, bytes.length - at); } finally { fsApi.closeSync(fd); }
       // As a reader would find it, before it takes the place of anything.
-      readFile(temporary, hash);
-      fsApi.renameSync(temporary, fileOf(hash));
+      look(temporary);
+      fsApi.renameSync(temporary, file);
       return true;
     } catch (error) {
       try { fsApi.unlinkSync(temporary); } catch (left) { if (left?.code === 'ENOENT') return false; }
@@ -136,11 +161,33 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
     try {
       if (!isHash(hash)) return false;
       const bytes = envelope(hash, encodeItem(content));
+      const written = () => put([...levels, folderOf(hash)], fileOf(hash), bytes, (file) => readItem(file, hash));
       // (Whoever empties the folder may take the file away before it is in place: written once more then.)
-      if (put(hash, bytes) || put(hash, bytes)) return true;
+      if (written() || written()) return true;
     } catch { /* as below */ }
     // Refused, as when another service has the file open on Windows: well, if what is there is whole.
     return read(hash) !== null;
+  }
+
+  function keepImport(bytes) {
+    const id = packId(bytes);
+    if (readImport(id) !== null) return id;
+    try {
+      if (put(importLevels, importOf(id), bytes, (file) => readPack(file, id))) return id;
+    } catch { /* as with an item */ }
+    return readImport(id) === null ? null : id;
+  }
+  /** The files named as imported ones: { id, file, size, at }. */
+  function packs() {
+    if (!importLevels.every(isFolder)) return [];
+    return fsApi.readdirSync(imported).flatMap((name) => {
+      const id = name.slice(0, -5);
+      if (!isHash(id) || path.join(imported, name) !== importOf(id)) return [];
+      try { const stat = fsApi.lstatSync(importOf(id)); return stat.isFile() ? [{ id, file: importOf(id), size: stat.size, at: stat.mtimeMs }] : []; } catch { return []; /* gone meanwhile */ }
+    });
+  }
+  function imports() {
+    try { return packs().map(({ id, size, at }) => ({ id, size, at })).sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : 1)); } catch { return []; }
   }
 
   /** The files named as items: { hash, file, size, at }. They are not opened: whatever is so named here is the library's. */
@@ -159,12 +206,12 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
   }
 
   function used() {
-    try { const found = files(); return { items: found.length, bytes: found.reduce((sum, { size }) => sum + size, 0) }; } catch { return { items: 0, bytes: 0 }; }
+    try { const [found, came] = [files(), packs()]; return { items: found.length, imports: came.length, bytes: [...found, ...came].reduce((sum, { size }) => sum + size, 0) }; } catch { return { items: 0, imports: 0, bytes: 0 }; }
   }
 
   function makeRoom({ keep, hash, incoming, maxBytes = LIBRARY_STORE.maxBytes }) {
     try {
-      const found = files().filter((item) => item.hash !== hash);
+      const found = [...files().filter((item) => item.hash !== hash), ...packs()];
       let bytes = incoming + found.reduce((sum, { size }) => sum + size, 0);
       for (const { file, size, hash: old } of found.sort((a, b) => a.at - b.at)) {
         if (bytes <= maxBytes) break;
@@ -175,5 +222,5 @@ export function createLibraryStore({ dir, fsApi = fs } = {}) {
       return bytes <= maxBytes;
     } catch { return false; }
   }
-  return { read, stamp, used, write, makeRoom };
+  return { read, stamp, used, write, makeRoom, imports, readImport, keepImport };
 }

@@ -1,7 +1,7 @@
 // The words of the precomputed library's tab (#577 PR-B): bundles and the batch, the report with what its numbers are of, one flop.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { libraryBundleRows, libraryClassView, libraryCompareView, libraryConfigLabel, libraryDepths, libraryError, libraryFlopEnd, libraryMeasures, libraryNodeView, libraryPlace, libraryReportView, libraryRunView,
+import { libraryBundleRows, libraryClassView, libraryCompareView, libraryConfigLabel, libraryConfigs, libraryDepths, libraryError, libraryFlopEnd, libraryMeasures, libraryNodeView, libraryOrigins, libraryPlace, libraryReportView, libraryRunView,
   libraryValueText, libraryWhole } from '../server/drill-public/lab-format.js';
 
 const CONFIG = { id: 'btn-bb-srp-20-light', name: 'BTN 대 BB 싱글레이즈 20BB light', depth: 20, tree: 'light', icm: false, positions: ['BB', 'BTN'], aggressor: 1, pot: 5.5, stack: 17.5 };
@@ -124,10 +124,38 @@ test('a report says what it is of, and every number with what it is a share of',
   assert.match(deep.values[0], /상금 등가 BB/);
   // How well a flop was solved is a share of the pot in chips, and of what the pot is worth to each player where prizes are played for.
   const own = '균형까지의 거리(두 사람의 이득을 저마다 시작 팟의 자기 상금 가치로 나눈 것의 평균)';
-  assert.deepEqual([view, deep].map(({ lines, flops }) => [lines[1], flops.heads.at(-1)]), [['푼 정확도: 착취 가능성(시작 팟 대비) 가장 큰 플랍 0.41%, 평균 0.28%. 덜 풀린 플랍이 1개 있습니다.', '착취 가능성'],
+  assert.deepEqual([view, deep].map(({ lines, flops }) => [lines[2], flops.heads.at(-1)]), [['푼 정확도: 착취 가능성(시작 팟 대비) 가장 큰 플랍 0.41%, 평균 0.28%. 덜 풀린 플랍이 1개 있습니다.', '착취 가능성'],
     [`푼 정확도: ${own} 가장 큰 플랍 0.30%, 평균 0.28%.`, '균형까지의 거리']]);
   const end = { gapShare: 0.00281, iterations: 140 };
   assert.deepEqual([false, true].map((icm) => libraryFlopEnd({ config: { ...CONFIG, icm }, end })), ['착취 가능성(시작 팟 대비) 0.28% · 반복 140번', `${own} 0.28% · 반복 140번`]);
+  // What came in a file that somebody else made is said to be that, wherever it is shown.
+  const file = 'a'.repeat(64);
+  const unchecked = '가져온 파일의 값은 다시 풀어 확인하지 않았습니다.';
+  assert.deepEqual([null, file].map((from) => libraryFlopEnd({ config: CONFIG, end, from })), ['', `. ${unchecked}`].map((more) => `착취 가능성(시작 팟 대비) 0.28% · 반복 140번${more}`));
+  assert.deepEqual([null, file].map((from) => libraryReportView({ ...TOLD, from }).lines[1]), ['이 컴퓨터에서 푼 것으로 냈습니다.', `가져온 파일 하나로 냈습니다. ${unchecked}`]);
+  assert.deepEqual([null, file].map((from) => libraryCompareView([{ ...TOLD, from }, { ...TOLD, from }]).lines.includes(unchecked)), [false, true]);
+});
+
+test('of several imported files each has its own name, and its own counts of every configuration', () => {
+  const local = (...when) => new Date(...when).getTime();
+  const imports = [{ id: 'b', at: local(2026, 11, 29, 3, 4), items: 51, have: { one: { 25: 25, 49: 30 } } }, { id: 'a', at: local(2027, 0, 2, 13, 45), items: 7, have: { two: { 25: 3, 49: 7 } } }];
+  assert.deepEqual(libraryOrigins([]), [['', '이 컴퓨터에서 푼 것']]);
+  assert.deepEqual(libraryOrigins(imports).slice(1), [['b', '가져온 파일 · 2026-12-29 03:04 · 항목 51개'], ['a', '가져온 파일 · 2027-01-02 13:45 · 항목 7개']]);
+  const configs = [{ id: 'one', name: '하나', have: { 25: 1, 49: 1 } }, { id: 'two', name: '둘', have: { 25: 2, 49: 2 } }];
+  const of = (from) => libraryConfigs({ configs, imports }, from).map(({ id, name, have }) => [id, name, have]);
+  assert.deepEqual(of(null), [['one', '하나', { 25: 1, 49: 1 }], ['two', '둘', { 25: 2, 49: 2 }]]);
+  assert.deepEqual(of('b'), [['one', '하나', { 25: 25, 49: 30 }], ['two', '둘', { 25: 0, 49: 0 }]]);
+  assert.deepEqual(of('a'), [['one', '하나', { 25: 0, 49: 0 }], ['two', '둘', { 25: 3, 49: 7 }]]);
+  assert.deepEqual(of('gone').map(([, , have]) => have), [{ 25: 0, 49: 0 }, { 25: 0, 49: 0 }]);
+});
+
+test('how far a set may be from all flops is said of that very set, in a report and side by side', () => {
+  for (const [flops, usual, worst, value] of [[25, 3.2, 5.4, 0.28], [49, 1.4, 3.5, 0.23], [95, 0.7, 1.6, 0.18]]) {
+    const one = { ...TOLD, report: { ...REPORT, set: `fs1-${flops}`, flops, errors: { all: { usual, worst }, groups: { usual: 9.1, worst: 9.2 }, value } } };
+    for (const { lines } of [libraryReportView(one), libraryCompareView([one, { ...one, config: { ...CONFIG, depth: 40 } }])]) {
+      for (const said of [`플랍 ${flops}개가 1,755개를 대신`, `보통 ${usual}%p, 클 때 ${worst}%p였고`, `BB의 값은 팟의 ${value}% 안에서`]) assert.ok(lines.join('\n').includes(said), `${flops}: ${said}`);
+    }
+  }
 });
 
 test('what is said of another configuration is its own: its tree, pot, sizes, accuracy, ranges and unit', () => {
@@ -146,15 +174,6 @@ test('what is said of another configuration is its own: its tree, pot, sizes, ac
   assert.deepEqual([{ how: 'one', action: 0, value: -0.43 }, { how: 'mixed', value: 1.07 }].map((worth) => libraryNodeView({ ...NODES[0], worth }, config).value), ['모두가 체크만 한다고 쳤을 때의 값 -0.43 상금 등가 BB', '이 자리의 값 1.07 상금 등가 BB']);
   const kings = { cls: 'KK', share: 0.03, value: 1.5, freq: [0.25, 0.75], ev: [1, 1.67] };
   assert.deepEqual(libraryClassView({ ...NODES[0], classes: [kings] }, 'KK', config), { head: 'KK — 이 자리에 온 레인지의 3.0% · 값 1.50 상금 등가 BB', rows: [['체크', '25.0%', '1.00 상금 등가 BB'], ['벳 2.75', '75.0%', '1.67 상금 등가 BB']] });
-});
-
-test('how far a set may be from all flops is said of that very set, in a report and side by side', () => {
-  for (const [flops, usual, worst, value] of [[25, 3.2, 5.4, 0.28], [49, 1.4, 3.5, 0.23], [95, 0.7, 1.6, 0.18]]) {
-    const one = { ...TOLD, report: { ...REPORT, set: `fs1-${flops}`, flops, errors: { all: { usual, worst }, groups: { usual: 9.1, worst: 9.2 }, value } } };
-    for (const { lines } of [libraryReportView(one), libraryCompareView([one, { ...one, config: { ...CONFIG, depth: 40 } }])]) {
-      for (const said of [`플랍 ${flops}개가 1,755개를 대신`, `보통 ${usual}%p, 클 때 ${worst}%p였고`, `BB의 값은 팟의 ${value}% 안에서`]) assert.ok(lines.join('\n').includes(said), `${flops}: ${said}`);
-    }
-  }
 });
 
 test('a value goes with what it was read of, and that is said of one that too few flops have too', () => {

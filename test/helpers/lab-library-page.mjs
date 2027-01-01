@@ -7,6 +7,7 @@ import { createLibraryLab } from '../../tools/library-lab.js';
 import { FLOP_SETS } from '../../training/solver/library/flop-sets.js';
 import { configOf, configSpot } from '../../training/solver/library/grid.js';
 import { itemHash, itemSpec } from '../../training/solver/library/item.js';
+import { packId, packItems } from '../../tools/library-pack.js';
 import { madeUpItem } from './library-item.mjs';
 import { PRESETS, open, service } from './lab-page-harness.mjs';
 
@@ -30,8 +31,10 @@ const STATUS = { state: 'running', code: null, waiting: null, done: 0, total: 73
 export function libraryService({ presets = PRESETS, capabilities = { labLibrary: 1 }, answers = {} } = {}) {
   const no = (code, extra = {}) => ({ ok: false, code, ...extra });
   const kept = new Map();
+  const packs = new Map(); // id -> { bytes, at }: the files that came from elsewhere
   const at = { status: { ...STATUS }, holder: null, same: true, begun: [] };
-  let lab = createLibraryLab({ store: { read: (hash) => kept.get(hash) ?? null, stamp: (hash) => (kept.has(hash) ? 'there' : null) }, codeSame: () => at.same, chartOf: labChart,
+  let lab = createLibraryLab({ store: { read: (hash) => kept.get(hash) ?? null, stamp: (hash) => (kept.has(hash) ? 'there' : null),
+    imports: () => [...packs].map(([id, { bytes, at: came }]) => ({ id, size: bytes.length, at: came })), readImport: (id) => packs.get(id)?.bytes ?? null }, codeSame: () => at.same, chartOf: labChart,
     start: ({ items: given }) => { at.begun.push(given.length); at.status = { ...STATUS, total: given.length }; return { status: () => at.status, wanted() {}, stop: async () => { if (['running', 'waiting'].includes(at.status.state)) at.status = { ...at.status, state: 'stopped', code: 'USER', leftMs: 0 }; } }; } });
   // What it does, and what of that is said: a refusal by its code and what goes with it, and nothing while the gate is closed.
   const said = (act) => async (body, query, svc) => {
@@ -50,8 +53,8 @@ export function libraryService({ presets = PRESETS, capabilities = { labLibrary:
     }),
     // (A stop is done while a measurement run is open; what came of it is not said then.)
     '/api/lab/library-stop': async (body, query, s) => { await lab.stop(); return said(() => ({ run: lab.run() }))(body, query, s); },
-    '/api/lab/library-report': said((_body, query) => lab.report(query.get('config'), query.has('most') ? { most: Number(query.get('most')) } : {})),
-    '/api/lab/library-flop': said((_body, query) => lab.flop(query.get('config'), query.get('board'))),
+    '/api/lab/library-report': said((_body, query) => lab.report(query.get('config'), { ...(query.has('most') ? { most: Number(query.get('most')) } : {}), ...(query.has('from') ? { from: query.get('from') } : {}) })),
+    '/api/lab/library-flop': said((_body, query) => lab.flop(query.get('config'), query.get('board'), query.has('from') ? { from: query.get('from') } : {})),
     ...answers,
   } });
   // (The harness clones what a route answers, and these answer later.)
@@ -71,6 +74,8 @@ export function libraryService({ presets = PRESETS, capabilities = { labLibrary:
     done() { lab?.close(); lab = null; at.lab = null; },
     // Until every file was read.
     async known() { while (lab.overview().checking) await new Promise((resolve) => { setImmediate(resolve); }); },
+    // A file with the first `count` flops of each of those configurations; its id. `drop` takes it away.
+    came: (counts, at = 0) => { const bytes = packItems(Object.entries(counts).flatMap(([id, count]) => itemsOf(id, count))); packs.set(packId(bytes), { bytes, at }); return packId(bytes); }, drop: (id) => packs.delete(id),
     // A flop of a configuration whose file is gone.
     lose: (id, at) => { kept.delete(itemsOf(id, at + 1)[at][0]); },
     fill: (id, count) => { for (const [hash, content] of itemsOf(id, count)) kept.set(hash, content); }, to: (more) => { at.status = { ...at.status, ...more }; } });

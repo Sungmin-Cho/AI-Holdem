@@ -1131,3 +1131,90 @@ test('one look is due at a time, though a batch begins while the files are still
   await page.begin('base');
   assert.equal(page.live().length, 1);
 });
+
+test('a file that came from elsewhere is reported on by itself: its own counts, its own readings, and a line that says so', async (t) => {
+  const svc = libraryService();
+  svc.lib.fill(CONFIG, 25);
+  svc.lib.fill(OTHER, 25);
+  const at = Date.UTC(2026, 11, 29, 3, 4);
+  const id = svc.lib.came({ [OTHER]: 26, 'btn-bb-srp-100-light': 25 }, at);
+  const page = await libraryTab(t, { svc });
+  assert.equal(page.$('lib-from-field').hidden, true, 'it has not been read yet');
+  await svc.lib.known();
+  await page.poll();
+  assert.deepEqual([page.$('lib-from-field').hidden, page.$('lib-from').children.map((one) => one.value), page.$('lib-from').value], [false, ['', id], '']);
+  assert.match(page.$('lib-from').children[1].textContent, /^가져온 파일 · 2026-12-\d\d \d\d:\d\d · 항목 51개$/);
+  await page.read();
+  assert.match(page.view(), /이 컴퓨터에서 푼 것으로 냈습니다/);
+  assert.equal(page.lib().config, CONFIG);
+  // Picked: what was shown of this machine's goes, and nothing is asked for yet.
+  const asked = svc.asked().length;
+  page.pick('lib-from', id);
+  assert.deepEqual([page.lib().report, svc.asked().length, page.lib().config], [null, asked, CONFIG], 'a configuration that was read stays picked');
+  const label = (config) => page.$('lib-config').children.find((one) => one.value === config).textContent;
+  assert.match(label(CONFIG), /아직 없음\(25개 가운데 0개\)/);
+  assert.match(label(OTHER), /플랍 25개/);
+  await page.read();
+  assert.match(page.view(), /25개가 더 필요/, 'none of this machine’s stands in for it');
+  await page.read(OTHER);
+  assert.match(page.view(), /가져온 파일 하나로 냈습니다\. 가져온 파일의 값은 다시 풀어 확인하지 않았습니다\./);
+  assert.equal(svc.values().at(-1), `library-report?config=${OTHER}&from=${id}`);
+  const { flop } = page.lib().report.report.rows[0];
+  page.cell(`lib:${flop}`).click();
+  await page.settled();
+  assert.equal(svc.values().at(-1), `library-flop?config=${OTHER}&board=${flop}&from=${id}`);
+  assert.match(page.view(), /반복 \d+번\. 가져온 파일의 값은/);
+  // Side by side: only what the file has.
+  page.press('리포트로 돌아가기');
+  page.$('lib-compare').click();
+  await page.settled();
+  assert.deepEqual(svc.values().slice(-2), [OTHER, 'btn-bb-srp-100-light'].map((one) => `library-report?config=${one}&from=${id}`));
+  assert.match(page.view(), /얼마나 맞는지는 재지 않았습니다\.\s*가져온 파일의 값은 다시 풀어 확인하지 않았습니다\.\s*값은 저마다의 시작 팟에 대한 비율입니다\./);
+  // Back to this machine's, and the file again, which is then gone from the folder.
+  page.pick('lib-from', '');
+  assert.deepEqual([page.lib().from, page.lib().compare, page.lib().report], [null, null, null]);
+  page.pick('lib-from', id);
+  await page.read(OTHER);
+  svc.lib.drop(id);
+  await page.begin('base');
+  await page.poll();
+  assert.deepEqual([page.lib().from, page.lib().report, page.$('lib-from-field').hidden, page.$('lib-from').value], [null, null, true, '']);
+});
+
+test('of two files that came from elsewhere the one that was picked stays so, and is told by its own counts', async (t) => {
+  const svc = libraryService();
+  const ids = [svc.lib.came({ [CONFIG]: 25 }, 2000), svc.lib.came({ [OTHER]: 25, [CONFIG]: 3 }, 1000)];
+  const page = await libraryTab(t, { svc });
+  await svc.lib.known();
+  await page.poll();
+  assert.deepEqual(page.$('lib-from').children.map((one) => one.value), ['', ...ids]);
+  const label = (config) => page.$('lib-config').children.find((one) => one.value === config).textContent;
+  for (const [id, mine, others] of [[ids[1], /25개 가운데 3개/, /플랍 25개/], [ids[0], /플랍 25개/, /25개 가운데 0개/]]) {
+    page.pick('lib-from', id);
+    const now = () => [page.lib().from, page.$('lib-from').value];
+    assert.deepEqual(now(), [id, id]);
+    page.hide();
+    page.back();
+    await page.settled();
+    assert.deepEqual(now(), [id, id], 'another look at what there is changes nothing of it');
+    assert.match(label(CONFIG), mine);
+    assert.match(label(OTHER), others);
+  }
+});
+
+test('nobody picked a configuration: the first that the origin has a report of is shown', async (t) => {
+  const svc = libraryService();
+  const id = svc.lib.came({ [OTHER]: 25 });
+  const page = await libraryTab(t, { svc });
+  await svc.lib.known();
+  await page.poll();
+  assert.equal(page.lib().config, 'btn-bb-srp-10-light');
+  page.pick('lib-from', id);
+  assert.deepEqual([page.lib().config, page.$('lib-config').value], [OTHER, OTHER]);
+  // A cover takes what was said off, and the origin stays picked.
+  page.hide();
+  assert.deepEqual([page.$('lib-from').children.length, page.$('lib-from-field').hidden], [1, true]);
+  page.back();
+  await page.settled();
+  assert.deepEqual([page.lib().from, page.$('lib-from').value], [id, id]);
+});
