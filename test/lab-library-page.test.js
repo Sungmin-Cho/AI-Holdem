@@ -140,6 +140,7 @@ test('a solve that is open is closed for a batch at the user’s word only, and 
   const { solveId } = page.controller.state.solve;
   page.$('tab-library').click();
   await page.settled();
+  assert.equal(page.$('solve-panel').hidden, true, 'it is not drawn here');
   page.svc.lib.holder = { solveId };
   await page.begin('base');
   assert.deepEqual(page.svc.lib.begun, [], 'nothing was closed unasked');
@@ -158,6 +159,25 @@ test('a solve that is open is closed for a batch at the user’s word only, and 
   two.press('분석을 멈추고 라이브러리 풀기');
   await two.settled();
   assert.deepEqual(two.svc.sent('/api/lab/library-start').at(-1).body, { bundle: 'icm-20', replace: 'flop-run-9' });
+});
+
+test('an offer to close a solve for the library goes as a start of this page’s, tried again from this tab, takes the place', async (t) => {
+  const page = await libraryTab(t, { tab: false });
+  page.pick('f-street', 'river');
+  page.svc.refusals['/api/lab/solve'] = { ok: false, code: 'LAB_BUSY' };
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.equal(page.controller.state.solve, null);
+  page.$('tab-library').click();
+  await page.settled();
+  page.svc.lib.holder = { solveId: 'other-1' };
+  await page.begin('base');
+  assert.equal(page.lib().occupied.id, 'other-1');
+  assert.ok(page.view().includes(LIBRARY_REPLACE_KO));
+  page.$('lab-retry-change').click();
+  await page.settled();
+  assert.deepEqual([page.controller.state.mode, typeof page.controller.state.solve?.solveId, page.lib().occupied], ['library', 'string', null]);
+  assert.ok(!page.view().includes(LIBRARY_REPLACE_KO));
 });
 
 test('a preflop solve of the page’s own that a batch takes the place of is not kept as one that could be read', async (t) => {
@@ -681,6 +701,45 @@ test('a paint that fails leaves nothing of the library on screen', async (t) => 
   mend();
   assert.match(page.view(), /질감별/);
   assert.deepEqual([page.$('lib-bundles').children.length, page.$('lib-config').children.length], [5, 19]);
+});
+
+test('a page that is left, or is no longer let in, keeps nothing of the library on it and looks no more', async (t) => {
+  const ways = {
+    left: (page) => page.doc.defaultView.fire('pagehide', { persisted: false }),
+    // (No paint gets as far as this tab: what takes things off does it by itself.)
+    refused: async (page) => {
+      const mend = page.breakPaint();
+      page.svc.refusals['/api/lab/gate'] = { ok: false, code: 'UNAUTHORIZED' };
+      page.checkGate();
+      await page.settled();
+      mend({ paint: false });
+    },
+  };
+  for (const [name, away] of Object.entries(ways)) {
+    const page = await libraryTab(t);
+    await page.begin('base');
+    Object.assign(page.svc.lib.status, { failed: 2 });
+    await page.poll();
+    const drawn = () => [page.runLine() !== '', page.notes() !== '', page.$('lib-stop').hidden, page.$('lib-bundles').children.length, page.$('lib-config').children.length, page.live().length];
+    assert.deepEqual(drawn(), [true, true, false, 5, 19, 1], name);
+    await away(page);
+    assert.deepEqual(drawn(), [false, false, true, 0, 0, 0], name);
+    assert.deepEqual([page.lib().there, page.lib().live], [null, null], name);
+  }
+});
+
+test('the help says what is so of the library while its tab is open, not what is so of a spot of a preflop solve', async (t) => {
+  const ranges = { source: 'preflop-solver', method: 'coach', specHash: 'f'.repeat(64), seats: 2, stacksBb: [40, 40], anteBbPercent: 0, history: '0r300 1c', eqr: { id: 'v1', status: 'uncalibrated' }, abstraction: [], projection: [] };
+  const page = await libraryTab(t, { tab: false, answers: { '/api/lab/spot': (body, query, _svc, base) => { const made = base(body, query); return { ...made, context: { ...made.context, ranges } }; } } });
+  const record = () => page.$('help-record').textContent;
+  const before = record();
+  page.pick('f-street', 'river');
+  page.$('spot-form').dispatch('submit');
+  await page.settled();
+  assert.match(record(), /열람도 트레이너의 답도 남기지 않습니다/);
+  page.$('tab-library').click();
+  await page.settled();
+  assert.equal(record(), before, 'a report of the library is recorded as a look at the chart');
 });
 
 test('a flop solve of the page’s own is let go of as a batch takes its place, and the tab where spots are solved says nothing of it', async (t) => {
