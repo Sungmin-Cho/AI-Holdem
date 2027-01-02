@@ -227,8 +227,8 @@ test('what a solve holds goes with the answer, however the answer ends', async (
   assert.throws(() => differing.job.grid(question), { code: 'LAB_FAILED' });
   assert.equal(await differing.held(), false, 'a game that is not the one that was solved');
   const short = over(watched((lab) => ({ result: () => { const result = lab.result(); return result.phase === 'done' ? { ...result, claim: false } : result; } })));
+  assert.equal(await short.held(), false, 'a solve that did not reach what the lab claims, as soon as it is over');
   assert.equal(short.job.grid(question).accurate, false);
-  assert.equal(await short.held(), false, 'a solve that did not reach what the lab claims');
   assert.deepEqual([short.job.grid(question).accurate, short.job.result().claim], [false, false]);
   const running = watched();
   running.job.advance({ budgetMs: 0 });
@@ -242,6 +242,18 @@ test('what a solve holds goes with the answer, however the answer ends', async (
   assert.throws(() => halted.job.grid(question), { code: 'PFLAB_NOT_READY' });
   halted.job.advance({ budgetMs: 200 });
   assert.deepEqual([halted.job.progress().phase, halted.job.stop().phase, halted.job.result().phase], ['stopped', 'stopped', 'stopped']);
+  // What it says of itself is the caller's own: writing into it changes nothing.
+  for (const said of [halted.job.progress(), halted.job.stop(), halted.job.advance({ budgetMs: 0 })]) said.phase = 'running';
+  assert.equal(halted.job.progress().phase, 'stopped');
+});
+
+test('a request is read once: the solve and every answer are of the same game', () => {
+  let reads = 0;
+  const shifting = { seats: 2, ante: false, payouts: null, get stacksBb() { reads += 1; return reads === 1 ? [...REQUEST.stacksBb] : [10.26, 22.74]; } };
+  const question = { node: '0:', cls: 0, action: 1 };
+  const job = solved(createPushFoldAnalysisJob, shifting);
+  const steady = solved(createPushFoldAnalysisJob).grid(question);
+  assert.deepEqual([job.grid(question), job.grid(question)], [steady, steady]);
 });
 
 test('one model says of every profile what a model of its own would, in any order and after a refused one', () => {
