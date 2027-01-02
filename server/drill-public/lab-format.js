@@ -736,7 +736,7 @@ export function gainTable(solve, positions, unit = 'BB') {
 const subjectOf = (seat) => `${seat}${/[N1]$/.test(seat) ? '이' : '가'}`;
 // (By the ten-thousandth of a big blind, as the solver has it: training/solver/threeway-spot.js.)
 const tenThousandths = (value) => Math.round(value * 10_000);
-// An amount beside another that is not the same: by the ten-thousandth where two decimals would have them look alike, or this one like nothing.
+// An amount beside another that is not the same: by the ten-thousandth where two decimals would have them look alike.
 const besides = (value, other) => `${rounded(value, bb(value) === bb(other) ? 4 : 2)}`;
 // Who of the three has the least, how much that is and how much the second least; `capped`: the game leaves out what the two others have above it.
 function leastOf({ stacks, sidePot }) {
@@ -785,16 +785,19 @@ export function threeSpotLines(spec, context, trees = {}, { sidePots = false } =
 /**
  * The pot of a node of three, for its head. Where who has the least is all in and still in the hand, that is said, and what both others have
  * put in above it is the side pot; what one of them has put in above the other is in no pot yet, as it goes back if the other folds. (Of a spot
- * whose side pot is not played for nobody can put in more than who has the least.)
+ * whose side pot is not played for nobody can put in more than who has the least.) The parts add up to the pot as they are read: where two
+ * decimals would not have them do so, or one of them would be nothing, all are said by the ten-thousandth.
  */
 export function threePotText(node, spec, positions) {
-  const all = `팟 ${bb(node.pot)}BB`;
   const { short, least } = leastOf(spec);
-  if (spec.sidePot === undefined || seatRange(node, short).folded || tenThousandths(node.commit[short]) < tenThousandths(least)) return all;
+  if (spec.sidePot === undefined || seatRange(node, short).folded || tenThousandths(node.commit[short]) < tenThousandths(least)) return `팟 ${bb(node.pot)}BB`;
   const [less, more] = node.commit.filter((_, p) => p !== short).map((chips) => Math.max(0, tenThousandths(chips) - tenThousandths(least))).sort((a, b) => a - b);
-  const [side, open] = [(2 * less) / 10_000, (more - less) / 10_000];
-  const parts = [`메인 ${bb(node.pot - side - open)}`, ...(side > 0 ? [`사이드 ${besides(side, 0)}`] : []), ...(open > 0 ? [`아직 아무도 맞추지 않은 칩 ${besides(open, 0)}`] : [])];
-  return `${all}${parts.length > 1 ? `(${parts.join(' · ')})` : ''} · ${positions[short]} 올인`;
+  const all = tenThousandths(node.pot);
+  const parts = [['메인', all - less - more], ['사이드', 2 * less], ['아직 아무도 맞추지 않은 칩', more - less]].filter(([, chips], k) => k === 0 || chips > 0);
+  const hundredths = (chips) => Math.round(rounded(chips / 10_000) * 100);
+  const whole = parts.every(([, chips]) => hundredths(chips) > 0) && parts.reduce((sum, [, chips]) => sum + hundredths(chips), 0) === hundredths(all);
+  const said = (chips) => rounded(chips / 10_000, whole ? 2 : 4);
+  return `팟 ${said(all)}BB${parts.length > 1 ? `(${parts.map(([name, chips]) => `${name} ${said(chips)}`).join(' · ')})` : ''} · ${positions[short]} 올인`;
 }
 /** The range of a seat at a node of three: { classes, folded }, by who it is (the one who acts has the node's own). */
 export function seatRange(node, seat) {

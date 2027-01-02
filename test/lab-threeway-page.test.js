@@ -1441,9 +1441,11 @@ test('the side pot is what both others put in above who has the least, and what 
   const said = (commit, pot) => format.threePotText({ pot, commit, player: 0, classes: [], opponents: [{ player: 1, classes: [], folded: false }, { player: 2, classes: [], folded: false }] }, { stacks: [17.5, 2.5, 17.5], sidePot: 'exact' }, ['BB', 'CO', 'BTN']);
   assert.equal(said([4, 2.5, 4], 18.5), '팟 18.5BB(메인 15.5 · 사이드 3) · CO 올인');
   assert.equal(said([4, 2.5, 7], 21.5), '팟 21.5BB(메인 15.5 · 사이드 3 · 아직 아무도 맞추지 않은 칩 3) · CO 올인');
-  assert.equal(said([2.5001, 2.5, 2.5001], 15.5002), '팟 15.5BB(메인 15.5 · 사이드 0.0002) · CO 올인');
-  assert.equal(said([2.5, 2.5, 2.5001], 15.5001), '팟 15.5BB(메인 15.5 · 아직 아무도 맞추지 않은 칩 0.0001) · CO 올인');
+  assert.equal(said([2.5001, 2.5, 2.5001], 15.5002), '팟 15.5002BB(메인 15.5 · 사이드 0.0002) · CO 올인');
+  assert.equal(said([2.5, 2.5, 2.5001], 15.5001), '팟 15.5001BB(메인 15.5 · 아직 아무도 맞추지 않은 칩 0.0001) · CO 올인');
   assert.equal(said([2.5, 2.5, 2.5], 15.5), '팟 15.5BB · CO 올인');
+  // By two decimals the parts would be 31, 1.77 and 28.11, and the pot 60.89.
+  assert.equal(said([3.387, 2.5, 31.5], 60.887), '팟 60.887BB(메인 31 · 사이드 1.774 · 아직 아무도 맞추지 않은 칩 28.113) · CO 올인');
 });
 
 test('an action hardly taken has no value, in the list and of each combo; the line behind it says its board and who acts, that it has no strategy to show, and no range to pick', async (t) => {

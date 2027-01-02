@@ -37,9 +37,10 @@ const size = (maxEnds, hands, nanos, iterations, measured = true) => Object.free
  *     2,152 s, and what was solved in 917 would be refused by the deadline. For a board as slow as the first with up to 1,388 hands nothing was
  *     measured. Worked out by the hands: 0.5 % after about 1,470 s, within the 1,500 meant for it, and 0.3 % after about 1,930, past the deadline
  *     of 1,800. It would be stopped there, where about 1,030 s had been said.
- *   - Rivers on which everybody ties are left out of `nanos`, and of the factor of prize money: a royal flush on the board takes 546 ns, four deuces and an ace 243, any other
- *     river 40 to 97. With them the medium rivers of more than 13 ends would be said to take about seven times as long as now. What is said of those two is
- *     short by as much; no spot is refused or taken for it, as a river is far from its deadline.
+ *   - Rivers on which everybody ties are left out of `nanos`, and of the factor of prize money: a royal flush on the board takes 546 ns, four
+ *     deuces and an ace 243, any other river 40 to 97. With them the medium rivers of more than 13 ends would be said to take about seven times
+ *     as long as now. What is said of those two is short by 6.6 times and 2.9 (the first in prize money by about 10); no spot is refused or
+ *     taken for it, as a river is far from its deadline.
  */
 export const THREEWAY_CLASSES = Object.freeze({
   flop: Object.freeze({
