@@ -49,10 +49,11 @@ import { APART_KIND, apartRow, appendTrainerRow, readTrainerLog, summarizeApart,
 import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
-import { checkResult, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
+import { checkResult, nodeLossesOk, nodeOf, summaryOf } from '../training/preflop-solver/lab-view.js';
 import { resultEnds, solvedOrigin, solvedPresetSource } from '../training/preflop-solver/solved-ends.js';
 import { buildTree } from '../training/preflop-solver/tree.js';
-import { readCachedResult, writeCachedResult } from './preflop-cache.js';
+import { readCachedSolve, writeCachedResult } from './preflop-cache.js';
+import { readCachedNodeLosses, writeCachedNodeLosses } from './preflop-node-loss-cache.js';
 import { readCachedFactors, writeCachedFactors } from './preflop-factors-cache.js';
 import { ANALYSIS_LIMITS, ANALYSIS_RULES, counts, leaksOf, mergeRows, postflopAnswer, postflopCause, pushFoldAnswer, totalsOf, unanswered } from '../training/solver/analysis-record.js';
 import { ANALYSES_LIMITS, readAnalyses, readAnalysis, writeAnalysis } from './lab-analysis-store.js';
@@ -1891,14 +1892,15 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     pre = null;
     return retire(entry, state);
   }
-  // The results this service holds, by spec hash (the most recent few; one not read for a while is let go of).
-  function keepResult(hash, result) {
+  // The finished solves this service holds, by spec hash (the most recent few; one not read for a while is let go of): each its result
+  // and `losses`, what its nodes' decisions lose by themselves (#626), or null for a result that came without.
+  function keepSolve(hash, solve) {
     const held = preKept.get(hash);
     if (held) clearTimeout(held.timer);
     preKept.delete(hash);
     const timer = setTimeout(() => { if (preKept.get(hash)?.timer === timer) preKept.delete(hash); }, preLimits.keptIdleMs);
     timer.unref?.();
-    preKept.set(hash, { result, timer });
+    preKept.set(hash, { solve, timer });
     while (preKept.size > preLimits.kept) {
       const [oldest, { timer: old }] = preKept.entries().next().value;
       clearTimeout(old);
@@ -1906,16 +1908,21 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     }
   }
   /**
-   * The finished result of a spec hash: one held, or one of the cache (then held), or null. It is the one asked for (checkResult),
-   * in the utility it was asked in (`utility`: the request's, undefined for chip EV; #498 PR-B2b).
+   * The finished solve of a spec hash, { result, losses }: one held, or one of the cache (then held), or null. Its result is the one
+   * asked for (checkResult), in the utility it was asked in (`utility`: the request's, undefined for chip EV; #498 PR-B2b).
    */
-  function finishedResult(hash, identity, seats, utility) {
+  function finishedSolve(hash, identity, seats, utility) {
     const held = preKept.get(hash);
-    if (held) { keepResult(hash, held.result); return held.result; }
-    const read = readCachedResult(hash, { expect: { identity, seats, utility }, ...cacheOptions() });
-    if (read !== null) keepResult(hash, read);
-    return read;
+    if (held) { keepSolve(hash, held.solve); return held.solve; }
+    const read = readCachedSolve(hash, { expect: { identity, seats, utility }, ...cacheOptions() });
+    if (read === null) return null;
+    const { result, sha256 } = read;
+    const solve = { result, losses: readCachedNodeLosses(hash, { resultSha256: sha256, nodes: result.nodes.length, ...cacheOptions() }) };
+    keepSolve(hash, solve);
+    return solve;
   }
+  /** Its result alone, or null. */
+  const finishedResult = (...asked) => finishedSolve(...asked)?.result ?? null;
   // A request read (DESIGN §11.1): its refusals are the lab's (an invalid one LAB_SPEC_INVALID; one not taken yet keeps its reason).
   // `utility`: the ICM utility of a request with prizes (#498 PR-B2b, DESIGN §13.2), undefined for chip EV.
   function preflopParsed(body) {
@@ -1948,10 +1955,10 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     if (record.state !== 'done') throw coded(record.state === 'failed' ? record.code ?? 'LAB_FAILED' : 'LAB_NOT_FOUND', 'the solve has no result');
     return record;
   }
-  function resultOfRecord(record) {
-    const result = finishedResult(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
-    if (result === null) throw reasoned('LAB_NOT_FOUND', 'gone');
-    return result;
+  function solveOfRecord(record) {
+    const solve = finishedSolve(record.specHash, record.identity, record.request.seats, labUtilityOf(record.request.prizes));
+    if (solve === null) throw reasoned('LAB_NOT_FOUND', 'gone');
+    return solve;
   }
   /** The finished solves of two-seat games, as a played hand asks for them (training/solver/from-replay.js `solved`). None is started. */
   function preflopSolves() {
@@ -1974,7 +1981,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     try {
       const record = doneRecord(input.preflop.id);
       if (record.request.prizes !== undefined) throw reasoned('LAB_SPEC_INVALID', 'preflop-icm');
-      const source = solvedPresetSource(heldOf(record.request, resultOfRecord(record)), input.preflop.history);
+      const source = solvedPresetSource(heldOf(record.request, solveOfRecord(record).result), input.preflop.history);
       if (source.reason !== undefined) throw reasoned('LAB_SPEC_INVALID', source.reason);
       parts = presetParts(solvedPresetSpot({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, source));
       // (A range that the whole board leaves no hand of is refused before a spot is kept, as an edited one is; a flop's was prepared above.)
@@ -2126,22 +2133,33 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
   // A solve that is done is asked for its result; what comes back is committed, or nothing is.
   function collect(entry) {
     entry.state = 'finishing';
-    ask(entry, 'result').then((answer) => { commit(entry, answer?.bytes); }, () => { void endPreflop(entry, 'failed', failedAs(entry, 'LAB_FAILED')); });
+    ask(entry, 'result').then((answer) => { commit(entry, answer); }, () => { void endPreflop(entry, 'failed', failedAs(entry, 'LAB_FAILED')); });
   }
   /**
    * The commit of a solve's result, in one synchronous step, only while it is the solve in the place and within its absolute
    * deadline (start, deadline and grace, on the monotonic clock: a deadline whose timer has not run yet counts all the same). The
    * result is checked (checkResult), written to the cache (a write that fails is let be), held, and the solve is done. A result
    * that fails a check is nowhere and the solve failed; one that comes after the solve was replaced, stopped or ended is nowhere.
+   * (#626) The losses of its nodes, when the child gave them whole, are held and written beside it, under the hash of the bytes that
+   * were written: the solve is done with them or without.
    */
-  function commit(entry, bytes) {
+  function commit(entry, answer) {
     if (entry !== pre) return;
+    const bytes = answer?.bytes;
     if (pastDeadline(entry)) { void endPreflop(entry, 'failed', 'LAB_TIMEOUT'); return; }
     let result = null;
     try { result = decodeResult(bytes); } catch { result = null; }
     if (result === null || !checkResult(result, { hash: entry.specHash, identity: entry.identity, seats: entry.request.seats, utility: entry.utility })) { void endPreflop(entry, 'failed', 'LAB_FAILED'); return; }
-    writeCachedResult(entry.specHash, bytes, cacheOptions());
-    keepResult(entry.specHash, result);
+    const seen = {};
+    writeCachedResult(entry.specHash, bytes, { seen, ...cacheOptions() });
+    let losses = null;
+    try {
+      // (a copy: what came may lie in the memory of the whole message, the result's bytes with it, and is held as long as the result)
+      if (nodeLossesOk(answer.nodeLosses, result.nodes.length)) losses = answer.nodeLosses.slice();
+    } catch { /* the result is whole without them */ }
+    keepSolve(entry.specHash, { result, losses });
+    // (a result that was not written has told no hash: nothing is written for it)
+    if (losses !== null) writeCachedNodeLosses(entry.specHash, losses, { resultSha256: seen.sha256, ...cacheOptions() });
     void endPreflop(entry, 'done');
   }
 
@@ -2910,10 +2928,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     async preflopNode({ id: solveId, node, ends = false }, send) {
       open();
       const record = doneRecord(solveId);
-      const result = resultOfRecord(record);
+      const { result, losses } = solveOfRecord(record);
       let view;
       // (`ends`, #498 PR-C3: each action says the flop end it leads to besides.)
-      try { view = nodeOf(result, node, record.request.seats, ends ? { endOf: heldOf(record.request, result).ends.endOf } : {}); } catch (error) {
+      // (`reach` and `loss`, #626: only of a result that came with them.)
+      try { view = nodeOf(result, node, record.request.seats, { nodeLosses: losses, ...(ends ? { endOf: heldOf(record.request, result).ends.endOf } : {}) }); } catch (error) {
         if (error instanceof RangeError) throw coded('LAB_SPEC_INVALID', 'no such node');
         throw translate(error);
       }

@@ -221,9 +221,13 @@ test('B11 allocations counted apart: the coordinator\'s arrays, and the result p
     const pages = run.core.state.pages.reduce((s, page) => s + Object.values(page).reduce((t, x) => t + (ArrayBuffer.isView(x) ? x.byteLength : 0), 0), 0)
       + run.core.state.rootStrategySum.byteLength;
     assert.equal(estimate.arrays.pages, pages, `${label}: the pages`);
-    const counted = pages + result.bytes + bytes.bytes + 2 * header;
+    // (#626) what each node's decision loses: as the parts gave it, gathered into one array, and that array as it leaves
+    const losses = allocationsOf(() => solver.nodeLosses());
+    assert.equal(losses.bytes, 2 * losses.value.byteLength, `${label}: the losses of the parts, and gathered`);
+    assert.equal(estimate.arrays.nodeLosses, losses.bytes + losses.value.byteLength, `${label}: the losses`);
+    const counted = pages + estimate.arrays.nodeLosses + result.bytes + bytes.bytes + 2 * header;
     assert.ok(counted <= estimate.phases.result - estimate.phases.run, `${label}: the result phase allocates ${counted} bytes, estimated ${estimate.phases.result - estimate.phases.run}`);
-    assert.equal(estimate.phases.result - estimate.phases.run, estimate.arrays.pages + 2 * estimate.arrays.result + estimate.arrays.encoding, `${label}: the result phase`);
+    assert.equal(estimate.phases.result - estimate.phases.run, estimate.arrays.pages + estimate.arrays.nodeLosses + 2 * estimate.arrays.result + estimate.arrays.encoding, `${label}: the result phase`);
   }
 });
 

@@ -31,6 +31,7 @@ export const requiredJourneyChecks = Object.freeze([
   'preflop-flat-prizes-refused-in-its-words',
   'preflop-solve-finishes',
   'preflop-stacks-per-seat-said',
+  'preflop-loss-of-a-decision',
   'preflop-node-after-an-action',
   'preflop-result-cached',
   'preflop-cache-hit-from-disk',
@@ -72,6 +73,7 @@ const PRE_EXPRESSION = `JSON.stringify((() => {
   return { form: q('#pre-form')?.hidden === false && q('#pre-seats').options.length > 0, line: text('#pre-line'), error: text('#pre-error'), view: text('#lab-view'),
     claim: text('#lab-view .lab-pf-claim strong'), seats: [...document.querySelectorAll('#lab-view .lab-pre-seats tr')].map((row) => row.textContent),
     abstraction: [...document.querySelectorAll('#lab-view .lab-pre-abstraction li')].map((node) => node.textContent), head: text('#lab-view .lab-pre-where .lab-node-head'),
+    loss: [...document.querySelectorAll('#lab-view .lab-pre-loss p')].map((node) => node.textContent),
     back: document.querySelectorAll('#lab-view .lab-pre-where button').length, cells: document.querySelectorAll('#lab-view [data-lab-cell^="pre:"]').length,
     actions: [...document.querySelectorAll('#lab-view .lab-actions .lab-action')].map((node) => [node.querySelector('.lab-action-label').textContent, node.querySelector('button') ? 'down' : 'ends']) };
 })())`;
@@ -82,9 +84,17 @@ const PRE_SUBMIT = (seats, stacks, payouts, custom = '') => `(() => { const seat
   const basis = document.querySelector('#pre-payouts'); basis.value = ${JSON.stringify(payouts)}; basis.dispatchEvent(new Event('change'));
   document.querySelector('#pre-custom').value = ${JSON.stringify(custom)};
   document.querySelector('#pre-submit').click(); return inputs.length; })()`;
-// The files of the result cache, under any subfolder.
-const cacheFiles = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
+// How wide the window is, the order down the page (the seats' gains, what the decision loses (#626), the grid, as each box ends and begins), and how the lines of the loss are set.
+const PRE_ORDER = `JSON.stringify((() => { const at = (selector) => document.querySelector(selector).getBoundingClientRect();
+  const [gains, loss, grid] = [at('#lab-view .lab-pre-seats'), at('#lab-view .lab-pre-loss'), at('#lab-view .lab-matrix')];
+  const read = [...document.querySelectorAll('#lab-view .lab-pre-loss p')].map((node) => node.getBoundingClientRect());
+  const box = getComputedStyle(document.querySelector('#lab-view .lab-pre-loss'));
+  return { width: innerWidth, spaced: box.display === 'grid' && parseFloat(box.rowGap) > 0, digits: box.fontVariantNumeric, read: read.length > 1 && read.every((line) => line.height >= 10 && line.width >= 100), ordered: gains.height > 0 && loss.height > 0 && gains.bottom <= loss.top && loss.bottom <= grid.top }; })())`;
+// The files of the user's cache folder, under any subfolder: the results', and those of what the decisions of each lose (#626).
+const allFiles = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
   .map((entry) => path.join(entry.parentPath ?? entry.path, entry.name));
+const lossFiles = (dir) => allFiles(dir).filter((file) => file.includes('node-loss'));
+const cacheFiles = (dir) => allFiles(dir).filter((file) => !file.includes('node-loss'));
 // One hand of six at cash, two of them to the river: enough for the page to have a played hand to speak of.
 const PLAYED = { hands: [{ hero: 'BTN', holes: { user: ['As', 'Kd'] }, board: ['Ks', '9d', '4c', '7h', '2s'],
   script: { preflop: { BTN: [['raise', 125]], BB: [['call']] }, flop: { BB: [['check']], BTN: [['check']] }, turn: { BB: [['check']], BTN: [['check']] }, river: { BB: [['check']], BTN: [['check']] } } }] };
@@ -223,7 +233,7 @@ export async function runLabJourney(outDir) {
     // simplifications with the tree v2's showdown rule and the first decision's grid; down an action.
     // (An ante percentage out of its range, left in its field once the ante is turned off: the browser's own check of the form
     // must not stop the submission, as it would for a field it checks that is hidden.)
-    assert.deepEqual(cacheFiles(cacheSpace.root), [], 'the cache folder is empty');
+    assert.deepEqual(allFiles(cacheSpace.root), [], 'the cache folder is empty');
     assert.equal(await evaluate(`(() => { const box = document.querySelector('#pre-ante'); box.checked = true; box.dispatchEvent(new Event('change'));
       document.querySelector('#pre-ante-pct').value = '9'; box.checked = false; box.dispatchEvent(new Event('change'));
       return document.querySelector('#pre-ante-pct').disabled; })()`), true);
@@ -236,6 +246,15 @@ export async function runLabJourney(outDir) {
     assert.match(preSolved.view, /2인 · 스택 SB 20 · BB 15BB · 앤티 없음 · 칩 EV/);
     assert.ok(preSolved.abstraction.some((line) => /팟에 두 좌석 이상이 남은 채 한 좌석이라도 칩을 다 넣고 베팅이 끝나면/.test(line)), 'the tree v2\'s showdown rule is said');
     check('preflop-stacks-per-seat-said', { abstraction: preSolved.abstraction });
+    // (#626) what this decision alone loses, under the seats' gains its words point up to and above the grid, on a wide page and a narrow one
+    assert.match(preSolved.loss[0] ?? '', /^이 자리의 평균 손실 \d+\.\d{3}BB( 미만)?$/);
+    assert.match(preSolved.loss.at(-1), /^이 결정 하나만 .+ 위의 좌석별 이득은 .+ 서로 다른 수입니다\.$/);
+    for (const [width, height] of [[390, 844], [1280, 900]]) {
+      await browser(['set', 'viewport', String(width), String(height)]);
+      assert.deepEqual(JSON.parse(await evaluate(PRE_ORDER)), { width, spaced: true, digits: 'tabular-nums', read: true, ordered: true });
+      if (width === 390) await browser(['screenshot', path.join(outDir, 'preflop-loss-390.png')]);
+    }
+    check('preflop-loss-of-a-decision', { loss: preSolved.loss });
     const down = preSolved.actions.findIndex(([, way]) => way === 'down');
     assert.ok(down >= 0 && preSolved.actions.some(([, way]) => way === 'ends'), 'an action with a decision after it and one that ends the hand');
     assert.equal(await evaluate(`(() => { const item = document.querySelectorAll('#lab-view .lab-actions .lab-action')[${down}]; item?.querySelector('button')?.click(); return Boolean(item); })()`), true);
@@ -244,7 +263,7 @@ export async function runLabJourney(outDir) {
     check('preflop-node-after-an-action', { head: after.head, actions: after.actions });
     await browser(['screenshot', path.join(outDir, 'preflop-decision.png')]);
     const [cached] = cacheFiles(cacheSpace.root);
-    assert.equal(cacheFiles(cacheSpace.root).length, 1, 'one result in the cache');
+    assert.deepEqual([cacheFiles(cacheSpace.root).length, lossFiles(cacheSpace.root).length], [1, 1], 'one result in the cache, and what its decisions lose');
     const written = { bytes: fs.readFileSync(cached), mtimeMs: fs.statSync(cached).mtimeMs };
     check('preflop-result-cached', { bytes: written.bytes.length });
     // A new service on the same cache folder answers the same request from the disk: nothing is solved, the file stays as it was.
@@ -259,7 +278,7 @@ export async function runLabJourney(outDir) {
     const hit = await waitPre((value) => value.cells === 169 && value.seats.length === 3, 'the cached result', 60_000);
     assert.match(hit.line, /^풀이 완료 · 반복 \d+$/, 'read, not solved: no time was spent');
     assert.equal(hit.line, preSolved.line.replace(/ · [^·]+ 경과$/, ''), 'the same iterations');
-    assert.deepEqual([hit.seats, hit.abstraction, hit.head], [preSolved.seats, preSolved.abstraction, preSolved.head]);
+    assert.deepEqual([hit.seats, hit.abstraction, hit.head, hit.loss], [preSolved.seats, preSolved.abstraction, preSolved.head, preSolved.loss]);
     assert.deepEqual(cacheFiles(cacheSpace.root), [cached]);
     assert.ok(fs.readFileSync(cached).equals(written.bytes) && fs.statSync(cached).mtimeMs === written.mtimeMs, 'the cached file was not written again');
     // the cached result says the stacks it solved, seat by seat; the form edited without a solve does not change what it says
@@ -286,6 +305,7 @@ export async function runLabJourney(outDir) {
     assert.match(icm.view, /좌석별 EV\(기대 상금 가치의 변화, 상금 등가 BB\)와 이 모델 안 최적 대응 이득/);
     for (const row of icm.seats.slice(1)) assert.match(row, /^(SB|BB)[+-]\d+\.\d{2} 상금 등가 BB\d+\.\d{4} 상금 등가 BB$/, row);
     assert.doesNotMatch(icm.view, /시작 스택에서의 변화|이 모델에서 이득 ≤ 0\.01BB/);
+    assert.match(icm.loss[0] ?? '', /^이 자리의 평균 손실 \d+\.\d{3} 상금 등가 BB( 미만)?$/);
     assert.equal(icm.abstraction[0], 'ICM(icm-outcome-v1): 순위별로 정산한 스택의 기대 상금 가치로 풉니다. 이 상금 구조에서는 정산 결과마다 기대 상금 가치의 변화가 칩 변화에 비례합니다. 그래서 값은 칩 EV의 상수배입니다.');
     assert.equal(cacheFiles(cacheSpace.root).length, 2, 'its own result in the cache');
     check('preflop-icm-solve-in-prize-money', { line: icm.line, claim: icm.claim, seats: icm.seats, abstraction: icm.abstraction });

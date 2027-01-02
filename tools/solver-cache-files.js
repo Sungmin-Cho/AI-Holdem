@@ -1,6 +1,6 @@
 // The files of the user's solver cache folder (tools/solver-cache-dir.js) that hold one checked content each under a 64-character
-// key: the preflop results (tools/preflop-cache.js) and the preflop solver's factors (tools/preflop-factors-cache.js). A `kind` says
-// which: { root, magic, version, maxFiles, maxContentBytes }, `root` the path of its folder from the cache folder.
+// key: the preflop results (tools/preflop-cache.js), what the decisions of each lose (tools/preflop-node-loss-cache.js) and the preflop
+// solver's factors (tools/preflop-factors-cache.js). A `kind` says which: { root, magic, version, maxFiles, maxContentBytes }, `root` the path of its folder from the cache folder.
 //
 //   <dir>/<root>/<first two characters of the key>/<key>.bin
 //   magic (4 characters), version (u32 LE), the key (32 bytes), the SHA-256 of the content (32 bytes), the content's length
@@ -163,9 +163,9 @@ function contentFiles(kind, root, fsApi) {
  * Writes a content under its key: true when the file is in place. A failure throws nothing and leaves no temporary file. A file of
  * another kind or version at the address (or one that cannot be read) stays, and nothing is written. Past the kind's `maxFiles`
  * files of this kind and version, the ones written longest ago are removed; files of other kinds or versions, and temporary files,
- * are neither counted nor removed.
+ * are neither counted nor removed. `seen` is told the content's SHA-256 (hex) once the file is in place.
  */
-export function writeContent(kind, key, content, { dir = solverCacheDir(), fsApi = fs } = {}) {
+export function writeContent(kind, key, content, { dir = solverCacheDir(), fsApi = fs, seen: told = {} } = {}) {
   const file = fileOrNone(kind, key, dir);
   if (file === null) return false;
   if (!(content instanceof Uint8Array) || content.length > kind.maxContentBytes) return false;
@@ -183,6 +183,7 @@ export function writeContent(kind, key, content, { dir = solverCacheDir(), fsApi
     } finally { fsApi.closeSync(fd); }
     fsApi.renameSync(temporary, file);
     made = false;
+    told.sha256 = bytes.toString('hex', 40, 72);
   } catch {
     if (made) { try { fsApi.unlinkSync(temporary); } catch { /* nothing more to do */ } }
     return false;

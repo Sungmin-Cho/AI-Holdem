@@ -77,7 +77,15 @@ async function until(found, what = 'it happens', ms = 20_000) {
 }
 const codeOf = async (promise) => { try { await promise; return null; } catch (error) { return error.code ?? String(error); } };
 const errorOf = async (promise) => { try { await promise; } catch (error) { return error; } throw new Error('nothing was refused'); };
-const cacheFiles = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }).filter((name) => String(name).endsWith('.bin')) : []);
+const binaries = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }).map(String).filter((name) => name.endsWith('.bin')) : []);
+const lossFiles = (dir) => binaries(dir).filter((name) => name.includes('node-loss'));
+/** The files of the cache folder but those of what the nodes of a result lose (#626), of which there is none without its result. */
+function cacheFiles(dir) {
+  const files = binaries(dir).filter((name) => !name.includes('node-loss'));
+  const names = new Set(files.map((name) => path.basename(name)));
+  assert.deepEqual(lossFiles(dir).filter((name) => !names.has(path.basename(name))), [], 'losses without their result');
+  return files;
+}
 const ticks = async (n = 4) => { for (let k = 0; k < n; k += 1) await new Promise((resolve) => { setImmediate(resolve); }); };
 
 /**
@@ -1342,7 +1350,8 @@ test('B2b: a nine-seat solve in prize money that one thread fitted before is ref
   // a chip solve of the same table is admitted on one thread's allowance of before (its estimate has no native bytes): it passes the
   // memory and is refused only when the table, a sparse file of the right size, is read (the closed check of PR-B2b: the control
   // names the step it reaches, and the allowance is pinned to its bytes of 189b77e1)
-  const CHIP_ONE_THREAD = 2812776178;
+  // (#626: and 1.7 times the 24 bytes of each of its 14,500 nodes)
+  const CHIP_ONE_THREAD = 2812776178 + 591600;
   assert.equal(allowanceOf({ ...NINE_ICM, payouts: null }, 1), CHIP_ONE_THREAD);
   const chip = lab(t, { pushFoldTablesDir: tables, memory: () => CHIP_ONE_THREAD, threads: () => 5 });
   const read = await errorOf(chip.service.preflopSolve({ ...NINE_ICM, payouts: null }, () => {}));
@@ -2092,4 +2101,137 @@ test('a preflop start whose stacks are not one per seat is refused as a shape (U
     assert.deepEqual(await it.json('POST', 'preflop-solve', body), { status: 400, ok: false, code: 'USAGE' }, JSON.stringify(body));
   }
   assert.equal(it.made.length, 0);
+});
+
+// ---- what each decision loses by itself (#626) --------------------------------------------------------------------
+/** A child whose answer with the result is changed by `change(result)` on its way: the product's job otherwise. */
+const answering = (change) => (post) => createPreflopJob({ createWorker: fakeWorkerFactory(), post(message, sent) {
+  if (message.result?.bytes !== undefined) { const result = { ...message.result }; change(result); post({ ...message, result }, sent); } else post(message, sent);
+} });
+/** Solves HU there and gives its id with the answers of every node (and the summary), as the service says them. */
+async function nodesOf(it, solveId) {
+  const { summary } = await it.service.preflopStatus(solveId, () => {});
+  const nodes = [];
+  for (let node = 0; ; node += 1) {
+    try { nodes.push((await it.service.preflopNode({ id: solveId, node }, () => {})).node); } catch (error) { assert.equal(error.code, 'LAB_SPEC_INVALID'); break; }
+  }
+  return { summary, nodes };
+}
+const solvedOn = async (it, body = HU) => { const { solveId } = (await it.service.preflopSolve(body, () => {})).preflop; await it.over(solveId); assert.equal(await it.state(solveId), 'done'); return solveId; };
+const without = ({ summary, nodes }) => ({ summary, nodes: nodes.map(({ reach: _r, loss: _l, ...rest }) => rest) });
+const silent = ({ nodes }) => nodes.every((node) => !('reach' in node) && !('loss' in node));
+
+test('#626: each node of a finished solve says what its decision loses and how likely it is come to; held, kept beside the result and read back by another service; in prize money too', async (t) => {
+  for (const body of [HU, HU_ICM]) {
+    const it = lab(t);
+    const solveId = await solvedOn(it, body);
+    const first = await nodesOf(it, solveId);
+    assert.ok(first.nodes.length > 3);
+    // the numbers are the solver's own, divided by the reach
+    const request = preflopLabRequest(body);
+    const { spec, tables } = labSpecOf(request, { pins: PINS });
+    const solver = createPreflopSolver(spec, tables, jointModel(2, { pair: pairSource(openAllin2(fs.readFileSync(new URL('../training/data/allin2-v1.bin', import.meta.url)), PINS.pair)) }, { pair: PINS.pair }, { icm: request.prizes !== undefined }));
+    while (!solver.step(25).done);
+    const sums = solver.nodeLosses();
+    assert.equal(first.nodes.length, sums.length);
+    first.nodes.forEach((node, k) => { assert.ok(node.reach > 0 && node.reach <= 1 + 1e-12); assert.equal(node.loss, sums[k] / node.reach); });
+    assert.deepEqual([cacheFiles(it.cache).length, lossFiles(it.cache).length], [1, 1]);
+    // what is held is the service's own, not the message's: that may be one with the result's bytes, and would be held with them
+    const message = it.made[0].said.find(({ result }) => result?.nodeLosses !== undefined);
+    message.result.nodeLosses.fill(9);
+    assert.deepEqual(await nodesOf(it, solveId), first);
+    // another service, from the disk alone: the same answers
+    const other = lab(t, { preflopCacheDir: it.cache });
+    assert.deepEqual(await nodesOf(other, await solvedOn(other, body)), first);
+    assert.equal(other.made.length, 0);
+    // and one that holds none: read anew each time
+    const bare = lab(t, { preflopCacheDir: it.cache, limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 0 } } });
+    const again = await solvedOn(bare, body);
+    assert.deepEqual(await nodesOf(bare, again), first);
+    fs.rmSync(path.join(it.cache, lossFiles(it.cache)[0]));
+    assert.deepEqual(await nodesOf(bare, again), without(first));
+  }
+});
+
+test('#626: a child that says no losses, or something else in their place, has its solve committed all the same: kept, its summary and nodes whole, and nothing said of a loss', async (t) => {
+  const whole = without(await (async () => { const it = lab(t); return nodesOf(it, await solvedOn(it)); })());
+  for (const [name, change] of Object.entries({
+    'none (a child of before)': (result) => { delete result.nodeLosses; },
+    'one short': (result) => { result.nodeLosses = result.nodeLosses.slice(1); },
+    'one long': (result) => { result.nodeLosses = Float64Array.of(...result.nodeLosses, 0); },
+    'not a number': (result) => { result.nodeLosses = result.nodeLosses.slice(); result.nodeLosses[3] = NaN; },
+    'below 0': (result) => { result.nodeLosses = result.nodeLosses.slice(); result.nodeLosses[3] = -1; },
+    'of another kind': (result) => { result.nodeLosses = 'losses'; },
+  })) {
+    const it = lab(t, { solver: { preflopJob: answering(change) } });
+    const said = await nodesOf(it, await solvedOn(it));
+    assert.ok(silent(said), name);
+    assert.deepEqual(said, whole, name);
+    assert.deepEqual([cacheFiles(it.cache).length, lossFiles(it.cache).length], [1, 0], name);
+  }
+});
+
+test('#626: losses that cannot be written, cannot be read or are broken on the disk take nothing else with them', async (t) => {
+  // cannot be written: a file where their folder would be. They are said from what is held; the next service has the result alone.
+  const cache = fresh('cache');
+  fs.mkdirSync(path.join(cache, 'preflop'), { recursive: true });
+  fs.writeFileSync(path.join(cache, 'preflop', 'node-loss'), 'in the way');
+  const it = lab(t, { preflopCacheDir: cache });
+  const held = await nodesOf(it, await solvedOn(it));
+  assert.ok(held.nodes.every((node) => Number.isFinite(node.loss)));
+  assert.deepEqual([cacheFiles(cache).length, lossFiles(cache).length], [1, 0]);
+  const again = async (dir) => { const next = lab(t, { preflopCacheDir: dir }); const said = await nodesOf(next, await solvedOn(next)); assert.equal(next.made.length, 0, 'read, not solved again'); return said; };
+  // (a result kept before there were losses is this too: its file is there, theirs is not)
+  const alone = await again(cache);
+  assert.ok(silent(alone));
+  assert.deepEqual(alone, without(held));
+  // the result cannot be written and they could be: there is no file of losses without its result
+  const barred = fresh('cache');
+  fs.mkdirSync(path.join(barred, 'preflop'), { recursive: true });
+  fs.writeFileSync(path.join(barred, 'preflop', 'v1'), 'in the way');
+  const other = lab(t, { preflopCacheDir: barred });
+  assert.deepEqual(await nodesOf(other, await solvedOn(other)), held);
+  assert.deepEqual([cacheFiles(barred), lossFiles(barred)], [[], []]);
+  // a copy of them that cannot be had, as the result is committed: the solve is done all the same
+  let refusals = 0;
+  const { slice } = Object.getPrototypeOf(Float64Array.prototype);
+  Float64Array.prototype.slice = function sliceOf(...given) {
+    if (/\bcommit\b/.test(new Error('where').stack)) { refusals += 1; throw new RangeError('Array buffer allocation failed'); }
+    return slice.apply(this, given);
+  };
+  try {
+    const short = lab(t);
+    assert.deepEqual(await nodesOf(short, await solvedOn(short)), without(held));
+    assert.deepEqual([refusals, cacheFiles(short.cache).length, lossFiles(short.cache).length], [1, 1, 0]);
+  } finally { delete Float64Array.prototype.slice; }
+  // on a folder that has both: broken, cut short, not to be read (a folder in its place), then gone
+  const kept = lab(t);
+  await solvedOn(kept);
+  const [file] = lossFiles(kept.cache).map((name) => path.join(kept.cache, name));
+  const bytes = fs.readFileSync(file);
+  assert.deepEqual(await again(kept.cache), held, 'the control: both read');
+  const turned = Buffer.from(bytes);
+  turned[turned.length - 1] ^= 1;
+  for (const [name, spoil] of Object.entries({
+    broken: () => fs.writeFileSync(file, turned), 'cut short': () => fs.writeFileSync(file, bytes.subarray(0, bytes.length - 8)), 'not to be read': () => { fs.rmSync(file, { force: true }); fs.mkdirSync(file); }, gone: () => fs.rmSync(file, { recursive: true, force: true }),
+  })) {
+    spoil();
+    assert.deepEqual(await again(kept.cache), without(held), name);
+  }
+});
+
+test('#626: losses are of the result whose bytes they were kept with: a result let go of has them again when it is read back, and another one under the same spec has none', async (t) => {
+  const it = lab(t, { limits: { ...LAB_LIMITS, preflop: { ...LAB_LIMITS.preflop, kept: 1 } } });
+  const first = await solvedOn(it);
+  const before = await nodesOf(it, first);
+  const second = await solvedOn(it, { ...HU, stacksBb: [16, 16] }); // (the first is no longer held)
+  const others = await nodesOf(it, second);
+  assert.notDeepEqual(others.nodes.map(({ loss }) => loss), before.nodes.map(({ loss }) => loss));
+  assert.deepEqual(await nodesOf(it, first), before, 'read back with its own');
+  // the same spec, other bytes (as a version that solved it otherwise would leave them): its file takes the place while the other is held
+  await nodesOf(it, second);
+  assert.equal(writeCachedResult(hashOf(HU), resultBytes(HU, (result) => { result.iterations += 1; }), { dir: it.cache }), true);
+  const changed = await nodesOf(it, first);
+  assert.equal(changed.summary.iterations, before.summary.iterations + 1, 'the other result');
+  assert.ok(silent(changed), 'with no losses of the one before');
 });

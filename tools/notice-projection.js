@@ -137,6 +137,14 @@ const RULES = [
     render: () => ({ text: '학습 결과 게시를 멈췄어요. 게임 진행에는 영향이 없어요.' }),
   },
   {
+    // The reason is the loop's own word and stays there. What was held may have reached the relay all the same.
+    code: 'ANNOTATION_HELD', level: 'warn', re: /^training annotation publish held: [A-Z_]+(?: \((\d+)\))?$/,
+    render: (m) => {
+      const n = count(m[1] ?? NaN);
+      return { text: `${n === null ? '일부 학습 정보가' : `학습 정보 ${n}건이`} 화면에 반영됐는지 확인하지 못했어요. 게임 기록은 그대로 남아 있어요.` };
+    },
+  },
+  {
     code: 'TRAINING_MIGRATION_HALTED', level: 'warn', re: /^training migration halt/,
     render: () => ({ text: '이전 학습 기록을 새 형식으로 옮기지 못해 학습 기록을 멈췄어요.' }),
   },

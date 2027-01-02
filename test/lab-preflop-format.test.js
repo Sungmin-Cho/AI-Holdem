@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { PREFLOP_CLAIM_KO, PREFLOP_GONE_KO, PREFLOP_HONESTY_KO, PREFLOP_ICM_CLAIM_KO, PREFLOP_ICM_FLAT_KO, PREFLOP_UNSUPPORTED_KO, abstractionLine, preflopActionLabel, preflopCells,
-  preflopDetail, preflopError, preflopHistoryLine, preflopPositions, preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView, preflopUnits } from '../server/drill-public/lab-format.js';
+  preflopDetail, preflopError, preflopHistoryLine, preflopLossView, preflopPositions, preflopSetupLabel, preflopSlots, preflopStateLine, preflopSummaryView, preflopUnits } from '../server/drill-public/lab-format.js';
 import { PREFLOP_ORDERS_V3 } from '../shared/preflop-key.js';
 import { summaryOf } from '../training/preflop-solver/lab-view.js';
 import { copyResult } from '../training/preflop-solver/solver.js';
@@ -335,4 +335,29 @@ test('B2b caps: a six-seat result in prize money whose caps keep three seats at 
   const said = (labels) => labels.map((label) => abstractionLine(label, six)).join(' ').split('ICM 6인은').length - 1;
   assert.equal(said(six.abstraction), 0);
   assert.equal(said(six.abstraction.map((label) => (label === 'caps-3333' ? 'caps-3332' : label))), 1);
+});
+
+test('#626: what a node says of itself: its loss, that it is rough from 0.05 as shown, that hardly any hand comes there; nothing when the service said neither', () => {
+  const NOTE = '이 결정 하나만 패마다 가장 나은 행동으로 바꾸고 나머지는 풀이대로 둘 때, 이 자리에 온 핸드 하나가 더 얻는 값입니다. 위의 좌석별 이득은 나눠 받은 핸드 하나당 값이라 서로 다른 수입니다.';
+  const ROUGH = '이 자리의 빈도는 거칩니다.';
+  const RARE = '거의 이르지 않는 자리입니다(100만 핸드에 한 번 미만). 풀이가 이런 자리의 빈도는 거의 다듬지 않습니다.';
+  const ICM = { ...SUMMARY, utility: { kind: 'icm', prizes: [6000, 4000], outcome: 'icm-outcome-v1' } };
+  const say = (reach, loss, summary = SUMMARY) => preflopLossView({ reach, loss }, summary);
+  assert.deepEqual(say(0.3, 0.0433), { lines: ['이 자리의 평균 손실 0.043BB'], note: NOTE });
+  assert.deepEqual(say(0.3, 0.0433, ICM), { lines: ['이 자리의 평균 손실 0.043 상금 등가 BB'], note: NOTE });
+  assert.deepEqual(say(0.3, 2.3), { lines: ['이 자리의 평균 손실 2.300BB', ROUGH], note: NOTE });
+  // a loss that would read as 0.000 is not said to be 0, nor a small one to be exact
+  for (const loss of [0, 1e-9, 0.00049]) assert.deepEqual(say(1, loss), { lines: ['이 자리의 평균 손실 0.001BB 미만'], note: NOTE }, String(loss));
+  assert.deepEqual(say(1, 0.00049, ICM).lines, ['이 자리의 평균 손실 0.001 상금 등가 BB 미만']);
+  assert.deepEqual(say(1, 0.00051).lines, ['이 자리의 평균 손실 0.001BB']);
+  // rough by the number as it is shown: never "0.050BB" without the sentence, nor the sentence beside "0.049BB"
+  for (const [loss, shown, rough] of [[0.0494, '0.049', false], [0.0496, '0.050', true], [0.05, '0.050', true]]) assert.deepEqual(say(0.3, loss).lines, [`이 자리의 평균 손실 ${shown}BB`, ...(rough ? [ROUGH] : [])], String(loss));
+  // rare by itself, with a small loss and with a large one; one in a million is not under it
+  assert.deepEqual(say(1e-6 * (1 - Number.EPSILON), 0.01).lines, ['이 자리의 평균 손실 0.010BB', RARE]);
+  assert.deepEqual(say(1e-20, 2.3).lines, ['이 자리의 평균 손실 2.300BB', ROUGH, RARE]);
+  assert.deepEqual(say(1e-6, 0.01).lines, ['이 자리의 평균 손실 0.010BB']);
+  // no average can be had: that hardly any hand comes here stands alone, and nothing is explained that is not shown
+  assert.deepEqual(say(0, null), { lines: [RARE], note: null });
+  // a service, or a result, that says neither
+  for (const node of [{}, { loss: 0.3 }, { reach: null, loss: 0.3 }, { reach: undefined }]) assert.equal(preflopLossView(node, SUMMARY), null);
 });

@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
-import { actionLabel, checkResult, CLAIM_GAIN_BB, nodeOf, positionsOf, summaryOf } from '../training/preflop-solver/lab-view.js';
+import { actionLabel, checkResult, CLAIM_GAIN_BB, MIN_REACH, nodeLossesOk, nodeOf, positionsOf, reachOf, summaryOf } from '../training/preflop-solver/lab-view.js';
 import { copyResult, createPreflopSolver } from '../training/preflop-solver/solver.js';
 import { decodeResult, encodeResult } from '../training/preflop-solver/result.js';
 import { jointModel, tableModelIdentity } from '../training/preflop-solver/model.js';
@@ -143,4 +143,50 @@ test('decoding checks that the blocks a header names are its bytes before it all
   refused('one byte more', (() => { const out = new Uint8Array(bytes.length + 1); out.set(bytes); return out; })());
   // the control: the same rewriting that changes nothing decodes as before
   assert.equal(checkResult(decodeResult(withHeader(() => {})), EXPECT), true);
+});
+
+test('#626: with the losses of its nodes a node says how likely it is come to and what a hand that comes there loses; without them it says neither', () => {
+  const losses = solver.nodeLosses();
+  assert.equal(nodeLossesOk(losses, RESULT.nodes.length), true);
+  RESULT.nodes.forEach((node, k) => {
+    const plain = nodeOf(RESULT, k, 2);
+    assert.ok(!('reach' in plain) && !('loss' in plain));
+    const { reach, loss, ...rest } = nodeOf(RESULT, k, 2, { nodeLosses: losses });
+    assert.deepEqual(rest, plain, 'nothing else of the node changes');
+    assert.ok(Math.abs(reach - Object.values(plain.classes).reduce((sum, { mass }) => sum + mass, 0)) <= 1e-12, 'the masses of its classes, added up');
+    assert.equal(reach, reachOf(RESULT, k));
+    assert.equal(loss, losses[k] / reach);
+  });
+  assert.ok(Math.abs(reachOf(RESULT, 0) - 1) <= 1e-12, 'every hand comes to the first decision');
+  // (a strategy that stopped at a gain of 0.009 BB a hand: the first decision alone cannot lose more than that seat would gain in all)
+  assert.ok(losses[0] > 0 && losses[0] <= RESULT.gains[RESULT.nodes[0].seat] + 1e-12);
+});
+
+test('#626: no number where no average can be had: nobody comes there, next to nobody, or the quotient is beyond the doubles', () => {
+  const C = HAND_CLASSES.length;
+  const at = (own, cf, loss) => {
+    const copy = copyResult(RESULT);
+    copy.ownReach.fill(0, C, 2 * C);
+    copy.cfMass.fill(0, C, 2 * C);
+    copy.ownReach[C + 7] = own;
+    copy.cfMass[C + 7] = cf;
+    const losses = new Float64Array(copy.nodes.length);
+    losses[1] = loss;
+    const node = nodeOf(copy, 1, 2, { nodeLosses: losses });
+    return [node.reach, node.loss];
+  };
+  assert.equal(MIN_REACH, 2.2250738585072014e-308);
+  assert.deepEqual(at(0, 0.5, 0), [0, null]);
+  assert.deepEqual(at(1, MIN_REACH - Number.MIN_VALUE, MIN_REACH), [MIN_REACH - Number.MIN_VALUE, null], 'the double below the smallest normal one');
+  assert.deepEqual(at(1, MIN_REACH, MIN_REACH * 3), [MIN_REACH, 3]);
+  assert.deepEqual(at(1, MIN_REACH, 1e10), [MIN_REACH, null], 'beyond the doubles');
+  assert.deepEqual(at(0.5, 0.5, 0.75), [0.25, 3]);
+  assert.deepEqual(at(1, 0.5, 0), [0.5, 0], 'nothing lost is a number');
+});
+
+test('#626: losses are a double for each node, finite and none below 0', () => {
+  assert.equal(nodeLossesOk(Float64Array.of(0, 0.5), 2), true);
+  for (const [bad, nodes] of [[Float64Array.of(0, 0.5), 3], [Float64Array.of(0, 0.5), 1], [Float64Array.of(0, 0.5), undefined], [Float64Array.of(0, NaN), 2], [Float64Array.of(0, -1e-9), 2], [Float64Array.of(0, Infinity), 2], [[0, 0.5], 2], [Float32Array.of(0, 0.5), 2], [null, 0], [undefined, undefined]]) {
+    assert.equal(nodeLossesOk(bad, nodes), false, `${bad} ${nodes}`);
+  }
 });
