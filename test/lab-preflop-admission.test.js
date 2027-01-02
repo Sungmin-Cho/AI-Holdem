@@ -9,6 +9,7 @@ import { labDescriptor, labSpecOf, preflopLabRequest } from '../training/preflop
 import { factorsKey } from '../training/preflop-solver/factors.js';
 import { tableModelIdentity } from '../training/preflop-solver/model.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
+import { solverMemory } from '../tools/solver-resources.js';
 
 // (Its timers and its thread do not hold the process: the tests do.)
 const holdLoop = setInterval(() => {}, 1000);
@@ -57,6 +58,26 @@ test('the most threads the estimate fits on, from those there are down to one, o
     }
     const least = Math.min(...allowances);
     assert.deepEqual(admitPreflop({ ...question, limit: least - 1 }), { needed: allowances[0] });
+  }
+});
+
+// (#581) The shares of the workers' bytes change between four and five seats and between six and seven (footprint.js ICM_WORKER_NATIVE).
+// Each of the first four games fits on another number of threads with the share of the seats beside it. The next two would have got
+// fewer threads than before #581 with a share of 0.65, and the last does: each of its workers counts for more than before.
+test('a prize-money game where the share changes fits on the threads it was given; six seats get no fewer than before, nine one fewer of sixteen', () => {
+  for (const [seats, bb, anteBbPercent, gib, most, before, threads] of [
+    [4, 100, 100, 2.25, 10, 0, 7], // with five seats' share 5
+    [5, 100, 0, 3, 10, 0, 6], // without one 9, with seven seats' 3
+    [6, 60, 100, 4, 10, 0, 5], // 9, 2
+    [7, 40, 0, 4, 10, 1, 6], // with six seats' share 10
+    [6, 100, 100, 6.75, 10, 10, 10], // with 0.65 9
+    [6, 100, 100, 8, 16, 16, 16], // 13
+    [9, 100, 100, 15.75, 16, 16, 15],
+  ]) {
+    const question = questionOf({ seats, stacksBb: Array(seats).fill(bb), anteBbPercent, payouts: 'sng-50-30-20' }, { most, limit: solverMemory(gib * 1024 ** 3) });
+    const said = admitPreflop(question);
+    assert.equal(said.threads, threads, `${seats} seats of ${bb}BB, ante ${anteBbPercent}%, ${gib} GiB, ${most} threads`);
+    assert.ok(said.threads >= before || seats === 9);
   }
 });
 
