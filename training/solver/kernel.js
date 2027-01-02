@@ -235,6 +235,12 @@ function joined(parts, starts, count) {
     },
     averageAt(address) { const [part, at] = placed(address); return part.averageAt(at); },
     valuesFrom(address, pl, opp) { const [part, at] = placed(address); return part.valuesFrom(at, pl, opp); },
+    outsideFrom(address, pl, mine, opp) { const [part, at] = placed(address); return part.outsideFrom(at, pl, mine, opp); },
+    outsideEvaluate(pl, mine, reach, slots) {
+      const out = new Float64Array(count);
+      parts.forEach((part, h) => out.set(part.outsideEvaluate(pl, mine, reach, slots), starts[h]));
+      return out;
+    },
   };
 }
 
@@ -1098,6 +1104,7 @@ function createOnePart({ spot, utility, lanes, role, entries, binding, locks, he
   // mode: 0 = DCFR update, 1 = best response of `pl` to the average strategy, 2 = both players on their average
   // strategy (values only). (R, S, off) is the page and offset of the instance, `ord` its first decision's ordinal.
   let slotSums = null;
+  let loneRun = null;
   function walk(t, node, R, S, off, ord, pl, opp, out, depth, mode) {
     // A block in three passes starts at its root. A query that starts inside one (below) walks the rest of it here, with
     // the same arithmetic: lanes 0 and LANES give the same bytes.
@@ -1343,6 +1350,143 @@ function createOnePart({ spot, utility, lanes, role, entries, binding, locks, he
     } finally { for (let k = 0; k < at.cards.length; k += 1) dealt.pop(); }
     return outs;
   }
+  // ------------------------------------------------------------ one hand that is not of the range (#542)
+  // Its value is a hypothetical: the opponent keeps its average strategy and the hand takes its best action at every
+  // later decision (solution.js outsideNumbers). The sums are the same ones in the same order, so the values are cfr.js's
+  // to the byte: `mine` is the hand's two cards, `opp` the opponent's reach with 0 for every hand that holds one of them.
+  // Nothing is written; the vectors are those of a query (a level of a traversal, or the query arena inside a block).
+  // `loneRun` keeps the signs of the runout read last (+1 the hand beats, 0 splits, -1 loses) and that runout.
+  function loneStrength(q, k, full) {
+    const table = loneRun.table;
+    seven[0] = table.c1[q][k];
+    seven[1] = table.c2[q][k];
+    for (let x = 0; x < full.length; x += 1) seven[x + 2] = full[x];
+    return scoreCards(seven);
+  }
+  // The signs of the opponent's hands on this board: the place of the two cards in the strength order of its table.
+  function loneSigns(pl) {
+    const key = runoutKey(dealt);
+    if (loneRun.key === key) return loneRun.signs;
+    const table = tableFor(dealt);
+    const q = 1 - pl;
+    const full = [...board, ...dealt];
+    const [a1, a2] = loneRun.mine;
+    loneRun.table = table;
+    const score = scoreCards([a1, a2, ...full]);
+    // The first place that is not weaker, then the first that is stronger (`first` hands hold a card of the board).
+    const bound = (past) => {
+      let low = table.first[pl];
+      let high = size[q];
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        const other = loneStrength(q, mid, full);
+        if (past ? other <= score : other < score) low = mid + 1; else high = mid;
+      }
+      return low;
+    };
+    const ties = bound(false);
+    const beaten = bound(true);
+    const order = table.order[q];
+    for (let k = 0; k < size[q]; k += 1) loneRun.signs[order[k]] = k < ties ? 1 : k < beaten ? 0 : -1;
+    loneRun.key = key;
+    return loneRun.signs;
+  }
+  // The value of the terminal: what cfr.js's walk of outsideNumbers sums, hand by hand in the opponent's order.
+  function loneTerminal(t, node, pl, opp, showdown) {
+    const m = size[1 - pl];
+    const u = U[t];
+    const at = 6 * node + 3 * pl;
+    let total = 0;
+    if (!showdown) {
+      for (let j = 0; j < m; j += 1) total += opp[j];
+      return u[at] * total;
+    }
+    const signs = loneSigns(pl);
+    if (!utility.general) {
+      for (let j = 0; j < m; j += 1) total += opp[j] * signs[j];
+      return u[at] * total;
+    }
+    const win = u[at];
+    const lose = u[at + 1];
+    const tie = u[at + 2];
+    for (let j = 0; j < m; j += 1) if (opp[j] > 0) total += opp[j] * (signs[j] > 0 ? win : signs[j] < 0 ? lose : tie);
+    return total;
+  }
+  // The opponent's reaches at the root of a block: a traversal makes no level there and the query arena counts none (its
+  // vectors are below the root). The arena of the three passes holds them (a part on a heap has its own in the heap);
+  // nothing walks a block in passes during this.
+  const loneRoots = heap ? Array.from({ length: largest }, (_, a) => new Float64Array(memory, layout.reach + a * rowBytes, maxN)) : reachViews;
+  function lone(t, node, R, S, off, ord, pl, opp, depth) {
+    // Entering a block: its vectors are the query arena's, as a query that starts inside one takes them.
+    const within = blocks[t] && node === 0 ? queryBase() : depth;
+    const T = templates[t];
+    const kind = T.kind[node];
+    if (kind === FOLD || kind === SHOWDOWN) return loneTerminal(t, node, pl, opp, kind === SHOWDOWN);
+    const m = size[1 - pl];
+    const levels = heap && !blocks[t] ? hotLevels[within] : null;
+    if (kind === EXIT) {
+      // The upper part's exits: the values the shards answered for each slot.
+      if (external) return loneRun.exits[T.exitIndex[node]];
+      const e = T.exitIndex[node];
+      const c = T.exitTemplate[e];
+      const C = Ls[c];
+      const reach = levels ? levels[1] : scratch(within, 1);
+      const cards = 52 - board.length - dealt.length - 4;
+      const [a1, a2] = loneRun.mine;
+      let childOff = off + Ls[t].exitBase[e];
+      let childOrd = ord + Ls[t].exitDBase[e];
+      let total = 0;
+      for (let x = 0; x < deck.length; x += 1) {
+        const card = deck[x];
+        if (dealt.includes(card)) continue;
+        if (card !== a1 && card !== a2) {
+          for (let j = 0; j < m; j += 1) reach[j] = opp[j];
+          const blockedOpp = withCard[1 - pl][card];
+          for (let b = 0; b < blockedOpp.length; b += 1) reach[blockedOpp[b]] = 0;
+          dealt.push(card);
+          total += lone(c, 0, R, S, childOff, childOrd, pl, reach, within + 1);
+          dealt.pop();
+        }
+        childOff += C.size;
+        childOrd += C.dsize;
+      }
+      return total / cards;
+    }
+    const actions = T.childCount[node];
+    const first = T.childStart[node];
+    if (T.player[node] === pl) {
+      let best = -Infinity;
+      for (let a = 0; a < actions; a += 1) {
+        const value = lone(t, T.kids[first + a], R, S, off, ord, pl, opp, within + 1);
+        if (value > best) best = value;
+      }
+      return best;
+    }
+    let regret = R;
+    let sum = S;
+    let base = off + Ls[t].cellOffset[node];
+    if (binding) { const k = ord + T.decisionIndex[node]; regret = bindRegret[k]; sum = bindSum[k]; base = 0; }
+    const locked = lockAt(ord + T.decisionIndex[node]);
+    const reaches = levels ?? (blocks[t] && node === 0 ? loneRoots : levelOf(within, actions));
+    if (locked >= 0) splitLocked(locked, actions, m, opp, reaches, 0); else split(regret, sum, base, actions, m, opp, reaches, 0, 2);
+    let total = 0;
+    for (let a = 0; a < actions; a += 1) total += lone(t, T.kids[first + a], R, S, off, ord, pl, reaches[a], within + 1);
+    return total;
+  }
+  // The values of the hand at each child of the decision `at` (instanceOf), from the opponent's reach `opp` there.
+  function loneChildren(at, pl, mine, opp, exits = null) {
+    checkQuery(at, pl, opp);
+    const T = templates[at.t];
+    const first = T.childStart[at.node];
+    const depth = blocks[at.t] ? queryBase() + depths()[at.t].below[at.node] : at.depth;
+    const out = new Float64Array(T.childCount[at.node]);
+    loneRun = { mine, exits, signs: sweepW, key: -1, table: null };
+    for (const card of at.cards) dealt.push(card);
+    try {
+      for (let a = 0; a < out.length; a += 1) out[a] = lone(at.t, T.kids[first + a], at.R, at.S, at.off, at.ord, pl, opp, depth + 1);
+    } finally { for (let k = 0; k < at.cards.length; k += 1) dealt.pop(); loneRun = null; }
+    return out;
+  }
   // The root block's exits below a node of it, in order.
   function slotsBelow(start) {
     const T = templates[rootTemplate];
@@ -1451,6 +1595,45 @@ function createOnePart({ spot, utility, lanes, role, entries, binding, locks, he
       if (external) throw coded('SOLVER_INTERNAL', 'valuesFrom on the upper part');
       checkShape(pl, opp);
       return childValues(instanceOf(address), pl, opp);
+    },
+    /** Shard: the value of the hand `mine` at each child of its decision at `address` (a block of an entry). */
+    outsideFrom(address, pl, mine, opp) {
+      if (external) throw coded('SOLVER_INTERNAL', 'outsideFrom on the upper part');
+      checkShape(pl, opp);
+      return loneChildren(instanceOf(address), pl, mine, opp);
+    },
+    /**
+     * Shard: the value of the hand `mine` in every entry (0 for a slot not asked for, and for a card it holds), from the
+     * opponent's reach at the entry's exit (slot s at s x m), into the front of `out`: a traversal's vector of child
+     * values (`entries x hands`), which the next one writes again.
+     */
+    outsideEvaluate(pl, mine, reach, slots, out) {
+      if (external) throw coded('SOLVER_INTERNAL', 'outsideEvaluate on the upper part');
+      const m = size[1 - pl];
+      const opp = heap ? hotLevels[0][1] : scratch(0, 1);
+      const exits = templates[rootTemplate].exitTemplate;
+      const wanted = new Set(slots);
+      out.fill(0, 0, entries.length);
+      const [a1, a2] = mine;
+      loneRun = { mine, exits: null, signs: sweepW, key: -1, table: null };
+      try {
+        for (let e = 0; e < entries.length; e += 1) {
+          const { slot, card, ord } = entries[e];
+          if (!wanted.has(slot) || card === a1 || card === a2) continue;
+          for (let j = 0; j < m; j += 1) opp[j] = reach[slot * m + j];
+          const blocked = withCard[1 - pl][card];
+          for (let b = 0; b < blocked.length; b += 1) opp[blocked[b]] = 0;
+          dealt.push(card);
+          try { out[e] = lone(exits[slot], 0, binding ? null : regretPages[e], binding ? null : sumPages[e], 0, ord, pl, opp, 1); } finally { dealt.pop(); }
+        }
+      } finally { loneRun = null; }
+      return out;
+    },
+    /** Upper part: the value of the hand at each child of that decision; `exits[s]` is slot s's, below the chance node. */
+    outsideUpFrom(address, pl, mine, opp, exits) {
+      if (!external) throw coded('SOLVER_INTERNAL', 'outsideUpFrom on a shard');
+      checkShape(pl, opp);
+      return loneChildren(instanceOf(address), pl, mine, opp, exits);
     },
     /**
      * Upper part, a query's top-down pass from player `pl`'s decision at `address` (opponent's reach `opp` there): the

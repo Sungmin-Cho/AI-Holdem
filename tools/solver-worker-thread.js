@@ -87,6 +87,16 @@ export function createWorkerHandler(role, post) {
     // Queries of a stopped solve: nothing is written.
     strategy: ({ addresses }) => vectors('strategies', listed(addresses).map((address) => held.part.averageAt(address))),
     values: ({ address, pl, opp }) => vectors('values', held.part.valuesFrom(address, pl, opp)),
+    // The same of a hand that is not of the ranges (#542): one number an entry, or one a child. The entries' go back at the
+    // front of the traversals' vector (`spare`, as `eval` takes it).
+    outside({ pl, mine, reach, slots, spare }) {
+      const { part, count } = held;
+      const length = count * part.size[pl];
+      const out = plainTyped(spare, 'Float64Array')?.length === length ? spare : new Float64Array(length);
+      part.outsideEvaluate(pl, mine, reach, slotsOf(slots, held.slots), out);
+      return vectors('outside', [out]);
+    },
+    outsideAt: ({ address, pl, mine, opp }) => vectors('outside', [held.part.outsideFrom(address, pl, mine, opp)]),
     copy: () => copied(held.part.pages()),
     export: () => exported(held.part.pages()),
   };
@@ -102,6 +112,7 @@ export function createWorkerHandler(role, post) {
     iterate: () => ({ type: 'done', body: { iteration: held.solver.iterate() } }),
     strategy: ({ addresses }) => vectors('strategies', held.solver.strategies(addresses)),
     values: ({ address, pl, opp }) => vectors('values', held.solver.valuesBelow(address, pl, opp)),
+    outsideAt: ({ address, pl, mine, opp }) => vectors('outside', [held.solver.outsideBelow(address, pl, mine, opp)]),
     exploitability() {
       const value = held.solver.exploitability();
       return { type: 'value', body: typeof value === 'number' ? { gap: value } : { gains: value.gains } };

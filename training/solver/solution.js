@@ -225,8 +225,28 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
   // ---- a hand outside the range -------------------------------------------------------------------------------
   // The solve holds no strategy for it, so its value is a hypothetical: the opponent keeps its average strategy
   // (which never accounted for this hand) and the hand takes its best action at every later decision.
+  // The opponent's reach the hand can meet, and whether that is more than a sliver of it.
+  function meeting(at, [a1, a2]) {
+    const q = 1 - at.node.player;
+    const other = hands[q];
+    let facing = 0;
+    let opposing = 0;
+    for (let j = 0; j < size[q]; j += 1) {
+      opposing += at.reach[q][j];
+      if (other.c1[j] !== a1 && other.c1[j] !== a2 && other.c2[j] !== a1 && other.c2[j] !== a2) facing += at.reach[q][j];
+    }
+    return { facing, possible: facing > SOLUTION_LIMITS.facingShare * opposing };
+  }
+
   function outsideNumbers(at, cards) {
     const p = at.node.player;
+    // A solve whose answers come from the kernel's workers (kernel-view.js) is asked of them: the whole tree below the node
+    // is not read here. The same sums are made there (kernel.js), of the same storage.
+    if (solver.outsideValues) {
+      const { possible } = meeting(at, cards);
+      return { possible, ev: (child, folds, offset) => (folds ? 0
+        : solver.outsideValues(at.node, p, cards, at.reach[1 - p])[at.node.children.indexOf(child)] / meeting(at, cards).facing + offset) };
+    }
     const m = size[1 - p];
     const other = hands[1 - p];
     const [a1, a2] = cards;
@@ -282,10 +302,7 @@ export function createSolution({ spec, tree, solver, hands, structure = null, ex
       });
       return total;
     };
-    let facing = 0;
-    let opposing = 0;
-    for (let j = 0; j < m; j += 1) { opposing += at.reach[1 - p][j]; if (meets(j)) facing += at.reach[1 - p][j]; }
-    const possible = facing > SOLUTION_LIMITS.facingShare * opposing;
+    const { facing, possible } = meeting(at, cards);
     return { possible, ev: (child, folds, offset) => (folds ? 0 : value(child, at.reach[1 - p], at.dealt) / facing + offset) };
   }
 

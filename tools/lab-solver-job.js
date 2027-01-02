@@ -763,10 +763,11 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     if (job.cache.has(key)) return job.cache.get(key);
     return keep(key, make());
   }
-  // A flop solve's answers are of the hands of its ranges: the value of one outside them would read the whole tree below
-  // the node (more than one answer may read of its workers). Asked of one, it says so. (A solve of three values none, and says it is outside.)
-  function inRange(side, hand) {
-    if (!job.live || job.threeway || hand === null || hand === undefined) return;
+  // A flop solve values a hand outside its ranges by a walk of the tree below the node (#542), for a service that says it
+  // takes that (`outsideValues`): one such read at a time, its gate asked again before it is sent. An older service's is
+  // refused as before: flop-hand. (A solve of three values none, and says it is outside.)
+  function inRange(side, hand, outsideValues) {
+    if (!job.live || job.threeway || outsideValues === true || hand === null || hand === undefined) return;
     if ((side !== 0 && side !== 1) || handIndex(job.hands[side], hand) < 0) throw Object.assign(coded('LAB_SPEC_INVALID', 'flop-hand'), { reason: 'flop-hand' });
   }
   // What is made of a solve of two players alone.
@@ -838,19 +839,19 @@ export function createLabJob({ post, now = Date.now, pause = () => new Promise((
     more,
     stop() { need(); if (job.running) { job.halt = true; job.bot?.wake?.(); } return { status: snapshot() }; },
     status() { need(); return { status: snapshot() }; },
-    node({ path, side = null, hand = null, detail = null, revision = null, extra = false, equity = false }) {
+    node({ path, side = null, hand = null, detail = null, revision = null, extra = false, equity = false, outsideValues = false }) {
       if (extra || equity) ofTwo('threeway-views');
       ready(revision);
-      inRange(side, hand);
+      inRange(side, hand, outsideValues);
       if (extra || equity) return views(path, { side, hand, detail, extra, equity });
       const key = JSON.stringify(['node', path, side, hand, detail]);
       if (job.live && !job.cache.has(key)) return liveNode(key, path, { side, hand, detail });
       return { node: cached(key, () => sized(path, job.solution.node(path, { side, hand, detail }))), ...lockFacts(), status: snapshot() };
     },
-    grade({ path, side, hand, action, revision = null }) {
+    grade({ path, side, hand, action, revision = null, outsideValues = false }) {
       ofTwo('threeway-trainer');
       ready(revision);
-      inRange(side, hand);
+      inRange(side, hand, outsideValues);
       if ((job.locked || job.bot) && nodeAt(job.tree, path).lock) throw coded('LAB_SPEC_INVALID', 'a strategy that was set is not graded');
       const converged = (job.icm ? job.icm.share : job.gap / job.spec.pot) <= CONVERGED_SHARE;
       const key = JSON.stringify(['grade', path, side, hand, action]);

@@ -693,6 +693,30 @@ test('a request for another solve that waited for its turn while a run opened do
   assert.equal(service.status(solveId).state, 'done');
 });
 
+test('a flop read that names a hand waits for the one before it: one a run opened over is never sent to the solver', async (t) => {
+  // A hand outside the ranges is valued by a walk of the tree below the node (#542), so a node read that names a hand, and a
+  // grade, are long reads: one is out at a time, and one that waited asks the gate again before it is sent.
+  let closed = false;
+  const { service, made, spot, solved } = lab(t, { gate: (dir, hooks) => (closed ? Promise.reject(Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' })) : labGate(dir, hooks)) });
+  const { solveId, revision } = await solved(await spot(), { iterations: 2 });
+  const sent = () => made[0].types().filter((type) => type === 'node' || type === 'grade');
+  const request = { solveId, path: [], side: 0, hand: ['Qh', 'Qd'] };
+  const open = made[0].hold();
+  const answers = [
+    codeOf(service.node(request, () => {})),
+    codeOf(service.node(request, () => {})),
+    codeOf(service.grade({ ...request, action: 0, revision }, () => {})),
+  ];
+  // (Each has taken its place as the call returns; only the first is sent.)
+  await until(() => sent().length === 1, 'one is out');
+  await ticks(8);
+  assert.deepEqual(sent(), ['node']);
+  closed = true;
+  open();
+  assert.deepEqual(await Promise.all(answers), ['GRID_LOCKED', 'GRID_LOCKED', 'GRID_LOCKED']);
+  assert.deepEqual(sent(), ['node'], 'the ones that waited were never sent');
+});
+
 test('while the lab closes, a request that names a flop hears only that the state is not known, whichever it is', async (t) => {
   const it = await served(t, { library: emptyLibrary() });
   const { solveId, spotId } = await it.solved(await it.spot(), { iterations: 5 });
@@ -1332,14 +1356,15 @@ test('every answer and every refusal about a flop solve is written while the dri
   const { question } = await service.deal({ solveId, revision }, send);
   await service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision }, send);
   await service.answer({ questionId: question.questionId, action: 0 }, send);
+  // A hand outside the ranges is answered too (#542), like any other.
+  await service.node({ solveId, path: [], side: 0, hand: ['Qh', 'Qd'], revision }, send);
+  await service.grade({ solveId, path: [], side: 0, hand: ['Qh', 'Qd'], action: 0, revision }, send);
   await service.stop(solveId, send);
   await service.solve({ spotId, iterations: 6 }, send);
-  assert.deepEqual(said.splice(0).map((one) => [one.code, one.locked]), Array.from({ length: 8 }, () => [undefined, true]));
+  assert.deepEqual(said.splice(0).map((one) => [one.code, one.locked]), Array.from({ length: 10 }, () => [undefined, true]));
   await until(async () => (await service.status(solveId)).state === 'done');
   const refusals = [
     [() => service.node({ solveId, path: [], revision: 99 }, send), 'LAB_STALE'], [() => service.node({ solveId, path: [9] }, send), 'LAB_SPEC_INVALID'],
-    // (A hand outside the ranges: since #445 PR-D a flop solve answers of a hand of its ranges, and refuses the others.)
-    [() => service.node({ solveId, path: [], side: 0, hand: ['Kh', 'Kd'] }, send), 'LAB_SPEC_INVALID', 'flop-hand'],
     [() => service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: 99 }, send), 'LAB_STALE'],
     [() => service.answer({ questionId: 'a'.repeat(24), action: 0 }, send), 'LAB_QUESTION_GONE'],
     [() => service.answer({ questionId: `flop-${'a'.repeat(24)}`, action: 0 }, send), 'LAB_QUESTION_GONE'],
@@ -1897,6 +1922,23 @@ test('a flop question may wait as long as the flop allows, a river one no longer
   assert.ok(waits[1] < waits[0]);
 });
 
+test('a read of a hand outside the ranges that is not answered in time fails like any read, and a new solve answers it', async (t) => {
+  // The walk of a hand outside the ranges (#542) has no deadline of its own: past the flop's reply limit the solve is let
+  // go of, as for any read, and nothing that waits is left behind.
+  const { service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, flop: { ...LAB_LIMITS.flop, replyMs: 500 } } });
+  const spotId = await spot();
+  const { solveId, revision } = await solved(spotId, { iterations: 2 });
+  const request = { path: [], side: 0, hand: ['Qh', 'Qd'] };
+  made[0].hold();
+  const answers = [codeOf(service.node({ solveId, ...request }, () => {})), codeOf(service.grade({ solveId, ...request, action: 0, revision }, () => {}))];
+  assert.deepEqual(await Promise.all(answers), ['LAB_FAILED', 'LAB_FAILED']);
+  const again = await solved(spotId, { iterations: 2 });
+  assert.equal(made.length, 2);
+  let said = null;
+  await service.node({ solveId: again.solveId, ...request }, (payload) => { said = payload; });
+  assert.deepEqual([said.node.hand.outside, said.node.hand.reached, said.node.hand.ev.length], [true, true, said.node.actions.length]);
+});
+
 test('a request to solve that has waited its time is told so at once, whatever holds the queue, and changes nothing', async (t) => {
   const { service, made, spot, solved } = lab(t, { limits: { ...LAB_LIMITS, queueMs: 60, queued: 4 } });
   const spotId = await spot(SLOW);
@@ -2223,14 +2265,17 @@ test('the flop over HTTP: a spot, its estimate, a solve, a node, and refusals th
   const node = await json('POST', 'node', { solveId, path: [], revision: done.revision, detail: 'AA' });
   assert.deepEqual([node.status, node.node.kind, node.node.detail.length, node.solve.revision], [200, 'decision', 6, done.revision]);
   const refused = async (route, body) => { const { status, text } = await ask('POST', route, body); return [status, JSON.parse(text)]; };
-  // A hand of the ranges is answered (#445 PR-D design 8.4); one outside them is refused, as every hand was before.
+  // A hand of the ranges is answered (#445 PR-D design 8.4), and one outside them is (#542): its values are a hypothetical.
   const own = await json('POST', 'node', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'] });
   assert.deepEqual([own.status, [...own.node.hand.cards].sort()], [200, ['Ad', 'Ah']]);
-  assert.deepEqual(await refused('node', { solveId, path: [], side: 0, hand: ['Kh', 'Kd'] }), [400, { ok: false, code: 'LAB_SPEC_INVALID', reason: 'flop-hand' }]);
+  const stranger = await json('POST', 'node', { solveId, path: [], side: 0, hand: ['Qh', 'Qd'] });
+  assert.deepEqual([stranger.status, stranger.node.hand.outside, stranger.node.hand.ev.length], [200, true, stranger.node.actions.length]);
   // A flop question is asked for at the revision seen (#445 PR-D); a grade always was.
   assert.deepEqual(await refused('deal', { solveId }), [400, { ok: false, code: 'USAGE' }]);
   const graded = await json('POST', 'grade', { solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision: done.revision });
   assert.deepEqual([graded.status, graded.solve.revision, typeof graded.grade.gap], [200, done.revision, 'number']);
+  const hypothetical = await json('POST', 'grade', { solveId, path: [], side: 0, hand: ['Qh', 'Qd'], action: 0, revision: done.revision });
+  assert.deepEqual([hypothetical.status, hypothetical.grade.outside, typeof hypothetical.grade.gap, hypothetical.grade.band], [200, true, 'number', null]);
   const dealt = await json('POST', 'deal', { solveId, revision: done.revision });
   assert.match(dealt.question.questionId, /^flop-[0-9a-f]{24}$/);
   assert.deepEqual(await refused('spot', { ...FLOP, tree: 'standard', depth: 60 }), [413, { ok: false, code: 'LAB_TOO_LARGE', reason: 'shape', actions: 5_389_756, maxActions: FLOP_MAX_ACTIONS, depth: 60 }]);
