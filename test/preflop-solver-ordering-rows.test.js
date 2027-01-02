@@ -2,6 +2,7 @@
 // before a worker starts. What reads them too late fails; what a solve says is what it says with P2's rows, which are never given back.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import { WEAK_ORDERINGS } from '../training/pushfold/allin-format.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
@@ -269,12 +270,13 @@ test('a worker of a prize-money solve of four seats or more has 8 MB of young he
   await exact.close();
   assert.deepEqual(asked, [{ youngMb: null }], 'an exact solve');
   for (const options of [undefined, { youngMb: null }]) assert.deepEqual(preflopWorkerOptions(options).resourceLimits, { maxOldGenerationSizeMb: 512 });
-  const limits = [];
+  // and the threads run with them, as each says once it is online: until it starts, a limit that was not given reads as -1, then as V8's own
   for (const options of [undefined, { youngMb: null }, { youngMb: 8 }]) {
     const worker = defaultCreateWorker(options);
-    limits.push([worker.resourceLimits.maxOldGenerationSizeMb, worker.resourceLimits.maxYoungGenerationSizeMb]);
-    await worker.terminate();
+    try {
+      await once(worker, 'online');
+      const { maxOldGenerationSizeMb: old, maxYoungGenerationSizeMb: young } = worker.resourceLimits;
+      assert.deepEqual([old, young === 8], [512, options?.youngMb === 8], `${JSON.stringify(options)}: ${old}, ${young}`);
+    } finally { await worker.terminate(); }
   }
-  assert.deepEqual([limits[0], limits[2]], [limits[1], [512, 8]]);
-  assert.ok(limits[0][0] === 512 && limits[0][1] !== 8);
 });
