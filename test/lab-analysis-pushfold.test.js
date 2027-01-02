@@ -2,13 +2,17 @@
 // count of its own: heads-up, every pair of hand classes is walked through the committed all-in table.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
+import { WEAK_ORDERINGS } from '../training/pushfold/allin-format.js';
 import { openAllin2 } from '../training/pushfold/allin-tables.js';
 import { createPushFoldJob, validatePushFoldRequest } from '../training/pushfold/pf-lab-job.js';
-import { analyzeProfile } from '../training/pushfold/pf-solver.js';
+import { analyzeProfile, createProfileAnalyzer } from '../training/pushfold/pf-solver.js';
 import { pairSource, tripleSource } from '../training/pushfold/pf-source.js';
 import { createPushFoldAnalysisJob } from '../training/solver/analysis-pushfold.js';
 import { readPushFoldTables } from '../tools/pushfold-tables.js';
+import { randomActs, toySource } from './helpers/pushfold-fixtures.mjs';
 
 const { pair } = readPushFoldTables();
 const TABLES = { pair };
@@ -131,16 +135,192 @@ test('what is hardly ever played has no value, as in a grade of the lab, on both
   for (const [push, call] of [[0.0009, 'line-not-reached'], [0.0011, 2]]) assert.equal(said(playing(push, 0.5), '1:1', 1), call, `${push}`);
 });
 
+// The model of a two- or three-seat game (every dealt tuple of classes) is most of what a solve and an evaluation cost and
+// hold, and one answer asks for three evaluations (#591). The solve lends its own. Counted at the table: a model asks it once
+// for every tuple it deals.
+function counted() {
+  const calls = { asked: 0, opened: 0 };
+  const watch = (table) => ({ ...table, lookup: (...classes) => { calls.asked += 1; return table.lookup(...classes); } });
+  const open = {
+    pair: (bytes, sha256) => { calls.opened += 1; return watch(openAllin2(bytes, sha256)); },
+    // Three seats: a table of the first three classes only, so that a solve of it is quick; every tuple is still asked for.
+    triple: () => watch({ samples: 10_000, lookup: (...classes) => (classes.some((one) => one > 2) ? { possible: false, combos: 0, prob: new Array(13).fill(0) }
+      : { possible: true, combos: 1, prob: WEAK_ORDERINGS.map((ranks) => (ranks.every((rank, seat) => rank === dense(classes)[seat]) ? 1 : 0)) }) }),
+  };
+  return { calls, open };
+}
+const dense = (classes) => classes.map((mine) => new Set(classes.filter((other) => other < mine)).size);
+
+for (const [seats, tuples, request, tables] of [
+  [2, 169 ** 2, REQUEST, TABLES],
+  [3, 169 ** 3, { seats: 3, stacksBb: [8, 12.5, 20], ante: true, payouts: [5000, 3000, 2000] }, { pair, triple: { bytes: new Uint8Array(1), sha256: 'stub' } }],
+]) {
+  test(`an answer about a decision of ${seats} seats is worked out in the solve's own model, and lets go of it`, () => {
+    const { calls, open } = counted();
+    const asked = structuredClone(request);
+    const job = createPushFoldAnalysisJob(asked, tables, { open });
+    while (job.progress().phase === 'running') job.advance({ budgetMs: 200 });
+    const node = job.result().nodes[0].key;
+    calls.asked = 0;
+    // The model any answer makes is of the game that was solved, whatever has become of the caller's request meanwhile.
+    asked.stacksBb[0] += 3;
+    const first = job.grid({ node, cls: 1, action: 1 });
+    assert.deepEqual([first.accurate, first.refused], [true, null], 'a decision that is compared, so both changed profiles are evaluated');
+    assert.equal(calls.asked, 0, 'no model beside the solve\'s own, for the evaluation of the profile or of the changed ones');
+    // Nothing of it is kept for the next question: a decision is asked once, in a thread of its own.
+    const again = job.grid({ node, cls: 1, action: 1 });
+    assert.equal(calls.asked, tuples, 'one model for all of it');
+    assert.deepEqual(again, first);
+    job.grid({ node, cls: 1, action: 1 });
+    assert.equal(calls.asked, 2 * tuples, 'and that one went with its answer too');
+  });
+}
+
+// Plain data all through: no function and no instance of a class, by which a model could travel with what is said.
+function plain(value, where) {
+  if (value === null || ['number', 'string', 'boolean', 'undefined'].includes(typeof value)) return;
+  assert.ok(Array.isArray(value) || Object.getPrototypeOf(value) === Object.prototype, `${where} is not plain data`);
+  for (const [key, inside] of Object.entries(value)) plain(inside, `${where}.${key}`);
+}
+
+test('the model of a solve is lent only to who asks for it, and nothing a solve says carries it', () => {
+  const page = solved(createPushFoldJob);
+  assert.equal('analyzer' in page, false);
+  const lending = solved((request, tables) => createPushFoldJob(request, tables, { lendModel: true }));
+  const { gains } = lending.analyzer()(randomActs({ players: 2, sb: 50, bb: 100, ante: 0, stacks: [726, 2274], utility: { kind: 'chip' } }, 169, 1));
+  assert.equal(gains.length, 2);
+  plain(page.result(), 'result');
+  plain(page.grid('0:'), 'grid');
+  plain(lending.result(), 'result of a solve that lends');
+  const analysis = solved(createPushFoldAnalysisJob);
+  plain(analysis.grid({ node: '0:', cls: 0, action: 1 }), 'answer');
+  plain(analysis.result(), 'result after an answer');
+});
+
+// What a solve still holds shows in what the next question asks: of the table, which a new model reads once for every tuple,
+// and of the lab's job. Nothing here waits for a collection, which can leave what nothing holds for many rounds.
+test('what a solve holds goes with the answer, however the answer ends', () => {
+  const question = { node: '0:', cls: 0, action: 1 };
+  const tuples = 169 ** 2;
+  const watched = (change = () => ({})) => {
+    const { calls, open } = counted();
+    const lab = { asked: 0 };
+    const job = createPushFoldAnalysisJob(REQUEST, TABLES, { open, make: (...args) => {
+      const made = createPushFoldJob(...args);
+      return Object.fromEntries(Object.entries({ ...made, ...change(made) })
+        .map(([name, ask]) => [name, typeof ask !== 'function' ? ask : (...given) => { lab.asked += 1; return ask(...given); }]));
+    } });
+    return { job, calls, lab };
+  };
+  const over = (one) => { while (one.job.progress().phase === 'running') one.job.advance({ budgetMs: 200 }); return one; };
+  // What one question asks of the table and of the lab's job.
+  const asks = ({ job, calls, lab }, ask = () => job.grid(question)) => { calls.asked = 0; lab.asked = 0; ask(); return [calls.asked, lab.asked]; };
+  const said = over(watched());
+  assert.deepEqual(asks(said), [0, 0], 'the solve\'s own model, and nothing more of the lab\'s job');
+  assert.deepEqual(asks(said), [tuples, 0], 'an answer');
+  const refused = over(watched());
+  assert.throws(() => refused.job.grid({ ...question, node: '9:' }), { code: 'LAB_FAILED' });
+  assert.deepEqual(asks(refused), [tuples, 0], 'a question that is refused');
+  const unread = over(watched());
+  assert.throws(() => unread.job.grid(null), TypeError);
+  assert.equal(unread.calls.opened, 1, 'no evaluation is made for a question that cannot be read');
+  assert.deepEqual(asks(unread), [tuples, 0], 'a question that cannot be read');
+  const differing = over(watched((lab) => ({ result: () => { const result = lab.result(); return result.phase === 'done' ? { ...result, gains: [result.gains[0], result.gains[1] + 1e-12] } : result; } })));
+  const unlike = () => assert.throws(() => differing.job.grid(question), { code: 'LAB_FAILED' });
+  unlike();
+  assert.deepEqual(asks(differing, unlike), [tuples, 0], 'a game that is not the one that was solved');
+  const short = over(watched((lab) => ({ result: () => { const result = lab.result(); return result.phase === 'done' ? { ...result, claim: false } : result; } })));
+  assert.deepEqual(asks(short, () => assert.equal(short.job.grid(question).accurate, false)), [0, 0], 'a solve that did not reach what the lab claims, as soon as it is over');
+  assert.deepEqual([short.job.grid(question).accurate, short.job.result().claim], [false, false]);
+  const running = watched();
+  running.job.advance({ budgetMs: 0 });
+  assert.throws(() => running.job.grid(question), { code: 'PFLAB_NOT_READY' });
+  assert.throws(() => running.job.grid(null), TypeError);
+  over(running);
+  assert.deepEqual(asks(running, () => assert.equal(running.job.grid(question).accurate, true)), [0, 0], 'asked while it runs, it keeps its solve');
+  const halted = watched();
+  halted.job.advance({ budgetMs: 0 });
+  assert.equal(halted.job.stop().phase, 'stopped');
+  assert.deepEqual(asks(halted, () => {
+    assert.throws(() => halted.job.grid(question), { code: 'PFLAB_NOT_READY' });
+    halted.job.advance({ budgetMs: 200 });
+    assert.deepEqual([halted.job.progress().phase, halted.job.stop().phase, halted.job.result().phase], ['stopped', 'stopped', 'stopped']);
+  }), [0, 0], 'a solve that was stopped, before anything is asked of it');
+  // What it says of itself is the caller's own: writing into it changes nothing.
+  for (const said of [halted.job.progress(), halted.job.stop(), halted.job.advance({ budgetMs: 0 })]) said.phase = 'running';
+  assert.equal(halted.job.progress().phase, 'stopped');
+});
+
+// Only on the path that answers, where one collection is enough: after a thrown answer the engine can keep the table for
+// some ten collections that nothing asks for.
+test('an answered decision leaves nothing that holds the solve\'s model', async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc');
+  // A model keeps the table it reads: the one the solve opened is held as long as the solve's model is, by whatever.
+  let opened = null;
+  const open = { pair: (bytes, sha256) => { const table = openAllin2(bytes, sha256); opened ??= new WeakRef(table); return table; } };
+  const job = solved((request, tables) => createPushFoldAnalysisJob(request, tables, { open }));
+  const held = async () => {
+    for (let round = 0; round < 20; round += 1) {
+      // What deref() gave stays to the end of its job.
+      await new Promise((resolve) => { setImmediate(resolve); });
+      gc();
+      if (opened.deref() === undefined) return false;
+    }
+    return true;
+  };
+  assert.equal(await held(), true, 'a solve that has not been asked holds it');
+  assert.equal(job.grid({ node: '0:', cls: 0, action: 1 }).accurate, true);
+  assert.equal(await held(), false);
+});
+
+test('a request is read once: the solve and every answer are of the same game', () => {
+  let reads = 0;
+  const shifting = { seats: 2, ante: false, payouts: null, get stacksBb() { reads += 1; return reads === 1 ? [...REQUEST.stacksBb] : [10.26, 22.74]; } };
+  const question = { node: '0:', cls: 0, action: 1 };
+  const job = solved(createPushFoldAnalysisJob, shifting);
+  const steady = solved(createPushFoldAnalysisJob).grid(question);
+  assert.deepEqual([job.grid(question), job.grid(question)], [steady, steady]);
+});
+
+test('a request is taken, and refused, as the lab takes and refuses it', () => {
+  const question = { node: '0:', cls: 0, action: 1 };
+  const inherited = solved(createPushFoldAnalysisJob, Object.create(REQUEST));
+  assert.deepEqual(inherited.grid(question), solved(createPushFoldAnalysisJob).grid(question));
+  assert.throws(() => createPushFoldAnalysisJob({ ...REQUEST, extra: () => 0 }, TABLES), { code: 'PFLAB_INVALID' });
+});
+
+test('one model says of every profile what a model of its own would, in any order and after a refused one', () => {
+  for (const players of [2, 3]) for (const utility of [{ kind: 'chip' }, { kind: 'icm', prizes: [5000, 3000, 2000].slice(0, players) }]) {
+    const spec = { players, sb: 50, bb: 100, ante: 100, stacks: [800, 1500, 2300].slice(0, players), utility };
+    const source = toySource(players, 4, { noise: 0.1 });
+    const [first, second] = [1, 2].map((seed) => randomActs(spec, 4, seed));
+    const alone = [first, second].map((acts) => analyzeProfile(spec, source, acts));
+    assert.notDeepEqual(alone[0], alone[1]);
+    const analyze = createProfileAnalyzer(spec, source);
+    const one = analyze(first);
+    assert.deepEqual(one, alone[0]);
+    assert.deepEqual(analyze(second), alone[1]);
+    // A profile refused half-way through its nodes: what it had said so far is not in the next answer.
+    const broken = { ...second, [Object.keys(second).at(-1)]: new Float64Array(4).fill(2) };
+    assert.throws(() => analyze(broken), { code: 'PF_SPEC_INVALID' });
+    assert.deepEqual(analyze(second), alone[1]);
+    assert.deepEqual(analyze(first), alone[0]);
+    assert.deepEqual(one, alone[0], 'an answer is the caller\'s own: a later one does not write into it');
+  }
+});
+
 // A job that is over, with strategies written by hand: one probability for every class at each decision. Its gains are those
 // the analysis' own evaluation comes to, as a job's must be.
 function written(source, probabilities) {
   const acts = Object.fromEntries(Object.entries(probabilities).map(([key, p]) => [key, new Float64Array(169).fill(p)]));
   return (request) => {
-    const { seats, stacks, ante, utility } = validatePushFoldRequest(request);
+    const game = validatePushFoldRequest(request);
+    const { seats, stacks, ante, utility } = game;
     const said = analyzeProfile({ players: seats, sb: 50, bb: 100, ante: ante ? 100 : 0, stacks, utility }, source, acts);
     const result = { phase: 'done', claim: true, request, gains: said.gains, maxGain: Math.max(...said.gains), iterations: 1, model: { maxIn: seats, tables: {} },
       nodes: Object.keys(acts).map((key) => ({ key, seat: Number(key[0]) })) };
-    return { progress: () => ({ phase: 'done' }), advance: () => {}, stop: () => {}, result: () => structuredClone(result),
+    return { game, progress: () => ({ phase: 'done' }), advance: () => {}, stop: () => {}, result: () => structuredClone(result),
       grid: (key) => ({ rows: [HAND_CLASSES.map((name, c) => ({ cls: name, p: acts[key][c] }))] }) };
   };
 }
