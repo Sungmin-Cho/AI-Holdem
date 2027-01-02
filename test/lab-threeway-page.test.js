@@ -14,22 +14,28 @@ import { BOARD, FLOP, GIB, HEADSUP as HEADSUP_FORM, ICM, RIVER, TURN, came, labC
 import * as limits from '../training/solver/threeway-limits.js';
 import { threewayPresetKeys, threewayPresetSpot } from '../training/solver/threeway-presets.js';
 import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
+import { threewayRounds } from './helpers/solver-threeway-fixtures.mjs';
 import { threewayRoundTripMs } from '../tools/lab-solver-threeway.js';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
 
 // The words of two players that nothing says of three: a distance from equilibrium, exploitability, "the two players", "the
-// opponent's range". ("The other two players" are the others of three.)
-const HEADS_UP = /균형까지|균형 근사|착취|(?<!다른 )두 사람|두 레인지|두 쪽|상대 레인지|한쪽|수렴했|균형에 도달/;
+// opponent's range". ("The other two players" are the others of three, and so are the two behind one who is all in.)
+const HEADS_UP = /균형까지|균형 근사|착취|(?<!다른 |나머지 |그 뒤 )두 사람|두 레인지|두 쪽|상대 레인지|한쪽|수렴했|균형에 도달/;
 // Settings of which nothing says that changing them makes a spot solvable.
 const ADVICE = /더 가벼운|올리거나|줄이|줄여|늘려|골라 주세요/;
-const ALL_IN = '기본 크기입니다. 남은 스택이 팟에 비해 깊지 않은 자리에서는 이 크기가 올인으로 바뀌거나 올인이 따로 들어갈 수 있습니다. 올인의 한도는 이 스팟을 시작할 때 세 사람에게 남은 스택 가운데 가장 작은 것이고, 그 사람이 접어도 그대로입니다. 전략을 보여 주는 노드에서 실제 선택지를 확인할 수 있습니다.';
-const FLOP_TAKES = '작은 트리는 시작 스택 5BB와, 10BB 가운데 팟이 큰 일부를 받습니다.';
+const ALL_IN = '기본 크기입니다. 남은 스택이 팟에 비해 깊지 않은 자리에서는 이 크기가 올인으로 바뀌거나 올인이 따로 들어갈 수 있습니다. 전략을 보여 주는 노드에서 실제 선택지를 확인할 수 있습니다.';
+const LEAST = '올인의 한도는 이 스팟을 시작할 때 세 사람에게 남은 스택 가운데 가장 작은 것이고, 그 사람이 접어도 그대로입니다.';
+const STACKS_NOTE = '세 사람의 남은 스택이 1BB 넘게 다르면 위 표시와 달리 받지 않을 수 있습니다. 스팟을 만들 때 트리의 크기로 정합니다.';
+const FLOP_TAKES = '작은 트리는 시작 스택 5~10BB와, 20BB 가운데 팟이 큰 일부를 받습니다.';
 const FLOP_FIRST = '3인 플랍은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다.';
+const SIDE_TAKES = '5~10BB의 일부를';
 const LARGE_FLOP = '3인 플랍은 큰 트리로 풀지 않습니다. 목표 시간 안에 풀리는 것을 확인한 크기가 없습니다.';
 const TRAINER_ELSEWHERE = '지금 만들어 둔 것은 3인 스팟입니다. "스팟 풀이" 탭에서 봅니다. 트레이너는 두 명이 남은 팟에서만 씁니다.';
 
+// (Of a service that leaves every side pot out.)
+const withoutSides = (given) => { const { sidePots: _gone, ...takes } = given.threeway.takes; return { ...given, threeway: { ...given.threeway, takes } }; };
 const need = (page, id) => { const node = page.$(id); assert.ok(node, `the page has #${id}`); return node; };
 // What the page and its help say is solved, by a service of two players only and by one of three as well.
 const INTRO = ['intro-two', 'intro-three', 'help-solve-two', 'help-solve-three'];
@@ -224,7 +230,7 @@ test('the stacks of a tournament of three are the starting stack until one is gi
   page.pick('f-street', 'river');
   page.pick('f-three-depth', '200');
   page.pick('f-street', 'flop');
-  assert.deepEqual([page.$('f-three-depth').value, stacks()], ['5', Array(6).fill(5)]);
+  assert.deepEqual([page.$('f-three-depth').value, stacks()], ['10', Array(6).fill(10)]);
   // One that was given stays, a larger or a smaller one, and so do the others.
   for (const given of [8, 4]) {
     page.pick('f-three-depth', '5');
@@ -419,7 +425,7 @@ test('what was wrong with the stacks of one number of players is not said of the
 test('the fields of the form: each number of players has its own, and the names of the lines, the sizes and the stacks', async (t) => {
   const page = await open(t, { svc: await scripted() });
   const shown = (...ids) => ids.filter((id) => !need(page, id).hidden);
-  const three = ['f-three', 'f-three-flop-field', 'f-three-turn-field', 'f-three-stacks'];
+  const three = ['f-three', 'f-three-flop-field', 'f-three-turn-field', 'f-three-stacks', 'f-three-stacks-note'];
   const two = ['f-pot-field', 'f-pair-field', 'f-flop-field', 'f-turn-field', 'f-tree-field', 'f-depth-field', 'f-street-depth-field', 'f-bot-field', 'f-ante-field', 'f-icm-stacks'];
   // (Its choices stand in the page itself, two players first.)
   const players = /<select id="f-players"[^>]*>([\s\S]*?)<\/select>/.exec(HTML)[1];
@@ -437,7 +443,8 @@ test('the fields of the form: each number of players has its own, and the names 
   threeForm(page, { street: 'river' });
   assert.deepEqual([shown(...three), shown(...two)], [['f-three', 'f-three-flop-field', 'f-three-turn-field'], []]);
   threeForm(page, { street: 'turn', icm: ICM.icm });
-  assert.deepEqual([shown(...three), shown(...two)], [['f-three', 'f-three-flop-field', 'f-three-stacks'], []]);
+  assert.deepEqual([shown(...three), shown(...two)], [['f-three', 'f-three-flop-field', 'f-three-stacks', 'f-three-stacks-note'], []]);
+  assert.equal(page.$('f-three-stacks-note').textContent, STACKS_NOTE);
   // (The stacks that can be typed in are those of the form that is there.)
   const typable = () => ['f-icm-stacks', 'f-three-stacks'].map((id) => [...page.$(id).querySelectorAll('input')].filter((input) => !input.disabled).length);
   // (As the form changes, and as a seat leaves the table or comes to it, which makes the lists anew.)
@@ -482,21 +489,21 @@ test('a stack or a tree that is not taken cannot be picked, and why is said; wha
   assert.deepEqual(picked(), ['large', '100', '']);
   // The tree is moved first, then the stack of that tree.
   page.pick('f-street', 'flop');
-  assert.deepEqual(picked(), ['small', '5', '큰 트리는 이 스트리트에서 받지 않아 작은 트리로 바꿨습니다. 시작 스택 100BB는 이 스트리트와 트리에서 받지 않아 5BB로 바꿨습니다.']);
-  assert.deepEqual(options(page, 'f-three-depth'), depths([10], [20, 40, 60, 100], [5]));
+  assert.deepEqual(picked(), ['small', '10', '큰 트리는 이 스트리트에서 받지 않아 작은 트리로 바꿨습니다. 시작 스택 100BB는 이 스트리트와 트리에서 받지 않아 10BB로 바꿨습니다.']);
+  assert.deepEqual(options(page, 'f-three-depth'), depths([20], [40, 60, 100], [5, 10]));
   assert.deepEqual(options(page, 'f-three-tree').map(([value, text, off]) => [value, /\(받지 않음\)$/.test(text), off]), [['small', false, false], ['medium', false, false], ['large', true, true]]);
   assert.deepEqual(why(), [`${FLOP_FIRST} ${FLOP_TAKES}`, LARGE_FLOP]);
-  page.pick('f-three-depth', '10');
-  assert.deepEqual(picked(), ['small', '10', '']);
+  page.pick('f-three-depth', '20');
+  assert.deepEqual(picked(), ['small', '20', '']);
   page.pick('f-three-tree', 'medium');
-  assert.deepEqual([picked(), why()[0]], [['medium', '10', ''], `${FLOP_FIRST} ${FLOP_TAKES.replace('작은', '중간')}`]);
+  assert.deepEqual([picked(), why()[0]], [['medium', '20', ''], `${FLOP_FIRST} ${FLOP_TAKES.replace('작은', '중간')}`]);
   page.pick('f-street', 'turn');
-  assert.deepEqual([picked(), why()], [['medium', '10', ''], null]);
+  assert.deepEqual([picked(), why()], [['medium', '20', ''], null]);
   page.pick('f-three-depth', '150');
   page.pick('f-three-tree', 'large');
   assert.deepEqual([picked(), why()], [['large', '20', '시작 스택 150BB는 이 스트리트와 트리에서 받지 않아 20BB로 바꿨습니다.'],
-    ['3인 턴은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다. 큰 트리는 시작 스택 5~20BB와, 40~60BB 가운데 팟이 큰 일부를 받습니다.']]);
-  assert.deepEqual(options(page, 'f-three-depth'), depths([40, 60], [100, 150, 200], [5, 10, 20]));
+    ['3인 턴은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다. 큰 트리는 시작 스택 5~20BB와, 40~100BB 가운데 팟이 큰 일부를 받습니다.']]);
+  assert.deepEqual(options(page, 'f-three-depth'), depths([40, 60, 100], [150, 200], [5, 10, 20]));
   // (A move is said until the user picks again; it is not brought back by a paint, nor by going to two players and back.)
   page.controller.repaint();
   assert.notEqual(picked()[2], '');
@@ -504,7 +511,7 @@ test('a stack or a tree that is not taken cannot be picked, and why is said; wha
   page.pick('f-players', '3');
   assert.deepEqual(picked(), ['large', '20', '']);
   // A value no choice offers asks for nothing.
-  page.$('f-three-depth').value = '100';
+  page.$('f-three-depth').value = '150';
   await submit(page);
   assert.equal(page.svc.sent('/api/lab/spot').length, 0);
 });
@@ -584,16 +591,20 @@ test('why a spot of three was refused, in the numbers the service gave, one reas
   };
   const icm = (stacks, more = {}) => ({ ...RIVER, depth: 20, icm: { stacks, payouts: [5000, 3000, 2000] }, ...more });
   const STACKS = '좌석별 스택이 맞지 않습니다. 세 사람 가운데 가장 작은 스택이 시작 스택과 같아야 하고, 다른 자리도 블라인드·앤티를 내고 0.01BB 이상 남아야 합니다. 핸드를 시작할 때의 스택은 어느 자리든 2,000BB 이하여야 합니다.';
-  const SIDE = '이 스트리트를 시작할 때 세 사람에게 남은 스택 가운데 작은 두 개의 차이가 1BB를 넘어 풀지 않습니다. 사이드팟은 다루지 않습니다.';
+  const SIDE_FLOP = (first) => `${first} 사이드팟이 있으면 작은 트리는 시작 스택(세 사람 가운데 가장 작은 쪽) ${SIDE_TAKES} 받습니다.`;
+  const SIDE_LARGE = '사이드팟이 있으면 큰 트리로 플랍을 풀지 않습니다. 목표 시간 안에 풀리는 것을 확인한 크기가 없습니다.';
   const DEPTH = '앞 스트리트의 벳과 콜 뒤에 남는 스택이 없거나 너무 적어 만들 수 없습니다.';
   const spec = (reason) => ['LAB_SPEC_INVALID', reason];
   const table = [
-    [{ ...FLOP, depth: 10 }, ['LAB_TOO_LARGE', 'threeway-tree'], `${FLOP_FIRST} 이 스팟의 트리는 그보다 큽니다. ${FLOP_TAKES}`],
+    [{ ...FLOP, depth: 20 }, ['LAB_TOO_LARGE', 'threeway-tree'], `${FLOP_FIRST} 이 스팟의 트리는 그보다 큽니다. ${FLOP_TAKES}`],
     [{ ...FLOP, tree: 'large' }, ['LAB_TOO_LARGE', 'threeway-tree'], LARGE_FLOP],
-    [{ ...TURN, tree: 'large', depth: 200 }, ['LAB_TOO_LARGE', 'threeway-tree'], '3인 턴은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다. 이 스팟의 트리는 그보다 큽니다. 큰 트리는 시작 스택 5~20BB와, 40~60BB 가운데 팟이 큰 일부를 받습니다.'],
+    [{ ...TURN, tree: 'large', depth: 200 }, ['LAB_TOO_LARGE', 'threeway-tree'], '3인 턴은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다. 이 스팟의 트리는 그보다 큽니다. 큰 트리는 시작 스택 5~20BB와, 40~100BB 가운데 팟이 큰 일부를 받습니다.'],
     [{ ...RIVER, depth: 5, flopLine: 'bet75-call', turnLine: 'bet75-call' }, spec('depth'), DEPTH],
     [{ ...RIVER, caller: 'UTG' }, spec('threeway-line'), '이 세 자리나 이전 라인으로는 3인 스팟을 만들 수 없습니다.'],
-    [icm([30, 25, 22, 20, 8, 21.5]), spec('side-pot'), SIDE],
+    // (A side pot: how large the tree is, the largest that is solved, and of which stacks some are. 2 big blinds, and the 1 of an ante.)
+    [{ ...FLOP, depth: 20, icm: { stacks: [30, 25, 20, 22, 8, 22], payouts: [5000, 3000, 2000] } }, ['LAB_TOO_LARGE', 'threeway-tree'], SIDE_FLOP],
+    [{ ...FLOP, depth: 40, ante: 'bb' }, ['LAB_TOO_LARGE', 'threeway-tree'], SIDE_FLOP],
+    [{ ...FLOP, tree: 'large', ante: 'bb' }, ['LAB_TOO_LARGE', 'threeway-tree'], SIDE_LARGE],
     [icm([30, 25, 20, 19, 8, 20.5]), spec('icm-stacks'), STACKS],
     [icm([30, 25, 20, 22, 8, 20.5], { icm: { stacks: [30, 25, 20, 22, 8, 20.5], payouts: [5000, 3000] } }), spec('icm-payouts'), '상금 구조를 이 인원에 쓸 수 없습니다. 입상 자리 수와 지분(합 10000)을 확인해 주세요.'],
     [icm([30, 25, 20, 22, 8, 20.5], { icm: { stacks: [30, 25, 20, 22, 8, 20.5], payouts: 'winner-take-all' } }), spec('icm-chip'), '승자 독식은 칩 EV와 같습니다. 칩 EV를 고르거나 다른 상금 구조를 골라 주세요.'],
@@ -605,10 +616,12 @@ test('why a spot of three was refused, in the numbers the service gave, one reas
   ];
   const heard = [];
   for (const [body, sent] of table) heard.push(await said(body, sent));
-  assert.deepEqual(heard, table.map(([, , text]) => text));
+  const numbers = ({ ends, mostEnds }) => `이 스팟의 트리는 핸드가 끝나는 자리가 ${ends.toLocaleString('en-US')}개이고, 목표 시간 안에 풀리는 것을 확인한 크기는 ${mostEnds.toLocaleString('en-US')}개까지입니다.`;
+  const answers = page.svc.sent('/api/lab/spot').map(({ answer }) => answer);
+  assert.deepEqual(heard, table.map(([, , text], k) => (typeof text === 'function' ? text(numbers(answers[k])) : text)));
   assert.equal(heard.some((text) => ADVICE.test(text.replace('칩 EV를 고르거나 다른 상금 구조를 골라 주세요.', ''))), false);
   // On the edge of each they are spots.
-  for (const body of [icm([30, 25, 20, 22, 0.51, 20.5]), icm([2000, 25, 20, 22, 8, 20.5]), icm([30, 25, 20, 22, 2000, 20.5]), icm([30, 25, 22, 20, 8, 21])]) {
+  for (const body of [icm([30, 25, 20, 22, 0.51, 20.5]), icm([2000, 25, 20, 22, 8, 20.5]), icm([30, 25, 20, 22, 2000, 20.5]), icm([30, 25, 22, 20, 8, 21]), icm([30, 25, 22, 20, 8, 21.5]), icm([30, 25, 200, 20, 8, 60])]) {
     await page.controller.build(body);
     await page.settled();
     assert.equal(page.svc.sent('/api/lab/spot').at(-1).answer.ok, true, JSON.stringify(body.icm.stacks));
@@ -798,7 +811,7 @@ test('on every street a spot of three is made, what it takes is said, and it is 
     const time = (ms) => (ms < 100 ? '0.1초 미만' : `약 ${format.durationLabel(ms)}`);
     assert.deepEqual(panel(page), [
       `필요한 메모리 ${format.bytesLabel(at.bytes)} · 한도 ${format.limitLabel(at.limit)} · 스레드 ${at.threads}개`,
-      `끝 노드 ${at.ends.toLocaleString('en-US')}개 · 세 레인지의 손 ${at.hands.toLocaleString('en-US')}개 · 반복 한 번에 ${time(at.perIterationMs)}`,
+      `끝나는 자리 ${at.ends.toLocaleString('en-US')}개 · 세 레인지의 손 ${at.hands.toLocaleString('en-US')}개 · 반복 한 번에 ${time(at.perIterationMs)}`,
       `다 푸는 데 ${time(at.solveMs)} · 시한 ${format.durationLabel(at.limitMs)}(반복이 끝날 때마다 확인하고, 넘으면 그 자리에서 멈춥니다)`,
       '시간은 크기의 차수이지 약속이 아닙니다(이 컴퓨터의 다른 일과 수렴 속도에 따라 달라집니다).'], street);
     await start(page);
@@ -1166,6 +1179,13 @@ const summary = (page) => inside(page, '.lab-summary', 'p').map((node) => node.t
 const CAVEAT = '레인지는 100BB 현금 기준표에서 추정한 것입니다. 앤티나 다른 스택 깊이, 토너먼트 상황에 맞춘 레인지가 아닙니다.';
 const OVERCALL = 'BB의 레인지는 오픈에만 콜하는 기준표 칸입니다. 앞사람의 콜은 반영하지 않은 추정입니다.';
 const SIDEPOT = '스택이 달라 사이드팟이 생길 수 있지만, 가장 작은 스택까지만 거는 게임으로 근사했습니다.';
+const LEFT_OUT = '스택이 달라 사이드팟이 생길 수 있지만, 사이드팟까지 나누면 받는 크기를 넘어 가장 작은 스택까지만 거는 게임으로 근사했습니다.';
+const LEFT_OUT_PRIZES = `${LEFT_OUT} 이 근사에서는 나머지 두 사람에게 그 차이만큼의 칩이 늘 남으므로, 그 둘이 탈락하는 경우가 상금 계산에 들어가지 않습니다.`;
+const PLAYED = (short, least, others, most) => `사이드팟까지 계산합니다. 걸 수 있는 돈은 ${short} ${least}BB, ${others} ${most}BB입니다. ${short}${short === 'BTN' ? '이' : '가'} 올인해 남아 있으면, 나머지 두 사람이 ${short}보다 더 건 칩은 둘만 다투는 사이드팟입니다.`;
+const NO_RAISES = '세 명이 남아 있으면 레이즈가 없습니다. 올인한 사람도 남은 사람으로 세므로 그 뒤 두 사람도 서로 레이즈하지 못합니다.';
+// What is said of the stacks: no side pot, one that is played for (and that three in a small tree do not raise), one that is left out, by a service
+// that leaves only those out and by one that leaves out every one.
+const ofStacks = (lines) => lines.filter((line) => line === LEAST || line === NO_RAISES || line.startsWith('사이드팟까지 계산합니다') || line.startsWith('스택이 달라'));
 const ICM_VALUES = '행동 값은 상금 등가 BB이고, 0은 스팟을 시작할 때 팟을 셋이 똑같이 나눈 상태입니다. 폴드도 0이 아닐 수 있습니다.';
 const CHIP_VALUES = '행동 값은 이 결정부터의 기대 칩 변화(BB)이고 폴드가 0입니다.';
 const NO_PROMISE = '3인 게임은 이 방법이 균형에 이른다는 보장이 없습니다. 보이는 전략은 여러 근사해 가운데 하나일 수 있습니다.';
@@ -1177,7 +1197,7 @@ test('what a spot of three is: who, in which order, for how much, by which sizes
   const of = async (body) => { await page.controller.build(body); await page.settled(); assert.equal(page.status(), '', JSON.stringify(body)); assert.doesNotMatch(saidOfThree(page), HEADS_UP); return summary(page); };
   assert.deepEqual(await of({ ...RIVER, depth: 100, flopLine: 'xx', turnLine: 'bet33-call' }), [
     '6인 · 싱글 레이즈 팟 · 3명이 남은 리버', '행동 순서: BB(콜) → CO(오픈) → BTN(콜)', '시작 팟 15.92BB · 남은 스택 94.86BB',
-    '작은 트리 · 벳 50%, 레이즈는 두 명일 때만 60% 1회 · 세 명이 남아 있으면 벳에 콜과 폴드만 합니다', ALL_IN, '시작 스택 100BB',
+    '작은 트리 · 벳 50%, 레이즈는 두 명일 때만 60% 1회 · 세 명이 남아 있으면 벳에 콜과 폴드만 합니다', ALL_IN, LEAST, '시작 스택 100BB',
     '이전 라인: 플랍 — 세 명 모두 체크 · 턴 — 오픈한 사람이 벳 33%, 두 명 모두 콜', `레인지: ${ESTIMATED}`, OVERCALL, CHIP_VALUES, NO_PROMISE]);
   // Another depth, an ante, a tournament: ranges made for a hundred big blinds in cash.
   const ante = await of({ ...RIVER, depth: 100, ante: 'bb', tree: 'medium', caller: 'SB' });
@@ -1191,28 +1211,84 @@ test('what a spot of three is: who, in which order, for how much, by which sizes
   const deep = { ...RIVER, depth: 100, icm: { stacks: Array(6).fill(100), payouts: [5000, 3000, 2000] } };
   const { icm: _prizes, ...chips } = deep;
   assert.deepEqual([(await of(deep)).includes(CAVEAT), (await of(chips)).includes(CAVEAT)], [true, false]);
-  // The big blind has 17 left and the opener 17.5: half a big blind the third could play for is left out.
+  // The big blind has 17 left and the opener 17.5: half a big blind that the two others can play for.
   const icm = await of(ICM);
-  assert.deepEqual([CAVEAT, OVERCALL, SIDEPOT, NO_PROMISE].map((line) => icm.includes(line)), [true, true, true, true]);
+  assert.deepEqual([CAVEAT, OVERCALL, NO_PROMISE].map((line) => icm.includes(line)), [true, true, true]);
+  assert.deepEqual(ofStacks(icm), [PLAYED('BB', 17, 'CO·BTN', 17.5), NO_RAISES]);
   assert.equal(icm.some((line) => line.endsWith(ICM_VALUES)), true);
   assert.deepEqual([CHIP_VALUES, format.LAB_ICM_SPOT_KO, format.LAB_PRIZE_SPOT_KO, format.LAB_EXPLOIT_SHARES_KO].filter((line) => icm.includes(line)), []);
   assert.ok(icm.includes('시작 스택 20BB(세 사람 가운데 가장 작은 쪽) · 빅블라인드 앤티 1BB'), icm.join('\n'));
   assert.ok(icm.includes('시작 팟 9BB · 남은 스택 BB 17BB · CO 17.5BB · BTN 19.5BB'), icm.join('\n'));
 });
 
-test('that a side pot is left out is said of the spots of which the solver says so', async (t) => {
+test('of the stacks it says what the game does with them: no side pot, one that is played for, or one that is left out and why', async (t) => {
   const real = await served(t);
   const page = await open(t, { svc: proxied(real) });
-  const heard = [];
-  for (const [co, btn, bb] of [[20, 20, 20], [20, 20.0001, 40], [20, 21, 21], [20, 20, 21], [40, 20, 20], [22, 20, 21]]) {
-    const body = { ...RIVER, icm: { stacks: [30, 25, co, btn, 8, bb], payouts: [5000, 3000, 2000] } };
+  const of = async (body) => {
     await page.controller.build(body);
     await page.settled();
-    assert.equal(page.status(), '', JSON.stringify(body.icm.stacks));
+    assert.equal(page.status(), '', JSON.stringify(body));
+    assert.doesNotMatch(saidOfThree(page), HEADS_UP);
     const { spec } = page.controller.state.spot;
-    heard.push([summary(page).includes(SIDEPOT), prepareThreewaySpot(spec).approximate.sidePot]);
-  }
-  assert.deepEqual(heard, [[false, false], [true, true], [true, true], [false, false], [false, false], [true, true]]);
+    const { sidePots, approximate } = prepareThreewaySpot(spec);
+    return [ofStacks(summary(page)), sidePots, approximate.sidePot];
+  };
+  const prizes = (co, btn, bb) => ({ stacks: [30, 25, co, btn, 8, bb], payouts: [5000, 3000, 2000] });
+  const river = (co, btn, bb, more = {}) => of({ ...RIVER, tree: 'medium', ...more, icm: prizes(co, btn, bb) });
+  // Two with the least are no side pot, whatever the third has.
+  for (const stacks of [[20, 20, 20], [20, 20, 21], [40, 20, 20], [5, 5, 20]]) assert.deepEqual(await river(...stacks, { depth: Math.min(...stacks) }), [[LEAST], false, false], String(stacks));
+  assert.deepEqual(await river(20, 20.0001, 40), [[PLAYED('CO', 17.5, 'BB·BTN', 17.5001)], true, false]);
+  assert.deepEqual(await river(22, 20, 21), [[PLAYED('BTN', 17.5, 'BB·CO', 18.5)], true, false]);
+  assert.deepEqual(await river(20, 60, 45, { tree: 'small' }), [[PLAYED('CO', 17.5, 'BB·BTN', 42.5), NO_RAISES], true, false]);
+  // In chips an ante is what makes one.
+  assert.deepEqual(await of({ ...RIVER, ante: 'bb' }), [[PLAYED('BB', 16.5, 'CO·BTN', 17.5), NO_RAISES], true, false]);
+  // A flop whose tree is not solved with it, and is without: that it is left out, and in prize money what that leaves out of the prizes.
+  const flop = { ...FLOP, tree: 'medium', depth: 10, ante: 'bb' };
+  assert.deepEqual(await of(flop), [[LEFT_OUT], false, true]);
+  assert.deepEqual(await of({ ...flop, icm: prizes(10, 10, 10) }), [[LEFT_OUT_PRIZES], false, true]);
+});
+
+test('a service that leaves every side pot out: the page says of it what it said before, and nothing of side pots that are played for', async (t) => {
+  const real = await served(t);
+  const said = async (presets) => {
+    const page = await open(t, { svc: proxied(real, { presets }) });
+    threeForm(page, { street: 'flop', tree: 'medium', depth: 10, ante: true, icm: { stacks: Array(6).fill(10), payouts: [5000, 3000, 2000] } });
+    const hidden = ['f-three-stacks-note', 'help-three-capped', 'help-three-side'].map((id) => need(page, id).hidden);
+    await submit(page);
+    return [hidden, ofStacks(summary(page))];
+  };
+  assert.deepEqual(await said((given) => given), [[false, true, false], [LEFT_OUT_PRIZES]]);
+  assert.deepEqual(await said(withoutSides), [[true, false, true], [LEAST, SIDEPOT]]);
+  assert.deepEqual(await said(without('takes')), [[true, false, true], [LEAST, SIDEPOT]]);
+  // What it refuses for a side pot, which one that plays for them does not.
+  const page = await open(t, { svc: await scripted({ presets: withoutSides }) });
+  threeForm(page, { street: 'river', icm: ICM.icm });
+  page.svc.refusals['/api/lab/spot'] = { ok: false, code: 'LAB_SPEC_INVALID', reason: 'side-pot' };
+  await submit(page);
+  assert.equal(page.status(), '이 스트리트를 시작할 때 세 사람에게 남은 스택 가운데 작은 두 개의 차이가 1BB를 넘어 풀지 않습니다. 사이드팟은 다루지 않습니다.');
+});
+
+test('why a tree with a side pot is not solved is said with its size and with what the service says it takes of those', async (t) => {
+  const TREE = { ok: false, code: 'LAB_TOO_LARGE', reason: 'threeway-tree', ends: 943_455, mostEnds: 101_286, sidePots: 1 };
+  const FIRST = '이 스팟의 트리는 핸드가 끝나는 자리가 943,455개이고, 목표 시간 안에 풀리는 것을 확인한 크기는 101,286개까지입니다.';
+  const told = async (small, answer = TREE) => {
+    const presets = (given) => ({ ...given, threeway: { ...given.threeway, takes: { ...given.threeway.takes, sidePots: small === null ? undefined : { ...given.threeway.takes.sidePots, flop: { small } } } } });
+    const page = await open(t, { svc: await scripted({ presets }) });
+    threeForm(page, { street: 'flop', tree: 'small', depth: 5 });
+    page.svc.refusals['/api/lab/spot'] = answer;
+    await submit(page);
+    return page.status();
+  };
+  const SIDES = '사이드팟이 있으면 작은 트리는 시작 스택(세 사람 가운데 가장 작은 쪽)';
+  assert.equal(await told({ all: [], some: [5, 10] }), `${FIRST} ${SIDES} 5~10BB의 일부를 받습니다.`);
+  assert.equal(await told({ all: [5], some: [10, 40] }), `${FIRST} ${SIDES} 5BB와, 10BB·40BB의 일부를 받습니다.`);
+  assert.equal(await told({ all: [5, 10], some: [] }), `${FIRST} ${SIDES} 5~10BB를 받습니다.`);
+  assert.equal(await told({ all: [], some: [] }), FIRST);
+  assert.equal(await told(null), FIRST);
+  assert.equal(await told({ all: [], some: [] }, { ...TREE, mostEnds: 0 }), '사이드팟이 있으면 작은 트리로 플랍을 풀지 않습니다. 목표 시간 안에 풀리는 것을 확인한 크기가 없습니다.');
+  // Of a spot without one it is what is taken of all.
+  const { sidePots: _not, ...plain } = TREE;
+  assert.equal(await told({ all: [], some: [5] }, plain), `${FLOP_FIRST} 이 스팟의 트리는 그보다 큽니다. ${FLOP_TAKES}`);
 });
 
 test('ranges of one\'s own: which are said to be, and the cautions about the chart\'s are of the others only', async (t) => {
@@ -1324,12 +1400,52 @@ test('the choices of a node are the node\'s: a bet that is all in, an all-in bes
   assert.deepEqual(await solved({ ...RIVER, tree: 'medium', depth: 40 }), ['체크', '벳 4']);
   assert.deepEqual(await step('벳 4'), ['폴드', '콜 4', '레이즈 13.6까지', '올인 37.5']);
   assert.deepEqual(await step('레이즈 13.6까지'), ['폴드', '콜 13.6']);
-  // The cutoff has the least behind: it is what the others can bet, before and after it folds.
-  const least = { ...RIVER, tree: 'medium', depth: 10, icm: { stacks: [30, 25, 10, 40, 8, 11], payouts: [5000, 3000, 2000] } };
+  // Two have the least behind: it is what the third can bet, before and after one of them folds.
+  const least = { ...RIVER, tree: 'medium', depth: 10, icm: { stacks: [30, 25, 10, 40, 8, 10], payouts: [5000, 3000, 2000] } };
   assert.deepEqual(await solved(least), ['체크', '벳 4', '올인 7.5']);
   assert.deepEqual((await step('벳 4')).at(-1), '올인 7.5');
   assert.deepEqual(await step('폴드'), ['폴드', '콜 4', '올인 7.5']);
   assert.match(head(page), /BTN 차례 · .* · CO 폴드$/);
+});
+
+test('a node with a side pot: who is all in, and the pot by its two parts once the others have put in more', async (t) => {
+  const real = await served(t);
+  const page = await open(t, { svc: proxied(real, { iterations: 20 }) });
+  // Behind: the cutoff 7.5, the big blind 8.5, the button 37.5. The pot is 8.
+  await page.controller.build({ ...RIVER, tree: 'medium', depth: 10, icm: { stacks: [30, 25, 10, 40, 8, 11], payouts: [5000, 3000, 2000] } });
+  await page.settled();
+  await start(page);
+  await solvedOn(page);
+  const step = async (label) => { page.after(label); await page.settled(); };
+  const at = () => head(page).replace(/^.*?(?=(BB|CO|BTN) 차례)/, '');
+  assert.deepEqual([rows(page), at()], [['체크', '벳 4', '올인 8.5'], 'BB 차례 · 팟 8BB']);
+  await step('체크');
+  assert.equal(at(), 'CO 차례 · 팟 8BB');
+  await step('올인 7.5');
+  assert.equal(at(), 'BTN 차례 · 팟 15.5BB · CO 올인 · 콜 7.5BB');
+  await step('올인 8.5');
+  // (If the big blind folds, the one the button has put in above the cutoff goes back.)
+  assert.equal(at(), 'BB 차례 · 팟 24BB(메인 23 · 아직 아무도 맞추지 않은 칩 1) · CO 올인 · 콜 8.5BB');
+  // Who has the least and is not all in is not said to be, nor is anything split: the big blind's bet is more than the cutoff has.
+  page.controller.back(0);
+  await page.settled();
+  await step('올인 8.5');
+  assert.equal(at(), 'CO 차례 · 팟 16.5BB · 콜 7.5BB');
+  // Once it folds the two others play for one pot.
+  await step('폴드');
+  assert.equal(at(), 'BTN 차례 · 팟 16.5BB · 콜 8.5BB · CO 폴드');
+});
+
+test('the side pot is what both others put in above who has the least, and what one of them put in above the other is in no pot, however little it is', () => {
+  // The cutoff is all in with 2.5. Both others put in 4, as where the next street begins; then one of them bets; then there is next to nothing above.
+  const said = (commit, pot) => format.threePotText({ pot, commit, player: 0, classes: [], opponents: [{ player: 1, classes: [], folded: false }, { player: 2, classes: [], folded: false }] }, { stacks: [17.5, 2.5, 17.5], sidePot: 'exact' }, ['BB', 'CO', 'BTN']);
+  assert.equal(said([4, 2.5, 4], 18.5), '팟 18.5BB(메인 15.5 · 사이드 3) · CO 올인');
+  assert.equal(said([4, 2.5, 7], 21.5), '팟 21.5BB(메인 15.5 · 사이드 3 · 아직 아무도 맞추지 않은 칩 3) · CO 올인');
+  assert.equal(said([2.5001, 2.5, 2.5001], 15.5002), '팟 15.5002BB(메인 15.5 · 사이드 0.0002) · CO 올인');
+  assert.equal(said([2.5, 2.5, 2.5001], 15.5001), '팟 15.5001BB(메인 15.5 · 아직 아무도 맞추지 않은 칩 0.0001) · CO 올인');
+  assert.equal(said([2.5, 2.5, 2.5], 15.5), '팟 15.5BB · CO 올인');
+  // By two decimals the parts would be 31, 1.77 and 28.11, and the pot 60.89.
+  assert.equal(said([3.387, 2.5, 31.5], 60.887), '팟 60.887BB(메인 31 · 사이드 1.774 · 아직 아무도 맞추지 않은 칩 28.113) · CO 올인');
 });
 
 test('an action hardly taken has no value, in the list and of each combo; the line behind it says its board and who acts, that it has no strategy to show, and no range to pick', async (t) => {
@@ -1683,14 +1799,14 @@ test('how long the page waits: for what the solver answers, longer than any solv
   const heard = await waits(HEADSUP_FORM);
   assert.deepEqual({ ...heard, 'GET health': undefined }, { ...two, 'POST solve': [presets.limits.streets.river.replyMs + 10_000 + REPLY_MS], 'POST stop': [undefined], 'POST node': [undefined], 'GET health': undefined });
   // The longest a request about a solve may take (six iterations of work on one thread and a minute), of every size that is taken, in prize money.
-  const round = Object.entries(limits.THREEWAY_CLASSES).flatMap(([street, trees]) => Object.values(trees).flat().filter(({ measured }) => measured).map(({ maxWork, nanos }) => (maxWork * nanos) / 1e6 * limits.THREEWAY_ICM_FACTOR[street] * 6 + 60_000));
+  const round = threewayRounds();
   assert.ok(round.length > 15 && Math.max(...round) > 400_000);
   for (const ms of round) assert.ok(2 * ms <= long && REPLY_MS + ms <= long, `${ms}`);
   const { spec } = threewayPresetSpot(ICM, labChart);
   const spot = prepareThreewaySpot(spec);
   const { ends, hands, perIterationMs } = limits.threewayEstimate(spot, { threads: 1 });
-  const { nanos } = limits.threewayClass({ street: 'river', tree: 'small', ends, hands });
-  assert.equal(perIterationMs, ends * hands * nanos / 1e6 * limits.THREEWAY_ICM_FACTOR.river, 'the same sum as above');
+  const { nanos } = limits.threewayClass({ street: 'river', tree: 'small', sidePots: spot.sidePots, ends, hands });
+  assert.equal(perIterationMs, ends * hands * nanos / 1e6 * (spot.sidePots ? limits.THREEWAY_ICM_FACTOR.sidePots : limits.THREEWAY_ICM_FACTOR).river, 'the same sum as above');
   assert.equal(threewayRoundTripMs(spot), Math.ceil(perIterationMs * 6 + 60_000));
 });
 
