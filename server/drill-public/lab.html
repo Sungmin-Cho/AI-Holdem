@@ -32,6 +32,7 @@
         <button type="button" id="tab-preflop" aria-pressed="false" hidden>프리플랍</button>
         <button type="button" id="tab-fieldIcm" aria-pressed="false" hidden>대형 필드 ICM</button>
         <button type="button" id="tab-analysis" aria-pressed="false" hidden>내 토너먼트</button>
+        <button type="button" id="tab-library" aria-pressed="false" hidden>라이브러리</button>
       </div>
       <p id="lab-status" class="lab-status" role="status" aria-live="polite">연구실을 준비하고 있습니다.</p>
       <button id="lab-retry" class="ui-btn ui-btn--ghost" type="button" hidden>읽기 다시 시도</button>
@@ -207,6 +208,25 @@
           <button id="an-recheck" class="ui-btn ui-btn--ghost" type="button" hidden>진행 상태 다시 보기</button>
         </div>
       </section>
+      <section id="lib-panel" class="lab-form" aria-label="미리 푼 라이브러리" hidden>
+        <h2 class="ui-h3">미리 풀기</h2>
+        <ul id="lib-bundles" class="lab-lib-bundles"></ul>
+        <p id="lib-line" role="status" aria-live="polite"></p>
+        <p id="lib-notes" class="ui-caption"></p>
+        <div class="lab-solve-buttons">
+          <button id="lib-stop" class="ui-btn ui-btn--ghost" type="button" hidden>중단</button>
+          <button id="lib-recheck" class="ui-btn ui-btn--ghost" type="button" hidden>상태 다시 보기</button>
+        </div>
+        <p id="lib-sleep" class="ui-caption"></p>
+        <h2 class="ui-h3">리포트</h2>
+        <div id="lib-from-field" class="ui-field" hidden><label class="ui-label" for="lib-from">푼 곳</label><span class="ui-select-wrap"><select id="lib-from" class="ui-select"></select></span></div>
+        <div class="ui-field"><label class="ui-label" for="lib-config">구성</label><span class="ui-select-wrap"><select id="lib-config" class="ui-select" aria-describedby="lib-exposure"></select></span></div>
+        <div class="lab-solve-buttons">
+          <button id="lib-read" class="ui-btn ui-btn--primary" type="button" aria-describedby="lib-exposure">리포트 보기</button>
+          <button id="lib-compare" class="ui-btn ui-btn--ghost" type="button" aria-describedby="lib-exposure">스택 깊이별로 견주기</button>
+        </div>
+        <p id="lib-exposure" class="ui-caption"></p>
+      </section>
       <section id="hand-panel" class="lab-hand" aria-label="플레이한 핸드의 내 결정" hidden></section>
       <section id="flop-hand-panel" class="lab-hand" aria-label="플레이한 핸드의 플랍 결정" hidden></section>
       <section id="solved-hand-panel" class="lab-hand" aria-label="프리플랍 풀이의 레인지로 푸는 내 결정" hidden></section>
@@ -262,6 +282,7 @@
         <li id="help-pf" hidden><strong>푸시/폴드·ICM 탭</strong>: 푸시/폴드는 올인 아니면 폴드만 있는 게임의 균형 근사입니다. "이 모델에서 이득 ≤ 0.01BB"는 이름 붙은 모델 안에서 잰 최적 대응 이득이 0.01BB 이하라는 뜻이고, 실제 덱의 최적 대응 이득이 아닙니다. 2인은 정확한 표, 3인은 표본으로 만든 고정 표, 4인 이상은 좌석 독립 근사(팟 최대 3인)입니다. 틀린 칸의 복습 목록은 이 창에만 있고 새로 고치면 사라집니다. 이 탭들은 아무것도 저장하지 않고 기준표를 쓰지도 견주지도 않습니다.</li>
         <li id="help-fi" hidden><strong>대형 필드 ICM 탭</strong>: 앞 테이블의 스택과 뒤 필드의 모형(같은 폭 또는 퍼진 모형)에서 Malmuth–Harville ICM으로 기대 상금을 추정합니다. 표시한 값은 상금 목록의 단위이며 칩이나 BB가 아닙니다. "정확"이라고 적힌 값은 그 필드 모형 가정에서 정확하고, 표본 값은 ± 표준오차와 표본 수가 함께 나옵니다. 게임 시뮬레이션은 모든 자리가 푸시/폴드 균형으로 플레이한다는 가정에서 다음 핸드들을 표본으로 굴려 잰 값입니다. 계산은 별도 프로세스에서 한 번에 하나씩 돌고(필드 30초·시뮬레이션 90초 안에 끝나지 않으면 부분 추정 없이 멈춥니다), 아무것도 저장하지 않으며 기준표를 쓰지도 견주지도 않습니다. 근사이며 GTO 정답·실력·수익의 증명이 아닙니다.</li>
         <li id="help-an" hidden><strong>내 토너먼트 탭</strong>: 끝난 토너먼트에서 내가 한 결정마다 그 자리의 단순화한 게임을 풀어, 고른 행동과 값이 가장 높은 행동의 차이를 칩 EV와 $EV로 냅니다. 값이 나온 결정만 합하고, 값을 내지 못한 결정은 이유별로 셉니다. "분석 시작"을 눌러야 시작하고, 토너먼트 하나에 몇 초에서 몇 분이 걸립니다(게임을 하는 동안에는 더 걸립니다). 결과는 결정마다 학습 기록 폴더의 분석 파일에 남아, 멈춘 뒤 다시 시작하면 이어서 풉니다. 그 파일은 연구실만 읽고, 지워도 됩니다.</li>
+        <li id="help-lib" hidden><strong>라이브러리 탭</strong>: 자주 나오는 헤즈업 플랍 상황을 대표 플랍마다 미리 풀어 두고, 베팅 빈도와 크기·체크레이즈·값을 플랍 전체와 질감별로 모아 봅니다. "풀기"를 눌러야 시작하고, 묶음마다 몇 시간이 걸립니다(느린 컴퓨터에서는 더 걸립니다). 연구실의 다른 풀이와 게임이 언제나 먼저입니다. 결과는 이 컴퓨터의 사용자 캐시 폴더에 남고(게임 store에는 쓰지 않습니다) 지워도 됩니다. 메모리가 모자란 구성은 건너뛰고 까닭을 적습니다. 측정 실행(평가·재평가·일반화 연습) 중에는 볼 수 없고 풀이도 멈춥니다.</li>
         <li id="help-record"><strong>기록</strong>: 연구실은 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않습니다. <span id="help-trainer-log" hidden>트레이너에서 프리셋 스팟 문제에 처음 낸 답은 학습 서비스의 트레이너 기록에 남고(남기지 못하면 답 아래에 알립니다), 트레이너 탭의 "저장된 트레이너 기록"에서 추세를 봅니다 — 연구실만 읽는 별도 집계이며, 모델과의 비교일 뿐 실력·수익·GTO 정답의 증명이 아닙니다.</span><span id="help-trainer-none">지금 학습 서비스는 트레이너의 답을 저장하지 않습니다(이 창에서만 셉니다).</span> 스팟의 레인지는 기준표 내용이므로 학습실의 "차트 보기"와 같이 열람으로 기록되고, 평가·재평가·일반화 연습이 진행 중일 때는 연구실의 내용도 기록 추세도 볼 수 없습니다.</li>
       </ul>
     </details>

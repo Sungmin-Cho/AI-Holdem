@@ -75,6 +75,8 @@ test('the folder is one for each platform, whatever the environment says', () =>
   } finally { for (const key of ['XDG_CACHE_HOME', 'LOCALAPPDATA', 'HOME', 'USERPROFILE']) { delete process.env[key]; if (key in saved) process.env[key] = saved[key]; } }
   assert.equal(said[0], said[1]);
   assert.equal(said[0], path.join(solverCacheDir({ env: {}, home: os.userInfo().homedir }), 'library'));
+  // An account whose home is no whole path has none: it would be where the service, or the command line, happens to run.
+  for (const nowhere of ['', '.', 'home']) assert.throws(() => libraryDir({ home: nowhere }), /home folder/, JSON.stringify(nowhere));
 });
 
 test('a file that is damaged in any way is no item, is left as it is, and is whole again once the item is written', () => {

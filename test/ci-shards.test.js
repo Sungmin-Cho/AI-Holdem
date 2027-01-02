@@ -90,10 +90,11 @@ test('run argv includes concurrency 1 and the 45-minute file timeout', () => {
 
 test('#206 named partitions reserve headroom for Windows recovery', () => {
   assert.deepEqual(new Set(Object.keys(NAMED)), new Set(['study-a', 'study-b', 'study-c', 'learning-a', 'learning-b', 'loop', 'loop-b', 'loop-c', 'recovery']));
-  assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js']);
+  assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js',
+    'study-lock-permission.test.js']);
   assert.deepEqual(NAMED['loop-b'], ['game-loop-multiplayer.test.js', 'pace-loop.test.js', 'jev-loop.test.js', 'jev-session.test.js', 'game-loop-body-deadline.test.js', 'policy-v3-gates.test.js',
     'lab-flop-service.test.js', 'lab-flop-child.test.js', 'lab-page.test.js', 'server-security-gates.test.js', 'study-restart.test.js',
-    'solver-threeway-reference.test.js']);
+    'solver-threeway-reference.test.js', 'library-batch.test.js', 'library-child.test.js']);
   assert.deepEqual(NAMED['loop-c'], ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
     'preflop-solver-eqr.test.js', 'preflop-solver-lowrank.test.js', 'preflop-solver-model.test.js', 'preflop-solver-oracle.test.js',
     'preflop-solver-p2.test.js', 'preflop-solver-real.test.js', 'preflop-solver-runner.test.js', 'preflop-solver-settle.test.js', 'preflop-solver-solve.test.js',
@@ -106,8 +107,9 @@ test('#206 named partitions reserve headroom for Windows recovery', () => {
   assert.deepEqual(NAMED['study-a'], ['app-command-store.test.js', 'lobby-engine-fault.test.js', 'game-loop-publish-rejection.test.js', 'lab-solver-policy.test.js', 'lab-preflop-service.test.js']);
   assert.deepEqual(NAMED['study-b'], ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js']);
   assert.deepEqual(NAMED['study-c'], ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'lab-solver-process.test.js',
-    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js', 'study-version-service.test.js']);
-  assert.deepEqual(NAMED['learning-a'], ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js', 'study-lock-permission.test.js']);
+    'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js', 'study-version-service.test.js',
+    'table-display-sweeps.test.js', 'library-service.test.js', 'library-study-service.test.js', 'lab-library-page.test.js']);
+  assert.deepEqual(NAMED['learning-a'], ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js']);
   assert.deepEqual(NAMED['learning-b'], ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js']);
 });
 
@@ -312,7 +314,8 @@ test('the CLI exits with the status of the shard it ran', (t) => {
     const helper = path.join(root, 'test', 'helpers', 'ci-shards.mjs');
     fs.copyFileSync(HELPER, helper);
     // `loop` is a NAMED shard with no hash-spread files: each file it lists gets the case's body.
-    assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js']);
+    assert.deepEqual(NAMED.loop, ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js',
+      'study-lock-permission.test.js']);
     for (const file of NAMED.loop) fs.writeFileSync(path.join(root, 'test', file), body);
     const run = spawnSync(process.execPath, [helper, 'run', 'loop'], { cwd: root, encoding: 'utf8', env: noDetectEnv() });
     if (ok) assert.equal(run.status, 0, `${label}: ${run.stdout}${run.stderr}`);

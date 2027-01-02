@@ -26,6 +26,8 @@ const { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_KO
   LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_UNREAD_KO, LAB_HAND_READING_KO, LAB_HAND_MISSED_KO, LAB_HAND_UNREAD_KO, LAB_READ_AGAIN_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel,
   ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
   ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisAxes, analysisBounds, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
+  LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STAR_KO, LIBRARY_STOP_SENT_KO, LIBRARY_WEIGHT_KO, flopCards, libraryBundleRows,
+  libraryClassView, libraryCompareView, libraryConfigLabel, libraryConfigs, libraryOrigins, libraryDepths, libraryError, libraryFlopEnd, libraryNodeView, libraryPlace, libraryReportView, libraryRunView, libraryWhole,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
   LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows,
@@ -106,6 +108,15 @@ function newAn() {
   return { offered: false, games: null, next: null, limit: 25, listing: false, listError: null, gameId: null, ...AN_EMPTY, axis: 'street', ended: null,
     run: null, starting: false, stopping: false, stalled: false };
 }
+// What the tab of the precomputed library holds (#577). `there` (which items there are, and the batch), a `report`, the reports set
+// side by side (`compare`), one `flop`, `occupied` (whose solve keeps a batch from starting) and an `error` said inside the gate are
+// content. The page goes on with the configuration and the origin (`from`) picked and with whether there is a batch to stop (`live`; `stopSent`: it was told
+// to end, and how it did could not be shown; `live` is null until the service has said). `at` and `picked` are the decision of the flop, and the class, that are looked at.
+const LIB_POLL_MS = 5000;
+const LIB_READ = Object.freeze({ report: null, compare: null, flop: null, at: 0, picked: null, reading: false });
+const LIB_EMPTY = Object.freeze({ there: null, ...LIB_READ, occupied: null, error: null, errorAnswer: null, stalled: false });
+// (`chosen`: the configuration is the user's pick, or one that was read.)
+function newLib() { return { offered: false, config: null, from: null, chosen: false, live: null, stopSent: false, starting: false, stopping: false, ...LIB_EMPTY }; }
 // The items of the help that are about postflop solves (their values count a fold as 0, their distance is a share of the pot): not
 // shown on the preflop tab.
 const POSTFLOP_HELP = ['help-post-solve', 'help-post-edit', 'help-post-flop', 'help-post-distance', 'help-post-value', 'help-post-gap', 'help-post-novalue', 'help-post-mine'];
@@ -165,6 +176,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     pre: newPre(),
     // The tab of a tournament's analysis (see "the analyses of finished tournaments" below).
     an: newAn(),
+    // The tab of the precomputed library (see "the precomputed library" below).
+    lib: newLib(),
     // The solve asked to stop whose answer has not come (a flop solve hears it when its iteration is over).
     stopping: null,
     // What went with `error`, when the service said why it refused (`reason` and its numbers).
@@ -476,6 +489,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   }
   // A measurement run is open (or the drill's state cannot be read): everything comes off the screen.
   function lockScreen(code) {
+    // (A batch that was told to go before this says nothing of one that another page began since.)
+    if (!state.locked) state.lib.stopSent = false;
     unwatch();
     dropReachRefusal();
     clearContent();
@@ -485,6 +500,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // (A preflop solve's content comes off; its metadata and its stop stay, as a flop solve's do.)
     clearPreContent();
     clearAn();
+    clearLib();
     restrictGen += 1;
     clearIcm();
     // A cover that is on stays on: only the gate saying "open" to a check of this view takes it off.
@@ -520,6 +536,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearPf();
     clearPre();
     resetAn();
+    resetLib();
     restrictGen += 1;
     clearIcm();
     Object.assign(state, { link: null, source: null });
@@ -797,6 +814,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       const health = usable(await ask('/api/health'));
       if (health.code === 'UNAUTHORIZED' || health.code === 'FORBIDDEN') { failure(health.code); return; }
       state.an.offered = health.ok && [1, 2].includes(health.capabilities?.labAnalysis);
+      state.lib.offered = health.ok && health.capabilities?.labLibrary === 1;
       // (So is whether it solves a played tournament hand for the prizes of its game: one that does not say so is not asked to.)
       state.handPrizes = health.ok && health.capabilities?.labHandPrizes === 1;
       // (And whether it takes a hand with a big-blind ante.)
@@ -1294,6 +1312,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     if (isPfMode()) { await pfShow(); return; }
     if (state.mode === 'preflop') { await preShow(); return; }
     if (state.mode === 'analysis') { await anShow(); return; }
+    if (state.mode === 'library') { if (!state.lib.stalled) await libLook(libGen); return; }
     // The large-field tab reads nothing: what it holds is drawn from the state when the cover is lifted.
     if (state.mode === 'fieldIcm') return;
     // A played hand's flop decisions, on its tab, once the gate lets them through (whatever spot there is).
@@ -2046,6 +2065,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearPfContent();
     clearPreContent();
     clearAn();
+    clearLib();
     // (A list that could not be read is asked for again as the tab is opened again.)
     state.an.listError = null;
     clearIcm();
@@ -2253,6 +2273,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     clearPfContent();
     clearPreContent();
     clearAn();
+    clearLib();
     if (state.veiled) return;
     state.veiled = true;
     const flop = saysFlop();
@@ -2274,7 +2295,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // Whether that minute is over by the clock, whose timer may not have come round yet.
   const minuteOver = () => now() >= lastOpen + VIEW_LIMIT_MS;
   // Whether there is anything on the page the gate has to have let through.
-  const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || preHas() || anHas() || state.icm || state.flopHand || state.solvedHand || state.link || state.source);
+  const hasContent = () => Boolean(state.spot || state.refused || state.history || pfHas() || preHas() || anHas() || libHas() || state.icm || state.flopHand || state.solvedHand || state.link || state.source);
   /**
    * Asks whether content may still be shown; another tab may have opened a measurement run. One check waits at a
    * time. Content stays on screen only while the gate has said "open" conclusively within the last minute: a check
@@ -2313,8 +2334,9 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
       unlock();
       // (What the tab shows is read behind whatever is waiting, another gate check included. The preflop tab reads its solve
       // again once a lock is over, as after a cover: the lock took its content and kept its metadata.)
-      // (A played hand's flop decisions that a lock took off are asked for again. So is where an analysis stands; none of its values.)
-      if (state.veiled || (isFlop() && flopTab() && isUnseen()) || flopListWanted() || solvedListWanted() || (wasLocked && ((state.mode === 'preflop' && state.pre.solve) || state.mode === 'analysis'))) { state.veiled = false; void enqueue(show); }
+      // (A played hand's flop decisions that a lock took off are asked for again. So is where an analysis stands, and what there is of the
+      // library; none of their values.)
+      if (state.veiled || (isFlop() && flopTab() && isUnseen()) || flopListWanted() || solvedListWanted() || (wasLocked && ((state.mode === 'preflop' && state.pre.solve) || state.mode === 'analysis' || state.mode === 'library'))) { state.veiled = false; void enqueue(show); }
     });
     gateWaiting = run;
     return run;
@@ -2784,7 +2806,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   // A solve that this page started took the place: an offer to replace the one that held it is no one's now, on whichever tab, nor
   // is it so any more that another holds it. (The start may have waited to be retried, which any tab lets it be.)
   function noOffers() {
-    for (const tab of [state, state.pf, state.pre, state.an]) tab.occupied = null;
+    for (const tab of [state, state.pf, state.pre, state.an, state.lib]) tab.occupied = null;
     for (const tab of [state.pf, state.pre]) if (tab.error === 'LAB_OCCUPIED') tab.error = null;
   }
   function placeTaken() {
@@ -3271,6 +3293,244 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     });
   }
 
+  // ---- the precomputed library (#577) -------------------------------------------------------------------------------
+  // The tab says which bundles there are and how the batch stands, and shows the report over a configuration's solved flops. Whatever
+  // its routes answer left the service's gate, so all of it is content (`libHas`), covered and taken off like an analysis's. What stays
+  // is the configuration picked, and that there is a batch to stop (`live`).
+  // A report and a flop are read when the user asks for them and at no other time: each reading is a view of the charts behind them.
+  let libGen = 0;      // moves whenever the content comes off
+  let libReads = 0;    // moves with it, and with every reading and every configuration picked: only the latest reading's answer is shown
+  let libPoller = null;
+  const libOpen = () => state.mode === 'library' && pfUsable();
+  // (What the page says by itself, of a lost connection or a busy service, came through no gate.)
+  const libSaid = (code) => code !== null && !['LOCKED', 'LAB_BUSY'].includes(code) && !serviceLost(code);
+  const libHas = () => { const { there, report, compare, flop, occupied, error } = state.lib; return Boolean(there || report || compare || flop || occupied || libSaid(error)); };
+  const libUnwatch = () => { if (libPoller) { clearTimer(libPoller); libPoller = null; } };
+  // (Whoever calls it takes it off the screen in the same step.)
+  function clearLib() {
+    libGen += 1;
+    libReads += 1;
+    libUnwatch();
+    Object.assign(state.lib, LIB_EMPTY);
+  }
+  function resetLib() { clearLib(); state.lib = { ...newLib(), offered: state.lib.offered }; }
+  function libFail(code, answer = null) {
+    if (serviceLost(code)) lose(code);
+    Object.assign(state.lib, { error: code, errorAnswer: answer });
+    if (libSaid(code)) opened();
+  }
+  // How the batch stands was asked and not heard: the page stops looking by itself until it hears of it again, whatever it asks.
+  function libLost(code) {
+    lose(code);
+    libUnwatch();
+    state.lib.stalled = true;
+  }
+  // The batch as an answer just said it, on a page that may show it.
+  function libHear(run) {
+    opened();
+    state.lib.stalled = false;
+    if (state.lib.there) state.lib.there = { ...state.lib.there, run };
+  }
+  // (What the service says of the batch is newer than that a stop was asked for.)
+  const libLives = (run) => { state.lib.live = run !== null && ['running', 'waiting'].includes(run.state); state.lib.stopSent = false; };
+  function libPick() {
+    const { there, from, chosen, config } = state.lib;
+    if (chosen || !there) return;
+    const ready = libraryConfigs(there, from).filter(({ have }) => libraryWhole(have) > 0).map(({ id }) => id);
+    if (!ready.includes(config)) state.lib.config = ready[0] ?? config ?? there.configs[0].id;
+  }
+  // One look at what there is. It is made again while there is something to wait for: a batch, or files the service has not read yet.
+  async function libLook(gen) {
+    if (gen !== libGen || !libOpen()) return NOTHING_NEW;
+    const seen = () => JSON.stringify([state.lib.there, state.lib.live, state.lost]);
+    const before = seen();
+    const answer = usable(await ask('/api/lab/library'));
+    if (answer.code === 'DISPOSED') return undefined;
+    if (!answer.ok && pfPageWide(answer.code)) { failure(answer.code, 'readError'); return undefined; }
+    if (answer.ok) libLives(answer.run);
+    if (gen !== libGen) return undefined;
+    if (answer.ok) {
+      const { ok: _ok, ...there } = answer;
+      Object.assign(state.lib, { there, stalled: false });
+      // The first with a report, unless the user picked one. (A service that has just begun knows of none until it has read the files.)
+      // (An imported file that is gone: what was read of it goes with it.)
+      if (state.lib.from !== null && !(there.imports ?? []).some(({ id }) => id === state.lib.from)) libTurn({ from: null });
+      libPick();
+      opened();
+    // (The connection is gone: the page stops asking by itself. A busy service is asked again.)
+    } else if (serviceLost(answer.code)) libLost(answer.code);
+    if (!state.lib.stalled && (!answer.ok || state.lib.live || state.lib.there.checking)) libWatch();
+    return !unpainted && seen() === before && !state.lib.stalled ? NOTHING_NEW : undefined;
+  }
+  function libWatch() {
+    libUnwatch();
+    const gen = libGen;
+    libPoller = setTimer(() => { libPoller = null; void enqueue(() => libLook(gen)); }, LIB_POLL_MS);
+  }
+  /** The looks stopped (the connection dropped): look again. */
+  function libRecheck() {
+    if (!libOpen() || !state.lib.stalled) return;
+    state.lib.stalled = false;
+    emit();
+    const gen = libGen;
+    void enqueue(() => libLook(gen));
+  }
+  /**
+   * Solves what a bundle has not got. A solve that is open is not closed for it unasked, this page's own no more than another's: the
+   * service says which it is, and `replace` is the user's word for that one.
+   */
+  function libStart(bundle, replace = null) {
+    if (!libOpen() || state.lib.starting) return Promise.resolve();
+    Object.assign(state.lib, { starting: true, error: null, errorAnswer: null, occupied: null });
+    const gen = libGen;
+    emit();
+    return enqueue(async () => {
+      try {
+        if (gen !== libGen) return;
+        // Asked to replace the turn or river solve on screen: what the lab's views read of it goes as the request goes, as for a preflop start.
+        if (replace !== null && replace === state.solve?.solveId) { dropViews(); emit(); }
+        const answer = usable(await ask('/api/lab/library-start', { method: 'POST', ...patience('river', { queued: true }), body: { bundle, ...(replace === null ? {} : { replace }) } }));
+        if (answer.code === 'DISPOSED') return;
+        if (answer.ok) {
+          // (What was named was closed for it. Without a name nothing of this page's was in the place, or the batch was there already.
+          // A preflop solve that was not the one named was over, or that one had not had the place: its result stays.)
+          if (replace !== null) { placeTaken(); if (replace === state.pre.solve?.solveId) preReplaced(); else preHeld = null; }
+          libLives(answer.run);
+          if (gen === libGen) { libHear(answer.run); libWatch(); }
+          return;
+        }
+        if (pfPageWide(answer.code)) { failure(answer.code, 'readError'); return; }
+        const holder = answer.code === 'LAB_OCCUPIED' && typeof answer.solve?.solveId === 'string' ? answer.solve : null;
+        // (A postflop solve this page showed is not the one in the place: what the views read of it goes — design 10 of #445 PR-D.)
+        if (holder && holder.solveId !== state.solve?.solveId) dropViews(answer);
+        if (gen !== libGen) { if (serviceLost(answer.code)) lose(answer.code); return; }
+        if (holder) { state.lib.occupied = { id: holder.solveId, kind: holder.kind ?? null, bundle }; opened(); return; }
+        // (Not heard: it may have begun all the same. As for a look that was not: what there is is looked at again when the user says so.)
+        if (serviceLost(answer.code)) { libLost(answer.code); return; }
+        libFail(answer.code, answer);
+        // (Another page has begun one since this page looked.)
+        if (answer.code === 'LIBRARY_BUSY') libWatch();
+      } finally { state.lib.starting = false; }
+    });
+  }
+  // Whether there is a batch to stop; or there may be one, while the gate keeps that from being said: another page may have begun it
+  // since this one heard of none, or since it stopped one. (The gate may have been open meanwhile without this page seeing it.)
+  const libMayStop = () => state.lib.live === true || state.locked;
+  /** Ends the batch. It works through a cover and a lock; what comes of it is told once it may be. */
+  function libStop() {
+    if (!libMayStop() || state.lib.stopping || disposed || authLost()) return Promise.resolve();
+    state.lib.stopping = true;
+    emit();
+    return enqueue(async () => {
+      try {
+        const gen = libGen;
+        const answer = usable(await ask('/api/lab/library-stop', { method: 'POST', body: {} }));
+        if (answer.code === 'DISPOSED') return;
+        // (Refused, or not heard: nothing was asked of the batch as far as the page knows, and it can be asked again.)
+        if (serviceLost(answer.code)) { if (answer.code === 'CONNECTION') lose(answer.code); else failure(answer.code); return; }
+        if (hidesContent(answer.code)) failure(answer.code);
+        // The service ends it whatever it may say of that.
+        state.lib.live = false;
+        if (answer.ok && gen === libGen && libOpen()) libHear(answer.run); else state.lib.stopSent = true;
+      } finally { state.lib.stopping = false; }
+    });
+  }
+  /** Turns to another thing to read of: what was read goes, what is still asked for is not shown, and nothing is asked for. */
+  function libTurn(to) { libReads += 1; Object.assign(state.lib, LIB_READ, { ...to, error: null, errorAnswer: null }); }
+  /** Picks a configuration. */
+  function libChoose(config) {
+    if (disposed || authLost() || config === state.lib.config) return;
+    libTurn({ config, chosen: true });
+    emit();
+  }
+  /** Picks where what is reported on was solved: an imported file, or null for this machine. The two are never put together. */
+  function libChooseFrom(from) {
+    if (disposed || authLost() || from === state.lib.from) return;
+    libTurn({ from });
+    libPick();
+    emit();
+  }
+  const libFrom = (from) => (from === null ? '' : `&from=${from}`);
+  // One reading: `read()` asks and says { answer } of what failed, or { put } what is shown of it. `gone` goes as it is asked for.
+  function libReading(gone, read) {
+    if (!libOpen()) return Promise.resolve();
+    libReads += 1;
+    const mine = libReads;
+    Object.assign(state.lib, gone, { chosen: true, error: null, errorAnswer: null, reading: true });
+    emit();
+    return enqueue(async () => {
+      if (mine !== libReads) return;
+      const { answer, put } = await read(() => mine === libReads);
+      if (answer?.code === 'DISPOSED') return;
+      if (answer && pfPageWide(answer.code)) { failure(answer.code, 'readError'); return; }
+      if (mine !== libReads) return;
+      state.lib.reading = false;
+      if (answer) { libFail(answer.code, answer); return; }
+      Object.assign(state.lib, put);
+      opened();
+    });
+  }
+  const libAsk = async (route) => usable(await ask(`/api/lab/${route}`));
+  /** The report of the configuration picked. */
+  function libRead() {
+    const { config, from } = state.lib;
+    if (config === null) return Promise.resolve();
+    return libReading(LIB_READ, async () => {
+      const answer = await libAsk(`library-report?config=${encodeURIComponent(config)}${libFrom(from)}`);
+      return answer.ok ? { put: { report: answer } } : { answer };
+    });
+  }
+  /** The reports of the same situation at every depth there is one of, all over the largest set they all have. */
+  function libCompare() {
+    const { config, there, from } = state.lib;
+    const configs = there ? libraryConfigs(there, from) : [];
+    let depths = libraryDepths(configs, config); // those a report is to come of
+    if (depths.length < 2) return Promise.resolve();
+    return libReading({ compare: null, flop: null }, async (still) => {
+      // Each over the largest set it has, and all again over the smallest of those where they are not the same.
+      // (One that was short of flops when they were counted may have them by now: another service writes to the library as well.)
+      for (let most = '', asked = libraryDepths(configs, config, { all: true });; asked = depths) {
+        const [reports, had] = [[], []];
+        for (const depth of asked) {
+          const answer = await libAsk(`library-report?config=${encodeURIComponent(depth.id)}${most}${libFrom(from)}`);
+          const short = answer.code === 'LIBRARY_SET_MISSING' && !depths.includes(depth);
+          if (!answer.ok && !short) return { answer };
+          if (!still()) return {};
+          if (!short) { reports.push(answer); had.push(depth); }
+        }
+        depths = had;
+        const least = Math.min(...reports.map(({ report }) => report.flops));
+        if (reports.every(({ report }) => report.flops === least)) return { put: { compare: reports } };
+        most = `&most=${least}`;
+      }
+    });
+  }
+  /** One flop of the report on screen (`null`: back to the report). */
+  function libFlop(flop) {
+    const { report } = state.lib;
+    if (!libOpen() || !report) return Promise.resolve();
+    if (flop === null) { libReads += 1; Object.assign(state.lib, { flop: null, at: 0, picked: null, reading: false, error: null, errorAnswer: null }); emit(); return Promise.resolve(); }
+    return libReading({ flop: null, at: 0, picked: null }, async () => {
+      const answer = await libAsk(`library-flop?config=${encodeURIComponent(report.config.id)}&board=${encodeURIComponent(flop)}${libFrom(report.from ?? null)}`);
+      return answer.ok ? { put: { flop: answer } } : { answer };
+    });
+  }
+  /** Looks at the flop another way: at another decision of it, or at a class. Nothing is asked for. */
+  function libView(change) {
+    if (!libOpen() || !state.lib.flop) return;
+    Object.assign(state.lib, change);
+    emit();
+  }
+  /** The flop on screen as a spot of the lab's own, on the tab where spots are solved. */
+  function libSpot() {
+    const { flop, there } = state.lib;
+    const form = flop && there ? there.configs.find(({ id }) => id === flop.config.id)?.form : null;
+    if (!libOpen() || !form) return Promise.resolve();
+    const { board } = flop;
+    leaveTab('spot');
+    return build({ ...form, board });
+  }
+
   // ---- the large-field lane (#472 PR-C) -------------------------------------------------------------------------
   // The large-field ICM and game-simulation computations take longer than the lab's other requests, so they run on a lane of their
   // own: not through `enqueue`, which the solve's progress, the stop and the gate checks go through. The service answers a second
@@ -3359,11 +3619,12 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     dropTendencySeat, readTendency,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab, forPrizes, accuracy,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
-    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, saysAnalysis: anHas, flopStartable, estimateAgain, setFilter, viewsOn, nodeViews, isFlop, isThree, threeAsked, threeSidePots, threeOnScreen, flopTab, relistFlop,
+    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, saysAnalysis: () => anHas() || libHas(), flopStartable, estimateAgain, setFilter, viewsOn, nodeViews, isFlop, isThree, threeAsked, threeSidePots, threeOnScreen, flopTab, relistFlop,
     pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
     preStart, preStop, preDescend, preBack, prePick, preRecheck, preAgain,
     solvedOn, relistSolved, pickSolved, linkSolve, startLinked, linkedSolve, linkReady, returnLinked, takeSource, clearSource,
     anChoose, anMoreGames, anRead, anReadAll, anView, anStart, anStop, anRecheck,
+    libChoose, libChooseFrom, libStart, libStop, libMayStop, libRead, libCompare, libFlop, libView, libSpot, libRecheck,
     // The large-field lane: one computation at a time, on a lane of its own (FIELD_ROUTE, FGS_ROUTE).
     icmRun, FIELD_ROUTE, FGS_ROUTE,
     // A paint of the page as it is, made the way every other is (a refusal heard during it is held).
@@ -3371,7 +3632,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     dispose() {
       // A refusal still held takes effect first: what the page held is withdrawn even though it is being left.
       if (!disposed && heldRefusal !== null) { const code = heldRefusal; heldRefusal = null; lose(code); }
-      disposed = true; restrictGen += 1; pfAsks = 0; state.pf.busy = false; owed = null; clicks.clear(); unwatch(); revokeEditor(); clearHistory(); clearPf(); clearPre(); resetAn(); clearIcm(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
+      disposed = true; restrictGen += 1; pfAsks = 0; state.pf.busy = false; owed = null; clicks.clear(); unwatch(); revokeEditor(); clearHistory(); clearPf(); clearPre(); resetAn(); resetLib(); clearIcm(); if (deadline !== null) { clearDeadline(deadline); deadline = null; }
     } };
 }
 
@@ -3393,7 +3654,8 @@ function sayFilesApart(status) {
 export function mountLab({ doc = document, location = window.location, history = window.history, fetcher = fetch,
   controllerOptions = {}, every = (fn, ms) => setInterval(fn, ms), stopEvery = (id) => clearInterval(id), heartbeat = startReplayHeartbeat } = {}) {
   const $ = (id) => doc.getElementById(id);
-  if (missingWords.length > 0) { sayFilesApart($('lab-status')); return null; }
+  // (And an older lab.html: what this page came with last is not in it.)
+  if (missingWords.length > 0 || $('lib-from') === null) { sayFilesApart($('lab-status')); return null; }
   // The boxes that hold what the service gave, looked up once: taking it off the page never depends on finding them
   // again.
   const editorBox = $('range-editor');
@@ -3406,6 +3668,7 @@ export function mountLab({ doc = document, location = window.location, history =
   const solveBoxes = { panel: $('solve-panel'), line: $('solve-line'), note: $('solve-note'), occupied: $('occupied') };
   const flopBoxes = { panel: $('flop-panel'), estimate: $('flop-estimate') };
   const anBoxes = { games: $('an-games'), list: $('an-list'), line: $('an-line'), stop: $('an-stop') };
+  const libBoxes = { panel: $('lib-panel'), bundles: $('lib-bundles'), line: $('lib-line'), notes: $('lib-notes'), stop: $('lib-stop'), config: $('lib-config'), from: $('lib-from') };
   const controlBoxes = { status: $('lab-status'), retry: $('lab-retry'), retryChange: $('lab-retry-change'), submit: $('spot-submit') };
   // A paint going on, one asked for meanwhile, and what was taken down meanwhile (see render()).
   let rendering = false;
@@ -3506,6 +3769,12 @@ export function mountLab({ doc = document, location = window.location, history =
       () => hideNode(flopBoxes.panel),
       () => emptyBox(flopBoxes.estimate),
       () => emptyBox(anBoxes.line),
+      () => { bundlesDrawn = null; configsDrawn = null; originsDrawn = null; },
+      () => emptyBox(libBoxes.bundles),
+      () => emptyBox(libBoxes.line),
+      () => emptyBox(libBoxes.notes),
+      () => emptyBox(libBoxes.config),
+      () => emptyBox(libBoxes.from),
       deadRetry,
     ];
     // (Not when something else was written there since: a refused authorization, by a scrub.)
@@ -3525,6 +3794,7 @@ export function mountLab({ doc = document, location = window.location, history =
         () => emptyBox(anBoxes.games),
         () => emptyBox(anBoxes.list),
         () => hideNode(anBoxes.stop),
+        () => hideNode(libBoxes.stop),
         () => emptyBox(handBox),
         () => hideNode(controlBoxes.retry),
         () => hideNode(controlBoxes.retryChange),
@@ -4034,6 +4304,16 @@ export function mountLab({ doc = document, location = window.location, history =
   // (The run the button was drawn for.)
   anBoxes.stop.addEventListener('click', () => controller.anStop(anBoxes.stop.dataset.run));
   $('an-recheck').addEventListener('click', () => controller.anRecheck());
+  // The tab of the precomputed library.
+  $('lib-sleep').textContent = LIBRARY_SLEEP_KO;
+  $('lib-exposure').textContent = LIBRARY_EXPOSURE_KO;
+  $('tab-library').addEventListener('click', () => controller.setMode('library'));
+  libBoxes.stop.addEventListener('click', () => controller.libStop());
+  libBoxes.config.addEventListener('change', () => { if (libBoxes.config.value) controller.libChoose(libBoxes.config.value); });
+  libBoxes.from.addEventListener('change', () => controller.libChooseFrom(libBoxes.from.value || null));
+  $('lib-read').addEventListener('click', () => controller.libRead());
+  $('lib-compare').addEventListener('click', () => controller.libCompare());
+  $('lib-recheck').addEventListener('click', () => controller.libRecheck());
   icmForm.seats.addEventListener('change', () => stackRows(icmForm.stacks, Number(icmForm.seats.value), 'icm'));
   pfForm.seats.addEventListener('change', () => { stackRows(pfForm.stacks, Number(pfForm.seats.value), 'pf'); controller.repaint(); });
   for (const select of [icmForm.payouts, pfForm.payouts]) select.addEventListener('change', syncPf);
@@ -4737,7 +5017,7 @@ export function mountLab({ doc = document, location = window.location, history =
   // design. This guards against it all the same.)
   // What a paint that failed left on the screen may be older than the state. Of a flop nothing may be: what of it could be
   // there, by this paint or the last one that went well (`flopDrawn`), comes off in the step in which the paint failed.
-  // The same of an analysis (`anDrawn`).
+  // The same of an analysis, and of the library (`anDrawn`).
   let flopDrawn = false;
   let anDrawn = false;
   const reportPaintError = controllerOptions.onPaintError ?? ((error) => queueMicrotask(() => { throw error; }));
@@ -5384,6 +5664,114 @@ export function mountLab({ doc = document, location = window.location, history =
     else if (asking && !an.error && !an.occupied) lab.append(el('p', '토너먼트를 고르고 "분석 시작"이나 "결과 보기"를 누르세요. 저장된 값은 누를 때만 읽습니다.', 'ui-muted'));
   }
 
+  // ---- the tab of the precomputed library ---------------------------------------------------------------------------
+  // The left column: the bundles and the batch, and what a report is asked for with. All of it but the stop was said inside the gate.
+  let bundlesDrawn = null;
+  let configsDrawn = null;
+  let originsDrawn = null;
+  function paintLibForm(on, asking) {
+    libBoxes.panel.hidden = !on;
+    $('help-lib').hidden = !on;
+    if (!on) return;
+    const { lib } = state;
+    const usable = asking && !state.locked && !state.veiled;
+    const { bundles = [], imports = [], run = null, checking = false } = lib.there ?? {};
+    const configs = lib.there ? libraryConfigs(lib.there, lib.from) : [];
+    // (Drawn anew only when they say something else: the page is painted every few seconds, and a button may have the focus.)
+    const drawn = JSON.stringify([bundles, usable, lib.starting, lib.live]);
+    if (bundlesDrawn !== drawn) {
+      emptied(libBoxes.bundles);
+      for (const { id, text, action } of libraryBundleRows(bundles)) {
+        const item = el('li');
+        item.append(el('span', text));
+        if (action !== null) {
+          const b = button(action, () => controller.libStart(id), 'ui-btn ui-btn--secondary');
+          b.setAttribute('aria-label', `${bundles.find((bundle) => bundle.id === id).name} ${action}`);
+          b.disabled = !usable || lib.starting || lib.live;
+          item.append(b);
+        }
+        libBoxes.bundles.append(item);
+      }
+      bundlesDrawn = drawn;
+    }
+    const view = libraryRunView(run, { bundles, configs });
+    writeLine(libBoxes.line, lib.stalled ? LIBRARY_STALLED_KO : lib.starting ? '시작하고 있습니다.' : lib.stopSent ? LIBRARY_STOP_SENT_KO : view.line !== '' ? view.line : checking ? '푼 파일을 확인하고 있습니다.' : '');
+    writeLine(libBoxes.notes, view.notes.join(' '));
+    libBoxes.stop.hidden = !controller.libMayStop();
+    libBoxes.stop.disabled = !asking || lib.stopping;
+    $('lib-recheck').hidden = !lib.stalled || !usable;
+    const origins = libraryOrigins(imports);
+    const from = JSON.stringify(origins);
+    if (originsDrawn !== from) { libBoxes.from.replaceChildren(...origins.map(([id, text]) => option(id, text))); originsDrawn = from; }
+    libBoxes.from.value = lib.from ?? '';
+    $('lib-from-field').hidden = imports.length === 0;
+    const entries = configs.map((config) => [config.id, libraryConfigLabel(config)]);
+    const listed = JSON.stringify(entries);
+    if (configsDrawn !== listed) { libBoxes.config.replaceChildren(...entries.map(([id, text]) => option(id, text))); configsDrawn = listed; }
+    libBoxes.config.value = lib.config ?? '';
+    libBoxes.config.disabled = entries.length === 0;
+    $('lib-read').disabled = !usable || lib.config === null || lib.reading || !lib.there;
+    $('lib-compare').disabled = !usable || lib.reading || libraryDepths(configs, lib.config).length < 2;
+  }
+  const wide = (table) => { const box = el('div', null, 'lab-an-wide'); box.append(table); return box; };
+  function paintLibrary(lab, asking) {
+    const { lib } = state;
+    if (lib.error) lab.append(el('p', libraryError(lib.error, lib.errorAnswer), 'ui-banner ui-banner--warn'));
+    if (lib.occupied) {
+      const { id, kind, bundle } = lib.occupied;
+      const b = button(kind === 'analysis' ? '분석을 멈추고 라이브러리 풀기' : '그 풀이를 닫고 라이브러리 풀기', () => controller.libStart(bundle, id), 'ui-btn ui-btn--danger');
+      b.disabled = !asking || lib.starting;
+      lab.append(el('p', kind === 'analysis' ? ANALYSIS_LIVE_KO : LIBRARY_REPLACE_KO, 'ui-banner ui-banner--warn'), b);
+    }
+    if (lib.flop) { paintLibFlop(lab, asking); return; }
+    if (lib.compare) {
+      const view = libraryCompareView(lib.compare);
+      lab.append(card(view.title, wide(fiTable(view.heads, view.rows)), listOf(view.lines)));
+    }
+    if (lib.report) paintLibReport(lab, asking);
+    else if (lib.reading) lab.append(el('p', '리포트를 읽고 있습니다.', 'ui-muted'));
+    else if (asking && !lib.error && !lib.occupied && !lib.compare) lab.append(el('p', '구성을 고르고 "리포트 보기"를 누르세요. 푼 플랍이 25개를 채운 구성부터 볼 수 있습니다.', 'ui-muted'));
+  }
+  function paintLibReport(lab, asking) {
+    const view = libraryReportView(state.lib.report);
+    lab.append(card(view.title, listOf(view.lines), wide(fiTable(view.all.heads, view.all.rows)), listOf(view.values)),
+      card('질감별', wide(fiTable(view.groups.heads, view.groups.rows))));
+    const rows = view.flops.rows.map(({ flop, cells }) => {
+      const b = button('', () => controller.libFlop(flop));
+      b.append(cards(flopCards(flop)));
+      b.setAttribute('aria-label', `${flop} 플랍 보기`);
+      b.dataset.labCell = `lib:${flop}`;
+      b.disabled = !asking || state.lib.reading;
+      return [b, ...cells];
+    });
+    lab.append(card('플랍마다', wide(fiTable(view.flops.heads, rows)), ...(view.flops.starred ? [el('p', LIBRARY_STAR_KO, 'ui-caption')] : []), el('p', LIBRARY_WEIGHT_KO, 'ui-caption')));
+  }
+  function paintLibFlop(lab, asking) {
+    const { flop, at, picked } = state.lib;
+    const { config, nodes, board } = flop;
+    const open = button('이 플랍을 스팟 풀이에서 열기', () => controller.libSpot(), 'ui-btn ui-btn--secondary');
+    open.disabled = !asking;
+    const head = el('div', null, 'lab-pre-where');
+    head.append(cards(board), button('리포트로 돌아가기', () => controller.libFlop(null)), open);
+    const places = el('div', null, 'lab-pf-nodes');
+    places.setAttribute('role', 'group');
+    places.setAttribute('aria-label', '플랍의 결정 자리');
+    nodes.forEach((_node, i) => {
+      const b = button(libraryPlace(nodes, i, config), () => controller.libView({ at: i, picked: null }));
+      b.setAttribute('aria-pressed', String(i === at));
+      b.dataset.labCell = `lib:at:${i}`;
+      places.append(b);
+    });
+    lab.append(card(config.name, head, el('p', libraryFlopEnd(flop), 'ui-caption')), places);
+    const node = nodes[at];
+    const view = libraryNodeView(node, config);
+    lab.append(card(libraryPlace(nodes, at, config), el('p', view.reached), ...(view.mix.length ? [listOf(view.mix.map(({ label, share }) => `${label} ${share}`), 'lab-pre-freq')] : []), ...(view.value ? [el('p', view.value)] : [])));
+    if (node.classes.length === 0) return;
+    renderMatrix(lab, node, 'strategy', { picked, select: (cls) => controller.libView({ picked: cls === picked ? null : cls }), key: `lib:${at}` });
+    const one = picked === null ? null : libraryClassView(node, picked, config);
+    lab.append(one ? card(null, el('p', one.head), fiTable(['행동', '빈도', '값'], one.rows)) : el('p', '칸을 누르면 그 패의 빈도와 값을 봅니다.', 'ui-caption'));
+  }
+
   // The bet-size setting a played decision is solved with: the form's, if the turn and the river have it (the flop has more).
   // (A played flop decision is solved with the flop tree the form names, if it names one, or the light one: the deeper trees of a
   // flop are refused for their size more often than not.)
@@ -5539,18 +5927,20 @@ export function mountLab({ doc = document, location = window.location, history =
   }
 
   function paint(lab, status) {
-    for (const mode of ['spot', 'trainer', 'mine', 'icm', 'pushfold', 'preflop', 'fieldIcm', 'analysis']) $(`tab-${mode}`).setAttribute('aria-pressed', String(state.mode === mode));
+    for (const mode of ['spot', 'trainer', 'mine', 'icm', 'pushfold', 'preflop', 'fieldIcm', 'analysis', 'library']) $(`tab-${mode}`).setAttribute('aria-pressed', String(state.mode === mode));
     const preMode = state.mode === 'preflop';
     const pfMode = state.mode === 'icm' || state.mode === 'pushfold';
     const fiMode = state.mode === 'fieldIcm';
     const anMode = state.mode === 'analysis';
+    const libMode = state.mode === 'library';
     // (Offered by a service that says so in its health.)
     $('tab-analysis').hidden = !state.an.offered;
+    $('tab-library').hidden = !state.lib.offered;
     $('fi-form').hidden = !fiMode || !state.presets?.fieldIcm;
     $('help-fi').hidden = !fiMode;
     $('fi-submit').disabled = state.icmUi.busy || controller.authLost() || state.veiled || state.locked;
     const pfOffered = Boolean(state.presets?.pushFold);
-    $('spot-form').hidden = pfMode || fiMode || preMode || anMode || state.mode === 'mine' || !state.presets;
+    $('spot-form').hidden = pfMode || fiMode || preMode || anMode || libMode || state.mode === 'mine' || !state.presets;
     // (The tab is offered only by a service that has it: linkReplayOnce.)
     $('pre-form').hidden = !preMode;
     $('help-pre').hidden = !preMode;
@@ -5559,16 +5949,16 @@ export function mountLab({ doc = document, location = window.location, history =
     // (Of a spot of three players the help is its own: the two players' says a distance from equilibrium, and of tabs that show none.)
     const three = controller.isThree();
     const threeHere = three && controller.onItsTab();
-    for (const id of POSTFLOP_HELP) $(id).hidden = preMode || anMode || threeHere;
+    for (const id of POSTFLOP_HELP) $(id).hidden = preMode || anMode || libMode || threeHere;
     for (const id of THREE_HELP) $(id).hidden = !threeHere;
     $('icm-form').hidden = state.mode !== 'icm' || !pfOffered;
     $('pf-form').hidden = state.mode !== 'pushfold' || !pfOffered;
     $('help-pf').hidden = !pfMode;
     // (While a spot of a preflop solve is on its tab, what the page says of ranges and records is what is so of it: #498 PR-C3.)
     const texts = rangeTexts(controller.onItsTab() && !three ? state.spot : null);
-    paintHelp(preMode || anMode || pfMode || fiMode ? null : texts.help);
+    paintHelp(preMode || anMode || libMode || pfMode || fiMode ? null : texts.help);
     paintSource();
-    $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : fiMode ? FIELD_ICM_NOTE_KO : preMode ? PREFLOP_HONESTY_KO : anMode ? ANALYSIS_HONESTY_KO
+    $('lab-honesty').textContent = pfMode ? PF_HONESTY_KO : fiMode ? FIELD_ICM_NOTE_KO : preMode ? PREFLOP_HONESTY_KO : anMode ? ANALYSIS_HONESTY_KO : libMode ? LIBRARY_HONESTY_KO
       : threeHere ? LAB_THREE_HONESTY_KO : state.solve?.exploit ? `${texts.honesty} ${LAB_BOT_HONESTY_KO}` : controller.heldLocks().length > 0 ? `${texts.honesty} ${LAB_LOCK_HONESTY_KO}` : texts.honesty;
     $('f-side-field').hidden = state.mode !== 'trainer';
     // After a refused authorization nothing more can be asked of the service from this page.
@@ -5590,7 +5980,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const unread = solve?.state === 'done' && (solve.iteration ?? 0) < 1;
     // A solve against a bot that stands between its phases has nothing to show yet (#487).
     const botWaits = solve?.state === 'done' && Boolean(solve.exploit) && solve.exploit.phase !== 'done';
-    $('solve-panel').hidden = pfMode || fiMode || preMode || anMode || (!solve && !state.occupied);
+    $('solve-panel').hidden = pfMode || fiMode || preMode || anMode || libMode || (!solve && !state.occupied);
     // The preflop solve's progress and its stop: metadata, painted through a cover and a lock.
     const preSolve = state.pre.solve;
     $('pre-line').textContent = preMode && preSolve ? preflopStateLine(preSolve) : '';
@@ -5622,6 +6012,7 @@ export function mountLab({ doc = document, location = window.location, history =
     paintOccupied(state.occupied, state.busy || !asking || hushed || (flop && !controller.flopStartable()), hushed);
     paintFlop(flop && shown && !state.locked, asking);
     paintAnForm(anMode, asking);
+    paintLibForm(libMode, asking);
     // Played hand: its decisions.
     handBox.hidden = state.mode !== 'mine';
     emptied(handBox);
@@ -5668,6 +6059,7 @@ export function mountLab({ doc = document, location = window.location, history =
     if (preMode) { paintPre(lab, asking); return; }
     if (fiMode) { paintFieldIcm(lab, asking); return; }
     if (anMode) { paintAnalysis(lab, asking); return; }
+    if (libMode) { paintLibrary(lab, asking); return; }
     // The trainer record's card: on the trainer tab of a service that keeps the record, with or without a spot.
     // (After a refused authorization no spot can be made and nothing can be asked: the notice above says what to do.)
     const records = state.mode === 'trainer' && state.presets?.trainerLog === true && asking;

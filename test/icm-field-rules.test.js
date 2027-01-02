@@ -125,6 +125,9 @@ test('the bubble factor needs resolved pilot findings and a defined estimating r
   assert.equal(status(1, -1), 'noisy');
   assert.equal(status(1, 1, { varW: NaN }), 'noisy');
   assert.equal(status(1, 1, { resolved: false }), 'noisy');
+  // an estimate with no observed variance is still a sample's: the row says so, and does not become an exact one (#536)
+  const flatSample = bubbleOf(1, shifted, 1, 1, noise({ varL: 0, varW: 0 }), null);
+  assert.deepEqual([flatSample.se, flatSample.source], [0, 'sampled']);
   const exact = (dLose, dWin) => bubbleOf(1, shifted, dLose, dWin, null, { units: 10, pool: 1e6 }).status;
   assert.equal(exact(1, 1), 'ok');
   assert.equal(exact(1, 1e-9), 'numerical-limit');

@@ -3,10 +3,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { labChart } from '../tools/drill-cli.js';
-import { flopSetsSource, planLines } from '../tools/solver-library.js';
+import { createLibraryStore, fileBytes } from '../tools/library-store.js';
+import { flopSetsSource, planLines, statusLines } from '../tools/solver-library.js';
 import { childSpawnOptions } from '../shared/child-spawn-options.js';
 import { hashCanonical } from '../shared/decision-observation.js';
 import { flopShape } from '../training/solver/flop-limits.js';
@@ -15,6 +17,8 @@ import { allFlops, flopOf } from '../training/solver/library/flops.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
 import { BUNDLES, CONFIGS, bundleItems, bundleOf, bundleReference, configOf, configSpot } from '../training/solver/library/grid.js';
 import { itemHash, itemSpec } from '../training/solver/library/item.js';
+import { madeUpItem } from './helpers/library-item.mjs';
+import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
 const DECK = [...'23456789TJQKA'].flatMap((rank) => [...'cdhs'].map((suit) => rank + suit));
 
@@ -135,6 +139,23 @@ test('plan says what each bundle comes to and which configurations may not fit, 
   assert.equal((await planLines({ total: 64 * 1024 ** 3 })).some((line) => line.includes('모자랄')), false);
 });
 
+test('status says where the library is, what it takes, and what of each bundle is there and whole', async () => {
+  const dir = path.join(createOwnedTempDir('library-status'), 'library');
+  assert.deepEqual((await statusLines({ dir })).slice(0, 4), [`폴더: ${dir}`, '쓴 용량: 0.0MB, 푼 항목 0개, 가져온 파일 0개 (한도 20GB)', '', '기본 (base): 735개 가운데 0개']);
+  assert.equal(fs.existsSync(dir), false, 'looking makes no folder');
+  const store = createLibraryStore({ dir });
+  const items = [...bundleItems(bundleOf('base'), labChart).slice(0, 3), bundleItems(bundleOf('icm-20'), labChart)[0]];
+  for (const item of items) assert.ok(store.write(item.hash, madeUpItem(item)));
+  const bytes = items.reduce((sum, item) => sum + fileBytes(store.read(item.hash)), 0);
+  assert.deepEqual(store.used(), { items: 4, imports: 0, bytes });
+  // One of them is damaged: it takes its place on the disk and is not there.
+  const file = path.join(dir, 'v1', 'items', items[1].hash.slice(0, 2), `${items[1].hash}.bin`);
+  fs.writeFileSync(file, Buffer.alloc(3_000_000));
+  const lines = await statusLines({ dir });
+  assert.equal(lines[1], `쓴 용량: ${((bytes - fileBytes(madeUpItem(items[1])) + 3e6) / 1e6).toFixed(1)}MB, 푼 항목 4개, 가져온 파일 0개 (한도 20GB)`);
+  assert.deepEqual(lines.slice(3), BUNDLES.map(({ id, name }) => `${name} (${id}): ${bundleItems(bundleOf(id), labChart).length}개 가운데 ${{ base: 2, 'icm-20': 1, 'base-95': 2 }[id] ?? 0}개`));
+});
+
 test('the command line: plan and flop-sets print, anything else says how it is used', () => {
   const run = (...args) => spawnSync(process.execPath, [fileURLToPath(new URL('../tools/solver-library.js', import.meta.url)), ...args], childSpawnOptions({ encoding: 'utf8', timeout: 60_000 }));
   const plan = run('plan');
@@ -143,7 +164,7 @@ test('the command line: plan and flop-sets print, anything else says how it is u
   const sets = run('flop-sets');
   assert.equal(sets.status, 0, sets.stderr);
   assert.equal(sets.stdout, flopSetsSource());
-  for (const args of [[], ['nothing'], ['plan', 'more']]) {
+  for (const args of [[], ['nothing'], ['plan', 'more'], ['status', 'more'], ['toString'], ['verify', 'a', 'b'], ['import'], ['import', 'a', 'b'], ['export', 'all', 'a'], ['export', 'all', 'a', 'b', 'c']]) {
     const refused = run(...args);
     assert.equal(refused.status, 2);
     assert.equal(refused.stdout, '');

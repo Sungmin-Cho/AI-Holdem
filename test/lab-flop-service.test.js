@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { createLabService, LAB_LIMITS, LIMITS_VERSION } from '../tools/lab-service.js';
+import { createLibraryStore } from '../tools/library-store.js';
 import { createPushFoldLab, PUSHFOLD_LIMITS } from '../tools/pushfold-lab-service.js';
 import { startDrillServer } from '../tools/drill-server.js';
 import { labGate } from '../tools/drill-cli.js';
@@ -53,6 +54,8 @@ const locked = (store) => fs.existsSync(training(store, 'drill.lock.d'));
 // of them with it, after the file's tests.
 const stores = createOwnedTempDir('lab-flop');
 const newStore = () => fs.mkdtempSync(path.join(stores, 'store-'));
+/** A precomputed library with nothing in it (#577): with one, the service has the library's routes too. */
+const emptyLibrary = () => ({ store: createLibraryStore({ dir: path.join(newStore(), 'library') }), codeSame: () => true });
 
 /** A lab on a store of its own, its solver in this process. `said` is what it was given to send, as it was given. */
 function lab(t, { workers = {}, ...options } = {}) {
@@ -83,7 +86,7 @@ const ownLimits = (more = {}) => ({ ...LAB_LIMITS, ...more });
 /** The same behind the study server; `ask` gives the status and the body's text. */
 async function served(t, options) {
   const it = lab(t, options);
-  const handle = await startDrillServer({ storeDir: it.store, token: TOKEN, labService: it.service });
+  const handle = await startDrillServer({ storeDir: it.store, token: TOKEN, labService: it.service, labLibrary: options?.library ?? null });
   t.after(() => handle.close());
   const ask = async (method, route, body) => {
     const response = await fetch(`http://127.0.0.1:${handle.port}/api/lab/${route}`, { method, headers: { 'x-drill-token': TOKEN, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
@@ -236,7 +239,7 @@ test('a flop named where a request has no use for one: nothing of what the reque
 test('wherever a request names a flop, by whatever method, to whatever route: a run that is open is all it hears of', async (t) => {
   // (The gate as it is while a run is open, without the store: that a request comes to it is what is looked at here.)
   let closed = false;
-  const { service, spot, solved, port } = await served(t, { gate: (dir, hooks) => (closed ? Promise.reject(Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' })) : labGate(dir, hooks)) });
+  const { service, spot, solved, port } = await served(t, { library: emptyLibrary(), gate: (dir, hooks) => (closed ? Promise.reject(Object.assign(new Error('a run is open'), { code: 'GRID_LOCKED' })) : labGate(dir, hooks)) });
   const { spotId: river } = await service.spot(RIVER, () => {});
   const { solveId } = await solved(await spot(), { iterations: 5 });
   closed = true;
@@ -248,7 +251,7 @@ test('wherever a request names a flop, by whatever method, to whatever route: a 
   assert.ok(routes.length >= 16 && ['solve', 'answer', 'pushfold-stop'].every((route) => routes.includes(route)), routes.join());
   assert.ok(['spotId', 'solveId', 'replace', 'street', 'gameId', 'questionId', 'path'].every((field) => fields.includes(field)), fields.join());
   const asked = [];
-  for (const method of ['GET', 'POST', 'PUT', 'DELETE']) for (const route of [...new Set([...routes, 'presets', 'gate', 'hand', 'pushfold-solve', 'nothing'])]) {
+  for (const method of ['GET', 'POST', 'PUT', 'DELETE']) for (const route of [...new Set([...routes, 'presets', 'gate', 'hand', 'pushfold-solve', 'library', 'library-report', 'library-flop', 'nothing'])]) {
     for (const query of [`id=${solveId}`, `x=${solveId}`, solveId, 'street=flop', 'x=flop', 'flop', `game=${solveId}&hand=1`]) asked.push([method, `${route}?${query}`, method === 'POST' ? {} : undefined]);
   }
   for (const route of routes) {
@@ -691,7 +694,7 @@ test('a request for another solve that waited for its turn while a run opened do
 });
 
 test('while the lab closes, a request that names a flop hears only that the state is not known, whichever it is', async (t) => {
-  const it = await served(t);
+  const it = await served(t, { library: emptyLibrary() });
   const { solveId, spotId } = await it.solved(await it.spot(), { iterations: 5 });
   session(it.store, openRun());
   const source = fs.readFileSync(new URL('../tools/drill-server.js', import.meta.url), 'utf8');
@@ -706,7 +709,7 @@ test('while the lab closes, a request that names a flop hears only that the stat
   const agent = new http.Agent({ maxSockets: Infinity });
   t.after(() => agent.destroy());
   let arrived = 0;
-  const heard = asked.map(([route, body]) => {
+  const begin = ([route, body]) => {
     const text = JSON.stringify(body);
     let finish;
     const answer = new Promise((resolve, reject) => {
@@ -721,8 +724,13 @@ test('while the lab closes, a request that names a flop hears only that the stat
       finish = () => req.end(text);
     });
     return { answer, finish };
-  });
-  await until(() => arrived === asked.length, 'every request is there');
+  };
+  // So many connections at a time: of those that a server has not taken yet macOS keeps 128, and may end one that is more.
+  const heard = [];
+  for (const one of asked) {
+    heard.push(begin(one));
+    if (heard.length % 64 === 0 || heard.length === asked.length) await until(() => arrived === heard.length, 'every request is there');
+  }
   let ended;
   it.made[0].slowEnd = new Promise((resolve) => { ended = resolve; });
   const closing = it.service.dispose.call(it.service);
@@ -1725,6 +1733,13 @@ test('the memory a flop solve may take is the share asked for; it runs on the th
   assert.deepEqual([refused.code, refused.reason, refused.needed, refused.limit, made.length], ['LAB_TOO_LARGE', 'memory', none.bytes, none.limit, 0]);
   await service.solve({ spotId, memoryShare: 0.6, iterations: 3 });
   assert.deepEqual([made[0].posted[0].workers, made[0].posted[0].maxBytes], [2, two.limit], 'the child is told what it was admitted with');
+
+  // A limit that takes the JavaScript kernel and no heap: what is said of an iteration is that kernel's number (#568).
+  total = Math.ceil(flopBytes(kernelSpot, 1, false) / 0.6);
+  const plain = await ask({ memoryShare: 0.6 });
+  assert.ok(flopBytes(kernelSpot, 1) > plain.limit, 'no heap fits');
+  assert.deepEqual([plain.fits, plain.threads, plain.bytes, plain.perIterationMs], [true, 1, flopBytes(kernelSpot, 1, false), perIterationMs(kernelSpot.layout.cells, 1, 'chip', false)]);
+  assert.ok(plain.perIterationMs > perIterationMs(kernelSpot.layout.cells, 1));
 
   // A turn or river spot: what its solve is admitted by now, and no time. Its limit is the lab's own, as before (40% of
   // this machine's memory, at most 16 GiB), not one computed from the total a flop's share is taken of.

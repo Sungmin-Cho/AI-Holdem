@@ -23,7 +23,7 @@ export const measured = (store) => fs.rmSync(training(store, 'drill-session.json
 
 export const DONE = Object.freeze({ iteration: 120, revision: 3, running: false, stopped: 'goal', exploitabilityShare: 0.0025 });
 /** A solver that is told what to say: it is over at once, or when `finish` is called (`hold`). */
-export function stub({ hold = false, dies = false, quiet = null, status = DONE, event = 'done', terminates = true, gap = 0.25 } = {}) {
+export function stub({ hold = false, dies = false, quiet = null, status = DONE, event = 'done', terminates = true, gap = 0.25, first = {} } = {}) {
   const worker = new EventEmitter();
   worker.posted = [];
   worker.terminated = 0;
@@ -32,7 +32,7 @@ export function stub({ hold = false, dies = false, quiet = null, status = DONE, 
   // (`quiet`: what it is asked and does not answer until it is told to, `answer`.)
   worker.postMessage = (message) => { worker.posted.push(message); if (message.type === quiet) worker.answer = () => answered(message); else answered(message); };
   const answered = (message) => {
-    if (message.type === 'start') queueMicrotask(() => { tell({ id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true } } }); if (!hold) setImmediate(worker.finish); });
+    if (message.type === 'start') queueMicrotask(() => { tell({ id: message.id, ok: true, result: { status: { iteration: 0, revision: 0, running: true, ...first } } }); if (!hold) setImmediate(worker.finish); });
     if (message.type === 'grade' && dies) queueMicrotask(() => tell({ event: 'failed', status }));
     if (message.type === 'grade') queueMicrotask(() => tell({ id: message.id, ok: true, result: { status, grade: { comparable: true, gap, exact: { gapShare: gap / 10, gap }, action: message.action, bestAction: 1, alternatives: 3, frequency: 0.25, best: 2, outside: false,
       node: { actions: [{ kind: 'check', to: null }, { kind: 'bet', to: 3 }, { kind: 'bet', to: 9 }], hand: { ev: [2 - gap, 2, 2 - gap], range: 'SECRET' } } } } }));

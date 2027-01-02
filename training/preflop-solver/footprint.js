@@ -11,8 +11,9 @@
 // An ICM spec (#498 PR-B2b, DESIGN §13.6) adds, only then: the model's win and tie rows (and the three-seat joint model's
 // ordering and tie tensors, the independent model without its Q), the ordering families' factors in place of Q's, the
 // clipping lists counted at their bound (CLIP_CELLS_MAX cells for every key of the tree: the lists are made from the
-// tables, after the estimate), each thread's value table and pair matrices, each part's V - B rows and scratch, and the
-// result header's utility and clipping figures. A chip spec's estimate is the estimate of PR-B2a.
+// tables, after the estimate), each thread's value table and pair matrices, each part's V - B rows and scratch, the
+// threads' working areas beside the factors (#583, loops.js), and the result header's utility and clipping figures. A chip
+// spec's estimate is the estimate of PR-B2a.
 import { BB } from './spec.js';
 import { buildTree } from './tree.js';
 import { createPart, prepareShared } from './kernel.js';
@@ -20,6 +21,7 @@ import { valueTable } from './icm-ends.js';
 import { familiesOf, icmFamiliesOf } from './solver.js';
 import { planSplit } from './split.js';
 import { factorsWanted } from './factors.js';
+import { LOOPS_TERMS, roomBytes } from './loops.js';
 import { invalid } from './errors.js';
 import { LOWRANK_ICM_VERSION, LOWRANK_TERMS } from './versions.js';
 import {
@@ -282,6 +284,9 @@ function estimateOf(spec, tables, descriptor, {
   const icmFactorBytes = lowrank && icm && families.orders ? ICM_FAMILY_MATRICES * 8 * C * C * r + ICM_FAMILY_VALUES * 8 * C * r : 0;
   const factorBytes = lowrank
     ? ((families.S ? 1 : 0) + 2 * (families.Q ? 1 : 0)) * 8 * C * C * r + ((families.S ? 1 : 0) + (families.Q ? 1 : 0)) * 8 * C * r + icmFactorBytes : 0;
+  // (ICM, #583) what the memory of the loops holds beyond the factors: a working area for this thread and for each worker, and the
+  // rest of its last page (loops.js)
+  const loopsBytes = lowrank && icm && r === LOOPS_TERMS ? roomBytes(factorBytes, threads + 1, C) - factorBytes : 0;
   // (ICM) the clipping lists at their bound: CLIP_CELLS_MAX cells of every key the tree's three-seat flop ends reach
   const clipKeys = icm && families.S ? clipKeysOf(tree, tables).length : 0;
   const clipBytes = clipKeys * CLIP_CELLS_MAX * CLIP_WIDTH * 8;
@@ -331,7 +336,7 @@ function estimateOf(spec, tables, descriptor, {
       bytes, typed, base: h === 0 ? BASE_BYTES.process : BASE_BYTES.worker, inputs, answers, objects, copies,
     };
   });
-  const sharedOnce = model.kept + factorBytes + ssymBytes + eqrBytes + clipBytes + rowsBytes;
+  const sharedOnce = model.kept + factorBytes + loopsBytes + ssymBytes + eqrBytes + clipBytes + rowsBytes;
   // with workers, the coordinator also holds every request's inputs and every answer as it arrives
   const coordinatorMessages = holders.length > 1
     ? tree.units.reduce((s, unit) => s + 8 * unit.entryLasts.filter((e) => e >= 0).length * width, 0)
@@ -361,7 +366,7 @@ function estimateOf(spec, tables, descriptor, {
   });
   const phases = {
     prepare: BASE_BYTES.process + model.peak + eqrBytes,
-    decompose: BASE_BYTES.process + model.kept + eqrBytes + treeObjects + factorBytes + ssymBytes + decomposing + clipBytes + rowsBytes,
+    decompose: BASE_BYTES.process + model.kept + eqrBytes + treeObjects + factorBytes + loopsBytes + ssymBytes + decomposing + clipBytes + rowsBytes,
     run,
     result: run + pages + 2 * arrays + encoding,
   };
@@ -385,7 +390,7 @@ function estimateOf(spec, tables, descriptor, {
     arrays: {
       model: model.kept, factors: factorBytes, Ssym: ssymBytes, eqr: eqrBytes, treeObjects, result: arrays, pages, decomposing, coordinator, header, eqrLabel, encoding,
       ...(icm ? {
-        icmFactors: icmFactorBytes, clip: clipBytes, orderRows: rowsBytes, icmHeader,
+        icmFactors: icmFactorBytes, loops: loopsBytes, clip: clipBytes, orderRows: rowsBytes, icmHeader,
       } : {}),
     },
     // what each holder's requests carry in and its answers carry out, as they pass (B11 compares them with the replies)

@@ -1639,7 +1639,7 @@ assert.deepEqual(SHAPE_SETS.filter(([, { NEXT_VIEW }]) => NEXT_VIEW.handNo === 3
 // The decisions the lobby's own policy brings the host to: the runs (test/helpers/policy-shapes.mjs) that first
 // met each shape of the fold's decision and of the recovered one in a sweep of 1000 policy seeds, the button on
 // each seat, among them a raise with flat callers, a 3-bet, limpers, and an all-in the host cannot raise over.
-// test/table-display-contract.test.js plays that sweep and holds the lists to it.
+// test/table-display-sweeps.test.js plays that sweep and holds the lists to it.
 const POLICY_SETS = POLICY_RUNS.map(([button, seed]) => [`the button on seat ${button}, the lobby's policy (seed ${seed})`,
   journeyViews(button, { policySeed: seed, strictShapes: false })]);
 assert.deepEqual(['f', 'n'].map((mark) => [...new Set(POLICY_SETS.map(([, views]) => tableShape(mark === 'f' ? views.FOLD_VIEW : views.NEXT_VIEW)))].sort()),
