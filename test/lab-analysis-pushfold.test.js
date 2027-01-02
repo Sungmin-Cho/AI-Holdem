@@ -315,11 +315,12 @@ test('one model says of every profile what a model of its own would, in any orde
 function written(source, probabilities) {
   const acts = Object.fromEntries(Object.entries(probabilities).map(([key, p]) => [key, new Float64Array(169).fill(p)]));
   return (request) => {
-    const { seats, stacks, ante, utility } = validatePushFoldRequest(request);
+    const game = validatePushFoldRequest(request);
+    const { seats, stacks, ante, utility } = game;
     const said = analyzeProfile({ players: seats, sb: 50, bb: 100, ante: ante ? 100 : 0, stacks, utility }, source, acts);
     const result = { phase: 'done', claim: true, request, gains: said.gains, maxGain: Math.max(...said.gains), iterations: 1, model: { maxIn: seats, tables: {} },
       nodes: Object.keys(acts).map((key) => ({ key, seat: Number(key[0]) })) };
-    return { progress: () => ({ phase: 'done' }), advance: () => {}, stop: () => {}, result: () => structuredClone(result),
+    return { game, progress: () => ({ phase: 'done' }), advance: () => {}, stop: () => {}, result: () => structuredClone(result),
       grid: (key) => ({ rows: [HAND_CLASSES.map((name, c) => ({ cls: name, p: acts[key][c] }))] }) };
   };
 }
