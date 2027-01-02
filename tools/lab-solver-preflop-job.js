@@ -31,7 +31,8 @@ import { pairSource, tripleSource } from '../training/pushfold/pf-source.js';
 import { buildIndependentModel, modelSnapshot } from '../training/pushfold/pf-model.js';
 import { independentModel, jointModel } from '../training/preflop-solver/model.js';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
-import { labDescriptor, labModelKind } from '../training/preflop-solver/request.js';
+import { tableRows } from '../training/preflop-solver/ordering-rows.js';
+import { LAB_CLASSES, labDescriptor, labModelKind } from '../training/preflop-solver/request.js';
 import { FACTORS_PINS } from '../training/preflop-solver/factors.js';
 import { sha256Hex } from '../training/preflop-solver/identity.js';
 import { SPEC_SCHEMA } from '../training/preflop-solver/versions.js';
@@ -57,10 +58,12 @@ async function within(ms, ask) {
  * The model a solve of `seats` reads, built from the opened tables (on shared memory when workers read it; made for ICM
  * when the spec's utility is ICM).
  */
-function modelOf(seats, { pairTable, tripleTable, pins }, shared, icm) {
+export function modelOf(seats, { pairTable, tripleTable, pins }, shared, icm) {
   const kind = labModelKind(seats);
   if (kind === 'joint2') return jointModel(2, { pair: pairSource(pairTable) }, { pair: pins.pair }, { icm });
   if (kind === 'joint3') return jointModel(3, { pair: pairSource(pairTable), triple: tripleSource(tripleTable) }, pins, { shared, icm });
+  // (ICM, #581) the three-seat rows once, in memory that goes back before the workers start, where P2's model and its snapshot hold them twice
+  if (icm) return independentModel({ ...modelSnapshot(buildIndependentModel({ pairTable }), false), triple: tableRows(tripleTable, LAB_CLASSES) }, pins, { shared, icm });
   return independentModel(modelSnapshot(buildIndependentModel({ pairTable, tripleTable }), true), pins, { shared, icm });
 }
 

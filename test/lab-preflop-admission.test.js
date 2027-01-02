@@ -9,6 +9,7 @@ import { labDescriptor, labSpecOf, preflopLabRequest } from '../training/preflop
 import { factorsKey } from '../training/preflop-solver/factors.js';
 import { tableModelIdentity } from '../training/preflop-solver/model.js';
 import { HEADER_BYTES, tableSpec } from '../training/pushfold/allin-format.js';
+import { solverMemory } from '../tools/solver-resources.js';
 
 // (Its timers and its thread do not hold the process: the tests do.)
 const holdLoop = setInterval(() => {}, 1000);
@@ -57,6 +58,24 @@ test('the most threads the estimate fits on, from those there are down to one, o
     }
     const least = Math.min(...allowances);
     assert.deepEqual(admitPreflop({ ...question, limit: least - 1 }), { needed: allowances[0] });
+  }
+});
+
+// (#581) The shares of the workers' bytes change between four and five seats and between six and seven (footprint.js ICM_WORKER_NATIVE).
+// Each of these games fits on another number of threads with the share of the seats beside it, and none on fewer than before #581.
+test('a prize-money game where the share changes fits on the threads it was given, and on no fewer than before the change', () => {
+  for (const [seats, bb, anteBbPercent, gib, before, threads] of [
+    [5, 100, 100, 4, 3, 8], // without a share 10, with seven seats' 6
+    [6, 100, 100, 6, 6, 7], // 10, 5
+    [6, 80, 0, 6, 8, 8], // 10, 6
+    [7, 25, 0, 4, 2, 8], // with six seats' share 10
+    [7, 40, 0, 4, 1, 6], // 8
+    [9, 100, 100, 8, 0, 2], // 3; refused before
+  ]) {
+    const question = questionOf({ seats, stacksBb: Array(seats).fill(bb), anteBbPercent, payouts: 'sng-50-30-20' }, { most: 10, limit: solverMemory(gib * 1024 ** 3) });
+    const said = admitPreflop(question);
+    assert.equal(said.threads, threads, `${seats} seats of ${bb}BB, ante ${anteBbPercent}%, on ${gib} GiB`);
+    assert.ok(said.threads >= before);
   }
 });
 
