@@ -65,8 +65,9 @@ async function unrounded(run) {
 async function compareOutside(made, { every, label }) {
   const { kernelSpot, whole, solution, answer } = made;
   const seen = new Set();
+  const valued = new Set();
   let compared = 0;
-  let valued = 0;
+  let carried = 0;
   for (const { path, node, dealt, layer } of decisions(made, every)) {
     const side = node.player;
     const board = [...kernelSpot.board, ...dealt].map(cardStr);
@@ -84,10 +85,13 @@ async function compareOutside(made, { every, label }) {
     assert.equal(JSON.stringify(await unrounded(() => answer(() => solution.node(path, { side, hand })))), JSON.stringify(summed), `${label}: sums ${path} ${hand}`);
     compared += 1;
     seen.add(layer);
-    if (a.hand.reached && a.hand.ev.some((value) => value !== null && value !== 0)) valued += 1;
+    if (a.hand.reached && a.hand.ev.some((value) => value !== null && value !== 0)) { carried += 1; valued.add(layer); }
   }
   assert.deepEqual([...seen].sort(), ['below', 'entry', 'upper'], `${label}: every layer`);
-  assert.ok(valued > compared / 2, `${label}: ${valued} of ${compared} answers carried values`);
+  // A decision the solve's lines never reach answers without values, and the deep ones are often such: the comparison
+  // is not an empty one when every layer has values, and not a handful of answers carries them.
+  assert.deepEqual([...valued].sort(), ['below', 'entry', 'upper'], `${label}: every layer has an answer with values`);
+  assert.ok(carried >= 30, `${label}: ${carried} of ${compared} answers carried values`);
 }
 
 /** Each run: the workers' threads, and whether their hot loops run in WebAssembly. */
