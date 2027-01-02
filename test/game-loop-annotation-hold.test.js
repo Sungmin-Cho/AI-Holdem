@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -9,7 +9,6 @@ import { gameEpochOf, projectTrainingSummary } from '../publish-contract.js';
 import { startServer } from '../server/server.js';
 import {
   annotationFlushAtFinalization,
-  annotationFlushGuard,
   annotationHoldCheck,
   annotationHoldFor,
   annotationRowsOwed,
@@ -17,7 +16,7 @@ import {
   relaySavedTraining,
   trainingFinalSteps,
 } from '../tools/game-loop.js';
-import { createTrainingControl } from '../tools/training-control.js';
+import { annotationExactSegments, createTrainingControl } from '../tools/training-control.js';
 import * as pipeline from '../tools/training-pipeline.js';
 import { evaluationIdOf } from '../training/contracts.js';
 import { writeSecurityFixtures } from './helpers/security-fixtures.js';
@@ -298,10 +297,15 @@ test('#478 a row whose fields no longer project to its digest is no proof, and n
 // the passing of time (the answer is never remembered).
 const owed = () => owedAuthority(A);
 const settled = () => authority({ items: [{ ...A, status: 'published' }], queue: {}, annotations: annotated(A) });
-const check = ({ auth = owed(), saved = [], loadAuthority, loadRelayRows } = {}) => annotationHoldCheck({
-  loadAuthority: loadAuthority ?? (() => auth),
+const judge = ({ auth = owed(), unreadable = false, saved = [], loadRelayRows, attempt = false } = {}) => (options) => annotationHoldCheck({
   loadRelayRows: loadRelayRows ?? (() => saved),
-});
+  attemptRecorded: () => attempt,
+})({ auth, unreadable }, options);
+// The reason and the count, as the loop logs them; `judge` says which items too.
+const check = (given) => (options) => {
+  const answer = judge(given)(options);
+  return answer && { reason: answer.reason, rows: answer.rows };
+};
 const BUSY = () => { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); };
 
 test('#478 the check holds while an annotation awaits a row the relay does not keep, and names how many', () => {
@@ -311,7 +315,7 @@ test('#478 the check holds while an annotation awaits a row the relay does not k
 });
 
 test('#478 the check lets the flush go when nothing awaits a machine row', () => {
-  assert.equal(check({ auth: settled() })(), null);
+  assert.equal(check({ auth: settled(), saved: [savedRow(A)] })(), null);
   assert.equal(check({ auth: null })(), null, 'no authority yet: nothing to hold for');
   assert.equal(check({ auth: authority({ items: [A], queue: 'all', annotations: {} }) })(), null, 'an owed row nobody annotated');
 });
@@ -361,46 +365,75 @@ test('#478 the check judges a row against the digest the authority holds for the
   assert.equal(check({ auth: owedAuthority(A), saved: [savedRow(A)] })(), null, 'the same saved row proves the item whose digest it is');
 });
 
-test('#478 the relay\'s state is read only when a row is owed', () => {
+test('#478 the relay\'s state is read only when an annotation is to be sent', () => {
   let reads = 0;
-  const watched = (auth) => check({ auth, loadRelayRows: () => { reads += 1; return []; } });
-  for (const auth of [settled(), null, authority({ items: [A], queue: 'all', annotations: {} })]) assert.equal(watched(auth)(), null);
+  const watched = (given) => check({ loadRelayRows: () => { reads += 1; return []; }, ...given });
+  const sent = authority({ items: [A], queue: 'all', annotations: { [A.evaluationId]: note({ published: true }) } });
+  for (const auth of [null, sent, authority({ items: [A], queue: 'all', annotations: {} }), authority({ annotations: { ghost: note() } })]) {
+    assert.equal(watched({ auth })(), null);
+  }
   assert.equal(reads, 0, 'the usual pass reads nothing more than before');
-  assert.equal(check({ loadAuthority: BUSY, loadRelayRows: () => { reads += 1; return []; } })()?.reason, 'AUTHORITY_UNREADABLE');
+  assert.equal(watched({ auth: null, unreadable: true })()?.reason, 'AUTHORITY_UNREADABLE');
   assert.equal(reads, 0, 'and an authority that cannot be read is judged before the relay is asked');
-  assert.equal(watched(owed())()?.reason, 'MACHINE_ROW_UNPUBLISHED');
+  assert.equal(watched({ auth: owed() })()?.reason, 'MACHINE_ROW_UNPUBLISHED');
   assert.equal(reads, 1);
 });
 
 test('#478 an authority that cannot be read holds the flush instead of letting it send blind', () => {
-  assert.deepEqual(check({ loadAuthority: BUSY })(), { reason: 'AUTHORITY_UNREADABLE', rows: 0 });
+  assert.deepEqual(judge({ auth: null, unreadable: true })(), { reason: 'AUTHORITY_UNREADABLE', rows: 0, items: null });
 });
 
-test('#478 a relay state that cannot be read holds the flush too: the row may be missing there', () => {
-  assert.deepEqual(check({ loadRelayRows: BUSY })(), { reason: 'RELAY_STATE_UNREADABLE', rows: 0 });
-  assert.equal(check({ auth: settled(), loadRelayRows: BUSY })(), null, 'but a flush with nothing owed never asks');
+test('#478 #504 a relay state that cannot be read holds the whole flush, whether a row is owed or not: the row may be missing there', () => {
+  const whole = { reason: 'RELAY_STATE_UNREADABLE', rows: 0, items: null };
+  assert.deepEqual(judge({ loadRelayRows: BUSY })(), whole);
+  assert.deepEqual(judge({ auth: settled(), loadRelayRows: BUSY })(), whole);
 });
 
-test('#478 the check reads the authority and the relay again on every call (the flush rebuilds its envelope on every pass)', () => {
-  let current = settled();
-  let saved = [];
-  const ask = check({ loadAuthority: () => current, loadRelayRows: () => saved });
-  assert.equal(ask(), null);
-  // Another hand's row is owed and its annotation is sealed while the first envelope is on the wire.
-  current = authority({
-    items: [{ ...A, status: 'published' }, B],
-    queue: { [B.evaluationId]: {} },
-    annotations: annotated(A, B),
-  });
-  assert.deepEqual(ask(), { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 1 });
-  saved = [savedRow(B)];
-  assert.equal(ask(), null, 'and releases when the relay takes the row, before this side has marked it');
-  saved = [];
-  current = settled();
-  assert.equal(ask(), null, 'and releases when the row is published here');
+// #504: what stays behind is named, item by item.
+const published = (row) => ({ ...row, status: 'published' });
+const mixed = (...rows) => authority({
+  items: rows,
+  queue: Object.fromEntries(rows.filter((row) => row.status !== 'published').map((row) => [row.evaluationId, {}])),
+  annotations: annotated(...rows),
 });
 
-// The loop hands the check to the pipeline as `shouldStop`. These two tests pin what that relies on, with
+test('#504 a stuck row holds its own annotation, not the annotation of a row the relay keeps', () => {
+  const auth = mixed(published(A), B);
+  assert.deepEqual(judge({ auth, saved: [savedRow(A)] })(), { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 1, items: [B.evaluationId] });
+  assert.equal(judge({ auth, saved: [savedRow(A), savedRow(B)] })(), null);
+});
+
+test('#504 past a stuck row only a proven row\'s annotation goes: a listed row a reloaded relay dropped would earn a refusal that blocks the stuck row too', () => {
+  const auth = mixed(published(A), B);
+  const both = { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 2, items: [A.evaluationId, B.evaluationId] };
+  assert.deepEqual(judge({ auth, saved: [savedRow(A), savedRow(A)] })(), both, 'listed twice');
+  assert.deepEqual(judge({ auth, saved: [savedRow(A, { payloadSha256: 'f'.repeat(64) })] })(), both, 'listed under an older digest');
+  assert.deepEqual(judge({ auth })(), both, 'not listed');
+});
+
+test('#504 with no row stuck, a published row that is listed holds nothing, whatever digest it is listed under', () => {
+  // A relay that reloads an older digest with its provenance keeps the row and takes its annotation, as it always has.
+  const auth = mixed(published(A), published(B));
+  assert.equal(judge({ auth, saved: [savedRow(A, { payloadSha256: 'f'.repeat(64) }), savedRow(B)] })(), null);
+});
+
+test('#504 a row published here that the relay does not list holds its own annotation alone', () => {
+  const auth = mixed(published(A), published(B));
+  assert.deepEqual(judge({ auth, saved: [savedRow(B)] })(), { reason: 'RELAY_ROW_ABSENT', rows: 1, items: [A.evaluationId] });
+  assert.deepEqual(judge({ auth })(), { reason: 'RELAY_ROW_ABSENT', rows: 2, items: [A.evaluationId, B.evaluationId] });
+  assert.deepEqual(judge({ auth, saved: [savedRow(B)], attempt: true })({ rowsFirst: true }).items, [A.evaluationId],
+    'no machine flush sends such a row, so nothing waits for one');
+});
+
+test('#504 while an attempt is recorded, or a machine flush is still to run, a stuck row holds everything', () => {
+  const auth = mixed(published(A), B);
+  const whole = { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 2, items: null };
+  assert.deepEqual(judge({ auth, saved: [savedRow(A)], attempt: true })(), whole);
+  assert.deepEqual(judge({ auth, saved: [savedRow(A)] })({ rowsFirst: true }), whole);
+  assert.equal(judge({ auth, saved: [savedRow(A), savedRow(B)], attempt: true })({ rowsFirst: true }), null, 'no row stuck, nothing held');
+});
+
+// The loop hands the check to the pipeline as `hold`. These two tests pin what that relies on, with
 // the pipeline's own flush functions on a real authority and a fake publisher (no relay, no children):
 // the flush asks before it builds each envelope, and only after the flushes ahead of it have finished.
 const SAFE_EXPLANATION = 'BTN에서 AJo는 레이즈가 주력이고 폴드는 낮은 빈도입니다.';
@@ -415,6 +448,16 @@ async function twoRows(t, prefix) {
   return { dir, tc, first, second };
 }
 
+// Seals an annotation from inside a synchronous callback, as another process would: in a process of its own.
+function sealSync(dir, evaluationId) {
+  const control = new URL('../tools/training-control.js', import.meta.url).href;
+  execFileSync(process.execPath, ['--input-type=module', '-e', `
+    const { createTrainingControl } = await import(${JSON.stringify(control)});
+    const sealed = await createTrainingControl().sealAnnotation(${JSON.stringify(dir)}, ${JSON.stringify(evaluationId)}, 'explanation', ${JSON.stringify(SAFE_EXPLANATION)});
+    if (sealed.ok !== true) process.exit(3);
+  `], { stdio: 'inherit' });
+}
+
 const bodyOf = (args) => readJson(args[args.indexOf('--from') + 1]);
 const markPublished = async (tc, dir, evaluation) => tc.markPublished(
   dir, evaluation.evaluationId, tc.loadAuthority(dir).items[evaluation.evaluationId].payloadSha256,
@@ -426,13 +469,15 @@ test('#478 the pipeline asks the hold before every envelope it builds, so an ann
   assert.equal((await tc.sealAnnotation(dir, first.evaluationId, 'explanation', SAFE_EXPLANATION)).ok, true);
   // `second`'s machine row is owed: its publish has not gone. Its annotation is sealed only after
   // the first envelope has been handed to the publisher.
-  const hold = annotationHoldCheck({ loadAuthority: () => tc.loadAuthority(dir), loadRelayRows: () => [] });
+  const rowOf = (evaluation) => tc.loadAuthority(dir).items[evaluation.evaluationId].summary;
+  const saved = [rowOf(first)];
+  const hold = annotationHoldCheck({ loadRelayRows: () => saved });
   const asked = [];
   const posted = [];
   await pipeline.flushAnnotationPublish(dir, {
     gameEpoch: EPOCH,
     trainingControl: tc,
-    shouldStop: () => { const answer = hold(); asked.push(answer?.reason ?? null); return answer !== null; },
+    hold: (read) => { const answer = hold(read); asked.push(answer?.reason ?? null); return answer; },
     executePublish: async (args) => {
       posted.push(bodyOf(args).trainingAnnotations.map((note) => note.evaluationId));
       if (posted.length === 1) {
@@ -453,20 +498,22 @@ test('#478 a flush queued behind a machine flush in flight asks the hold only af
   for (const evaluation of [first, second]) {
     assert.equal((await tc.sealAnnotation(dir, evaluation.evaluationId, 'explanation', SAFE_EXPLANATION)).ok, true);
   }
-  const hold = annotationHoldCheck({ loadAuthority: () => tc.loadAuthority(dir), loadRelayRows: () => [] });
+  const rowOf = (evaluation) => tc.loadAuthority(dir).items[evaluation.evaluationId].summary;
+  const saved = [rowOf(first)];
+  const hold = annotationHoldCheck({ loadRelayRows: () => saved });
   const events = [];
   let release;
   const parked = new Promise((resolve) => { release = resolve; });
   const machine = pipeline.flushMachinePublish(dir, {
     gameEpoch: EPOCH,
     trainingControl: tc,
-    executePublish: async () => { events.push('machine-start'); await parked; events.push('machine-end'); },
+    executePublish: async () => { events.push('machine-start'); await parked; saved.push(rowOf(second)); events.push('machine-end'); },
   });
   while (!events.includes('machine-start')) await new Promise((resolve) => setTimeout(resolve, 5));
   const annotation = pipeline.flushAnnotationPublish(dir, {
     gameEpoch: EPOCH,
     trainingControl: tc,
-    shouldStop: () => { const answer = hold(); events.push(answer ? 'hold' : 'go'); return answer !== null; },
+    hold: (read) => { const answer = hold(read); events.push(answer ? 'hold' : 'go'); return answer; },
     executePublish: async (args) => { events.push(`annotation:${bodyOf(args).trainingAnnotations.length}`); },
   });
   await new Promise((resolve) => setTimeout(resolve, 100));
@@ -478,10 +525,10 @@ test('#478 a flush queued behind a machine flush in flight asks the hold only af
   assert.equal(events.includes('hold'), false);
 });
 
-// The loop builds its hold with `annotationHoldFor`: these are the rules of that wiring, on real directories — the game's
-// own authority (the store and the lock directory beside it hold none), and the whole training list of the relay's saved
-// file in the game directory, wherever in the list a row stands.
-test('#478 the hold as the loop wires it reads the game\'s own authority and every row of the relay\'s saved list', async (t) => {
+// The loop builds its hold with `annotationHoldFor`: these are the rules of that wiring, on a real directory — the whole
+// training list of the relay's saved file in the game directory, wherever in the list a row stands, and the publisher's
+// recorded attempt beside it.
+test('#478 the hold as the loop wires it reads every row of the relay\'s saved list', async (t) => {
   const dir = createOwnedTempDir('holdem-478-wired-');
   writeSecurityFixtures(dir, { gameOver: true });
   const tc = createTrainingControl();
@@ -492,11 +539,11 @@ test('#478 the hold as the loop wires it reads the game\'s own authority and eve
   }
   const rowOf = (evaluation) => tc.loadAuthority(dir).items[evaluation.evaluationId].summary;
   const [first, middle, last] = evaluations.map(rowOf);
-  const store = createOwnedTempDir('holdem-478-store');
-  const hold = (training, storeDir = store) => {
+  const hold = (training) => {
     if (training === undefined) fs.rmSync(path.join(dir, 'ui-snapshot.json'), { force: true });
     else fs.writeFileSync(path.join(dir, 'ui-snapshot.json'), typeof training === 'string' ? training : JSON.stringify({ training }));
-    return annotationHoldFor({ root: dir, storeDir })();
+    const answer = annotationHoldFor({ root: dir })({ auth: tc.loadAuthority(dir) });
+    return answer && { reason: answer.reason, rows: answer.rows };
   };
   const missing = (rows) => ({ reason: 'MACHINE_ROW_UNPUBLISHED', rows });
 
@@ -509,8 +556,9 @@ test('#478 the hold as the loop wires it reads the game\'s own authority and eve
   assert.deepEqual(hold([]), missing(3));
   assert.deepEqual(hold(undefined), missing(3), 'a relay that has saved nothing yet keeps none');
   assert.deepEqual(hold('{"training": ['), { reason: 'RELAY_STATE_UNREADABLE', rows: 0 }, 'a saved file that cannot be read holds the flush');
-  assert.equal(hold([first, middle, last], null), null, 'a loop without a store reads the same game');
-  assert.deepEqual(hold([middle, last], null), missing(1), 'and holds for the same row');
+  fs.writeFileSync(path.join(dir, '.publish-attempt.json'), '{}');
+  assert.deepEqual(hold([middle, last]), missing(3), 'an attempt recorded there keeps everything back');
+  assert.equal(hold([first, middle, last]), null);
 });
 
 // The closing steps of a finalization (the finalize drain and the review waiver run the same list): the machine rows, then the
@@ -519,7 +567,7 @@ test('#478 the training work that closes a finalization runs the machine rows fi
   const machine = async () => {};
   const annotations = async () => {};
   const consume = async () => {};
-  const steps = trainingFinalSteps({ flushTrainingPublish: machine, flushAnnotationPublishFinal: annotations, consumeTrainingNow: consume });
+  const steps = trainingFinalSteps({ flushTrainingPublish: machine, flushAnnotationPublishFinal: annotations, consumeTrainingFinal: consume });
   assert.deepEqual(steps.map(([name]) => name), ['training', 'annotations', 'training-consume'], 'the order, by the names the waiver reports');
   assert.deepEqual(steps.map(([, run]) => run), [machine, annotations, consume], 'each name runs its own step (the waiver names its failures by them)');
   assert.equal(steps.length, 3, 'and there is nothing else in the list');
@@ -530,7 +578,7 @@ test('#478 the training work that closes a finalization runs the machine rows fi
 // not. The two places that run the list are therefore pinned where they spell it, the way #395 pins the sites of its closed set.
 test('#478 the two places that close a finalization run the one list, handed the same three steps, after the same three older steps', () => {
   const source = fs.readFileSync(new URL('../tools/game-loop.js', import.meta.url), 'utf8').replace(/\s+/g, ' ');
-  const list = 'trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingNow })';
+  const list = 'trainingFinalSteps({ flushTrainingPublish, flushAnnotationPublishFinal, consumeTrainingFinal })';
   assert.equal(source.split(list).length - 1, 3, 'its definition, the review waiver and the finalize drain, and nothing else');
   assert.ok(
     source.includes(`['training-attempt', retryUnresolvedTrainingAttempt], ['game-over-view', ensureGameOverViewPublished], ['coach-queue', drainQueuedCoachPublications], ...${list}, ]) {`),
@@ -542,50 +590,15 @@ test('#478 the two places that close a finalization run the one list, handed the
   );
 });
 
-// The flush's stop test: the finalization deadline first (it never reads the authority), then the hold.
-const never = () => { throw new Error('the hold must not be asked'); };
-
-test('#478 the guard stops at the finalization deadline without asking the hold', () => {
-  const guard = annotationFlushGuard({ publishStopped: () => true, hold: never });
-  assert.equal(guard.shouldStop(), true);
-  assert.equal(guard.held(), null, 'a deadline is not a hold');
-});
-
-test('#478 the guard lets the flush go when the hold says go, and stops it with the hold\'s reason otherwise', () => {
-  let answer = null;
-  const guard = annotationFlushGuard({ publishStopped: () => false, hold: () => answer });
-  assert.equal(guard.shouldStop(), false);
-  assert.equal(guard.held(), null);
-  answer = { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 2 };
-  assert.equal(guard.shouldStop(), true);
-  assert.deepEqual(guard.held(), answer);
-});
-
-test('#478 the guard asks the hold on every pass, and what it was held for is the last pass\'s answer', () => {
-  const answers = [null, { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 1 }, null];
-  const guard = annotationFlushGuard({ publishStopped: () => false, hold: () => answers.shift() });
-  assert.deepEqual([guard.shouldStop(), guard.held()], [false, null]);
-  assert.deepEqual([guard.shouldStop(), guard.held()], [true, { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 1 }]);
-  assert.deepEqual([guard.shouldStop(), guard.held()], [false, null], 'a later pass that goes on clears it');
-});
-
-test('#478 a deadline that falls after a pass that went on is not reported as a hold', () => {
-  let expired = false;
-  const guard = annotationFlushGuard({ publishStopped: () => expired, hold: () => null });
-  assert.equal(guard.shouldStop(), false);
-  expired = true;
-  assert.equal(guard.shouldStop(), true);
-  assert.equal(guard.held(), null);
-});
-
 // The last annotation flush of a game.
-function finalFlush(outcomes, { settle = async () => {}, stopped = () => false } = {}) {
+function finalFlush(outcomes, { settle = async () => {}, stopped = () => false, waiting } = {}) {
   const calls = [];
   const notices = [];
   const run = annotationFlushAtFinalization({
     flush: async () => { calls.push('flush'); return outcomes.shift() ?? null; },
     settle: async () => { calls.push('settle'); return settle(); },
     stopped: () => stopped(calls),
+    ...(waiting ? { waiting } : {}),
     notice: (text) => notices.push(text),
   });
   return { run, calls, notices };
@@ -678,6 +691,68 @@ test('#478 a second look that judged something is believed, whatever the time', 
   assert.equal((await unreadable.run()).error, 'RELAY_STATE_UNREADABLE');
 });
 
+test('#504 the first look leaves everything behind a stuck row to the settlement; the second sends what it can', async () => {
+  const asked = [];
+  const stopped = () => false;
+  const run = annotationFlushAtFinalization({
+    flush: async (options) => { asked.push(options ?? null); return HELD(); },
+    settle: async () => { asked.push('settle'); },
+    stopped,
+    notice: () => {},
+  });
+  await run();
+  assert.deepEqual(asked, [{ rowsFirst: true }, 'settle', { shouldStop: stopped }]);
+});
+
+test('#504 a second look cut short says what is still queued, and nothing when everything went', async () => {
+  const cut = async (second, left) => {
+    const done = finalFlush([HELD(3), second], { stopped: secondLookTimeGone, waiting: () => left });
+    return [await done.run(), done.notices];
+  };
+  const said = (rows) => [`training annotation publish held: MACHINE_ROW_UNPUBLISHED (${rows})`];
+  assert.deepEqual(await cut(null, 0), [null, []], 'the last envelope went and was marked before the time was gone');
+  assert.deepEqual(await cut(null, 1), [HELD(1), said(1)], 'stopped between two envelopes: what is left is said');
+  assert.deepEqual(await cut(null, null), [HELD(3), said(3)], 'a queue that cannot be read takes nothing back');
+  assert.deepEqual(await cut(HELD(1), 2), [HELD(2), said(2)], 'one waits for its row, another was not reached');
+  const late = { error: 'FINALIZATION_DEADLINE_EXCEEDED', held: null };
+  const failed = (rows) => ({ ...late, held: { reason: 'MACHINE_ROW_UNPUBLISHED', rows } });
+  assert.deepEqual(await cut(late, 1), [failed(1), said(1)], 'every row was there and the time ran out in the middle of a publish');
+  assert.deepEqual(await cut(late, null), [failed(3), said(3)]);
+  assert.deepEqual(await cut(failed(1), 2), [failed(2), said(2)], 'the answer and the notice give one count');
+  assert.deepEqual(await cut(failed(1), null), [failed(1), said(1)], 'the last count taken');
+  const unreadable = { reason: 'AUTHORITY_UNREADABLE', rows: 0 };
+  assert.deepEqual(await cut({ error: unreadable.reason, rows: 0 }, null),
+    [{ error: unreadable.reason, rows: 3 }, ['training annotation publish held: AUTHORITY_UNREADABLE (3)']], 'a look that could not count takes no count back');
+  assert.deepEqual(await cut(late, 0), [late, []], 'the failure is the answer, and nothing stayed behind');
+  const inTime = finalFlush([HELD(3), HELD(1)], { waiting: () => assert.fail('a look that was not cut short is believed as it is') });
+  assert.deepEqual([await inTime.run(), inTime.notices], [HELD(1), said(1)]);
+});
+
+test('#504 a flush that failed after it held something back still says what it held', async () => {
+  const held = { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 1, items: ['e1'] };
+  const done = finalFlush([HELD(2), { error: 'PUBLISH_FAILED', held }]);
+  assert.deepEqual(await done.run(), { error: 'PUBLISH_FAILED', held }, 'the failure is the answer');
+  assert.deepEqual(done.notices, ['training annotation publish held: MACHINE_ROW_UNPUBLISHED (1)']);
+  const first = finalFlush([{ error: 'PUBLISH_FAILED', held: { reason: 'RELAY_ROW_ABSENT', rows: 1, items: ['e1'] } }]);
+  await first.run();
+  assert.deepEqual([first.calls, first.notices], [['flush'], ['training annotation publish held: RELAY_ROW_ABSENT (1)']]);
+});
+
+test('#504 a second look that judged nothing leaves the first look\'s word standing, and one that judged nothing held clears it', async () => {
+  const skipped = finalFlush([HELD(2), { error: 'TRAINING_MARK_FAILED', skipped: true }]);
+  await skipped.run();
+  assert.deepEqual(skipped.notices, ['training annotation publish held: MACHINE_ROW_UNPUBLISHED (2)']);
+  const clear = finalFlush([HELD(2), { error: 'PUBLISH_FAILED', held: null }]);
+  await clear.run();
+  assert.deepEqual(clear.notices, [], 'the row arrived; what failed is the publish, and its own error says so');
+});
+
+test('#504 a row the relay lost settles nothing (no machine flush sends it again) and is said', async () => {
+  const done = finalFlush([{ error: 'RELAY_ROW_ABSENT', rows: 2 }]);
+  assert.deepEqual(await done.run(), { error: 'RELAY_ROW_ABSENT', rows: 2 });
+  assert.deepEqual([done.calls, done.notices], [['flush'], ['training annotation publish held: RELAY_ROW_ABSENT (2)']]);
+});
+
 // What cannot be read cannot be judged: the authority, or the relay's saved state (is the row there?).
 for (const reason of ['AUTHORITY_UNREADABLE', 'RELAY_STATE_UNREADABLE']) {
   test(`#478 ${reason} settles nothing (nothing can be judged) and is still said`, async () => {
@@ -694,31 +769,51 @@ for (const reason of ['AUTHORITY_UNREADABLE', 'RELAY_STATE_UNREADABLE']) {
   });
 }
 
-// The same pipeline, on an authority the hold cannot read at that moment: the hold asks first, so nothing is
-// built or sent. The control is the same flush without the hold: the annotation was sendable all along. The
-// failure has to be a transient one that falls between the flush's own settlement step (it reads the authority
-// before the first pass) and the pass; a file that stays corrupt makes the flush throw in that step, before any
-// pass, exactly as on the unfixed tree, and never reaches the hold.
-test('#478 a flush whose hold cannot read the authority sends nothing', async (t) => {
-  const { dir, tc, first } = await twoRows(t, 'holdem-478-unreadable-');
+// The same pipeline, on an authority that cannot be read at that moment: the hold is told so, and nothing is built or sent.
+// The failure has to be a transient one that falls between the flush's own settlement step (it reads the authority before
+// the first pass) and the pass; a file that stays corrupt makes the flush throw in that step and never reaches the hold.
+test('#478 #504 a pass reads the authority once: the hold is told when that read failed, and the envelope is built from what the hold judged', async (t) => {
+  const { dir, tc, first, second } = await twoRows(t, 'holdem-478-unreadable-');
   await markPublished(tc, dir, first);
+  await markPublished(tc, dir, second);
   assert.equal((await tc.sealAnnotation(dir, first.evaluationId, 'explanation', SAFE_EXPLANATION)).ok, true);
-  let reads = 0;
-  const guard = annotationFlushGuard({
-    publishStopped: () => false,
-    hold: annotationHoldCheck({
-      loadAuthority: () => { reads += 1; throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' }); },
-      loadRelayRows: () => [],
-    }),
-  });
+  const authorityFile = path.join(dir, 'training', '.training-authority.json');
+  const whole = fs.readFileSync(authorityFile);
   const posted = [];
-  const executePublish = async (args) => { posted.push(bodyOf(args).trainingAnnotations.map((note) => note.evaluationId)); };
-  await pipeline.flushAnnotationPublish(dir, { gameEpoch: EPOCH, trainingControl: tc, shouldStop: guard.shouldStop, executePublish });
-  assert.deepEqual(posted, []);
-  assert.deepEqual([reads, guard.held()], [1, { reason: 'AUTHORITY_UNREADABLE', rows: 0 }]);
+  const executePublish = async (args) => { posted.push(bodyOf(args).trainingAnnotations.map((row) => row.evaluationId)); };
+  const told = [];
+  await pipeline.flushAnnotationPublish(dir, {
+    gameEpoch: EPOCH,
+    trainingControl: tc,
+    // The pass begins with the deadline: the file is unreadable from here until the hold has been asked.
+    shouldStop: () => { fs.writeFileSync(authorityFile, '{"items": '); return false; },
+    hold: (read) => {
+      told.push(read);
+      fs.writeFileSync(authorityFile, whole);
+      return annotationHoldCheck({ loadRelayRows: () => [] })(read);
+    },
+    executePublish,
+  });
+  assert.deepEqual(told, [{ auth: null, unreadable: true }]);
+  assert.deepEqual(posted, [], 'nothing went on a read that failed, although the next one would succeed');
 
-  await pipeline.flushAnnotationPublish(dir, { gameEpoch: EPOCH, trainingControl: tc, executePublish });
-  assert.deepEqual(posted, [[first.evaluationId]], 'the control: without the hold the same annotation goes');
+  // An annotation sealed after the pass's read was not judged, so it is not in that pass's envelope.
+  let passes = 0;
+  await pipeline.flushAnnotationPublish(dir, {
+    gameEpoch: EPOCH,
+    trainingControl: tc,
+    hold: () => {
+      passes += 1;
+      if (passes === 1) {
+        const auth = JSON.parse(fs.readFileSync(authorityFile, 'utf8'));
+        assert.ok(!auth.annotationQueue[second.evaluationId]);
+        sealSync(dir, second.evaluationId);
+      }
+      return null;
+    },
+    executePublish,
+  });
+  assert.deepEqual(posted, [[first.evaluationId], [second.evaluationId]]);
 });
 
 // A machine publish that the relay answered with a refusal after the publisher had recorded its attempt
@@ -798,18 +893,15 @@ function finalFlushOn({ dir, tc }, { settle, relayRows } = {}) {
   const notices = [];
   let settled = 0;
   const run = annotationFlushAtFinalization({
-    flush: async () => {
-      const guard = annotationFlushGuard({
-        publishStopped: () => false,
-        hold: annotationHoldCheck({
-          loadAuthority: () => tc.loadAuthority(dir),
-          loadRelayRows: relayRows ?? (() => relaySavedTraining(path.join(dir, 'ui-snapshot.json'))),
-        }),
+    flush: async (options) => {
+      let held = null;
+      const check = annotationHoldCheck({
+        loadRelayRows: relayRows ?? (() => relaySavedTraining(path.join(dir, 'ui-snapshot.json'))),
+        attemptRecorded: () => fs.existsSync(path.join(dir, '.publish-attempt.json')),
       });
       await pipeline.flushAnnotationPublish(dir, {
-        gameEpoch: EPOCH, trainingControl: tc, executePublish: execute, shouldStop: guard.shouldStop,
+        gameEpoch: EPOCH, trainingControl: tc, executePublish: execute, hold: (read) => { held = check(read, options); return held; },
       });
-      const held = guard.held();
       return held ? { error: held.reason, rows: held.rows } : null;
     },
     settle: () => {
@@ -896,7 +988,10 @@ test('#478 a machine row the relay took whose publisher died before saying so ho
 
 test('#478 without the relay\'s saved state the same final flush holds, and its settlement sends the row again so the annotation goes (the control)', async (t) => {
   const row = await rowTheRelayTookUnreported(t);
-  const done = finalFlushOn(row, { relayRows: () => [] });
+  // The first look finds no saved state; the relay saves one before it answers the settlement's publish.
+  let looks = 0;
+  const relayRows = () => ((looks += 1) === 1 ? [] : relaySavedTraining(path.join(row.dir, 'ui-snapshot.json')));
+  const done = finalFlushOn(row, { relayRows });
   assert.equal(await done.run(), null);
   assert.equal(done.settlements(), 1, 'the check held, and the machine flush was the settlement');
   const held = relayHolds(row.dir);
@@ -961,4 +1056,145 @@ test('#478 the same saved state does not release the hold: the settlement sends 
   assert.equal(auth.items[row.evaluation.evaluationId].status, 'published');
   assert.deepEqual([Object.keys(auth.publishQueue ?? {}).length, Object.keys(auth.annotationQueue ?? {}).length], [0, 0]);
   assert.deepEqual(done.notices, []);
+});
+
+// #504: one item held back, the others sent.
+const holdOn = (dir) => annotationHoldFor({ root: dir });
+
+async function annotatedPair(t, prefix) {
+  const { dir, tc, first, second } = await twoRows(t, prefix);
+  for (const evaluation of [first, second]) {
+    assert.equal((await tc.sealAnnotation(dir, evaluation.evaluationId, 'explanation', SAFE_EXPLANATION)).ok, true);
+  }
+  await markPublished(tc, dir, first);
+  const row = (evaluation) => tc.loadAuthority(dir).items[evaluation.evaluationId].summary;
+  const relayLists = (...rows) => fs.writeFileSync(path.join(dir, 'ui-snapshot.json'), JSON.stringify({ training: rows.map(row) }));
+  const posted = [];
+  const answers = [];
+  const notices = [];
+  const flush = () => pipeline.flushAnnotationPublish(dir, {
+    gameEpoch: EPOCH,
+    trainingControl: tc,
+    onNotice: (text) => notices.push(text),
+    hold: (read) => { const answer = holdOn(dir)(read); answers.push(answer?.reason ?? null); return answer; },
+    executePublish: async (args) => { posted.push(bodyOf(args).trainingAnnotations.map((entry) => entry.evaluationId)); },
+  });
+  return { dir, tc, first, second, relayLists, posted, answers, notices, flush };
+}
+const exactFile = ({ dir, tc }, evaluation) => path.join(
+  dir, 'training', ...annotationExactSegments(tc.loadAuthority(dir).items[evaluation.evaluationId].detailRef, 'explanation'),
+);
+
+test('#504 a stuck row keeps its own annotation queued while the other goes, and the annotation goes once the row has arrived', async (t) => {
+  const pair = await annotatedPair(t, 'holdem-504-item-');
+  const { dir, tc, first, second, posted } = pair;
+  pair.relayLists(first);
+  await pair.flush();
+  assert.deepEqual(posted, [[first.evaluationId]]);
+  assert.equal(pair.answers.at(-1), 'MACHINE_ROW_UNPUBLISHED', 'the flush ends held: not everything went');
+  const between = tc.loadAuthority(dir);
+  assert.deepEqual(Object.keys(between.annotationQueue), [second.evaluationId]);
+  assert.equal(between.items[second.evaluationId].annotations.explanation.published, false, 'what stayed behind is not marked sent');
+
+  pair.relayLists(first, second);
+  await pair.flush();
+  assert.deepEqual(posted, [[first.evaluationId], [second.evaluationId]], 'the next flush judged it again, and sent it');
+  assert.deepEqual(Object.keys(tc.loadAuthority(dir).annotationQueue), []);
+});
+
+test('#504 the canonical file of an annotation that stays behind is not asked for: the others go, and its place in the queue is kept', async (t) => {
+  const pair = await annotatedPair(t, 'holdem-504-file-');
+  const { dir, tc, first, second, posted } = pair;
+  fs.rmSync(exactFile(pair, second));
+  pair.relayLists(first);
+  await pair.flush();
+  assert.deepEqual(posted, [[first.evaluationId]]);
+  const auth = tc.loadAuthority(dir);
+  assert.deepEqual(Object.keys(auth.annotationQueue), [second.evaluationId]);
+  assert.equal(auth.items[second.evaluationId].annotations.explanation.publishFailed, undefined);
+  assert.deepEqual(pair.notices, []);
+});
+
+test('#504 a stuck row does not put off the recovery of the others, and the recovery leaves the stuck one alone', async (t) => {
+  const pair = await annotatedPair(t, 'holdem-504-recover-');
+  const { dir, tc, first, second, posted } = pair;
+  fs.rmSync(exactFile(pair, first));
+  fs.rmSync(exactFile(pair, second));
+  pair.relayLists(first);
+  await pair.flush();
+  const auth = tc.loadAuthority(dir);
+  assert.equal(auth.items[first.evaluationId].annotations.explanation.publishFailed, 'exact-file-missing', 'nothing could restore it: dropped, as ever');
+  assert.deepEqual(Object.keys(auth.annotationQueue), [second.evaluationId]);
+  assert.equal(auth.items[second.evaluationId].annotations.explanation.publishFailed, undefined);
+  assert.equal(pair.notices.length, 1);
+  assert.deepEqual(posted, []);
+});
+
+test('#504 the annotation of a row the relay lost stays behind, and every other publish goes on', async (t) => {
+  const dir = createOwnedTempDir('holdem-504-lost');
+  writeSecurityFixtures(dir, { handInProgress: { handNo: 2, holes: { p1: ['7c', '2d'] } } });
+  let relay = await startRelay(t, dir);
+  const tc = createTrainingControl();
+  const [lost, kept, late] = [0, 1, 2].map((n) => q3Evaluation(EPOCH, `d-1-preflop-${n}`));
+  const accept = (evaluation) => tc.acceptEvaluations(dir, { gameEpoch: EPOCH, owner: OWNER, handNo: 1, evaluations: [evaluation] });
+  const seal = async (evaluation) => assert.equal((await tc.sealAnnotation(dir, evaluation.evaluationId, 'explanation', SAFE_EXPLANATION)).ok, true);
+  const machine = () => pipeline.flushMachinePublish(dir, { gameEpoch: EPOCH, trainingControl: tc, executePublish: (args) => runPublisher(dir, args) });
+  await accept(lost);
+  await machine();
+  assert.equal(tc.loadAuthority(dir).items[lost.evaluationId].status, 'published');
+
+  // The saved state is removed (what the recovery from an unreadable one does), and the relay starts again without rows.
+  await relay.close();
+  fs.rmSync(path.join(dir, 'ui-snapshot.json'));
+  relay = await startRelay(t, dir);
+  await accept(kept);
+  await machine();
+  assert.deepEqual(relayHolds(dir).rows, [kept.evaluationId]);
+  await seal(lost);
+  await seal(kept);
+
+  const done = finalFlushOn({ dir, tc }, {});
+  assert.deepEqual(await done.run(), { error: 'RELAY_ROW_ABSENT', rows: 1 });
+  assert.equal(done.settlements(), 0);
+  assert.deepEqual(done.notices, ['training annotation publish held: RELAY_ROW_ABSENT (1)']);
+  const held = relayHolds(dir);
+  assert.ok(held.annotated.includes(kept.evaluationId));
+  assert.equal(held.annotated.includes(lost.evaluationId), false);
+  assert.deepEqual(Object.keys(tc.loadAuthority(dir).annotationQueue), [lost.evaluationId]);
+  assert.equal(fs.existsSync(path.join(dir, '.publish-attempt.json')), false, 'no refused attempt is left for the next publisher to meet');
+  await accept(late);
+  await machine();
+  assert.deepEqual(relayHolds(dir).rows, [kept.evaluationId, late.evaluationId], 'the next publish goes');
+});
+
+test('#504 a recorded machine attempt is settled, and its row marked, before an annotation that could go is sent past it', async (t) => {
+  const row = await rowWithRecordedMachineAttempt(t);
+  const { dir, tc } = row;
+  const other = q3Evaluation(EPOCH, 'd-1-preflop-7');
+  await tc.acceptEvaluations(dir, { gameEpoch: EPOCH, owner: OWNER, handNo: 1, evaluations: [other] });
+  // The other row is one the relay took and this side marked; the first one's attempt is still recorded.
+  const attempt = fs.readFileSync(path.join(dir, '.publish-attempt.json'));
+  fs.rmSync(path.join(dir, '.publish-attempt.json'));
+  const otherRow = tc.loadAuthority(dir).items[other.evaluationId];
+  const body = pipeline.writeTrainingEnvelope(dir, {
+    training: [otherRow.summary],
+    trainingAuthority: { expectedGameEpoch: EPOCH, items: [{ evaluationId: other.evaluationId, payloadSha256: otherRow.payloadSha256 }] },
+  }, { kind: 'machine' });
+  await runPublisher(dir, ['--from', body]);
+  await markPublished(tc, dir, other);
+  const taken = readJson(path.join(dir, 'ui-snapshot.json')).publishId;
+  const moved = JSON.parse(attempt);
+  moved.body.publishId = taken + 1;
+  fs.writeFileSync(path.join(dir, '.publish-attempt.json'), JSON.stringify(moved));
+  assert.equal((await tc.sealAnnotation(dir, other.evaluationId, 'explanation', SAFE_EXPLANATION)).ok, true);
+
+  const midGame = annotationHoldFor({ root: dir })({ auth: tc.loadAuthority(dir) });
+  assert.deepEqual(midGame, { reason: 'MACHINE_ROW_UNPUBLISHED', rows: 2, items: null });
+  const done = finalFlushOn(row, {});
+  assert.equal(await done.run(), null);
+  const auth = tc.loadAuthority(dir);
+  assert.equal(auth.items[row.evaluation.evaluationId].status, 'published', 'the machine flush marked the row its attempt carried');
+  assert.deepEqual([Object.keys(auth.publishQueue), Object.keys(auth.annotationQueue)], [[], []]);
+  const held = relayHolds(dir).annotated;
+  assert.ok(held.includes(row.evaluation.evaluationId) && held.includes(other.evaluationId));
 });

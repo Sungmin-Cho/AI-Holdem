@@ -178,7 +178,7 @@ test('S8 full: default 20-hand production session records support then study rem
     }
     // What a held annotation flush was held for: one of the closed reasons and a bounded count.
     if (record.event === 'training-annotation-held') {
-      if (['MACHINE_ROW_UNPUBLISHED', 'AUTHORITY_UNREADABLE', 'RELAY_STATE_UNREADABLE'].includes(record.reason)) row.reason = record.reason;
+      if (['MACHINE_ROW_UNPUBLISHED', 'RELAY_ROW_ABSENT', 'AUTHORITY_UNREADABLE', 'RELAY_STATE_UNREADABLE'].includes(record.reason)) row.reason = record.reason;
       if (Number.isSafeInteger(record.rows) && record.rows >= 0 && record.rows <= 100_000) row.rows = record.rows;
     }
     mainLoopEvents.push(row);
