@@ -214,9 +214,11 @@ const kept = (rows) => {
   for (const one of rows) appendTrainerRow(dir, one, { at: one.at, kind: APART_KIND });
   return readTrainerLog(dir, { kind: APART_KIND });
 };
-const small = (gapShare, over = {}) => apart({ ...over, grade: { gapShare, ...over.grade } });
+// (The question is asked on the street the spot starts on, unless the case says another.)
+const small = (gapShare, over = {}) => apart({ ...over, question: { street: 'flop', ...over.question }, grade: { gapShare, ...over.grade } });
 // A tournament spot that starts on the turn: one street of lines before it, a tree of the turn and the river.
 const prizeTurn = (gapShare, over = {}) => small(gapShare, { spot: { street: 'turn', lines: [{ street: 'flop', line: 'xx' }], tree: 'light', utility: 'icm', depth: 10, ...over.spot },
+  question: { street: 'turn' },
   versions: { tree: normalizeTreeConfig(TREE_PRESETS.light) } });
 const custom = { bet: [0.33, 1], raise: [], maxRaises: 0 };
 const apartTrends = (read, period = 'all', chart = labChart) => summarizeApart(read, { now: NOW, period, current: { chart } });
@@ -228,18 +230,20 @@ test('the flop answers in chips and the tournament answers are summed each by th
     small(0.04, { spot: { tree: 'light' }, versions: { tree: normalizeTreeConfig(FLOP_TREE_PRESETS.light) } }),
     prizeTurn(2.5),
     small(0.5, { spot: { utility: 'icm' } }),
+    // A flop spot asks on its later streets too.
+    small(0.03, { question: { street: 'turn' } }),
   ]));
-  assert.equal(said.answers, 5);
+  assert.equal(said.answers, 6);
   const { flop, tournament, retention } = said;
-  assert.deepEqual([flop.available, flop.totals.answers, flop.totals.comparable, tournament.totals.answers, tournament.totals.comparable], [true, 3, 3, 2, 2]);
-  near(flop.metrics.meanGapShare, (0.004 + 0.02 + 0.04) / 3);
+  assert.deepEqual([flop.available, flop.totals.answers, flop.totals.comparable, tournament.totals.answers, tournament.totals.comparable], [true, 4, 4, 2, 2]);
+  near(flop.metrics.meanGapShare, (0.004 + 0.02 + 0.04 + 0.03) / 4);
   near(tournament.metrics.meanGapShare, (2.5 + 0.5) / 2);
   const answered = (cells, key) => cells.filter((cell) => cell.answers > 0).map((cell) => [cell[key], cell.answers]);
-  assert.deepEqual(answered(flop.byTree, 'tree'), [['minimal', 1], ['light', 1], ['custom', 1]]);
+  assert.deepEqual(answered(flop.byTree, 'tree'), [['minimal', 2], ['light', 1], ['custom', 1]]);
   assert.deepEqual(answered(tournament.byTree, 'tree'), [['minimal', 1], ['light', 1]]);
-  assert.deepEqual(flop.byKind.filter((cell) => cell.answers > 0).map((cell) => [cell.street, cell.potType, cell.seat, cell.answers]), [['flop', 'srp', 'ip', 3]]);
+  assert.deepEqual(flop.byKind.filter((cell) => cell.answers > 0).map((cell) => [cell.street, cell.potType, cell.seat, cell.answers]), [['flop', 'srp', 'ip', 3], ['turn', 'srp', 'ip', 1]]);
   assert.deepEqual(answered(tournament.byKind, 'street'), [['flop', 1], ['turn', 1]]);
-  assert.deepEqual([flop.retention.kept, tournament.retention.kept, retention], [3, 2, { dropped: 0, lastDroppedAt: null, skippedRows: 0 }]);
+  assert.deepEqual([flop.retention.kept, tournament.retention.kept, retention], [4, 2, { dropped: 0, lastDroppedAt: null, skippedRows: 0 }]);
 });
 
 test('an answer apart is left out for the same reasons as one of the first record, and its tree is the one it names today', () => {
@@ -249,17 +253,19 @@ test('an answer apart is left out for the same reasons as one of the first recor
     // The tree a preset's name stands for is not the one the row was solved with.
     small(0.01, { versions: { tree: normalizeTreeConfig(FLOP_TREE_PRESETS.light) } }),
     // A custom tree is its own sizes, under today's rules for the rest of a tree.
-    small(0.01, { spot: { tree: 'custom' }, versions: { tree: { ...normalizeTreeConfig(custom), allinThreshold: 0.5 } } }),
+    small(0.01, { spot: { tree: 'custom' }, versions: { tree: { ...normalizeTreeConfig(custom), allInThreshold: 0.5 } } }),
     small(0.01, { spot: { edited: [true, false] } }),
     small(0.01, { grade: { comparable: false, reason: 'hand-not-possible', alternatives: null, gapShare: null }, answer: { frequency: null } }),
     small(0.01, { solve: { exploitabilityShare: 5 } }),
+    // Sizes no tree can be made of: another tree, and the other rows are summed all the same.
+    small(0.01, { spot: { tree: 'custom' }, versions: { tree: { ...normalizeTreeConfig(custom), bet: [100] } } }),
     // A row whose words no question of this build could have: counted as unreadable in its own trends.
     small(0.01, { spot: { tree: 'huge' } }),
     // Not a row of the record kept apart at all: unreadable, and of neither.
     row(),
   ]));
-  assert.equal(said.answers, 8);
-  assert.deepEqual(said.flop.totals, { answers: 7, comparable: 1, excluded: { otherVersion: 3, edited: 1, incomparable: 1, unconverged: 1 } });
+  assert.equal(said.answers, 9);
+  assert.deepEqual(said.flop.totals, { answers: 8, comparable: 1, excluded: { otherVersion: 4, edited: 1, incomparable: 1, unconverged: 1 } });
   assert.deepEqual([said.flop.retention.skippedRows, said.tournament.totals.answers, said.retention.skippedRows], [1, 0, 1]);
 });
 
@@ -271,7 +277,7 @@ test('the period is of the answers, and what the file cut off is said of the fil
   const week = apartTrends(read, '7d');
   assert.deepEqual([week.flop.totals.answers, week.flop.retention.kept, week.tournament.totals.answers], [0, 1, 1]);
   assert.equal(apartTrends(read, 'all').flop.totals.answers, 1);
-  assert.deepEqual(week.retention, { dropped: 1, lastDroppedAt: '2026-12-01T10:05:00.000Z', skippedRows: 0 });
+  assert.deepEqual(week.retention, { dropped: 1, lastDroppedAt: '2026-12-01T10:00:00.000Z', skippedRows: 0 });
   assert.deepEqual([week.flop.retention.dropped, week.tournament.retention.dropped], [0, 0]);
 });
 

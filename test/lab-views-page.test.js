@@ -910,7 +910,7 @@ test('the trainer record\'s card has the flop\'s and the tournament\'s answers e
   if (!page.svc.sent('/api/lab/trainer-history').length) { await page.controller.loadHistory(); await page.settled(); }
   const card = page.$('lab-view').querySelectorAll('.lab-history')[0];
   const titles = card.querySelectorAll('.lab-history-section');
-  assert.deepEqual(titles.map((title) => title.textContent), ['플랍 스팟(칩 EV) 답', '토너먼트($EV) 스팟 답']);
+  assert.deepEqual([...titles].map((title) => title.textContent), ['플랍 스팟(칩 EV) 답', '토너먼트($EV) 스팟 답']);
   assert.deepEqual(card.querySelectorAll('.lab-history-section-headline').length, 2);
   const text = card.textContent;
   assert.ok(text.indexOf('평균 차이 팟의 1.0%') < text.indexOf('위 추세와 섞지 않고') && text.indexOf('위 추세와 섞지 않고') < text.indexOf('플랍 스팟(칩 EV) 답'), 'the first record\'s trends, then what is kept apart');

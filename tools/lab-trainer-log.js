@@ -467,7 +467,11 @@ const COMPARED = Object.freeze({
 const APART = Object.freeze({
   format: apartRowOk, streets: STARTS, treesOf: (street) => (street === 'flop' ? [...Object.keys(FLOP_TREE_PRESETS), 'custom'] : TREE_NAMES),
   trees: Object.freeze([...Object.keys(FLOP_TREE_PRESETS), 'custom']),
-  treeNow: ({ spot, versions: { tree } }) => normalizeTreeConfig(spot.tree === 'custom' ? { bet: tree.bet, raise: tree.raise, maxRaises: tree.maxRaises } : treePreset(spot.tree, spot.street)),
+  treeNow: ({ spot, versions: { tree } }) => {
+    if (spot.tree !== 'custom') return normalizeTreeConfig(treePreset(spot.tree, spot.street));
+    // Sizes of a row that no tree of today can be made of are another tree, not a chart that cannot be read.
+    try { return normalizeTreeConfig({ bet: tree.bet, raise: tree.raise, maxRaises: tree.maxRaises }); } catch { return null; }
+  },
 });
 
 /**
