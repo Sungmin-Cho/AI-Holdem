@@ -175,8 +175,15 @@ test('the bytes a solve is given fit in what is reckoned for it: beside the mode
     const { total, resident, phases } = estimate({ threads: 1 });
     const bytes = factorsBytes(estimate.factors);
     const what = `${seats} seats, ${payouts === null ? 'chips' : 'prize money'}`;
-    assert.ok(phases.decompose + resident + bytes <= total, what);
-    assert.ok(phases.decompose + resident + 2 * bytes <= 1.1 * total, what);
+    if (payouts === null) {
+      assert.ok(phases.decompose + resident + bytes <= total, what);
+      assert.ok(phases.decompose + resident + 2 * bytes <= 1.1 * total, what);
+    } else {
+      // (#581) in prize money what the start brought is counted by itself: the factors as they came and their array, the tables' files too
+      // and the readers' copy of those
+      assert.ok(resident >= 2 * bytes + 3 * (228_600 + 19_651_352), what);
+      assert.ok(phases.decompose + resident <= total, what);
+    }
   }
 });
 

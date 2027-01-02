@@ -1338,7 +1338,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // What is read for the tab as it is now is not shown if the tab is left meanwhile.
     const mine = turn;
     const latest = () => mine === turn;
-    // (A flop decision whose hand is outside its range has no comparison: the range's node is read instead.)
+    // (A service or a flop solve started before #542 has no comparison of a hand outside its range: the range's node is read instead.)
     if (state.spot.hero) {
       // A flop's comparison made again (its view or filter changed), or refused for a hand outside the range, goes back to where
       // the user was on its tree afterwards.
@@ -1840,8 +1840,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function compareNow(latest = () => true, { views = true } = {}) {
     const hero = state.spot.hero;
     if (!hero || state.mode !== 'mine') return;
-    // A flop decision whose hand is outside its range is not compared (design 9): why is said on its own, and the range's node is
-    // read afresh in place of the comparison, which goes first.
+    // A service or a flop solve started before #542 does not compare a hand outside its range (design 9): why is said on its
+    // own, and the range's node is read afresh in place of the comparison, which goes first.
     const flop = isFlop();
     let outside = null;
     await content('/api/lab/grade', reading({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), () => enqueue(show), latest,

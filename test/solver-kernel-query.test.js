@@ -158,11 +158,13 @@ test('with shared storage (bindStorage), the queries read the arrays cfr.js read
 // madeBy): a view of a buffer that exists already makes nothing.
 const TYPED = ['Float64Array', 'Float32Array', 'Int32Array', 'Uint32Array', 'Int16Array', 'Uint16Array', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray'];
 const { ArrayBuffer: PlainBuffer, SharedArrayBuffer: SharedBuffer } = globalThis;
+// (The scorer's own: it counts the ranks of each hand it is asked in a few bytes that it lets go of at once.)
+const KEPT = TYPED.filter((name) => name !== 'Int8Array');
 // Typed arrays made by their constructors (from and of included) and by the methods that make one of their own kind
 // (slice, map, filter: they read `constructor`), and buffers made by themselves.
-function counting() {
-  const own = TYPED.map((name) => [name, globalThis[name]]);
-  const buffers = [['ArrayBuffer', PlainBuffer], ['SharedArrayBuffer', SharedBuffer]];
+function counting(kinds = TYPED) {
+  const own = kinds.map((name) => [name, globalThis[name]]);
+  const buffers = kinds.length > 1 ? [['ArrayBuffer', PlainBuffer], ['SharedArrayBuffer', SharedBuffer]] : [];
   let bytes = 0;
   for (const [name, kind] of own) {
     const counted = new Proxy(kind, { construct(target, args) {
@@ -181,8 +183,8 @@ function counting() {
     for (const [name, kind] of buffers) globalThis[name] = kind;
   } };
 }
-function typedMade(run) {
-  const count = counting();
+function typedMade(run, kinds = TYPED) {
+  const count = counting(kinds);
   try { run(); } finally { count.restore(); }
   return count.bytes();
 }
@@ -406,6 +408,78 @@ test('every query operation of a part, asked of it directly for each decision, k
         const second = typedMade(() => { again = ask(); });
         assert.equal(second - again, 0, `${label}: asked again, nothing more`);
         assert.equal(typedMade(traverse), 0, `${label}: and a traversal after them makes nothing`);
+      }
+    }
+  }
+});
+
+test('a query of a hand outside the ranges (#542) keeps no more than the counted arena and tables, and makes no vector twice', () => {
+  // The walk of one hand reads its reaches below a block's root from the query arena and the root's from the block arena,
+  // the showdown signs sit in a scratch a walk does not use, and a shard writes its entries' values into the front of a
+  // traversal's child values. So a part keeps nothing an estimate does not count. (The scorer's bytes
+  // are not counted, and after the first time only vectors are.)
+  for (const [name, description, every] of [['river', RIVER, 1], ['turn', TURN, 1], ['flop', TWICE, 7]]) {
+    const kernelSpot = prepareKernelSpot(description);
+    const { templates } = kernelSpot.templateSet;
+    const utility = chipUtility(kernelSpot);
+    const plan = planSplit(kernelSpot, { threads: 0 });
+    const { slots, entries: [entries] } = plan;
+    const n = kernelSpot.hands.map(({ c1 }) => c1.length);
+    const maxN = Math.max(...n);
+    const lazy = lazyTree(kernelSpot);
+    const found = decisionPairs(treeFor(kernelSpot, description).root, lazy.root).filter((pair, k) => k % every === 0)
+      .map(({ twin, dealt }, k) => ({ ...resolveAddress(kernelSpot, plan, lazy.addressOf(twin)), dealt, k }));
+    for (const lanes of [0, null, LANES]) {
+      for (const role of slots > 0 ? ['upper', 'shard'] : ['upper']) {
+        const label = `${name}, lanes ${lanes}, ${role}`;
+        const part = createPart({ spot: kernelSpot, utility, lanes, role, entries: role === 'shard' ? entries : [] });
+        const mine = found.filter(({ holder }) => (role === 'upper') === (holder === -1));
+        const io = [0, 1].map((pl) => ({ reach: new Float64Array(slots * n[1 - pl]), outs: new Float64Array(entries.length * n[pl]), sums: new Float64Array(slots * n[pl]) }));
+        part.begin(0);
+        const traverse = () => {
+          for (const mode of [0, 1, 2]) {
+            for (const pl of [0, 1]) {
+              if (role === 'shard') part.evaluate(pl, mode, io[pl].reach, io[pl].outs);
+              else {
+                if (slots > 0) part.topDown(pl, mode, io[pl].reach);
+                part.bottomUp(pl, mode, io[pl].sums);
+              }
+            }
+          }
+        };
+        traverse();
+        const held = [0, 1].map((pl) => new Float64Array(slots));
+        const hands = mine.map(({ player, cards }) => {
+          const out = [...kernelSpot.board, ...cards];
+          const free = [];
+          for (let card = 0; card < 52 && free.length < 2; card += 1) if (!out.includes(card)) free.push(card);
+          return { pl: player, mine: free };
+        });
+        const opps = mine.map(({ player, cards, k }) => reachFor(kernelSpot, player, cards, k));
+        const wanted = Array.from({ length: slots }, (_, slot) => slot);
+        const ask = () => {
+          let results = 0;
+          mine.forEach(({ part: address }, x) => {
+            const { pl, mine: cards } = hands[x];
+            const made = [];
+            if (role === 'shard') made.push(part.outsideFrom(address, pl, cards, opps[x]));
+            else {
+              if (slots > 0) part.topDownFrom(address, pl, opps[x], io[pl].reach);
+              made.push(part.outsideUpFrom(address, pl, cards, opps[x], held[pl]));
+            }
+            results += made.reduce((sum, out) => sum + out.byteLength, 0);
+          });
+          if (role === 'shard') for (const pl of [0, 1]) part.outsideEvaluate(pl, [hands[0].mine[0], hands[0].mine[1]], io[pl].reach, wanted, io[pl].outs);
+          return results;
+        };
+        let results = 0;
+        const first = typedMade(() => { results = ask(); }, KEPT);
+        const arena = queryArenaVectors(kernelSpot, laneChoice(templates, lanes, false), role === 'shard');
+        assert.ok(first - results <= arena * maxN * 8 + queryTableBytes(kernelSpot), `${label}: ${first - results} bytes made`);
+        let again = 0;
+        const second = typedMade(() => { again = ask(); }, ['Float64Array']);
+        assert.equal(second - again, 0, `${label}: asked again, nothing more`);
+        assert.equal(typedMade(traverse, ['Float64Array']), 0, `${label}: and a traversal after them makes nothing`);
       }
     }
   }

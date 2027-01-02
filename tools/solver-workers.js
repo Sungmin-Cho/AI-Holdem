@@ -21,7 +21,7 @@ import { SOLVER_CODE, asCoded, isObject, listOf, plainTyped, textOf, wholeTyped 
 import { ownSpot } from '../training/solver/kernel-spot.js';
 import { hotEligible, hotOf } from '../training/solver/kernel-heap.js';
 import { checkLocks, createPart } from '../training/solver/kernel.js';
-import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, exportNeed, kernelBudget, planSplit, strategyQuery, valuesQuery } from '../training/solver/kernel-split.js';
+import { canonicalPageCells, canonicalPages, createLocalSolver, createSplitSolver, estimateKernelBytes, exportNeed, kernelBudget, planSplit, strategyQuery, valuesQuery, outsideQuery } from '../training/solver/kernel-split.js';
 import { spotUtility } from '../training/solver/kernel-utility.js';
 import { hotCheck, hotCheckBytes } from './solver-hot-check.js';
 import { PROTOCOL, ownPage } from './solver-worker-thread.js';
@@ -291,6 +291,11 @@ function localSolver({ spot, internal, lanes, locks, estimate, bytes, maxBytes, 
       try { query = valuesQuery(spot, plan, address, pl, opp); } catch (error) { return Promise.reject(asCoded(error)); }
       return operate(() => local.solver.valuesBelow(query.at.address, pl, query.opp));
     },
+    outsideBelow(address, pl, mine, opp) {
+      let query;
+      try { query = outsideQuery(spot, plan, address, pl, mine, opp); } catch (error) { return Promise.reject(asCoded(error)); }
+      return operate(() => local.solver.outsideBelow(query.at.address, pl, query.mine, query.opp));
+    },
     /**
      * A copy of the storage in canonical order (tests compare checkpoints): later iterations do not change it. Refused
      * by pages() as an operation would be: end() breaks the solve below with the same failure.
@@ -528,6 +533,19 @@ async function workerSolver({ spot, plan, internal, lanes, locks, estimate, byte
         },
         values: ({ holder, address, pl, opp, actions }) => request(records[holder], 'values', 'values', { address, pl, opp })
           .then(({ answer }) => checkedValues(answer.buffers, actions, pl)),
+        outsideAt: ({ holder, address, pl, mine, opp, actions }) => request(records[holder], 'outsideAt', 'outside', { address, pl, mine, opp })
+          .then(({ answer }) => checkedOutside(answer.buffers, actions, pl)),
+        async outside({ pl, mine, reach, slots }) {
+          const lists = new Array(records.length);
+          // The traversals' vector of child values comes and goes with the query as with `eval`: its front is the answer.
+          await inTurns(records.length, (h) => {
+            const spare = spares[h][pl];
+            const count = plan.entries[h].length;
+            return request(records[h], 'outside', 'outside', { pl, mine, reach, slots, ...(spare ? { spare } : {}) }, spare ? [spare.buffer] : [])
+              .then(({ answer }) => { lists[h] = checkedOutside(answer.buffers, count * size[pl], pl, count); spares[h][pl] = lists[h]; });
+          });
+          return lists;
+        },
       };
       split = createSplitSolver({ spot, plan, upper, transport, utility: internal });
     }
@@ -596,6 +614,17 @@ async function workerSolver({ spot, plan, internal, lanes, locks, estimate, byte
     }), 'values');
   }
 
+  // A worker's answer of a hand that is not of the ranges: one vector of `length` values, each in the range a value has.
+  // `used`: the numbers at the front that are the answer.
+  function checkedOutside(buffers, length, pl, used = length) {
+    const list = listOf(buffers, 1);
+    const typed = list === null ? null : wholeTyped(list[0], 'Float64Array', length);
+    const limit = 2 * internal.bound * size[1 - pl];
+    if (!typed) throw coded('SOLVER_WORKER_FAILED', 'values of the wrong shape');
+    for (let i = 0; i < used; i += 1) if (!(Math.abs(list[0][i]) <= limit)) throw coded('SOLVER_WORKER_FAILED', 'a value is out of range');
+    return list[0];
+  }
+
   // A worker's exploitability answer: the gap (chip EV) or two gains, each value read once.
   function valueOf({ answer }) {
     const gap = answer.gap;
@@ -662,6 +691,14 @@ async function workerSolver({ spot, plan, internal, lanes, locks, estimate, byte
       const read = query.at.address;
       return operate(() => (shards ? split.valuesBelow(read, pl, query.opp)
         : request(whole, 'values', 'values', { address: read, pl, opp: query.opp }).then(({ answer }) => checkedValues(answer.buffers, query.at.actions, pl))), (value) => value);
+    },
+    /** kernel-split.js outsideBelow: a hand that is not of the ranges, checked before anything is asked of a worker. */
+    outsideBelow(address, pl, mine, opp) {
+      let query;
+      try { query = outsideQuery(spot, plan, address, pl, mine, opp); } catch (error) { return Promise.reject(asCoded(error)); }
+      const read = query.at.address;
+      return operate(() => (shards ? split.outsideBelow(read, pl, query.mine, query.opp)
+        : request(whole, 'outsideAt', 'outside', { address: read, pl, mine: query.mine, opp: query.opp }).then(({ answer }) => checkedOutside(answer.buffers, query.at.actions, pl))), (value) => value);
     },
     /**
      * A copy of the storage in canonical order. The workers keep theirs and the solve can go on. The copy is the caller's:
