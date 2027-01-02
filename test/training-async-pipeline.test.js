@@ -2355,6 +2355,22 @@ const explanationOf = (gameDir, item) => createTrainingControl().loadAuthority(g
   ?.items?.[item.evaluationId]?.annotations?.explanation ?? null;
 const authorityItems = (gameDir) => Object.values(createTrainingControl().loadAuthority(gameDir)?.items ?? {});
 
+// #648: what a solve that never became an item leaves behind, for the failure's message.
+// Codes and counts only: loop.log and loop-state.json hold the session token.
+function solveDiagnostics(gameDir, solveCalls, runError = null) {
+  const attempt = (read) => { try { return read(); } catch (error) { return `unreadable: ${error.code ?? error.message}`; } };
+  return JSON.stringify({
+    solveCalls,
+    runError,
+    pending: attempt(() => createTrainingControl().loadAuthority(gameDir)?.pending ?? null),
+    solveTasks: attempt(() => Object.keys(createTrainingControl().loadAuthority(gameDir)?.solveTasks ?? {})),
+    halt: attempt(() => readJson(path.join(gameDir, 'loop-state.json')).halt?.code ?? null),
+    deferred: attempt(() => readJson(path.join(gameDir, 'loop-state.json')).trainingDeferredHands ?? null),
+    log: attempt(() => fs.readFileSync(path.join(gameDir, 'loop.log'), 'utf8').trim().split('\n').slice(-12)
+      .map((line) => attempt(() => { const { event, code, causeCode } = JSON.parse(line); return [event, code, causeCode].filter(Boolean).join(':'); }))),
+  });
+}
+
 test('R1: a pause lets only the running explanation finish; hands waiting on the lock explain after resume', { timeout: 120_000 }, async (t) => {
   const gameDir = tmpGame();
   const explainCalls = [];
@@ -3022,12 +3038,49 @@ test('an accepted solve runs its hand once more so the solved decision gets expl
   t.after(() => loop.requestStop().catch(() => {}));
   await loop.bootstrap({ ai: 1, mode: 'cash-training', stackBb: 100, blinds: '50/100', hands: 5, opponentRuntime: 'policy' });
   putUserOnTheButton(gameDir);
-  await playUntil(loop, gameDir, { until: () => solveCalls.length >= 1, timeoutMs: 40_000 });
+  let runError = null;
+  const { running } = await playUntil(loop, gameDir, { until: () => solveCalls.length >= 1, timeoutMs: 40_000, observeRun: true })
+    .catch((error) => assert.fail(`${error.message}: ${solveDiagnostics(gameDir, solveCalls)}`));
+  running.catch((error) => { runError = error.code ?? error.message; });
+  await new Promise((resolve) => setImmediate(resolve));
+  // playUntil also returns on a halted or ended run: say so before waiting for the solve.
+  assert.deepEqual([readJson(path.join(gameDir, 'loop-state.json')).halt?.code ?? null, runError], [null, null],
+    `the game halted or its run ended: ${solveDiagnostics(gameDir, solveCalls, runError)}`);
+  assert.ok(solveCalls.length >= 1, `no solve was called: ${solveDiagnostics(gameDir, solveCalls)}`);
   const decisionId = solveCalls[0];
-  const solved = await waitFor(() => authorityItems(gameDir).find((item) => item.decisionId === decisionId), 'the solve was not accepted', 15_000);
+  const solved = await waitFor(() => authorityItems(gameDir).find((item) => item.decisionId === decisionId), 'the solve was not accepted', 15_000)
+    .catch((error) => assert.fail(`${error.message}: ${solveDiagnostics(gameDir, solveCalls, runError)}`));
   await waitFor(() => explanationOf(gameDir, solved)?.status === 'ready', 'the solved decision was never explained', 15_000);
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(solveCalls.filter((id) => id === decisionId).length, 1, 'the rerun does not solve again');
+  await loop.requestStop().catch(() => {});
+});
+
+test('#648 an evaluation refused for a proof file it cannot read says which code in the loop log', { timeout: 120_000 }, async (t) => {
+  const gameDir = tmpGame();
+  const logs = [];
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', (file, ...rest) => {
+    if (path.basename(String(file)) === 'state.json' && new Error().stack.includes('verifyEvaluationAssistance')) {
+      throw Object.assign(new Error('held by another program'), { code: 'EBUSY' });
+    }
+    return open(file, ...rest);
+  });
+  const loop = createGameLoop({
+    gameDir,
+    resolver: async () => ({ player: null, upper: null, notices: [] }),
+    opts: {
+      port: 0, waitMs: 40, opponentRuntime: 'policy', trainingEnabled: true,
+      training: { evaluate: makeEvaluate(), explain: makeExplain() },
+      log: (record) => logs.push(record),
+    },
+  });
+  t.after(() => loop.requestStop().catch(() => {}));
+  await loop.bootstrap({ ai: 1, mode: 'cash-training', stackBb: 100, blinds: '50/100', hands: 5, opponentRuntime: 'policy' });
+  putUserOnTheButton(gameDir);
+  const refused = () => logs.find((record) => record.event === 'training-error');
+  await playUntil(loop, gameDir, { until: () => refused() !== undefined, timeoutMs: 40_000 });
+  assert.deepEqual([refused()?.code, refused()?.causeCode], ['ASSISTANCE_INVALID', 'EBUSY']);
   await loop.requestStop().catch(() => {});
 });
 

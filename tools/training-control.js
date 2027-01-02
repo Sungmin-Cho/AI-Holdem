@@ -38,6 +38,7 @@ import {
   appendJsonl,
   ensureDir,
   openContained,
+  openContainedSettled,
   readJsonl,
   readJsonSecure,
   syncDirectory,
@@ -1420,7 +1421,7 @@ function collectRecords({ lastHand, handsDir }) {
   return [...byHand.values()].sort((a, b) => a.handNo - b.handNo);
 }
 
-function recordPendingUnlocked(auth, decisionId, { handNo, reason, adapterId } = {}) {
+function recordPendingUnlocked(auth, decisionId, { handNo, reason, causeCode, adapterId } = {}) {
   const existing = auth.pending[decisionId];
   const entry = {
     handNo,
@@ -1430,6 +1431,7 @@ function recordPendingUnlocked(auth, decisionId, { handNo, reason, adapterId } =
   };
   const keepAdapter = adapterId ?? existing?.adapterId;
   if (keepAdapter) entry.adapterId = keepAdapter;
+  if (causeCode) entry.causeCode = causeCode;
   auth.pending[decisionId] = entry;
   return auth.pending[decisionId];
 }
@@ -1534,10 +1536,10 @@ function verifyReferenceEvaluation(sessionDir, evaluation, handNo, gameEpoch, so
   }
   if (!sameReferenceSource(source, evaluation.source)) throw coded('REFERENCE_SOURCE_CONFLICT', 'Evaluation source differs from session');
   let record;
-  try { record = JSON.parse(openContained(sessionDir, ['hands', `hand-${String(handNo).padStart(4,'0')}.json`], { maxBytes: SECURITY_READ_MAX_BYTES }).toString('utf8')); }
+  try { record = JSON.parse(openContainedSettled(sessionDir, ['hands', `hand-${String(handNo).padStart(4,'0')}.json`], { maxBytes: SECURITY_READ_MAX_BYTES }).toString('utf8')); }
   catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    const state = JSON.parse(openContained(sessionDir, ['state.json'], { maxBytes: SECURITY_READ_MAX_BYTES }).toString('utf8'));
+    const state = JSON.parse(openContainedSettled(sessionDir, ['state.json'], { maxBytes: SECURITY_READ_MAX_BYTES }).toString('utf8'));
     if (state.lastHand?.handNo === handNo) record = state.lastHand;
   }
   const snapshots = (record?.decisions ?? []).filter(s => s.actorId === 'user' && s.decisionId === evaluation.decisionId);
@@ -1867,14 +1869,14 @@ export function createTrainingControl({ storeDir, io } = {}) {
     });
   }
 
-  async function recordPending(sessionDir, decisionId, { handNo, reason, gameEpoch, owner, adapterId } = {}) {
+  async function recordPending(sessionDir, decisionId, { handNo, reason, causeCode, gameEpoch, owner, adapterId } = {}) {
     return withLock(sessionDir, () => {
       let auth = loadAuthorityUnlocked(sessionDir);
       if (!auth) auth = emptyAuth({ gameEpoch: gameEpoch ?? null, owner: owner ?? null });
       // Same authority, same rule. Omitting the owner is not a way past it:
       // once an authority is owned, a writer has to say who it is.
       assertOwner(auth, owner ?? null);
-      const entry = recordPendingUnlocked(auth, decisionId, { handNo, reason, adapterId });
+      const entry = recordPendingUnlocked(auth, decisionId, { handNo, reason, causeCode, adapterId });
       persistAuth(sessionDir, auth);
       return entry;
     });

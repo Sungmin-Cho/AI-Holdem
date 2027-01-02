@@ -1,4 +1,4 @@
-import { openContained } from './training-store.js';
+import { openContainedSettled } from './training-store.js';
 import {checkDealBiasResume,dealSelectionFields,dealSelectionError} from '../shared/deal-selection.js';
 import { decisionAssistance, projectAssistance, assistanceError } from '../shared/assistance.js';
 import { observationHash, exposureIdentity } from '../shared/decision-observation.js';
@@ -28,12 +28,15 @@ export function verifyDecisionAssistance(record, snapshot, { gameEpoch, source, 
   }
   return expected;
 }
+// The refusal keeps the code of what could not be read (#648): a code only, never a path or the file's content.
+const unreadable = (cause) => Object.assign(assistanceError(), { causeCode: cause?.code ?? 'INVALID_JSON' });
+
 export function verifyEvaluationAssistance(sessionDir, evaluation, handNo, gameEpoch) {
   let record, state;
-  try { state=JSON.parse(openContained(sessionDir,['state.json'],{maxBytes:2*1024*1024})); }
-  catch(error) { if(error.code!=='ENOENT') throw assistanceError(); }
-  try { record=JSON.parse(openContained(sessionDir,['hands',`hand-${String(handNo).padStart(4,'0')}.json`],{maxBytes:2*1024*1024})); }
-  catch(error) { if(error.code!=='ENOENT') throw assistanceError(); record=state?.lastHand && state.lastHand.handNo===handNo?state.lastHand:null; }
+  try { state=JSON.parse(openContainedSettled(sessionDir,['state.json'],{maxBytes:2*1024*1024})); }
+  catch(error) { if(error.code!=='ENOENT') throw unreadable(error); }
+  try { record=JSON.parse(openContainedSettled(sessionDir,['hands',`hand-${String(handNo).padStart(4,'0')}.json`],{maxBytes:2*1024*1024})); }
+  catch(error) { if(error.code!=='ENOENT') throw unreadable(error); record=state?.lastHand && state.lastHand.handNo===handNo?state.lastHand:null; }
   const rows=(record?.decisions??[]).filter(row=>row.actorId==='user'&&row.decisionId===evaluation.decisionId);
   const dealRequired=state?.config?.dealSelectionContractVersion!=null || state?.config?.dealBias!=null
     || record?.dealSelectionContractVersion!=null || record?.dealSelection!=null
