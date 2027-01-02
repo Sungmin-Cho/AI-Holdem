@@ -16,14 +16,14 @@ import { THREEWAY_SCHEMA_VERSION, THREEWAY_SIDE_POT_VERSION, normalizeThreewaySp
 export const THREEWAY_DEADLINES = Object.freeze({ flop: 1_800_000, turn: 300_000, river: 300_000 });
 
 /**
- * The least an end takes one thread, per hand of the three ranges together: ns, by street. Two fifths of the least there was in any
- * solve measured before the sums of issue 548, which took 0.49 of the time of those before where they gained most (a river of three full
- * ranges); to be measured again with the sizes. It decides nothing about what is taken: only the least time that is said of a size that is not.
+ * The least an end takes one thread, per hand of the three ranges together: ns, by street. Nine tenths of the least there was in any solve
+ * that was measured, for the boards that were not. It decides nothing about what is taken: only the least time that is said of a size that is not.
  */
-export const THREEWAY_FASTEST = Object.freeze({ flop: 25, turn: 20, river: 25 });
+export const THREEWAY_FASTEST = Object.freeze({ flop: 33, turn: 28, river: 35 });
 const size = (maxEnds, hands, nanos, iterations, measured = true) => Object.freeze({ maxEnds, maxWork: maxEnds * hands, nanos, iterations, measured });
 /**
- * By street and tree, the sizes in rising order; a spot belongs to the first with room for its ends and its hands.
+ * By street and tree, the sizes: a spot belongs to the first with room for its ends and its hands. None has less room for ends than the one
+ * before it; one with more ends may have been solved for so many fewer hands that it has less room for both together (the medium flop below).
  *   maxEnds     the ends of the trees that were solved for it
  *   maxWork     the most of ends times the hands of the three ranges together, over the solves of such a tree (`size` takes the hands)
  *   nanos       what an end takes one thread, per hand of the three ranges together: the most of its spots, and 5 % more
@@ -31,26 +31,52 @@ const size = (maxEnds, hands, nanos, iterations, measured = true) => Object.free
  *   measured    false: its spots did not come to 0.5 % of the pot in the time meant for them, and are refused. What is said of
  *               them is a least: `nanos` is that of the street. `iterations`, the fewest that one of them did, is not said: ranges
  *               that are nearly one hand each take fewer
+ * Three things were settled after the numbers were seen, and not as the rules written down before them say:
+ *   - The medium flop of 688,563 ends is two sizes, by the hands. Two spots were solved: 962 hands, on 2s3s4s, were at 0.5 % of the
+ *     pot after 1,020 s and took 160 iterations to 0.3 %; 1,388 hands were there after 703 s, in 80. As one size it would be said to take 1,388 hands
+ *     160 iterations, 2,152 s, and what was solved in 703 s would be refused by the deadline. For a board as slow as the first with up to 1,388 hands
+ *     nothing was measured. Worked out, not measured: 1,020 s x 1,388 / 962 is about 1,470 s, within the 1,500 meant for it and the deadline of 1,800.
+ *   - Rivers on which everybody ties are left out of `nanos`: a royal flush on the board takes 546 ns, four deuces and an ace 243, any other
+ *     river 40 to 102. With them every medium river would be said to take about ten times what it does. What is said of those two is
+ *     short by as much; no spot is refused or taken for it, as a river is far from its deadline.
  */
 export const THREEWAY_CLASSES = Object.freeze({
   flop: Object.freeze({
-    small: Object.freeze([size(73_062, 1523, 89, 20), size(73_062, 3528, 125, 20), size(547_143, 1388, THREEWAY_FASTEST.flop, 74, false)]),
-    medium: Object.freeze([size(73_062, 1523, 89, 20), size(73_062, 3528, 125, 20)]),
+    small: Object.freeze([size(73_062, 1523, 68, 20), size(73_062, 3528, 64, 20), size(547_143, 1388, 42, 120)]),
+    medium: Object.freeze([size(73_062, 1523, 68, 20), size(73_062, 3528, 64, 20), size(688_563, 962, 45, 160), size(688_563, 1388, 43, 80)]),
     large: Object.freeze([]),
   }),
   turn: Object.freeze({
-    small: Object.freeze([size(5385, 1346, 80, 80), size(11_433, 1506, 72, 120), size(11_433, 3384, 81, 120)]),
-    medium: Object.freeze([size(7407, 1346, 80, 80), size(41_532, 1506, 70, 160)]),
-    large: Object.freeze([size(7407, 1346, 81, 60), size(36_813, 1420, 78, 160), size(47_898, 1346, THREEWAY_FASTEST.turn, 120, false)]),
+    small: Object.freeze([size(5385, 1346, 62, 80), size(11_433, 1506, 78, 120), size(11_433, 3384, 39, 120)]),
+    medium: Object.freeze([size(7407, 1346, 50, 80), size(41_532, 1506, 41, 160)]),
+    large: Object.freeze([size(7407, 1346, 53, 60), size(36_813, 1506, 50, 180), size(47_898, 1346, 39, 180)]),
   }),
   river: Object.freeze({
-    small: Object.freeze([size(19, 1325, 133, 40), size(31, 1325, 101, 80), size(31, 3243, 137, 60)]),
-    medium: Object.freeze([size(13, 1325, 133, 40), size(73, 1325, 90, 140), size(73, 3243, 108, 100)]),
-    large: Object.freeze([size(13, 1325, 133, 40), size(97, 1325, 89, 100), size(181, 1479, 84, 120), size(181, 2357, 68, 120), size(181, 3243, THREEWAY_FASTEST.river, 120, false)]),
+    small: Object.freeze([size(19, 1325, 102, 40), size(31, 1325, 74, 80), size(31, 3243, 72, 60)]),
+    medium: Object.freeze([size(13, 1325, 102, 40), size(73, 3243, 61, 100)]),
+    large: Object.freeze([size(13, 1325, 102, 40), size(97, 1325, 59, 100), size(181, 3243, 58, 120)]),
+  }),
+  // The same of the spots whose side pot is played for (threeway-spot.js version 2): an end with two pots takes longer.
+  sidePots: Object.freeze({
+    flop: Object.freeze({
+      small: Object.freeze([size(101_286, 1388, 61, 20), size(101_286, 3528, 79, 20), size(436_156, 1388, 63, 40)]),
+      medium: Object.freeze([size(129_510, 1388, 66, 20), size(129_510, 3528, 76, 20), size(327_474, 1388, 66, 20)]),
+      large: Object.freeze([]),
+    }),
+    turn: Object.freeze({
+      small: Object.freeze([size(11_433, 1506, 49, 140), size(11_433, 3384, 42, 120)]),
+      medium: Object.freeze([size(21_666, 1346, 43, 120), size(42_684, 1506, 43, 160)]),
+      large: Object.freeze([size(23_935, 1346, 47, 100), size(47_851, 1506, 51, 160)]),
+    }),
+    river: Object.freeze({
+      small: Object.freeze([size(31, 3243, 84, 80)]),
+      medium: Object.freeze([size(73, 3243, 79, 200)]),
+      large: Object.freeze([size(181, 3243, 65, 140)]),
+    }),
   }),
 });
 /** How many times faster two to five workers are than one; more count as five. A river is solved by one. */
-export const THREEWAY_SPEEDUP = Object.freeze({ flop: Object.freeze([1, 1.78, 2.58, 3.16, 3.75]), turn: Object.freeze([1, 1.84, 2.72, 3.53, 3.97]), river: Object.freeze([1]) });
+export const THREEWAY_SPEEDUP = Object.freeze({ flop: Object.freeze([1, 1.74, 2.52, 3.1, 3.71]), turn: Object.freeze([1, 1.92, 2.81, 3.57, 3.92]), river: Object.freeze([1]) });
 /**
  * How much longer an iteration is in a tournament spot than the chip times above say, by street: what is below a fold counts too, and who
  * wins it. Those times are of the sums before issue 548; with the sums since, a tournament spot takes up to 1.9 times what the chip spot
@@ -59,7 +85,7 @@ export const THREEWAY_SPEEDUP = Object.freeze({ flop: Object.freeze([1, 1.78, 2.
  * number until this was measured: a river lasts seconds, and turns would have been refused for it. On a river that everybody ties on it is
  * 3 times. It says whether a solve may start; what ends one that takes longer is its deadline.
  */
-export const THREEWAY_ICM_FACTOR = Object.freeze({ flop: 2.2, turn: 2.2, river: 2.4 });
+export const THREEWAY_ICM_FACTOR = Object.freeze({ flop: 2.6, turn: 2.2, river: 2.4, sidePots: Object.freeze({ flop: 2.3, turn: 2.3, river: 2.4 }) });
 /** The gains are looked at every twentieth iteration: six traversals, and one iteration's work again. */
 const CHECKED = 1.16;
 
@@ -68,9 +94,10 @@ function coded(code, message) {
   error.code = code;
   return error;
 }
-// The sizes of a tree. What was measured are spots without a side pot (threeway-spot.js version 1). An end with one takes longer, so a spot of
-// version 2 is of none of those sizes, whatever its ends and hands: its own would stand under `sidePots`, and there are none yet.
+// The sizes of a tree. A spot whose side pot is played for (threeway-spot.js version 2) is of none of the sizes of those without one, whatever its
+// ends and hands: its own stand under `sidePots`.
 const sizesOf = (classes, { street, tree, sidePots = false }) => (sidePots ? classes.sidePots : classes)?.[street]?.[tree] ?? [];
+const icmFactor = ({ street, sidePots = false }) => (sidePots ? THREEWAY_ICM_FACTOR.sidePots : THREEWAY_ICM_FACTOR)[street];
 const speedup = (street, threads) => THREEWAY_SPEEDUP[street][Math.min(threads, THREEWAY_SPEEDUP[street].length) - 1];
 
 /** The size a spot belongs to, or null: { maxEnds, maxWork, nanos, iterations, measured }. `hands`: of the three ranges together; `sidePots`: threeway-spot.js. */
@@ -90,9 +117,7 @@ export function threewayMostEnds({ street, tree, sidePots }, classes = THREEWAY_
 
 /** How many hands the three ranges may have together for a tree of this name with so many ends; 0: the lab does not solve it. */
 export function threewayHands({ street, tree, sidePots, ends }, classes = THREEWAY_CLASSES) {
-  // Each size has room for more than the one before it.
-  const last = sizesOf(classes, { street, tree, sidePots }).findLast(({ maxEnds, measured }) => measured === true && ends <= maxEnds);
-  return last === undefined ? 0 : Math.floor(last.maxWork / ends);
+  return sizesOf(classes, { street, tree, sidePots }).reduce((most, { maxEnds, maxWork, measured }) => (measured === true && ends <= maxEnds ? Math.max(most, Math.floor(maxWork / ends)) : most), 0);
 }
 
 /**
@@ -130,9 +155,16 @@ export function threewayPlan(asked, classes = THREEWAY_CLASSES) {
 const takes = (all, some = []) => Object.freeze({ all: Object.freeze(all), some: Object.freeze(some) });
 const EVERY_DEPTH = [5, 10, 20, 40, 60, 100, 150, 200];
 export const THREEWAY_TAKES = Object.freeze({
-  flop: Object.freeze({ small: takes([5], [10]), medium: takes([5], [10]), large: takes([]) }),
-  turn: Object.freeze({ small: takes([...EVERY_DEPTH]), medium: takes([...EVERY_DEPTH]), large: takes([5, 10, 20], [40, 60]) }),
+  flop: Object.freeze({ small: takes([5, 10], [20]), medium: takes([5, 10], [20]), large: takes([]) }),
+  turn: Object.freeze({ small: takes([...EVERY_DEPTH]), medium: takes([...EVERY_DEPTH]), large: takes([5, 10, 20], [40, 60, 100]) }),
   river: Object.freeze({ small: takes([...EVERY_DEPTH]), medium: takes([...EVERY_DEPTH]), large: takes([...EVERY_DEPTH]) }),
+  // The same of spots that are played for a side pot, by the smallest of the three starting stacks, whatever the two others are: which of those
+  // above it there are decides too, so that few flops are taken at every one. (Above, a spot whose side pot is left out counts as taken.)
+  sidePots: Object.freeze({
+    flop: Object.freeze({ small: takes([], [5, 10]), medium: takes([], [5]), large: takes([]) }),
+    turn: Object.freeze({ small: takes([...EVERY_DEPTH]), medium: takes([...EVERY_DEPTH]), large: takes([5], [10, 20, 40, 60]) }),
+    river: Object.freeze({ small: takes([...EVERY_DEPTH]), medium: takes([...EVERY_DEPTH]), large: takes([...EVERY_DEPTH]) }),
+  }),
 });
 
 /**
@@ -148,7 +180,7 @@ export function threewayEstimate(spot, { threads }, classes = THREEWAY_CLASSES) 
   const shape = { street, tree: spot.tree, sidePots: spot.sidePots, ends: layout.ends, hands };
   const taken = threewayTaken(shape, classes);
   const { nanos, iterations } = threewayClass(shape, classes) ?? { nanos: THREEWAY_FASTEST[street] };
-  const perIterationMs = (layout.ends * hands * nanos) / speedup(street, threads) / 1e6 * (taken && spot.utility !== null ? THREEWAY_ICM_FACTOR[street] : 1);
+  const perIterationMs = (layout.ends * hands * nanos) / speedup(street, threads) / 1e6 * (taken && spot.utility !== null ? icmFactor(shape) : 1);
   const estimate = { decisions: layout.decisionInstances, ends: layout.ends, hands, cells: layout.cells, bytes: estimateThreewayBytes(spot, { threads }).total,
     perIterationMs, solveMs: taken ? perIterationMs * iterations * CHECKED : perIterationMs, solveBound: taken ? 'about' : 'at-least' };
   for (const key of ['decisions', 'ends', 'hands', 'cells', 'bytes', 'perIterationMs', 'solveMs']) {

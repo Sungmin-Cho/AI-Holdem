@@ -5,6 +5,7 @@ import { HAND_CLASSES, cardInt, cardStr } from '../../shared/poker-eval.js';
 import { chartForKey } from '../../training/ranges/charts-v3.js';
 import { NODE } from '../../training/solver/kernel-base.js';
 import { rangeFromFrequencies, rangeHands } from '../../training/solver/ranges.js';
+import { THREEWAY_CLASSES, THREEWAY_DEADLINES, THREEWAY_ICM_FACTOR, THREEWAY_SPEEDUP } from '../../training/solver/threeway-limits.js';
 import { STREETS } from '../../training/solver/tree.js';
 
 /** Three stacks of the same size. */
@@ -137,16 +138,30 @@ export function random(seed) {
 
 export const boardOn = (street) => ['Ks', '9d', '4c', '7h', '2s'].slice(0, 3 + STREETS.indexOf(street));
 
+/**
+ * How long a request about a solve may take, in ms: six iterations of work on one thread and a minute, of the largest spot of every size that is taken, in chips
+ * and, where a tournament spot of that size may start (on the most workers it is done by its deadline), in prize money.
+ */
+export function threewayRounds() {
+  return [[THREEWAY_CLASSES, THREEWAY_ICM_FACTOR], [THREEWAY_CLASSES.sidePots, THREEWAY_ICM_FACTOR.sidePots]].flatMap(([classes, factors]) => Object.keys(THREEWAY_DEADLINES).flatMap((street) => (
+    Object.values(classes[street]).flat().filter(({ measured }) => measured).flatMap(({ maxWork, nanos, iterations }) => {
+      const once = (maxWork * nanos) / 1e6;
+      const prizes = (once * factors[street] * iterations * 1.16) / THREEWAY_SPEEDUP[street].at(-1) <= THREEWAY_DEADLINES[street];
+      return [once, ...(prizes ? [once * factors[street]] : [])].map((ms) => ms * 6 + 60_000);
+    }))));
+}
+
 // The spots that were measured (test/fixtures/solver-threeway-measured.json): single-raised pots of the v3 charts.
 const POTS = { co: 'co-btn-6', utg: 'utg-btn-6', btn: 'btn-sb-6' };
 const BOARD = 'Ks9d4c7h2s';
 /**
  * The spot of a measured row { trio, street, tree, depth, icm }. `trio` says who opened and who called (the big blind called too), at a
  * table of how many, as 'co-btn-6' or the short names above, with '+1' or '+2' behind it if the last one or two of the three have
- * every hand, or 'all' if each has; and the board after an @, if it is not the one above. `depth` is the starting stack of a pot of 9 (2.5 each and 1.5 dead), or 'behind/pot'. In a tournament three more
- * seats are at the table.
+ * every hand, or 'all' if each has; and the board after an @, if it is not the one above. `depth` is the starting stack of a pot of 9 (2.5 each and 1.5 dead), or 'behind/pot'.
+ * With `starts` instead, the three starting stacks in the order they act, and the `pot` (2.5 of each in it), it is a spot whose side pot is
+ * played for. In a tournament three more seats are at the table.
  */
-export function measuredSpec({ trio, street, tree, depth, icm }) {
+export function measuredSpec({ trio, street, tree, depth, icm, starts = null, pot: pots = null }) {
   const [named, cards = BOARD] = trio.split('@');
   const [who, more = '0'] = named.split('+');
   const board = cards.match(/../g).slice(0, { flop: 3, turn: 4, river: 5 }[street]);
@@ -156,13 +171,14 @@ export function measuredSpec({ trio, street, tree, depth, icm }) {
   const opener = range(`${opens}-rfi`, 'raise');
   const caller = range(`${calls}-vs-${opens}-open`, 'call');
   const bb = range(`bb-vs-${opens}-open`, 'call');
-  const [size, given] = depth.split('/').map(Number);
+  const [size, given] = starts === null ? depth.split('/').map(Number) : [0, pots];
   const pot = given ?? 9;
   const behind = given === undefined ? size - 2.5 : size;
   // What each of the three has put in; the rest of the pot is a folded blind and the ante.
   const paid = pot < 7.5 ? 2 : 2.5;
   const dead = Math.round((pot - 3 * paid) * 10_000) / 10_000;
-  const utility = { kind: 'icm', stacks: [behind, behind, behind, 15, 32, 7], starts: [behind + paid, behind + paid, behind + paid, 15 + dead, 32, 7], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
-  return { schemaVersion: 1, kind: 'threeway', street, board, pot, stacks: [behind, behind, behind],
+  const stacks = starts === null ? even(behind) : starts.map((start) => start - paid);
+  const utility = { kind: 'icm', stacks: [...stacks, 15, 32, 7], starts: [...stacks.map((stack) => stack + paid), 15 + dead, 32, 7], payouts: [5000, 3000, 2000], seats: [0, 1, 2] };
+  return { ...(starts === null ? { schemaVersion: 1 } : { schemaVersion: 2, sidePot: 'exact' }), kind: 'threeway', street, board, pot, stacks,
     ranges: (calls === 'sb' ? [caller, bb, opener] : [bb, opener, caller]).map((one, p) => (p < 3 - Number(more) ? one : every)), tree, line: null, observed: null, ...(icm ? { utility } : {}) };
 }

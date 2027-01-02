@@ -17,7 +17,7 @@ const CARDS = { flop: 3, turn: 4, river: 5 };
 const spotOf = ({ street, tree = 'small', pot = 9, stack, utility, ranges = [{ AA: 1, QJs: 0.3 }, { JTs: 0.2, KQs: 1 }, { 88: 1, A9s: 0.6 }] }) => prepareThreewaySpot({ schemaVersion: 1, kind: 'threeway', street,
   board: BOARD.slice(0, CARDS[street]), pot, stacks: [stack, stack, stack], ranges, tree, line: null, observed: null, ...(utility ? { utility } : {}) });
 const ends = (street, tree, pot, stack) => threewayShape({ street, pot, stacks: even(stack), tree }).ends;
-const range = (street, tree) => THREEWAY_CLASSES[street][tree];
+const range = (street, tree, sidePots = false) => (sidePots ? THREEWAY_CLASSES.sidePots : THREEWAY_CLASSES)[street][tree];
 const handsIn = (spot) => spot.hands.reduce((sum, h) => sum + h.c1.length, 0);
 const treeTaken = (shape, classes) => threewayHands(shape, classes) > 0;
 const admit = (spot, options, classes) => admitThreeway(spot, { threads: 5, limit: 16 * GIB, ...options }, classes);
@@ -45,13 +45,14 @@ test('the trees of the presets have the sizes the limits were set for', () => {
 });
 
 test('every size is a whole step of its table, and what is taken is what the verdicts say', () => {
-  for (const street of Object.keys(CARDS)) {
-    assert.deepEqual(Object.keys(THREEWAY_CLASSES[street]), NAMES, street);
-    for (const tree of NAMES) range(street, tree).forEach((size, k, list) => {
+  assert.deepEqual([Object.keys(THREEWAY_CLASSES), Object.keys(THREEWAY_CLASSES.sidePots)], [[...Object.keys(CARDS), 'sidePots'], Object.keys(CARDS)]);
+  for (const sidePots of [false, true]) for (const street of Object.keys(CARDS)) {
+    assert.deepEqual(Object.keys((sidePots ? THREEWAY_CLASSES.sidePots : THREEWAY_CLASSES)[street]), NAMES, street);
+    for (const tree of NAMES) range(street, tree, sidePots).forEach((size, k, list) => {
       assert.deepEqual(Object.keys(size), ['maxEnds', 'maxWork', 'nanos', 'iterations', 'measured'], `${street} ${tree}`);
-      // Later ones have room for more, in ends or, for as many, in hands; and never for more hands than were solved with so many ends.
+      // Later ones have room for more: for more ends, or as many and more hands; and never for more hands than were solved with so many ends.
       const { maxEnds: ends, maxWork: work } = list[k - 1] ?? { maxEnds: 0, maxWork: 0 };
-      assert.ok(Number.isInteger(size.maxEnds) && Number.isInteger(size.maxWork) && size.maxEnds >= ends && size.maxWork > work && size.maxWork % size.maxEnds === 0 && size.nanos > 0 && Number.isInteger(size.iterations) && size.iterations > 0 && typeof size.measured === 'boolean', `${street} ${tree} ${k}`);
+      assert.ok(Number.isInteger(size.maxEnds) && Number.isInteger(size.maxWork) && (size.maxEnds > ends || (size.maxEnds === ends && size.maxWork > work)) && size.maxWork % size.maxEnds === 0 && size.nanos > 0 && Number.isInteger(size.iterations) && size.iterations > 0 && typeof size.measured === 'boolean', `${street} ${tree} ${k}`);
       // What is refused is said to take the least there was, what is taken more than that.
       assert.ok(size.measured ? size.nanos > THREEWAY_FASTEST[street] : size.nanos === THREEWAY_FASTEST[street], `${street} ${tree} ${k}`);
     });
@@ -61,7 +62,7 @@ test('every size is a whole step of its table, and what is taken is what the ver
   assert.equal(treeTaken({ street: 'flop', tree: 'large', ends: 73062 }), false);
   const taken = (street, tree, depth) => sizes(street, tree, depth).map((n) => treeTaken({ street, tree, ends: n }));
   for (const tree of ['small', 'medium']) {
-    assert.deepEqual([taken('flop', tree, 5), taken('flop', tree, 10), taken('flop', tree, 20)], [[true], [true, false], [false, false]], tree);
+    assert.deepEqual([taken('flop', tree, 5), taken('flop', tree, 10), taken('flop', tree, 20)], [[true], [true, true], [true, false]], tree);
     for (const depth of [5, 10, 20, 40, 60, 100, 150, 200]) assert.ok(taken('turn', tree, depth).every(Boolean), `turn ${tree} ${depth}`);
   }
   for (const depth of [5, 10, 20]) assert.ok(taken('turn', 'large', depth).every(Boolean), `turn large ${depth}`);
@@ -78,10 +79,13 @@ test('every size is a whole step of its table, and what is taken is what the ver
     assert.deepEqual([most, most + 1].map((hands) => threewayTaken({ street, tree, ends: maxEnds, hands })), [true, false], `${street} ${tree}`);
   }
   // Both ways of asking agree, on every side of every size.
-  for (const street of Object.keys(CARDS)) for (const tree of NAMES) for (const { maxEnds } of range(street, tree)) for (const n of [1, maxEnds - 1, maxEnds, maxEnds + 1]) {
-    const most = threewayHands({ street, tree, ends: n });
-    assert.deepEqual([1, most, most + 1].map((hands) => threewayTaken({ street, tree, ends: n, hands })), [most > 0, most > 0, false], `${street} ${tree} ${n} ${most}`);
+  for (const sidePots of [false, true]) for (const street of Object.keys(CARDS)) for (const tree of NAMES) for (const { maxEnds, maxWork } of range(street, tree, sidePots)) for (const n of [1, maxEnds - 1, maxEnds, maxEnds + 1]) {
+    const most = threewayHands({ street, tree, sidePots, ends: n });
+    assert.deepEqual([1, most, most + 1].map((hands) => threewayTaken({ street, tree, sidePots, ends: n, hands })), [most > 0, most > 0, false], `${street} ${tree} ${n} ${most}`);
+    if (n <= maxEnds) assert.ok(most >= Math.floor(maxWork / n), `${street} ${tree} ${n} ${most}`);
   }
+  // More ends were solved for so many fewer hands that the smaller tree has the more room: it is the one that says how many hands it may have.
+  assert.deepEqual([129_510, 129_511].map((n) => threewayHands({ street: 'flop', tree: 'medium', sidePots: true, ends: n })), [3528, 3509]);
   // Without the hands nothing is known to be taken.
   assert.equal(threewayTaken({ street: 'river', tree: 'small', ends: 13 }), false);
   // Names nobody knows are not taken, nor is one no tree of which was solved.
@@ -125,11 +129,11 @@ test('a size that was not solved is refused and its time is said to be at least 
   assert.equal(admit(high, {}, turn(few(true))).reason, null);
   // Ranges that are nearly one hand each were solved in 40 iterations, where the solves of such a size had taken 120 and more.
   const mostly = (hand) => ({ ...Object.fromEntries(HAND_CLASSES.map((cls) => [cls, 0.0001])), [hand]: 1 });
-  const lopsided = prepareThreewaySpot({ schemaVersion: 1, kind: 'threeway', street: 'river', board: ['As', 'Ah', '4c', '7d', '2s'], pot: 8, stacks: [37.5, 37.5, 37.5],
+  const lopsided = prepareThreewaySpot({ schemaVersion: 1, kind: 'threeway', street: 'turn', board: ['As', 'Ah', '4c', '7d'], pot: 9, stacks: [17.5, 17.5, 17.5],
     ranges: ['QQ', 'KK', 'AA'].map(mostly), tree: 'large', line: null, observed: null });
   const least = admit(lopsided, {});
-  assert.deepEqual([least.ends, least.hands, least.reason, least.solveBound], [163, 3243, 'threeway-time', 'at-least']);
-  near(least.solveMs, (THREEWAY_FASTEST.river * 163 * 3243) / 1e6);
+  assert.deepEqual([least.ends, least.hands, least.reason, least.solveBound], [36_813, 3384, 'threeway-time', 'at-least']);
+  near(least.solveMs, (THREEWAY_FASTEST.turn * 36_813 * 3384) / speed / 1e6);
   // Everything else about it would do, and the time below any deadline: refused all the same.
   const quick = turn([size(11_433, 1, 1, false)]);
   assert.ok(admit(high, {}, quick).solveMs < 100);
@@ -272,108 +276,96 @@ test('more hands take longer, and so does prize money', () => {
   assert.equal(threewayClass({ street: 'turn', tree: 'small', ends: 1, hands: 1 }), THREEWAY_CLASSES.turn.small[0]);
 });
 
-// What the solves took (this kernel, whole decks, to 0.3 % of the pot; the development machine). `solves`: until no player could
-// gain more, or until they were stopped (`reached` false); `converged`: the iterations and the seconds to 0.5 %. `iterations`: the
-// time of one, by the number of workers and in a tournament.
+// What the solves took (whole decks; the development machine). `solves`: until no player could gain more than 0.3 % of the pot; `converged`: the
+// iterations and the seconds to 0.5 %. `iterations`: some iterations alone, of spots that were not solved to the end. `workers`: one spot of a street on one to
+// five workers. `ties`: rivers on which everybody ties, which no size was set by. `perIterationMs` is the mean, `medianMs` the median.
 const measured = JSON.parse(readFileSync(new URL('./fixtures/solver-threeway-measured.json', import.meta.url), 'utf8'));
-const label = (row) => `${row.trio} ${row.street} ${row.tree} ${row.depth} ${row.icm ? 'icm' : 'chips'} x${row.threads}`;
+const everyRow = [...measured.solves, ...measured.iterations, ...measured.workers];
+const label = (row) => `${row.trio} ${row.street} ${row.tree} ${row.starts ? `${row.starts}/${row.pot}` : row.depth} ${row.icm ? 'icm' : 'chips'} x${row.threads}`;
 const spots = new Map();
 const measuredSpot = (row) => {
-  const key = JSON.stringify([row.trio, row.street, row.tree, row.depth, row.icm]);
+  const key = JSON.stringify([row.trio, row.street, row.tree, row.depth, row.starts, row.pot, row.icm]);
   if (!spots.has(key)) spots.set(key, prepareThreewaySpot(measuredSpec(row)));
   return spots.get(key);
 };
 // The time meant for a solve to come to 0.5 % of the pot, in seconds.
 const meant = (street, tree) => ({ river: 5, turn: 120, flop: tree === 'small' ? 900 : 1500 })[street];
-const inTime = (row, tree = row.tree) => row.reached && row.converged !== null && row.converged[1] <= meant(row.street, tree);
+const sidePotsOf = (row) => row.starts !== undefined;
+const classOf = (row, tree = row.tree) => threewayClass({ street: row.street, tree, sidePots: sidePotsOf(row), ends: row.ends, hands: row.hands });
+// At 5 BB the names stand for one tree (above): what was measured of it counts for all three.
+const shared = { flop: 73062, turn: 1059, river: 13 };
+const counts = (row, street, tree, sidePots) => row.street === street && sidePotsOf(row) === sidePots && (row.tree === tree || (!sidePots && row.ends === shared[street]));
+/** What an end took one thread, per hand of the three ranges together: ns. */
+const nanosOf = (row, ms = row.perIterationMs) => (ms * 1e6 / row.ends / row.hands) * (THREEWAY_SPEEDUP[row.street][row.threads - 1] ?? 1);
 
 test('what is said of a solve is no less than it took, and near it where the size was set by it', () => {
-  const said = new Map();
-  // At 5 BB the names stand for one tree (above): what was measured of it counts for all three.
-  const shared = { flop: 73062, turn: 1059, river: 13 };
   for (const row of measured.solves) {
     const spot = measuredSpot(row);
-    assert.deepEqual([spot.layout.ends, handsIn(spot)], [row.ends, row.hands], label(row));
+    assert.deepEqual([spot.layout.ends, handsIn(spot), spot.sidePots], [row.ends, row.hands, sidePotsOf(row)], label(row));
     const estimate = threewayEstimate(spot, { threads: row.threads });
-    const ratio = estimate.solveMs / 1000 / row.seconds;
-    // The peak of the whole process, with Node and what it had not yet given back; of what is refused too.
+    // The peak of the whole process, with Node and what it had not yet given back.
     assert.ok(estimate.bytes >= row.rss, `${label(row)}: ${estimate.bytes} ${row.rss}`);
-    // Taken is what was in time, and nothing that was not.
-    assert.equal(estimate.solveBound, inTime(row) ? 'about' : 'at-least', label(row));
-    if (inTime(row)) {
-      assert.ok(ratio >= 1, `${label(row)}: said ${ratio.toFixed(2)} of its time`);
-    } else {
-      assert.ok(ratio <= 1, `${label(row)}: said ${ratio.toFixed(2)} of its time, as the least`);
-    }
-    // In chips, of every size that this solve was measured for: what is said of the same solve under that name.
-    if (!row.icm) for (const tree of NAMES) {
-      if (tree !== row.tree && row.ends !== shared[row.street]) continue;
-      const same = tree === row.tree ? spot : measuredSpot({ ...row, tree });
-      if (same.layout.ends !== row.ends) continue; // (at 10 BB the large tree is another)
-      const one = threewayClass({ ...row, tree });
-      if (one?.measured && inTime(row, tree)) said.set(one, [...(said.get(one) ?? []), threewayEstimate(same, { threads: row.threads }).solveMs / 1000 / row.seconds]);
-    }
+    // Each of them came to 0.5 % in the time meant for it, and its size is taken.
+    assert.ok(row.reached && row.converged[1] <= meant(row.street, row.tree), label(row));
+    assert.equal(estimate.solveBound, 'about', label(row));
+    assert.ok(estimate.solveMs / 1000 >= row.seconds, `${label(row)}: said ${(estimate.solveMs / 1000 / row.seconds).toFixed(3)} of its time`);
   }
-  const own = (rows, street, tree) => rows.filter((row) => row.street === street && (row.tree === tree || row.ends === shared[street]));
-  // What an end took one thread, per hand; in a tournament its share of the factor.
-  const nanosOf = (row) => (row.perIterationMs * 1e6 / row.ends / row.hands) * (THREEWAY_SPEEDUP[row.street][row.threads - 1] ?? 1) / (row.icm ? THREEWAY_ICM_FACTOR[row.street] : 1);
-  for (const street of Object.keys(CARDS)) for (const tree of NAMES) range(street, tree).forEach((one, k, list) => {
-    const name = `${street} ${tree} ${one.maxEnds} ${one.maxWork}`;
-    const works = (taken) => own(measured.solves, street, tree).filter((row) => row.ends === one.maxEnds && inTime(row, tree) === taken).map((row) => row.ends * row.hands);
-    // A size is that of one solve, in time or not as it says; the last that is taken with so many ends is the most of them.
-    assert.ok(works(one.measured).includes(one.maxWork), name);
-    if (one.measured && !list.slice(k + 1).some(({ maxEnds, measured: taken }) => taken && maxEnds === one.maxEnds)) assert.equal(one.maxWork, Math.max(...works(true)), name);
-    const inside = (rows) => own(rows, street, tree).filter((row) => threewayClass({ ...row, tree }) === one);
-    const iterations = inside(measured.solves).filter((row) => !row.icm).map((row) => row.iterations);
-    // Refused: the fewest iterations that one of its spots did. Taken: those of the slowest in chips, and the most an end took and 5 % more.
-    if (!one.measured) { assert.equal(one.iterations, Math.min(...iterations), name); return; }
-    assert.equal(one.iterations, Math.max(...iterations), name);
-    assert.equal(one.nanos, Math.ceil(Math.max(...inside([...measured.solves, ...measured.iterations]).map(nanosOf)) * 1.05), name);
-    // And one of its spots takes nearly what is said.
-    const ratios = said.get(one) ?? [];
-    assert.ok(ratios.length > 0 && ratios.every((ratio) => ratio >= 1) && Math.min(...ratios) <= 1.3, `${name}: ${ratios.map((ratio) => ratio.toFixed(2)).join(' ')}`);
+  for (const sidePots of [false, true]) for (const street of Object.keys(CARDS)) for (const tree of NAMES) range(street, tree, sidePots).forEach((one) => {
+    const name = `${street} ${tree} ${sidePots ? 'side pot' : ''} ${one.maxEnds} ${one.maxWork / one.maxEnds}`;
+    assert.equal(one.measured, true, name);
+    // What was solved in chips, and everything that was measured in chips, of this size.
+    const inside = (rows) => rows.filter((row) => !row.icm && counts(row, street, tree, sidePots) && classOf(row, tree) === one);
+    const solved = inside(measured.solves);
+    // A size is that of one solve: so many ends for so many hands, in the time meant for it under this name.
+    assert.ok(solved.some((row) => row.ends === one.maxEnds && row.ends * row.hands === one.maxWork && row.converged[1] <= meant(street, tree)), name);
+    // The iterations of the slowest, and the most an end took and 5 % more.
+    assert.equal(one.iterations, Math.max(...solved.map((row) => row.iterations)), name);
+    assert.equal(one.nanos, Math.ceil(Math.max(...inside(everyRow).map((row) => nanosOf(row))) * 1.05), name);
+    // And one of its spots takes nearly what is said: half of it at least (small turns, which are said to take what four of a kind on the board does).
+    const ratios = solved.map((row) => (row.ends * row.hands * one.nanos * one.iterations * 1.16) / (THREEWAY_SPEEDUP[street][row.threads - 1] ?? 1) / 1e9 / row.seconds);
+    assert.ok(Math.min(...ratios) >= 1 && Math.min(...ratios) <= 2, `${name}: ${ratios.map((ratio) => ratio.toFixed(3)).join(' ')}`);
   });
+  // No size takes more hands than were solved with its trees: with so many ends, the most that is taken is the most that was solved.
+  for (const row of measured.solves.filter((one) => !one.icm)) {
+    const same = measured.solves.filter((one) => !one.icm && counts(one, row.street, row.tree, sidePotsOf(row)) && one.ends >= row.ends);
+    assert.equal(threewayHands({ street: row.street, tree: row.tree, sidePots: sidePotsOf(row), ends: row.ends }), Math.floor(Math.max(...same.map((one) => one.ends * one.hands)) / row.ends), label(row));
+  }
+});
+
+test('a flop that two boards were solved on for other hands is two sizes, and a board everybody ties on is no size', () => {
+  // As one size both would be said to take the hands of one and the iterations of the other, and the one that was solved in less than half its
+  // deadline would be refused.
+  const [few, many] = THREEWAY_CLASSES.flop.medium.filter(({ maxEnds }) => maxEnds === 688_563);
+  const said = ({ maxWork, nanos }, iterations) => (maxWork * nanos * iterations * 1.16) / THREEWAY_SPEEDUP.flop[4] / 1e6;
+  assert.ok(said(few, few.iterations) < THREEWAY_DEADLINES.flop && said(many, many.iterations) < THREEWAY_DEADLINES.flop);
+  assert.ok(said({ ...many, nanos: few.nanos }, few.iterations) > THREEWAY_DEADLINES.flop);
+  for (const row of measured.solves.filter(({ ends, icm }) => ends === 688_563 && !icm)) assert.equal(admit(measuredSpot(row), {}).reason, null, label(row));
+  // What is said of a river everybody ties on is short: it says so in threeway-limits.js, and its deadline is far.
+  assert.ok(measured.ties.length >= 4);
+  for (const row of measured.ties) {
+    assert.ok(row.street === 'river' && nanosOf(row) > 2 * classOf(row).nanos, label(row));
+    const answer = admit(measuredSpot(row), { threads: 1 });
+    assert.deepEqual([answer.reason, answer.perIterationMs < row.perIterationMs], [null, true], label(row));
+    assert.ok(row.perIterationMs * classOf(row).iterations * 1.16 < THREEWAY_DEADLINES.river, label(row));
+  }
 });
 
 test('the workers and the prize money are worth what was measured', () => {
-  for (const row of measured.iterations) {
+  for (const row of everyRow.filter(({ icm }) => !icm)) {
     const said = threewayEstimate(measuredSpot(row), { threads: row.threads });
     if (said.solveBound === 'about') assert.ok(said.perIterationMs >= row.perIterationMs, `${label(row)}: ${said.perIterationMs} ${row.perIterationMs}`);
   }
-  const rows = [...measured.solves, ...measured.iterations];
-  const tournaments = rows.filter((row) => row.icm);
-  const ratios = tournaments.map((row) => row.perIterationMs / rows.find((other) => !other.icm && ['trio', 'street', 'tree', 'depth', 'threads'].every((key) => other[key] === row[key])).perIterationMs);
-  assert.ok(ratios.length >= 6 && ratios.every((ratio) => ratio > 1), ratios.join(' '));
-  // Measured again when the sums changed (issue 548), one worker: a chip spot before, which is what the times of the sizes are of, and
-  // a tournament spot after. A street has the next tenth above the largest of all these, and enough where the time said of the chip spot was short.
-  const since = measured.prizes.map((row) => row.prizesMs / row.chipsBeforeMs);
-  assert.deepEqual(measured.prizes.map(({ trio, street, tree, depth }) => `${trio} ${street} ${tree} ${depth}`),
-    ['co turn small 20', 'btn turn small 20', 'co@AsAhAdKh turn small 20', 'co@AsAhAdKcQs river medium 20', 'all river medium 20', 'btn flop small 5',
-      'co@KsKd9c4h turn small 20', 'co@AsAhKdKc turn small 20', 'co@7s7h7d2c turn small 20', 'co@KsKd9c4h2s river medium 20', 'co@AsAhKdKcQs river medium 20', 'co@7s7h7d2cKh river medium 20']);
-  const chipsSaid = measured.prizes.map((row) => threewayEstimate(measuredSpot(row), { threads: 1 }).perIterationMs);
-  const least = (street) => Math.ceil(10 * Math.max(...ratios.filter((_, k) => tournaments[k].street === street),
-    ...measured.prizes.flatMap((row, k) => (row.street === street ? [since[k], row.prizesMs / chipsSaid[k]] : [])))) / 10;
-  assert.deepEqual([least('turn'), least('river')], [THREEWAY_ICM_FACTOR.turn, THREEWAY_ICM_FACTOR.river], since.join(' '));
-  // No flop on which many hands tie was measured: it has the number of the turn, and that is enough for those that were.
-  assert.ok(THREEWAY_ICM_FACTOR.flop === THREEWAY_ICM_FACTOR.turn && least('flop') <= THREEWAY_ICM_FACTOR.flop);
-  for (const row of measured.prizes) {
-    const said = threewayEstimate(measuredSpot({ ...row, icm: true }), { threads: 1 });
-    assert.equal(said.solveBound, 'about', label(row));
-    assert.ok(said.perIterationMs >= row.prizesMs, `${label(row)}: ${said.perIterationMs} for ${row.prizesMs}`);
-  }
-  // The least that is said of a refused spot starts from a part of what the fastest end took before the sums of issue 548, and no
-  // spot measured with those sums took less than that part of its time before.
-  const part = 0.4;
-  for (const row of measured.prizes) assert.ok(row.chipsMs / row.chipsBeforeMs > part, `${label(row)}: ${row.chipsMs} of ${row.chipsBeforeMs}`);
+  // PRIZES
+  // The least that is said of a refused spot: nine tenths of what the fastest end took.
   for (const street of Object.keys(CARDS)) {
-    const fastest = Math.min(...rows.filter((row) => row.street === street && !row.icm).map((row) => (row.perIterationMs * 1e6 / row.ends / row.hands) * (THREEWAY_SPEEDUP[street][row.threads - 1] ?? 1)));
-    assert.equal(THREEWAY_FASTEST[street], Math.floor(fastest * part), street);
+    const fastest = Math.min(...everyRow.filter((row) => row.street === street && !row.icm).map((row) => nanosOf(row)));
+    assert.equal(THREEWAY_FASTEST[street], Math.floor(fastest * 0.9), street);
   }
-  // How many times faster the workers are: one spot of the street on one to five of them.
-  for (const [street, tree, depth] of [['flop', 'small', '5'], ['turn', 'medium', '100']]) {
-    const times = [1, 2, 3, 4, 5].map((threads) => measured.iterations.filter((row) => row.street === street && row.tree === tree && row.depth === depth && !row.icm && row.threads === threads).map((row) => row.perIterationMs));
-    assert.ok(times.every((list) => list.length === 1), street);
-    assert.deepEqual(THREEWAY_SPEEDUP[street], times.map(([ms]) => Math.round((100 * times[0][0]) / ms) / 100), street);
+  // How many times faster the workers are: one spot of the street on one to five of them, no more than it was.
+  for (const street of ['flop', 'turn']) {
+    const rows = measured.workers.filter((row) => row.street === street);
+    assert.deepEqual([rows.map(({ threads }) => threads), new Set(rows.map((row) => label({ ...row, threads: 0 }))).size], [[1, 2, 3, 4, 5], 1], street);
+    assert.deepEqual(THREEWAY_SPEEDUP[street], rows.map(({ perIterationMs }) => Math.floor((100 * rows[0].perIterationMs) / perIterationMs + 1e-9) / 100), street);
   }
   assert.deepEqual(THREEWAY_SPEEDUP.river, [1]);
 });

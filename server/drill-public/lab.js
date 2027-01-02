@@ -29,8 +29,8 @@ const { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_KO
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
   LAB_LOCK_FULL_KO, LAB_LOCK_HONESTY_KO, LAB_LOCK_NODES, LAB_LOCK_UNGRADED_KO, LAB_TENDENCY_NOTE_KO, lockFrequencies, lockPercents, manualNodeLine, manualSummaryLines, tendencyFill, tendencyRows,
-  LAB_THREE_ALLIN_KO, LAB_THREE_ELSEWHERE_KO, LAB_THREE_GAIN_NOTE_KO, LAB_THREE_HONESTY_KO, LAB_THREE_LOCKED_KO, LAB_THREE_NO_COMBO_KO, LAB_THREE_NO_TRAINER_KO, LAB_THREE_STREET_NOTE_KO,
-  gainTable, seatRange, threeEstimateLines, threeFoldedText, threeLineLabel, threeSpotLines, threeTakesText, threeTreeLabel, threeTreeName, threeTrioLabel } = new Proxy({}, { get(_none, name) { if (!Object.hasOwn(labFormat, name)) missingWords.push(name); return labFormat[name]; } });
+  LAB_THREE_ALLIN_KO, LAB_THREE_ELSEWHERE_KO, LAB_THREE_GAIN_NOTE_KO, LAB_THREE_HONESTY_KO, LAB_THREE_LOCKED_KO, LAB_THREE_NO_COMBO_KO, LAB_THREE_NO_TRAINER_KO, LAB_THREE_STACKS_KO, LAB_THREE_STREET_NOTE_KO,
+  gainTable, seatRange, threeEstimateLines, threeFoldedText, threeLineLabel, threePotText, threeSpotLines, threeTakesText, threeTreeLabel, threeTreeName, threeTrioLabel } = new Proxy({}, { get(_none, name) { if (!Object.hasOwn(labFormat, name)) missingWords.push(name); return labFormat[name]; } });
 const LAB_FILES_APART_KO = '연구실 파일의 짝이 맞지 않습니다. 파일이 바뀌는 중일 수 있으니 새로 고쳐 주세요. 새로 고쳐도 같으면 학습 서비스를 다시 시작하세요.';
 
 const POLL_MS = 1000;
@@ -748,12 +748,14 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     state.flop.estimate = answer.estimate;
   }
   // What a request about three players asks for, for the words of its refusal: the street and the tree, and what is solved of them
-  // (null from a service that does not say: threeTakesText).
+  // (null from a service that does not say: threeTakesText), of spots with a side pot on their own (`sideTakes`).
   function threeAsked(street, tree) {
     const { takes, depths } = state.presets?.threeway ?? {};
-    const taken = takes?.[street]?.[tree];
-    return { players: 3, street, tree, takes: taken ? { ...taken, depths: depths[street] } : null };
+    const of = (list) => { const taken = list?.[street]?.[tree]; return taken ? { ...taken, depths: depths[street] } : null; };
+    return { players: 3, street, tree, takes: of(takes), sideTakes: of(takes?.sidePots) };
   }
+  // Whether the service plays for side pots: it then says of which spots.
+  const threeSidePots = () => Boolean(state.presets?.threeway?.takes?.sidePots);
   const threeOnScreen = () => (isThree() ? threeAsked(state.spot.spec.street, state.spot.context.tree) : null);
   const settingsGiven = () => ({ ...(state.flop.threads === null ? {} : { threads: state.flop.threads }), ...(state.flop.memoryShare === null ? {} : { memoryShare: state.flop.memoryShare }) });
   /** Asks once more what a solve of the flop spot takes, after that was refused. */
@@ -3357,7 +3359,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     dropTendencySeat, readTendency,
     refusing, refusal, setMode, setSide, more, stop, checkGate, resume, hide, settled, onItsTab, forPrizes, accuracy,
     openEditor, closeEditor, setEditorSide, setBrush, paintClass, resetSide, resetAll, submitEdit, editorOffered, draftChanged, heard,
-    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, saysAnalysis: anHas, flopStartable, estimateAgain, setFilter, viewsOn, nodeViews, isFlop, isThree, threeAsked, threeOnScreen, flopTab, relistFlop,
+    loadHistory, setHistoryPeriod, setFlop, flopAsStarted, saysFlop, saysAnalysis: anHas, flopStartable, estimateAgain, setFilter, viewsOn, nodeViews, isFlop, isThree, threeAsked, threeSidePots, threeOnScreen, flopTab, relistFlop,
     pfIcm, pfStart, pfStop, pfPick, pfAsk, pfAnswer, pfReview, pfRecheck,
     preStart, preStop, preDescend, preBack, prePick, preRecheck, preAgain,
     solvedOn, relistSolved, pickSolved, linkSolve, startLinked, linkedSolve, linkReady, returnLinked, takeSource, clearSource,
@@ -3646,6 +3648,9 @@ export function mountLab({ doc = document, location = window.location, history =
     threeForm.players.value = '2';
     // (What the page and its help say is solved: a service of before three players solves two only.)
     for (const [two, three] of [['intro-two', 'intro-three'], ['help-solve-two', 'help-solve-three']]) { $(two).hidden = Boolean(threeway); $(three).hidden = !threeway; }
+    $('help-three-capped').hidden = controller.threeSidePots();
+    $('help-three-side').hidden = !controller.threeSidePots();
+    $('f-three-stacks-note').textContent = LAB_THREE_STACKS_KO;
     if (!threeway) return;
     for (const select of [threeForm.flopLine, threeForm.turnLine]) { select.replaceChildren(...threeway.lines.map((line) => option(line, threeLineLabel(line)))); select.value = threeway.lines[0]; }
     $('f-three-tree-note').textContent = LAB_THREE_ALLIN_KO;
@@ -3796,6 +3801,7 @@ export function mountLab({ doc = document, location = window.location, history =
     $('f-three-icm-error').hidden = !three;
     spotIcm.custom.setAttribute('aria-describedby', three ? 'f-three-icm-error' : 'f-icm-error');
     threeForm.stacks.hidden = !icm || !three;
+    $('f-three-stacks-note').hidden = !icm || !three || !controller.threeSidePots();
     $('f-three-depth-label').textContent = icm ? '시작 스택(세 사람 가운데 가장 작은 쪽)' : '시작 스택';
     $('f-street-depth-field').hidden = isFlopForm() || three;
     $('f-icm-custom-field').hidden = spotIcm.payouts.value !== 'custom';
@@ -4364,7 +4370,7 @@ export function mountLab({ doc = document, location = window.location, history =
     const seats = controller.isThree() ? state.spot.context.positions : null;
     const gone = seats ? seats.filter((_, seat) => seatRange(node, seat).folded) : [];
     const head = el('p', null, 'lab-node-head');
-    head.append(cards(node.board), el('span', ` ${who} 차례 · 팟 ${bb(node.pot)}BB${node.toCall > 0 ? ` · 콜 ${bb(node.toCall)}BB` : ''}${gone.map((seat) => ` · ${seat} 폴드`).join('')}`));
+    head.append(cards(node.board), el('span', ` ${who} 차례 · ${seats ? threePotText(node, state.spot.spec, seats) : `팟 ${bb(node.pot)}BB`}${node.toCall > 0 ? ` · 콜 ${bb(node.toCall)}BB` : ''}${gone.map((seat) => ` · ${seat} 폴드`).join('')}`));
     box.append(head);
     // (A decision of the bot a solve is against: its strategy is the bot's, laid on the tree, not solved. One locked by hand is
     // said as what it is: no bot, no sizes moved — #487 PR-C.)
@@ -5694,7 +5700,7 @@ export function mountLab({ doc = document, location = window.location, history =
     summary.append(cards(state.spot.spec.board));
     // (The lines of a spot of three players say all of theirs themselves: whose ranges they are, the unit, the depth and the ante.)
     const ofSpot = rangeTexts(three ? null : state.spot);
-    for (const line of three ? threeSpotLines(state.spot.spec, state.spot.context, state.presets.threeway?.trees) : ofSpot.lines) summary.append(el('p', line));
+    for (const line of three ? threeSpotLines(state.spot.spec, state.spot.context, state.presets.threeway?.trees, { sidePots: controller.threeSidePots() }) : ofSpot.lines) summary.append(el('p', line));
     if (ofSpot.simplified.length) {
       const simplified = el('ul', null, 'lab-pre-abstraction');
       for (const line of ofSpot.simplified) simplified.append(el('li', line));

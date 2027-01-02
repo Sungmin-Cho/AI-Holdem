@@ -129,7 +129,7 @@ const LAB_REASONS = Object.freeze({
   LAB_TOO_LARGE: Object.freeze({ shape: ['actions', 'maxActions', 'depth'], memory: ['needed', 'limit'], 'policy-calls': [],
     // Three players (training/solver/threeway-limits.js admitThreeway): a tree or ranges larger than are solved in time, a flop
     // while a game is played. `solveBound` says what `solveMs` is, a time or the least one.
-    'threeway-tree': ['ends', 'mostEnds'], 'threeway-time': ['hands', 'mostHands', 'solveMs', 'limitMs', 'solveBound'], 'threeway-game': [],
+    'threeway-tree': ['ends', 'mostEnds', 'sidePots'], 'threeway-time': ['hands', 'mostHands', 'solveMs', 'limitMs', 'solveBound'], 'threeway-game': [],
     // (#487 PR-C) more locks than a solve takes, and played games past the reading budget
     locks: [], 'tendency-size': [] }),
   LAB_SPEC_INVALID: Object.freeze({ 'flop-hand': [], 'flop-trainer': [], 'flop-option': [], exploit: [], 'exploit-spot': [],
