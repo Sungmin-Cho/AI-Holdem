@@ -78,7 +78,7 @@ const CLIENT_ERRORS = new Map([
   ['LAB_NOT_READY', 409], ['LAB_STALE', 409], ['LAB_NO_QUESTION', 409], ['LAB_OCCUPIED', 409], ['LAB_QUESTION_GONE', 409], ['LAB_ANSWERED', 409], ['LAB_FAILED', 500], ['LAB_STUCK', 503],
   ['LAB_TIMEOUT', 504], ['LAB_ICM_INVALID', 400], ['LAB_ICM_LIMIT', 413], ['LAB_FGS_OUT_OF_RANGE', 422], ['LAB_FGS_UNREACHED', 422],
   ['LAB_ANALYSIS_UNSUPPORTED', 409], ['LAB_ANALYSIS_TOO_LARGE', 413], ['LAB_ANALYSIS_NEWER', 409], ['LAB_ANALYSIS_CORRUPT', 409], ['LAB_ANALYSIS_UNAVAILABLE', 503],
-  ['LIBRARY_BUSY', 409], ['LIBRARY_CODE_CHANGED', 409], ['LIBRARY_ITEM_MISSING', 404], ['LIBRARY_SET_MISSING', 409],
+  ['LIBRARY_BUSY', 409], ['LIBRARY_CODE_CHANGED', 409], ['LIBRARY_ITEM_MISSING', 404], ['LIBRARY_IMPORT_MISSING', 404], ['LIBRARY_SET_MISSING', 409],
   ['PFLAB_INVALID', 400], ['ICM_INVALID', 400], ['PAYOUTS_INVALID', 400], ['PREFLOP_UNSUPPORTED', 422], ['PFLAB_TOO_LARGE', 413], ['PFLAB_TABLE_MISSING', 409], ['PFLAB_TABLE_MISMATCH', 409], ['PFLAB_NOT_READY', 409], ['LAB_RECORD_FAILED', 503], ['STUDY_BUSY', 409],
   ['UNSUPPORTED_PROFILE', 500], ['UNSUPPORTED_MISTAKES', 500], ['PROFILE_EVENT_INVALID', 500],
   ['PROFILE_EVENT_CONFLICT', 500], ['STUDY_DESCRIPTOR_CORRUPT', 500], ['STUDY_HISTORY_TOO_LARGE', 500],
@@ -557,12 +557,16 @@ export function createDrillHandler({ storeDir, token, onActivity = () => {}, bef
             if (ofLibrary && labLibrary) {
               const only = (...keys) => (query.length === keys.length ? keys.map(one) : fail('USAGE'));
               if (route === 'library') { only(); await labOf().library(send); return; }
-              if (route === 'library-flop') { const [config, board] = only('config', 'board'); await labOf().libraryFlop({ config, board }, send); return; }
+              // (`from`: an imported file, by its id; without it, what this machine solved.)
+              const from = ['library-flop', 'library-report'].includes(route) && url.searchParams.has('from') ? one('from') : null;
+              if (from !== null && !/^[0-9a-f]{64}$/.test(from)) fail('USAGE');
+              const also = from === null ? [] : ['from'];
+              if (route === 'library-flop') { const [config, board] = only('config', 'board', ...also); await labOf().libraryFlop({ config, board, from }, send); return; }
               if (route === 'library-report') {
                 // (`most`: over a set of so many flops at the most, to set beside another configuration's.)
-                const [config, most = null] = url.searchParams.has('most') ? only('config', 'most') : only('config');
+                const [config, most = null] = url.searchParams.has('most') ? only('config', 'most', ...also) : only('config', ...also).slice(0, 1);
                 if (most !== null && !/^[1-9][0-9]{0,3}$/.test(most)) fail('USAGE');
-                await labOf().libraryReport({ config, ...(most === null ? {} : { most: Number(most) }) }, send); return;
+                await labOf().libraryReport({ config, from, ...(most === null ? {} : { most: Number(most) }) }, send); return;
               }
             }
             fail('NOT_FOUND');

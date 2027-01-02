@@ -5,14 +5,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { labChart } from '../tools/drill-cli.js';
 import { createLibraryLab } from '../tools/library-lab.js';
+import { packId, packItems } from '../tools/library-pack.js';
 import { createLibraryStore } from '../tools/library-store.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
 import { BUNDLES, CONFIGS, bundleItems, bundleOf, bundleReference, configOf, configSpot } from '../training/solver/library/grid.js';
-import { flopLines, itemHash, itemSpec } from '../training/solver/library/item.js';
+import { encodeItem, flopLines, itemHash, itemSpec } from '../training/solver/library/item.js';
 import { nodeValue } from '../training/solver/library/report.js';
 import { presetSpot } from '../training/solver/presets.js';
 import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
-import { madeUpItem } from './helpers/library-item.mjs';
+import { madeUpItem, packFile } from './helpers/library-item.mjs';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 
 const ICM = bundleItems(bundleOf('icm-20'), labChart); // 49 items of one configuration
@@ -28,7 +29,8 @@ function lab(t, options = {}) {
   const made = createLibraryLab({ store: counted, place: 'the place', playing: 'playing', measuring: 'measuring', codeSame: () => at.same, chartOf: labChart, now: () => at.now,
     start: (given) => { at.begun.push(given); return { status: () => at.status, wanted: () => at.told.push('wanted'), stop: async () => { at.told.push('stop'); } }; }, ...options });
   t.after(() => made.close());
-  return { at, store, lab: made, fileOf: (hash) => path.join(dir, 'v1', 'items', hash.slice(0, 2), `${hash}.bin`), put: (items) => { for (const item of items) assert.ok(store.write(item.hash, madeUpItem(item))); } };
+  at.files = counted;
+  return { at, store, lab: made, fileOf: (hash) => path.join(dir, 'v1', 'items', hash.slice(0, 2), `${hash}.bin`), packOf: (id) => path.join(dir, 'v1', 'imports', `${id}.p8lx`), put: (items) => { for (const item of items) assert.ok(store.write(item.hash, madeUpItem(item))); } };
 }
 const settled = async (one) => { for (let i = 0; i < 5000; i += 1) { const said = one.overview(); if (!said.checking) return said; await new Promise(setImmediate); } throw new Error('it never settles'); };
 const of = (said, list, id) => said[list].find((one) => one.id === id);
@@ -257,6 +259,134 @@ test('a report is of the largest set that is whole, and says how many flops are 
     pot: ICM[0].spec.spot.pot, stack: ICM[0].spec.spot.stack }, ICM[0].spec.source, 'fs1-49']);
   assert.equal((await one.report(CONFIG, { most: 25 })).report.set, 'fs1-25');
   await assert.rejects(one.report(CONFIG, { most: 24 }), { code: 'LAB_SPEC_INVALID' }, 'no set is so small, and no flop is missing');
+});
+
+test('of a file that no import would take nothing is counted or shown, whoever put it there and whenever it is asked for', async (t) => {
+  // Its first 25 flops are whole and make a set. What is wrong is further on: an item that is not at its end, or one of no bundle.
+  const entry = (item, seed) => [item.hash, madeUpItem(item, { seed })];
+  const [last, far] = [ICM[25], bundleItems(bundleOf('base'), labChart)[0]];
+  const unfinished = madeUpItem(last, { seed: 78 });
+  unfinished.end = { ...unfinished.end, iterations: 120, gapShare: 3800 };
+  const config = configOf(CONFIG);
+  const outside = (() => {
+    const offered = new Set(ICM.map(({ flop }) => flop));
+    const flop = FLOP_SETS['fs1-95'].map(([name]) => name).find((name) => !offered.has(name));
+    const { spec, source } = configSpot(config, flop, labChart);
+    const given = itemSpec({ spec, source });
+    return { flop, spec: given, hash: itemHash(given) };
+  })();
+  const good = ICM.slice(0, 25).map((item) => entry(item, 78));
+  for (const [what, more] of [['one that is not at its end', packFile([...good, [last.hash, unfinished]].map(([hash, content]) => [hash, encodeItem(content)]).sort(([a], [b]) => (a < b ? -1 : 1)))], ['one of no bundle', packItems([...good, entry(outside, 78)])]]) {
+    for (const first of ['the overview', 'a report', 'a flop']) {
+      const { lab: one, store } = lab(t);
+      const id = store.keepImport(more);
+      const refused = { code: 'LIBRARY_IMPORT_MISSING' };
+      if (first === 'the overview') assert.deepEqual((await settled(one)).imports, [], what);
+      if (first !== 'a flop') await assert.rejects(one.report(CONFIG, { from: id }), refused, `${what}, ${first}`);
+      assert.throws(() => one.flop(CONFIG, ICM[0].flop, { from: id }), refused, `${what}, ${first}`);
+      assert.deepEqual((await settled(one)).imports, [], what);
+    }
+  }
+  // (As it is when nothing is wrong with it.)
+  const { lab: one, store } = lab(t);
+  const id = store.keepImport(packItems([...good, entry(far, 78)]));
+  assert.equal((await one.report(CONFIG, { from: id })).report.flops, 25);
+  assert.deepEqual((await settled(one)).imports.map(({ items }) => items), [26]);
+});
+
+test('a file that came is looked at once, an item at a time with a turn for others in between, and not at all once the lab is closed', async (t) => {
+  const turns = [];
+  let store = null;
+  const made = lab(t, { yieldTurn: () => new Promise((resolve) => { turns.push(resolve); }) });
+  ({ store } = made);
+  store.keepImport(packItems(ICM.slice(0, 5).map((item) => [item.hash, madeUpItem(item)])));
+  const next = async () => { const go = turns.shift(); assert.ok(go, 'it waits for its turn'); go(); await new Promise(setImmediate); };
+  assert.equal(made.lab.overview().checking, true);
+  for (let k = 0; k < 5; k += 1) { assert.equal(made.lab.overview().imports.length, 0, String(k)); await next(); }
+  await next();
+  await new Promise(setImmediate);
+  assert.deepEqual([turns.length, made.lab.overview().imports.map(({ items }) => items), made.lab.overview().checking], [0, [5], false]);
+  // Written to without another size or time: looked at again, by its sum alone.
+  const [{ id }] = store.imports();
+  const at = new Date(1.7e12);
+  fs.utimesSync(made.packOf(id), at, at);
+  made.lab.overview();
+  await next();
+  assert.deepEqual([turns.length, made.lab.overview().imports.length], [0, 1]);
+  // Closed while one is looked at: it ends there.
+  store.keepImport(packItems(ICM.slice(0, 6).map((item) => [item.hash, madeUpItem(item)])));
+  made.lab.overview();
+  await next();
+  made.lab.close();
+  await next();
+  assert.equal(turns.length, 0);
+  // Closed while an item is: no file is begun.
+  const other = lab(t, { yieldTurn: () => new Promise((resolve) => { turns.push(resolve); }) });
+  other.put(ICM.slice(0, 1));
+  other.store.keepImport(packItems([[ICM[0].hash, madeUpItem(ICM[0])]]));
+  const { readImport } = other.store;
+  let begun = 0;
+  other.store.readImport = (given) => { begun += 1; return readImport(given); };
+  other.lab.overview();
+  other.lab.close();
+  await next();
+  assert.deepEqual([turns.length, begun], [0, 0]);
+});
+
+test('what came from elsewhere is told apart, and is a source of its own: never put together with what this machine solved', async (t) => {
+  const { lab: one, put, store, packOf, at } = lab(t);
+  put(ICM.slice(0, 24));
+  const [base] = bundleItems(bundleOf('base'), labChart);
+  const pack = packItems([...ICM.slice(10, 25), base].map((item) => [item.hash, madeUpItem(item, { seed: 77 })]));
+  const whole = packItems(ICM.slice(0, 25).map((item) => [item.hash, madeUpItem(item, { seed: 78 })]));
+  // (None of these is among the 25 that go first.)
+  const late = packItems(ICM.slice(25, 28).map((item) => [item.hash, madeUpItem(item, { seed: 79 })]));
+  const [id, wholeId, lateId] = [pack, whole, late].map((bytes) => store.keepImport(bytes));
+  const first = one.overview();
+  assert.deepEqual([first.imports, first.checking], [[], true], 'said to be there only once it was read');
+  const said = await settled(one);
+  assert.deepEqual(new Map(said.imports.map(({ id: which, items, have }) => [which, { items, have }])), new Map([
+    [id, { items: 16, have: { [CONFIG]: { 25: 15, 49: 15, 95: 15 }, [base.config]: { 25: 1, 49: 1, 95: 1 } } }], [wholeId, { items: 25, have: { [CONFIG]: { 25: 25, 49: 25, 95: 25 } } }], [lateId, { items: 3, have: { [CONFIG]: { 25: 0, 49: 3, 95: 3 } } }]]));
+  assert.deepEqual(said.imports.map(({ at: came }) => came), store.imports().map(({ at: came }) => came));
+  // The batch and the counts of this machine know nothing of it.
+  assert.deepEqual([of(said, 'bundles', 'icm-20').have, of(said, 'configs', CONFIG).have[25]], [24, 24]);
+  // Each by itself: 24 here and 15 there make no set of 25, though every flop is somewhere.
+  await assert.rejects(one.report(CONFIG), { code: 'LIBRARY_SET_MISSING', missing: 1 });
+  await assert.rejects(one.report(CONFIG, { from: id }), { code: 'LIBRARY_SET_MISSING', missing: 10 });
+  const theirs = await one.report(CONFIG, { from: wholeId });
+  assert.deepEqual([theirs.from, theirs.report.set, theirs.source], [wholeId, 'fs1-25', ICM[0].spec.source]);
+  put(ICM.slice(24));
+  const ours = await one.report(CONFIG, { most: 25 });
+  assert.equal(ours.from, null);
+  assert.notDeepEqual(ours.report.rows, theirs.report.rows, 'other values at the same addresses');
+  assert.deepEqual(await one.report(CONFIG, { from: wholeId }), theirs, 'and what this machine solves changes nothing of it');
+  const cards = ICM[12].flop;
+  assert.deepEqual([one.flop(CONFIG, cards, { from: id }).from, one.flop(CONFIG, cards).from], [id, null]);
+  assert.notDeepEqual(one.flop(CONFIG, cards, { from: id }).nodes, one.flop(CONFIG, cards).nodes);
+  assert.throws(() => one.flop(CONFIG, ICM[3].flop, { from: id }), { code: 'LIBRARY_ITEM_MISSING' }, 'though this machine has it');
+  // A file is read once while it stays as it is; damaged, or gone, it is not there.
+  const reads = [];
+  const { readImport } = at.files;
+  at.files.readImport = (which) => { reads.push(which); return readImport(which); };
+  assert.equal(one.overview().checking, false);
+  assert.deepEqual(reads, []);
+  const bytes = fs.readFileSync(packOf(id));
+  bytes[300] ^= 1;
+  fs.writeFileSync(packOf(id), bytes);
+  fs.utimesSync(packOf(id), new Date(0), new Date(0));
+  assert.deepEqual((await settled(one)).imports.map(({ id: which }) => which).sort(), [wholeId, lateId].sort());
+  assert.deepEqual(reads, [id]);
+  for (const which of [wholeId, lateId]) fs.rmSync(packOf(which));
+  assert.deepEqual([one.overview().imports, one.overview().checking], [[], false]);
+  for (const from of [id, wholeId, 'f'.repeat(64), '../items', '']) {
+    await assert.rejects(one.report(CONFIG, { from }), { code: 'LIBRARY_IMPORT_MISSING' });
+    assert.throws(() => one.flop(CONFIG, cards, { from }), { code: 'LIBRARY_IMPORT_MISSING' });
+  }
+  // One that is whole by its name, and no library: it does not stop the rest from being told.
+  const odd = store.keepImport(Buffer.from('whole by its name only'.repeat(9)));
+  assert.equal(odd, packId(Buffer.from('whole by its name only'.repeat(9))));
+  assert.deepEqual((await settled(one)).imports, []);
+  await assert.rejects(one.report(CONFIG, { from: odd }), { code: 'LIBRARY_IMPORT_MISSING' });
 });
 
 test('a configuration is said with who acts first and who raised last before the flop, and what is in the pot', (t) => {
