@@ -45,7 +45,7 @@ import { PUSHFOLD_LIMITS } from './pushfold-lab-service.js';
 import { createIcmSlot, ICM_LIMITS } from './lab-icm-slot.js';
 import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
-import { APART_KIND, apartRow, appendTrainerRow, countApart, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
+import { APART_KIND, apartRow, appendTrainerRow, readTrainerLog, summarizeApart, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
@@ -2756,10 +2756,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       if (!TRAINER_PERIODS.includes(period)) throw coded('LAB_SPEC_INVALID', 'period');
       let summary;
       await release([], handing(send, () => {
-        summary = summarizeTrainer(readTrainerLog(trainerRoot, { limits: trainerLimits }), { now: now(), period, current: { chart: chartOf } });
-        // The answers kept apart are not compared with these: how many there are is said, only when there are any.
-        const apart = countApart(readTrainerLog(trainerRoot, { limits: trainerLimits, kind: APART_KIND }));
-        if (apart > 0) summary = { ...summary, flopIcm: { answers: apart } };
+        const asked = { now: now(), period, current: { chart: chartOf } };
+        summary = summarizeTrainer(readTrainerLog(trainerRoot, { limits: trainerLimits }), asked);
+        // The answers kept apart are not mixed with these: they are summed by themselves, and only when there are any.
+        const apart = summarizeApart(readTrainerLog(trainerRoot, { limits: trainerLimits, kind: APART_KIND }), asked);
+        if (apart !== null) summary = { ...summary, flopIcm: apart };
         send(summary);
       }));
       return summary;

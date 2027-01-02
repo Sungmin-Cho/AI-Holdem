@@ -492,7 +492,7 @@ test('a flop question: dealt with a flop\'s id, answered once and recorded apart
   assert.equal(fileOf(store, 'lab-trainer.json'), null, 'the record compared over time has nothing of it');
   // The trends count it apart, and only that.
   const trends = await json('POST', 'trainer-history', { period: 'all' });
-  assert.deepEqual(trends.flopIcm, { answers: 1 });
+  assert.deepEqual([trends.flopIcm.answers, trends.flopIcm.flop.totals.answers, trends.flopIcm.flop.totals.excluded.otherVersion, trends.flopIcm.tournament.totals.answers], [1, 1, 0, 0]);
   assert.equal(trends.totals.answers, 0);
 });
 

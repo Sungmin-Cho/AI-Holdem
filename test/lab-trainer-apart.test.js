@@ -1,5 +1,6 @@
 // #445 PR-D: the trainer's record kept apart (tools/lab-trainer-log.js APART_KIND, `.training/lab-trainer-flop-icm.json`)
-// — a flop solve's or a tournament spot's answers, never read by the trends. It is the same envelope of another kind,
+// — a flop solve's or a tournament spot's answers, never read into the trends of the first record (they have trends of
+// their own, #543). It is the same envelope of another kind,
 // written and kept by the same code: each rule of the record is held here for both kinds. And the record compared over
 // time is what main writes and reads, byte for byte, whatever is kept apart beside it: main's own module (loaded from the
 // repository's history with a load hook, its imports this build's) writes the same bytes and sums up the same trends, at
@@ -13,10 +14,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { APART_FILE, APART_KIND, LAB_TRAINER_RULES, TRAINER_FILE, TRAINER_LIMITS, TRAINER_SCHEMA_VERSION, apartRowOk, appendTrainerRow, countApart,
-  readTrainerLog, summarizeTrainer } from '../tools/lab-trainer-log.js';
+  readTrainerLog, summarizeApart, summarizeTrainer } from '../tools/lab-trainer-log.js';
 import { labChart } from '../tools/drill-cli.js';
 import { COACH_RANGE_METHOD } from '../training/ranges/coach-estimate.js';
-import { TREE_PRESETS } from '../training/solver/presets.js';
+import { FLOP_TREE_PRESETS, TREE_PRESETS } from '../training/solver/presets.js';
 import { situationKeys } from '../training/solver/preflop.js';
 import { normalizeTreeConfig } from '../training/solver/tree.js';
 import { classOfCards } from '../shared/poker-eval.js';
@@ -26,6 +27,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAIN = '66af259b';
 const current = { chart: labChart };
 const chartsOf = (keys) => keys.map((spotKey) => { const { id, version, contentSha256 } = labChart(spotKey).source; return { spotKey, id, version, contentSha256 }; });
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-12, `${a} is not ${b}`);
 const root = () => { const dir = path.join(createOwnedTempDir('lab-trainer-apart'), '.training'); fs.mkdirSync(dir); return dir; };
 
 // A row of the record compared over time (as test/lab-trainer-log.test.js has it): a 6-handed single-raised pot, BTN
@@ -49,7 +51,7 @@ function row(over = {}) {
 // short stack would have one too).
 function apart(over = {}) {
   const out = row({ spot: { street: 'flop', lines: [], tree: 'minimal', utility: 'chip', depth: 5, ante: null }, question: { street: 'turn' }, grade: { gapShare: 866.25 },
-    versions: { tree: normalizeTreeConfig(TREE_PRESETS.minimal) } });
+    versions: { tree: normalizeTreeConfig(FLOP_TREE_PRESETS.minimal) } });
   for (const [key, value] of Object.entries(over)) out[key] = value && typeof value === 'object' && !Array.isArray(value) ? { ...out[key], ...value } : value;
   return out;
 }
@@ -187,7 +189,7 @@ test('the two records never touch each other: a row of one kind leaves the other
   assert.ok(fs.readFileSync(path.join(dir, TRAINER_FILE)).equals(kept));
 });
 
-test('the record kept apart is counted, never summed up: its rows of the format, a share of hundreds among them', () => {
+test('the record kept apart is counted by the rows of its format, a share of hundreds among them', () => {
   const dir = root();
   appendTrainerRow(dir, apart(), { at: '2026-12-01T10:00:00.000Z', kind: APART_KIND });
   appendTrainerRow(dir, apart({ spot: { utility: 'icm', depth: 20, ante: 'bb' }, grade: { gapShare: 0 } }), { at: '2026-12-01T10:01:00.000Z', kind: APART_KIND });
@@ -202,6 +204,83 @@ test('the record kept apart is counted, never summed up: its rows of the format,
   assert.equal(countApart(got), 2);
   assert.equal(countApart(readTrainerLog(root(), { kind: APART_KIND })), 0);
   assert.equal(apartRowOk(apart({ grade: { gapShare: 866.25 } })), true);
+});
+
+// ---- the trends of what is kept apart (#543) -----------------------------------------------------------------------
+
+const NOW = Date.parse('2026-12-02T00:00:00.000Z');
+const kept = (rows) => {
+  const dir = root();
+  for (const one of rows) appendTrainerRow(dir, one, { at: one.at, kind: APART_KIND });
+  return readTrainerLog(dir, { kind: APART_KIND });
+};
+const small = (gapShare, over = {}) => apart({ ...over, grade: { gapShare, ...over.grade } });
+// A tournament spot that starts on the turn: one street of lines before it, a tree of the turn and the river.
+const prizeTurn = (gapShare, over = {}) => small(gapShare, { spot: { street: 'turn', lines: [{ street: 'flop', line: 'xx' }], tree: 'light', utility: 'icm', depth: 10, ...over.spot },
+  versions: { tree: normalizeTreeConfig(TREE_PRESETS.light) } });
+const custom = { bet: [0.33, 1], raise: [], maxRaises: 0 };
+const apartTrends = (read, period = 'all', chart = labChart) => summarizeApart(read, { now: NOW, period, current: { chart } });
+
+test('the flop answers in chips and the tournament answers are summed each by themselves, and neither with the other', () => {
+  const said = apartTrends(kept([
+    small(0.004),
+    small(0.02, { spot: { tree: 'custom' }, versions: { tree: normalizeTreeConfig(custom) } }),
+    small(0.04, { spot: { tree: 'light' }, versions: { tree: normalizeTreeConfig(FLOP_TREE_PRESETS.light) } }),
+    prizeTurn(2.5),
+    small(0.5, { spot: { utility: 'icm' } }),
+  ]));
+  assert.equal(said.answers, 5);
+  const { flop, tournament, retention } = said;
+  assert.deepEqual([flop.available, flop.totals.answers, flop.totals.comparable, tournament.totals.answers, tournament.totals.comparable], [true, 3, 3, 2, 2]);
+  near(flop.metrics.meanGapShare, (0.004 + 0.02 + 0.04) / 3);
+  near(tournament.metrics.meanGapShare, (2.5 + 0.5) / 2);
+  const answered = (cells, key) => cells.filter((cell) => cell.answers > 0).map((cell) => [cell[key], cell.answers]);
+  assert.deepEqual(answered(flop.byTree, 'tree'), [['minimal', 1], ['light', 1], ['custom', 1]]);
+  assert.deepEqual(answered(tournament.byTree, 'tree'), [['minimal', 1], ['light', 1]]);
+  assert.deepEqual(flop.byKind.filter((cell) => cell.answers > 0).map((cell) => [cell.street, cell.potType, cell.seat, cell.answers]), [['flop', 'srp', 'ip', 3]]);
+  assert.deepEqual(answered(tournament.byKind, 'street'), [['flop', 1], ['turn', 1]]);
+  assert.deepEqual([flop.retention.kept, tournament.retention.kept, retention], [3, 2, { dropped: 0, lastDroppedAt: null, skippedRows: 0 }]);
+});
+
+test('an answer apart is left out for the same reasons as one of the first record, and its tree is the one it names today', () => {
+  const said = apartTrends(kept([
+    small(0.004),
+    small(0.01, { versions: { rules: '0' } }),
+    // The tree a preset's name stands for is not the one the row was solved with.
+    small(0.01, { versions: { tree: normalizeTreeConfig(FLOP_TREE_PRESETS.light) } }),
+    // A custom tree is its own sizes, under today's rules for the rest of a tree.
+    small(0.01, { spot: { tree: 'custom' }, versions: { tree: { ...normalizeTreeConfig(custom), allinThreshold: 0.5 } } }),
+    small(0.01, { spot: { edited: [true, false] } }),
+    small(0.01, { grade: { comparable: false, reason: 'hand-not-possible', alternatives: null, gapShare: null }, answer: { frequency: null } }),
+    small(0.01, { solve: { exploitabilityShare: 5 } }),
+    // A row whose words no question of this build could have: counted as unreadable in its own trends.
+    small(0.01, { spot: { tree: 'huge' } }),
+    // Not a row of the record kept apart at all: unreadable, and of neither.
+    row(),
+  ]));
+  assert.equal(said.answers, 8);
+  assert.deepEqual(said.flop.totals, { answers: 7, comparable: 1, excluded: { otherVersion: 3, edited: 1, incomparable: 1, unconverged: 1 } });
+  assert.deepEqual([said.flop.retention.skippedRows, said.tournament.totals.answers, said.retention.skippedRows], [1, 0, 1]);
+});
+
+test('the period is of the answers, and what the file cut off is said of the file', () => {
+  const dir = root();
+  const limits = { ...TRAINER_LIMITS, rows: 2 };
+  for (const one of [small(0.1), small(0.2, { at: '2026-10-01T10:00:00.000Z' }), prizeTurn(0.3)]) appendTrainerRow(dir, one, { at: '2026-12-01T10:05:00.000Z', kind: APART_KIND, limits });
+  const read = readTrainerLog(dir, { kind: APART_KIND, limits });
+  const week = apartTrends(read, '7d');
+  assert.deepEqual([week.flop.totals.answers, week.flop.retention.kept, week.tournament.totals.answers], [0, 1, 1]);
+  assert.equal(apartTrends(read, 'all').flop.totals.answers, 1);
+  assert.deepEqual(week.retention, { dropped: 1, lastDroppedAt: '2026-12-01T10:05:00.000Z', skippedRows: 0 });
+  assert.deepEqual([week.flop.retention.dropped, week.tournament.retention.dropped], [0, 0]);
+});
+
+test('nothing is said of a record that is not there or holds no answer; one that cannot be read says why; charts that cannot be, too', () => {
+  assert.equal(apartTrends({ status: 'absent' }), null);
+  assert.equal(apartTrends(kept([row()])), null);
+  for (const status of ['corrupt', 'newer', 'unavailable']) assert.deepEqual(apartTrends({ status }), { unavailable: status });
+  const said = apartTrends(kept([small(0.1), prizeTurn(0.2)]), 'all', () => { throw new Error('no chart'); });
+  assert.deepEqual([said.answers, said.flop, said.tournament], [2, { available: false, reason: 'charts' }, { available: false, reason: 'charts' }]);
 });
 
 // ---- main's record, as main reads and writes it -------------------------------------------------------------------

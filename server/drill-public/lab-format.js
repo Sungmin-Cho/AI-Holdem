@@ -1101,22 +1101,17 @@ const HISTORY_UNAVAILABLE = {
 };
 const SEATS = { ip: '나중에 행동(IP)', oop: '먼저 행동(OOP)' };
 const day = (iso) => { const at = new Date(iso); return Number.isNaN(at.getTime()) ? '—' : `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`; };
-const counted = (cell) => `답 ${cell.answers}개, 견줄 수 있었던 답 ${cell.comparable}개${cell.comparable
-  ? ` · 평균 차이 팟의 ${pct(cell.meanGapShare, 1)} · 거의 같음 ${pct(cell.closeShare)}` : ''}`;
+// (`of`: what a gap is a share of. A tournament spot's is what the pot is worth to whoever answered, as its grading says.)
+const countedIn = (of) => (cell) => `답 ${cell.answers}개, 견줄 수 있었던 답 ${cell.comparable}개${cell.comparable
+  ? ` · 평균 차이 ${of} ${pct(cell.meanGapShare, 1)} · 거의 같음 ${pct(cell.closeShare)}` : ''}`;
 
-/**
- * The trends of the trainer record as lines of text: `unavailable` (why it cannot be read), or a headline, what was
- * left out, the rows by kind of spot, bet sizes and day (those with answers), and what the record still holds.
- */
-export function trainerHistoryView(summary) {
-  // (The answers to flop and tournament spots are kept in a file of their own and counted in none of the trends: how many, when
-  // any — also when the trends' own record cannot be read, for that file is read apart.)
-  const apart = Number.isSafeInteger(summary?.flopIcm?.answers) && summary.flopIcm.answers > 0
-    ? `플랍·토너먼트($EV) 스팟의 답 ${summary.flopIcm.answers}개는 따로 남겼고 위 추세에 넣지 않았습니다.` : null;
-  if (!summary?.available) return { unavailable: HISTORY_UNAVAILABLE[summary?.reason] ?? HISTORY_UNAVAILABLE.unavailable, ...(apart ? { apart } : {}) };
+/** The trends of one set of answers: why they cannot be read, or their headline, what was left out, their rows and what is held. */
+function historyBody(summary, of = '팟의') {
+  if (!summary?.available) return { unavailable: HISTORY_UNAVAILABLE[summary?.reason] ?? HISTORY_UNAVAILABLE.unavailable };
+  const counted = countedIn(of);
   const { totals, metrics, retention } = summary;
   const headline = metrics.answers
-    ? `견줄 수 있었던 답 ${metrics.answers}개 · 모델과의 평균 차이 팟의 ${pct(metrics.meanGapShare, 1)} · 거의 같음(팟의 1% 이하) ${pct(metrics.closeShare)}`
+    ? `견줄 수 있었던 답 ${metrics.answers}개 · 모델과의 평균 차이 ${of} ${pct(metrics.meanGapShare, 1)} · 거의 같음(${of} 1% 이하) ${pct(metrics.closeShare)}`
       + ` · 구간: 거의 같음 ${metrics.bands.close} · 차이 있음 ${metrics.bands.clear} · 큰 차이 ${metrics.bands.wide}`
     : totals.answers ? '이 기간에 견줄 수 있었던 답이 없습니다.' : '이 기간에 기록된 답이 없습니다.';
   const { otherVersion, edited, incomparable, unconverged } = totals.excluded;
@@ -1133,7 +1128,36 @@ export function trainerHistoryView(summary) {
   if (typeof retention.oldestKeptDate === 'string') kept.push(`가장 오래된 답 ${retention.oldestKeptDate}`);
   else if (retention.oldestKeptAt) kept.push(`가장 오래된 답 ${day(retention.oldestKeptAt)}`);
   if (retention.skippedRows) kept.push(`읽지 못한 행 ${retention.skippedRows}개`);
-  return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · '), ...(apart ? { apart } : {}) };
+  return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · ') };
+}
+
+export const LAB_HISTORY_PRIZE_SHARE_KO = '차이는 그 팟이 자신에게 갖는 상금 가치에 대한 비율이라 짧은 스택에서는 100%를 넘을 수 있습니다.';
+const APART_SECTIONS = [['flop', '플랍 스팟(칩 EV) 답', '팟의', null], ['tournament', '토너먼트($EV) 스팟 답', '각자 몫의 팟 값의', LAB_HISTORY_PRIZE_SHARE_KO]];
+
+/** What is said of the answers kept apart: how many, and their own trends (a service that sends none says only how many). */
+function apartView(apart) {
+  if (typeof apart?.unavailable === 'string') {
+    return { apart: `플랍·토너먼트($EV) 스팟의 답을 따로 남긴 기록을 읽을 수 없습니다. ${HISTORY_UNAVAILABLE[apart.unavailable] ?? HISTORY_UNAVAILABLE.unavailable}` };
+  }
+  if (!Number.isSafeInteger(apart?.answers) || apart.answers <= 0) return {};
+  const said = `플랍·토너먼트($EV) 스팟의 답 ${apart.answers}개는 따로 남겼고 위 추세`;
+  // (A section is shown when it has answers, whatever the period holds of them.)
+  const sections = APART_SECTIONS.filter(([name]) => apart[name] && !(apart[name].available && apart[name].retention.kept === 0))
+    .map(([name, title, of, caption]) => ({ key: name, title, caption, ...historyBody(apart[name], of) }));
+  if (!sections.length) return { apart: `${said}에 넣지 않았습니다.` };
+  const { dropped, skippedRows } = apart.retention;
+  const whole = [dropped ? `따로 남긴 기록에서 오래되어 지운 행 ${dropped}개` : null, skippedRows ? `따로 남긴 기록에서 읽지 못한 행 ${skippedRows}개` : null].filter(Boolean).join(' · ');
+  return { apart: `${said}와 섞지 않고 아래에 따로 셉니다.`, sections, ...(whole ? { apartKept: whole } : {}) };
+}
+
+/**
+ * The trends of the trainer record as lines of text: `unavailable` (why it cannot be read), or a headline, what was
+ * left out, the rows by kind of spot, bet sizes and day (those with answers), and what the record still holds. Of the
+ * answers to flop and tournament spots, kept in a file of their own and counted in none of those: `apart` (how many, or why
+ * that file cannot be read), and `sections`, their own trends — said also when the first record cannot be read.
+ */
+export function trainerHistoryView(summary) {
+  return { ...historyBody(summary), ...apartView(summary?.flopIcm) };
 }
 
 // ---- the push/fold and ICM tabs (#413 PR-C) ------------------------------------------------------------------

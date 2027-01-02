@@ -4961,21 +4961,32 @@ export function mountLab({ doc = document, location = window.location, history =
     const summary = state.history?.period === state.historyPeriod ? state.history : null;
     if (summary) {
       const view = trainerHistoryView(summary);
-      if (view.unavailable) {
-        card.append(el('p', `기록을 읽을 수 없습니다. ${view.unavailable}`, 'ui-banner ui-banner--warn lab-history-unavailable'));
-        if (view.apart) card.append(el('p', view.apart, 'ui-caption lab-history-apart'));
-      } else {
-        card.append(el('p', view.headline, 'lab-history-headline'));
-        if (view.excluded) card.append(el('p', view.excluded, 'ui-caption'));
-        for (const [title, rows] of [['스팟 종류별', view.kinds], ['벳 크기 설정별', view.trees], ['날짜별', view.days]]) {
+      // One set of trends: its headline, what was left out, its rows and what is held.
+      const body = (part, headline) => {
+        headline(part.headline);
+        if (part.excluded) card.append(el('p', part.excluded, 'ui-caption'));
+        for (const [title, rows] of [['스팟 종류별', part.kinds], ['벳 크기 설정별', part.trees], ['날짜별', part.days]]) {
           if (!rows.length) continue;
           const list = el('ul', null, 'lab-history-rows');
           for (const row of rows) { const item = el('li'); item.append(el('strong', row.label), el('span', ` — ${row.text}`)); list.append(item); }
           card.append(el('p', title, 'lab-history-title'), list);
         }
-        card.append(el('p', view.retention, 'ui-caption lab-history-kept'));
-        if (view.apart) card.append(el('p', view.apart, 'ui-caption lab-history-apart'));
+        card.append(el('p', part.retention, 'ui-caption lab-history-kept'));
+      };
+      if (view.unavailable) {
+        card.append(el('p', `기록을 읽을 수 없습니다. ${view.unavailable}`, 'ui-banner ui-banner--warn lab-history-unavailable'));
+      } else body(view, (text) => card.append(el('p', text, 'lab-history-headline')));
+      if (view.apart) card.append(el('p', view.apart, 'ui-caption lab-history-apart'));
+      // The flop answers and the tournament answers, each by themselves: a service that sends none leaves the line above alone.
+      for (const part of view.sections ?? []) {
+        const title = el('h3', part.title, 'lab-history-section ui-h3');
+        title.dataset.section = part.key;
+        card.append(title);
+        if (part.caption) card.append(el('p', part.caption, 'ui-caption'));
+        if (part.unavailable) card.append(el('p', `기록을 읽을 수 없습니다. ${part.unavailable}`, 'ui-banner ui-banner--warn'));
+        else body(part, (text) => card.append(el('p', text, 'lab-history-section-headline')));
       }
+      if (view.apartKept) card.append(el('p', view.apartKept, 'ui-caption'));
     }
     card.append(el('p', LAB_TRAINER_HISTORY_NOTE_KO, 'ui-caption'));
     historyPainted = { node: card, summary };

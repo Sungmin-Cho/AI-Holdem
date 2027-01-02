@@ -3,7 +3,7 @@
 // one that does not (an older study service) is asked for nothing new, and the page is what it was.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_UNREAD_KO, categoryLabel, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_READ_AGAIN_KO, PRIZE_UNIT_KO, gradeView, labError } from '../server/drill-public/lab-format.js';
+import { ICM_UNIT_KO, LAB_RARE_VIEWS_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_UNREAD_KO, categoryLabel, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_FILTER_NOTE_KO, LAB_FLOP_NO_TRAINER_KO, LAB_FLOP_ROW_WAIT_KO, LAB_HISTORY_PRIZE_SHARE_KO, LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_READ_AGAIN_KO, PRIZE_UNIT_KO, gradeView, labError } from '../server/drill-public/lab-format.js';
 import { ESTIMATE, GAME, PRESETS, open, service, stoppedFlop } from './helpers/lab-page-harness.mjs';
 import { treePreset } from '../training/solver/presets.js';
 
@@ -896,6 +896,28 @@ test('the trainer record\'s trends unreadable: the answers kept apart, read from
   if (!page.svc.sent('/api/lab/trainer-history').length) { await page.controller.loadHistory(); await page.settled(); }
   assert.ok(page.view().includes('기록을 읽을 수 없습니다.'), page.view());
   assert.ok(page.view().includes('플랍·토너먼트($EV) 스팟의 답 3개는 따로 남겼고 위 추세에 넣지 않았습니다.'), page.view());
+});
+
+test('the trainer record\'s card has the flop\'s and the tournament\'s answers each in a section of its own, under the trends of the rest (#543)', async (t) => {
+  const part = (gapShare) => ({ available: true, period: '7d', totals: { answers: 1, comparable: 1, excluded: { otherVersion: 0, edited: 0, incomparable: 0, unconverged: 0 } },
+    metrics: { answers: 1, meanGapShare: gapShare, closeShare: 0, bands: { close: 0, clear: 1, wide: 0 } }, byDay: [{ date: '2026-12-01', answers: 1, comparable: 1, meanGapShare: gapShare, closeShare: 0 }],
+    byKind: [{ street: 'flop', potType: 'srp', seat: 'ip', answers: 1, comparable: 1, meanGapShare: gapShare, closeShare: 0 }], byTree: [{ tree: 'minimal', answers: 1, comparable: 1, meanGapShare: gapShare, closeShare: 0 }],
+    retention: { kept: 1, dropped: 0, lastDroppedAt: null, oldestKeptAt: null, oldestKeptDate: '2026-12-01', skippedRows: 0 } });
+  const svc = viewsService({ answers: { '/api/lab/trainer-history': () => ({ ok: true, ...part(0.01), flopIcm: { answers: 2, flop: part(0.02), tournament: part(1.5), retention: { dropped: 5, lastDroppedAt: '2026-12-01T00:00:00.000Z', skippedRows: 0 } } }) } });
+  const page = await open(t, { svc });
+  page.$('tab-trainer').click();
+  await page.settled();
+  if (!page.svc.sent('/api/lab/trainer-history').length) { await page.controller.loadHistory(); await page.settled(); }
+  const card = page.$('lab-view').querySelectorAll('.lab-history')[0];
+  const titles = card.querySelectorAll('.lab-history-section');
+  assert.deepEqual(titles.map((title) => title.textContent), ['플랍 스팟(칩 EV) 답', '토너먼트($EV) 스팟 답']);
+  assert.deepEqual(card.querySelectorAll('.lab-history-section-headline').length, 2);
+  const text = card.textContent;
+  assert.ok(text.indexOf('평균 차이 팟의 1.0%') < text.indexOf('위 추세와 섞지 않고') && text.indexOf('위 추세와 섞지 않고') < text.indexOf('플랍 스팟(칩 EV) 답'), 'the first record\'s trends, then what is kept apart');
+  assert.ok(text.indexOf('평균 차이 팟의 2.0%') > text.indexOf('플랍 스팟(칩 EV) 답') && text.indexOf('평균 차이 팟의 2.0%') < text.indexOf('토너먼트($EV) 스팟 답'));
+  assert.ok(text.indexOf('평균 차이 각자 몫의 팟 값의 150.0%') > text.indexOf('토너먼트($EV) 스팟 답'));
+  assert.equal(text.split(LAB_HISTORY_PRIZE_SHARE_KO).length, 2, 'once, of the tournament\'s');
+  assert.ok(text.includes('따로 남긴 기록에서 오래되어 지운 행 5개'));
 });
 
 test('an equity refused for its cost on screen goes with the views when the solve is heard to have failed (r4 of #445 PR-D)', async (t) => {

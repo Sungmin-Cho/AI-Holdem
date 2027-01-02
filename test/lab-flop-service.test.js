@@ -1799,6 +1799,36 @@ test('a flop solve\'s question is recorded apart, never in the record compared o
   assert.equal(JSON.parse(fs.readFileSync(training(store, 'lab-trainer-flop-icm.json'), 'utf8')).rows.length, 1);
 });
 
+test('the trends of what is kept apart count the rows as the service writes them: the flop\'s, a custom tree\'s and a tournament spot\'s, each with its own', async (t) => {
+  const { store, service, solved, spot } = lab(t);
+  let replace = null;
+  const answered = async (spotId, more = {}) => {
+    const { solveId, revision } = await solved(spotId, { iterations: 5, ...(replace ? { replace } : {}) });
+    replace = solveId;
+    const { question } = await service.deal({ solveId, revision, ...more }, () => {});
+    assert.equal((await service.answer({ questionId: question.questionId, action: 0 }, () => {})).recorded, true);
+  };
+  // The preset ranges: an edited one's answers are left out of the trends.
+  await answered(await spot(null));
+  await answered(await spot(null, { tree: { bet: [0.33], raise: [], maxRaises: 0 } }));
+  await answered((await service.spot({ ...RIVER, depth: 10, icm: { stacks: [30, 25, 20, 10, 15, 12], payouts: 'sng-50-30-20' } }, () => {})).spotId, { apart: true });
+  const history = await service.trainerHistory({ period: 'all' }, () => {});
+  assert.equal(history.totals.answers, 0, 'the record compared over time has none of them');
+  const { answers, flop, tournament, retention } = history.flopIcm;
+  assert.deepEqual([answers, retention.skippedRows], [3, 0]);
+  for (const [part, count] of [[flop, 2], [tournament, 1]]) {
+    const { totals } = part;
+    assert.deepEqual([totals.answers, totals.excluded.otherVersion, totals.excluded.edited, part.retention.skippedRows], [count, 0, 0, 0]);
+    assert.equal(totals.comparable + totals.excluded.incomparable + totals.excluded.unconverged, count);
+  }
+  assert.deepEqual(flop.byTree.filter((cell) => cell.answers > 0).map((cell) => cell.tree), ['minimal', 'custom']);
+  assert.deepEqual(tournament.byKind.filter((cell) => cell.answers > 0).map((cell) => cell.street), ['river']);
+  // A file that cannot be read is said to be one, and the first record's trends are as they were.
+  fs.writeFileSync(training(store, 'lab-trainer-flop-icm.json'), '{');
+  const broken = await service.trainerHistory({ period: 'all' }, () => {});
+  assert.deepEqual([broken.flopIcm, broken.available, broken.totals.answers], [{ unavailable: 'corrupt' }, true, 0]);
+});
+
 test('a flop solve that failed is let go of as soon as what was asked of it is answered; it is still said to have failed', async (t) => {
   const { service, made, spot, solved } = lab(t);
   const spotId = await spot();

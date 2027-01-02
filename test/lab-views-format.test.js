@@ -2,7 +2,7 @@
 // — pure functions, no page.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ICM_UNIT_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, gradeView, inCategory, labError, matrixModel, sessionSummary, solveLine,
+import { ICM_UNIT_KO, LAB_EQUITY_NOTE_KO, LAB_EV_NOTE_KO, LAB_HISTORY_PRIZE_SHARE_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, gradeView, inCategory, labError, matrixModel, sessionSummary, solveLine,
   trainerHistoryView, valueMatrixModel } from '../server/drill-public/lab-format.js';
 import { summarizeTrainer } from '../tools/lab-trainer-log.js';
 import { DRAW_CATEGORIES, MADE_CATEGORIES, drawCategories, madeCategory } from '../training/solver/views.js';
@@ -77,6 +77,51 @@ test('the trends say how many answers were kept apart, when there are any, and c
     assert.deepEqual(trainerHistoryView({ available: false, reason }), { unavailable: unreadable.unavailable }, reason);
     assert.deepEqual(trainerHistoryView({ available: false, reason, flopIcm: { answers: 0 } }), { unavailable: unreadable.unavailable }, reason);
   }
+});
+
+// The trends of what is kept apart (#543), as the service sends them: each the shape of the first record's trends.
+const trendsOf = (over = {}) => ({ available: true, period: '30d', totals: { answers: 2, comparable: 1, excluded: { otherVersion: 0, edited: 0, incomparable: 0, unconverged: 1 } },
+  metrics: { answers: 1, meanGapShare: 0.125, closeShare: 0, bands: { close: 0, clear: 0, wide: 1 } }, byDay: [{ date: '2026-12-01', answers: 2, comparable: 1, meanGapShare: 0.125, closeShare: 0 }],
+  byKind: [{ street: 'flop', potType: 'srp', seat: 'ip', answers: 2, comparable: 1, meanGapShare: 0.125, closeShare: 0 }, { street: 'turn', potType: 'srp', seat: 'ip', answers: 0, comparable: 0, meanGapShare: null, closeShare: null }],
+  byTree: [{ tree: 'custom', answers: 2, comparable: 1, meanGapShare: 0.125, closeShare: 0 }], retention: { kept: 2, dropped: 0, lastDroppedAt: null, oldestKeptAt: null, oldestKeptDate: '2026-12-01', skippedRows: 0 }, ...over });
+const nothingKept = trendsOf({ totals: { answers: 0, comparable: 0, excluded: { otherVersion: 0, edited: 0, incomparable: 0, unconverged: 0 } }, metrics: { answers: 0 }, byDay: [], byKind: [], byTree: [],
+  retention: { kept: 0, dropped: 0, lastDroppedAt: null, oldestKeptAt: null, oldestKeptDate: null, skippedRows: 0 } });
+
+test('the answers kept apart have trends of their own, the flop\'s and the tournament\'s, said by the same rules (#543)', () => {
+  const empty = { ok: true, ...summarizeTrainer({ status: 'absent' }, { now: Date.parse('2026-12-01T12:00:00.000Z'), period: '7d', current: { chart: () => null } }) };
+  const whole = { dropped: 0, lastDroppedAt: null, skippedRows: 0 };
+  const view = (flopIcm) => trainerHistoryView({ ...empty, flopIcm });
+  const told = view({ answers: 4, flop: trendsOf(), tournament: trendsOf(), retention: whole });
+  assert.equal(told.apart, '플랍·토너먼트($EV) 스팟의 답 4개는 따로 남겼고 위 추세와 섞지 않고 아래에 따로 셉니다.');
+  assert.equal(Object.hasOwn(told, 'apartKept'), false);
+  assert.deepEqual(told.sections.map(({ key, title, caption }) => [key, title, caption]), [['flop', '플랍 스팟(칩 EV) 답', null], ['tournament', '토너먼트($EV) 스팟 답', LAB_HISTORY_PRIZE_SHARE_KO]]);
+  const [flop, prizes] = told.sections;
+  assert.equal(flop.headline, '견줄 수 있었던 답 1개 · 모델과의 평균 차이 팟의 12.5% · 거의 같음(팟의 1% 이하) 0% · 구간: 거의 같음 0 · 차이 있음 0 · 큰 차이 1');
+  assert.equal(prizes.headline, '견줄 수 있었던 답 1개 · 모델과의 평균 차이 각자 몫의 팟 값의 12.5% · 거의 같음(각자 몫의 팟 값의 1% 이하) 0% · 구간: 거의 같음 0 · 차이 있음 0 · 큰 차이 1');
+  assert.equal(flop.excluded, '기록된 답 2개 중 빠진 답: 덜 풀린 풀이 1');
+  assert.deepEqual(flop.kinds.map(({ label }) => label), ['플랍 · 싱글 레이즈 팟 · 나중에 행동(IP)']);
+  assert.deepEqual(flop.trees, [{ label: '직접 정한 크기', text: '답 2개, 견줄 수 있었던 답 1개 · 평균 차이 팟의 12.5% · 거의 같음 0%' }]);
+  assert.equal(prizes.days[0].text, '답 2개, 견줄 수 있었던 답 1개 · 평균 차이 각자 몫의 팟 값의 12.5% · 거의 같음 0%');
+  assert.equal(flop.retention, '남아 있는 답 2개 · 가장 오래된 답 2026-12-01');
+  // A kind of spot nobody answered has no section; one with answers has one, whatever the period holds of them.
+  assert.deepEqual(view({ answers: 2, flop: trendsOf(), tournament: nothingKept, retention: whole }).sections.map(({ key }) => key), ['flop']);
+  const outside = view({ answers: 2, flop: trendsOf({ totals: nothingKept.totals, metrics: { answers: 0 }, byDay: [], byKind: [], byTree: [] }), tournament: nothingKept, retention: whole });
+  assert.equal(outside.sections[0].headline, '이 기간에 기록된 답이 없습니다.');
+  // What the file as a whole cut off or could not read is said once, and only when there is some.
+  assert.equal(view({ answers: 4, flop: trendsOf(), tournament: trendsOf(), retention: { dropped: 3, lastDroppedAt: '2026-12-01T00:00:00.000Z', skippedRows: 2 } }).apartKept,
+    '따로 남긴 기록에서 오래되어 지운 행 3개 · 따로 남긴 기록에서 읽지 못한 행 2개');
+  // Charts that cannot be read: said in the section, as of the first record.
+  const charts = view({ answers: 2, flop: { available: false, reason: 'charts' }, tournament: nothingKept, retention: whole });
+  assert.deepEqual(charts.sections.map(({ key, unavailable }) => [key, unavailable]), [['flop', trainerHistoryView({ available: false, reason: 'charts' }).unavailable]]);
+  // A file that cannot be read says why, in the words the first record's has.
+  for (const reason of ['newer', 'corrupt', 'unavailable']) {
+    const said = view({ unavailable: reason });
+    assert.equal(said.apart, `플랍·토너먼트($EV) 스팟의 답을 따로 남긴 기록을 읽을 수 없습니다. ${trainerHistoryView({ available: false, reason }).unavailable}`);
+    assert.equal(Object.hasOwn(said, 'sections'), false);
+  }
+  // And they are told when the first record cannot be read.
+  const alone = trainerHistoryView({ available: false, reason: 'corrupt', flopIcm: { answers: 4, flop: trendsOf(), tournament: nothingKept, retention: whole } });
+  assert.deepEqual([alone.unavailable.length > 0, alone.sections.map(({ key }) => key)], [true, ['flop']]);
 });
 
 test('the grid of a view: a class the views give a value or an explicit none of is shown, faint, though the strategy has no row for it (r4)', () => {
