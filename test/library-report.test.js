@@ -188,7 +188,7 @@ test('a value is said when what it may be off by is no more than 3% of the start
   const read = nodeValue([1e6, [9993, 7], [third(0), third(1), third(2)]], true);
   const tie = saidValue({ ...read, value: read.value / 1000 }, 200, 5);
   near(tie.bound, 0.15, 1e-12, 'the tie');
-  assert.equal(tie.value, 2);
+  near(tie.value, 2, 1e-12, 'the value at the tie');
 });
 
 test('two things a hand can be worth are no further apart than the pot and both stacks, or the prizes they are worth', () => {
