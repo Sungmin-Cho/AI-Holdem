@@ -8,6 +8,8 @@ import { cardStr } from '../shared/poker-eval.js';
 import { FLOP_HOT } from '../training/solver/flop-limits.js';
 import { HOT_LIMIT, heapPlan } from '../training/solver/kernel-heap.js';
 import { planSplit } from '../training/solver/kernel-split.js';
+import { chipUtility } from '../training/solver/kernel-utility.js';
+import { createPart } from '../training/solver/kernel.js';
 import { layStorage, lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { VIEW_LIMITS, createKernelView } from '../training/solver/kernel-view.js';
 import { handIndex } from '../training/solver/ranges.js';
@@ -27,6 +29,11 @@ const prized = (description, stack) => ({ ...description,
 
 // Hands the ranges above do not hold (a pair below the board, suited and offsuit, one that shares a rank with the board).
 const OUTSIDE = ['2c2d', 'Jh9h', '7c2d', '8h3s', 'Kd8c', 'Ac5c'].map((hand) => hand.match(/../g));
+
+/** A heap limit (whole WebAssembly pages) that puts these entries of the spot in several heaps. */
+function smallLimit(kernelSpot, entries) {
+  return Math.ceil(heapPlan(kernelSpot, entries, HOT_LIMIT).heaps[0].bytes / 2.5 / 65536) * 65536;
+}
 
 async function opened(description, { threads, hot = false, iterations = 3, createWorker = undefined }) {
   const kernelSpot = prepareKernelSpot(description);
@@ -131,8 +138,7 @@ test('and byte for byte when a shard is in several WebAssembly heaps', { timeout
   const kernelSpot = prepareKernelSpot(SPLIT);
   for (const threads of [0, 2]) {
     const shards = planSplit(kernelSpot, { threads }).entries;
-    const whole = Math.max(...shards.map((entries) => heapPlan(kernelSpot, entries, HOT_LIMIT).heaps[0].bytes));
-    const limit = Math.ceil(whole / 2.5 / 65536) * 65536;
+    const limit = Math.max(...shards.map((entries) => smallLimit(kernelSpot, entries)));
     for (const entries of shards) assert.ok(heapPlan(kernelSpot, entries, limit).heaps.length >= 2, `${threads} threads: several heaps`);
     const made = await opened(SPLIT, { threads, hot: { limit } });
     try {
@@ -142,6 +148,25 @@ test('and byte for byte when a shard is in several WebAssembly heaps', { timeout
       assert.deepEqual(await made.kernel.copyStorage(), before, 'the queries wrote nothing');
     } finally { await made.kernel.close(); }
   }
+});
+
+test('a part on a heap makes a view for each row of its levels and of its value arena, and no array of them for these queries', () => {
+  const kernelSpot = prepareKernelSpot(SPLIT);
+  const { entries: [entries] } = planSplit(kernelSpot, { threads: 0 });
+  const limit = smallLimit(kernelSpot, entries);
+  const { shape, heaps } = heapPlan(kernelSpot, entries, limit);
+  // One besides the rows: the amounts of the frame the loops read. A walk of one hand takes rows that are there already
+  // (what a solve keeps is counted to the byte, and a view of a row is an object nobody counts).
+  const rows = shape.levels.reduce((sum, count) => sum + count, 0) + shape.largest + 1;
+  assert.ok(shape.largest > 1, 'an array of the rows of a block would show');
+  const own = globalThis.Float64Array;
+  let views = 0;
+  globalThis.Float64Array = new Proxy(own, { construct(target, args) { if (args[0] instanceof ArrayBuffer) views += 1; return new target(...args); } });
+  let part;
+  try { part = createPart({ spot: kernelSpot, utility: chipUtility(kernelSpot), role: 'shard', entries, hot: { limit } }); } finally { globalThis.Float64Array = own; }
+  assert.equal(part.engine?.name, 'wasm');
+  assert.equal(part.heaps.length, heaps.length);
+  assert.ok(views > 0 && views <= heaps.length * rows, `${views} views in ${heaps.length} heaps of ${rows} rows`);
 });
 
 test('a query of a hand outside the ranges is answered by a solver that has not iterated, and it iterates after', async () => {
