@@ -13,9 +13,9 @@
 import { HAND_CLASSES } from '../../shared/poker-eval.js';
 import { openAllin2, openAllin3 } from '../pushfold/allin-tables.js';
 import { analyzeIndependentProfile } from '../pushfold/pf-indep.js';
-import { LAB_MAX_IN, createPushFoldJob, modelKindOf, validatePushFoldRequest } from '../pushfold/pf-lab-job.js';
+import { LAB_MAX_IN, createPushFoldJob, modelKindOf } from '../pushfold/pf-lab-job.js';
 import { buildIndependentModel } from '../pushfold/pf-model.js';
-import { analyzeProfile } from '../pushfold/pf-solver.js';
+import { createProfileAnalyzer } from '../pushfold/pf-solver.js';
 import { pairSource, tripleSource } from '../pushfold/pf-source.js';
 import { SOLUTION_LIMITS, atLeast } from './solution.js';
 
@@ -39,17 +39,20 @@ const ROUNDING = 1e-8;
 
 const failed = (message) => Object.assign(new Error(message), { code: 'LAB_FAILED' });
 
-function evaluator(request, tables, open) {
-  const { seats, stacks, ante, utility } = validatePushFoldRequest(request);
+function evaluator(game, tables, open, lent) {
+  const { seats, stacks, ante, utility } = game;
   const spec = { players: seats, sb: SB, bb: BB, ante: ante ? BB : 0, stacks, utility };
   const opened = { pair: () => (open?.pair ?? openAllin2)(tables.pair.bytes, tables.pair.sha256), triple: () => (open?.triple ?? openAllin3)(tables.triple.bytes, tables.triple.sha256) };
   if (seats <= 3) {
     const source = seats === 2 ? pairSource(opened.pair()) : tripleSource(opened.triple());
-    return (acts) => analyzeProfile(spec, source, acts);
+    // The model of these games (every dealt tuple of classes, hundreds of megabytes for three seats) is the solve's own,
+    // lent to the first answer and held until `release`; another answer makes one (#591).
+    let analyze = lent;
+    return Object.assign((acts) => (analyze ??= createProfileAnalyzer(spec, source))(acts), { release: () => { analyze = undefined; } });
   }
   const model = buildIndependentModel({ pairTable: opened.pair(), tripleTable: opened.triple(),
     tables: { pair: { file: 'allin2-v1.bin', sha256: tables.pair.sha256 }, triple: { file: 'allin3-v1.bin', sha256: tables.triple.sha256 } } });
-  return (acts) => analyzeIndependentProfile({ ...spec, maxIn: LAB_MAX_IN }, model, acts);
+  return Object.assign((acts) => analyzeIndependentProfile({ ...spec, maxIn: LAB_MAX_IN }, model, acts), { release: () => {} });
 }
 
 /** Every node's in-probability per class, read back from the job's 13x13 views. */
@@ -69,18 +72,32 @@ function profileOf(job, nodes) {
  *       lossBb, marginBb (all-in minus fold), best, compared (1: the other action is hardly played), frequency (of the action)
  */
 export function createPushFoldAnalysisJob(request, tables, { make = createPushFoldJob, ...options } = {}) {
-  let job = make(request, tables, options);
+  let job = make(request, tables, { ...options, lendModel: true });
+  // The game as the job read it. The request is read there alone, so that the solve and every evaluation of it are of the
+  // same game, whatever becomes of the caller's object.
+  const { game } = job;
+  let ended = null; // { result, acts, lent } of a solve that is over
   let over = null;
+
+  // As soon as a solve is over, what an evaluation needs of it is read and its solver goes. 2 or 3 seats lend the model it
+  // was made with, so that no second one is made beside it; 4 or more lend none and make theirs with the solver gone.
+  function settle() {
+    if (ended !== null) return ended;
+    const progress = job.progress();
+    if (progress.phase === 'running') return null;
+    const result = job.result();
+    const valued = result.phase === 'done' && result.claim;
+    ended = { result, acts: valued ? profileOf(job, result.nodes) : null, lent: valued ? job.analyzer?.() : undefined };
+    job = frozen(progress, result);
+    return ended;
+  }
 
   function finish() {
     if (over !== null) return over;
-    const result = job.result();
-    if (result.phase !== 'done') throw Object.assign(new Error('the solve is not over'), { code: 'PFLAB_NOT_READY' });
+    const { result, acts, lent } = settle() ?? {};
+    if (result?.phase !== 'done') throw Object.assign(new Error('the solve is not over'), { code: 'PFLAB_NOT_READY' });
     if (!result.claim) return over = { result };
-    const acts = profileOf(job, result.nodes);
-    // The job's own model goes before a second one is made (4 or more seats: hundreds of megabytes of tables).
-    job = frozen(job.progress(), result);
-    const evaluate = evaluator(request, tables, options.open);
+    const evaluate = evaluator(game, tables, options.open, lent);
     const base = evaluate(acts);
     if (base.gains.length !== result.gains.length || !base.gains.every((gain, seat) => Object.is(gain, result.gains[seat]))) {
       throw failed('the evaluated game is not the one that was solved');
@@ -88,7 +105,16 @@ export function createPushFoldAnalysisJob(request, tables, { make = createPushFo
     return over = { result, acts, evaluate, base };
   }
 
-  function answer({ node: key, cls, action }) {
+  // The one place a model is let go of: whatever became of the question, neither the lent one nor the one its evaluations
+  // shared is held while the thread does something else.
+  function answer(question) {
+    try { return answerOf(question); } finally {
+      if (ended !== null) ended.lent = undefined;
+      over?.evaluate?.release();
+    }
+  }
+
+  function answerOf({ node: key, cls, action }) {
     const { result, acts, evaluate, base } = finish();
     const maxGainBb = result.maxGain;
     const solved = { maxGainBb, iterations: result.iterations,
@@ -124,8 +150,23 @@ export function createPushFoldAnalysisJob(request, tables, { make = createPushFo
     return { ...said, refused: null, lossBb: best === action ? 0 : Math.abs(margin), marginBb: margin, best, compared, frequency: action === 1 ? act[cls] : 1 - act[cls] };
   }
 
-  return { advance: (turn) => job.advance(turn), progress: () => job.progress(), stop: () => job.stop(), result: () => job.result(), grid: answer };
+  function advance(turn) {
+    const progress = job.advance(turn);
+    settle();
+    return progress;
+  }
+
+  function stop() {
+    const progress = job.stop();
+    settle();
+    return progress;
+  }
+
+  return { advance, progress: () => job.progress(), stop, result: () => job.result(), grid: answer };
 }
 
 // A job that is over, without its solver.
-const frozen = (progress, result) => ({ advance: () => progress, progress: () => progress, stop: () => progress, result: () => structuredClone(result) });
+function frozen(progress, result) {
+  const said = () => ({ ...progress });
+  return { advance: said, progress: said, stop: said, result: () => structuredClone(result) };
+}
