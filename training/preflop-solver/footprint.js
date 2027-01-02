@@ -42,20 +42,21 @@ const ICM_FAMILY_MATRICES = 8;
 const ICM_FAMILY_VALUES = 5;
 // (ICM) a bound on the result header's utility, clipping totals and ICM factor hash, and on each clipping key's entry
 export const ICM_HEADER = Object.freeze({ base: 512, perKey: 128 });
-// (ICM, from seven seats: #498 PR-B2b, DESIGN §13.6, measured) what the workers of an ICM solve hold beyond what is counted here, a
-// share of their estimated bytes. On macOS (Node 26, this machine, in the heavy-run lock) a nine-seat 100BB ICM solve's resident set
-// rose by 1350 to 2000 MiB as its five workers started, of which V8 counted about 1100 MiB (heaps and buffers, as a chip solve's
-// workers); the rest is native memory outside V8's count, and two runs of one request differed by up to 735 MiB of it. A chip solve's
-// workers take less (they reuse what the model's build let go of). Of the seven- to nine-seat ICM runs measured (B10 at 9d3c8d29 and
-// the traces of its review, 189b77e1), the largest max RSS / estimate was 1.82 without this term (3516 MiB against 1931); the share
-// that brought every one within 1.7 / 1.15 (DESIGN §12.5) was 0.542, rounded up to the first decimal: 0.6. The whole B10 then had,
-// of its 60 seven- to nine-seat ICM attempts, one past 1.7 / 1.15 at 0.6: nine seats of 100BB, ante 100%, sng-50-30-20, gain target
-// 0.009, five threads, 3627 MiB against 2426 (1.4949; that configuration's five-thread runs took 2755 to 3627 MiB). It needs 0.6331
-// and the others 0.4462 at most. The share is the smallest multiple of 0.05 above it, 0.65 (that run is then at 1.4699). The rule was
-// set after seeing what each share refuses (the coordinator's ruling): rounded up to the first decimal, 0.7, it would also refuse nine
-// seats of 50 and 60BB with an ante on an 8 GiB host, which 0.65 keeps. Below seven seats the measured ICM runs were at most 1.30
-// without it, and it is not counted. Measured on macOS only; elsewhere it may be less.
-export const ICM_WORKER_NATIVE = Object.freeze({ seats: 7, share: 0.65 });
+// (ICM, from five seats: #498 PR-B2b, DESIGN §13.6; measured anew for #581) what the workers of an ICM solve hold beyond what is counted
+// here, by the number of seats a share of their estimated bytes. On macOS (Node 26, this machine, in the heavy-run lock) the resident
+// set rises as the workers start by more than V8 counts (heaps and buffers), and by amounts that differ from run to run: eleven runs
+// of one request (nine seats of 100BB, ante 100%, sng-50-30-20, five threads) took 2368 to 3393 MiB. A chip solve's workers take less
+// (they reuse what the model's build let go of). The shares are multiples of 0.05 with which every run measured is within 1.7 / 1.15
+// of its estimate (DESIGN §12.5). Seven to nine seats need 0.9432 at most (that request with its factors kept; without, 0.7818):
+// 0.95. These runs had no limit on the workers' young heap; nine seats with the limit (preflopWorkerOptions) took 2451 MiB at most in
+// nine runs, which need 0.17, but what made the high one is not known. Five and six seats need 0.0809 at most and have a share of their
+// own, 0.3, set after it was seen what a larger one does to them: with 0.95, and still with 0.65, hosts of some 6 to 8.5 GiB would have
+// solved six seats on fewer threads than before #581. With these shares, of 60 games of four to nine seats in prize money on 1 to 24
+// threads, whatever the host's memory, none is refused that was not, and two kinds get fewer threads than before, since each worker
+// counts for 0.95 of its bytes more and not for 0.65: nine seats from thirteen threads on, on hosts of 13.28 to 20.42 GiB (two fewer at
+// most), and eight seats from 22 threads on, on hosts of 13.25 to 14.08 GiB (one fewer). On more than five threads nothing was
+// measured. Four seats stay within it without a share (1.18 of the estimate at most). Measured on macOS only; elsewhere it may be less.
+export const ICM_WORKER_NATIVE = Object.freeze({ 5: 0.3, 6: 0.3, 7: 0.95, 8: 0.95, 9: 0.95 });
 
 /** The bytes of a part's typed arrays from its footprint counts (kernel.js createPart footprint). */
 export function partBytes(fp, C, r) {
@@ -207,11 +208,15 @@ function holderFootprints(spec, tables, kind, {
  * The model's bytes as kept, and the peak while it is built, for a descriptor (DESIGN §4.9 phase 1). `icm`: a model made
  * for ICM (DESIGN §13.4.0): the pair win and tie rows; joint3's twelve ordering and three tie tensors; independent no Q,
  * and the snapshot's ordering rows, which the model keeps (they are the snapshot's own arrays, not a copy) until the solve
- * lets them go once it is prepared: counted as kept all the same, since the freed blocks stay resident (§12.5).
+ * lets them go once it is prepared: counted as kept all the same, since the freed blocks stay resident (§12.5). `givenBack` (#581):
+ * the rows are made once from the table in memory that goes back before a worker starts (ordering-rows.js): beside what is kept,
+ * as `rows`, and P2's model and its snapshot are of the pair table alone. The peak then also holds what the rows' two copies used to
+ * hide: the start's message as it came and its arrays (the tables' files and kept factors, `given` bytes of them), beside the
+ * readers' own copy of the files.
  */
 export function modelBytes({
   kind, classes: C, source, triple, tableBytes = {}, icm = false,
-}) {
+}, { givenBack = false, given = 0 } = {}) {
   const C2 = C * C;
   const C3 = C2 * C;
   const files = (tableBytes.pair ?? 0) + (tableBytes.triple ?? 0);
@@ -232,10 +237,11 @@ export function modelBytes({
   }
   // independent: P2's model, its snapshot (P2's is let go once it is made), then this model from the snapshot; P2
   // keeps two class vectors (the marginal and the weights as given)
-  const p2 = (triple ? TRIPLE_ORDERINGS * 4 * C3 + 8 * C3 : 0) + PAIR_ORDERINGS * 8 * C2 + 2 * 8 * C;
+  const p2 = (triple && !givenBack ? TRIPLE_ORDERINGS * 4 * C3 + 8 * C3 : 0) + PAIR_ORDERINGS * 8 * C2 + 2 * 8 * C;
   const families = triple ? (icm ? 1 : 2) * 8 * C3 : 0;
   const orderRows = icm && triple ? orderRowBytes(C) : 0;
-  const kept = families + 8 * C2 + 8 * C + rows + orderRows;
+  const kept = families + 8 * C2 + 8 * C + rows + (givenBack ? 0 : orderRows);
+  if (givenBack) return { kept, shared: families, peak: files + 2 * (files + given) + 2 * p2 + orderRows + kept, rows: orderRows };
   return { kept, shared: families, peak: files + Math.max(2 * p2, p2 + kept - orderRows + hashing) };
 }
 
@@ -279,11 +285,15 @@ function estimateOf(spec, tables, descriptor, {
   const { tree, holders } = holderFootprints(spec, tables, kind, {
     threads, lowrank, icm, values,
   });
-  const model = modelBytes(descriptor);
   // the chip families' factors (S, Q), and the ICM ordering families' in place of Q's (DESIGN §13.6)
   const icmFactorBytes = lowrank && icm && families.orders ? ICM_FAMILY_MATRICES * 8 * C * C * r + ICM_FAMILY_VALUES * 8 * C * r : 0;
   const factorBytes = lowrank
     ? ((families.S ? 1 : 0) + 2 * (families.Q ? 1 : 0)) * 8 * C * C * r + ((families.S ? 1 : 0) + (families.Q ? 1 : 0)) * 8 * C * r + icmFactorBytes : 0;
+  // (ICM, #581; modelBytes reads it for an independent model alone) the lab's model of the tables, unless the solve is exact, whose kernel reads the rows to the end. (A model of P2's snapshot
+  // under the tables' pins, as a test makes one, holds its rows longer than is counted here.)
+  const givenBack = icm && descriptor.source === 'tables' && descriptor.triple && !exact;
+  const model = modelBytes(descriptor, { givenBack, given: factorBytes });
+  const rowsOnce = model.rows ?? 0;
   // (ICM, #583) what the memory of the loops holds beyond the factors: a working area for this thread and for each worker, and the
   // rest of its last page (loops.js)
   const loopsBytes = lowrank && icm && r === LOOPS_TERMS ? roomBytes(factorBytes, threads + 1, C) - factorBytes : 0;
@@ -369,18 +379,19 @@ function estimateOf(spec, tables, descriptor, {
   });
   const phases = {
     prepare: BASE_BYTES.process + model.peak + eqrBytes,
-    decompose: BASE_BYTES.process + model.kept + eqrBytes + treeObjects + factorBytes + loopsBytes + ssymBytes + decomposing + clipBytes + rowsBytes,
+    decompose: BASE_BYTES.process + model.kept + rowsOnce + eqrBytes + treeObjects + factorBytes + loopsBytes + ssymBytes + decomposing + clipBytes + rowsBytes,
     run,
     result: run + pages + 2 * arrays + nodeLosses + encoding,
   };
   // (#498 PR-B2a, DESIGN §12.5) what building the model used and let go of — its peak less what it keeps, the table files'
   // bytes included — stays in the process for the phases after the build: on macOS the allocator keeps the freed blocks
   // (a full GC frees the arrays and mostly leaves the RSS where it was). Measured there only; elsewhere it may be less.
-  const resident = model.peak - model.kept;
-  // (ICM, from seven seats) the workers' native bytes (ICM_WORKER_NATIVE), from their start to their close: through the run and the
+  // (The ordering rows that are given back do not stay.)
+  const resident = model.peak - model.kept - rowsOnce;
+  // (ICM, from five seats) the workers' native bytes (ICM_WORKER_NATIVE), from their start to their close: through the run and the
   // result, which holds the run's bytes and more
   const workerBytes = perHolder.slice(1).reduce((s, x) => s + x.bytes + x.base, 0);
-  const native = icm && spec.seats >= ICM_WORKER_NATIVE.seats ? Math.ceil(ICM_WORKER_NATIVE.share * workerBytes) : 0;
+  const native = icm ? Math.ceil((ICM_WORKER_NATIVE[spec.seats] ?? 0) * workerBytes) : 0;
   return {
     total: Math.max(phases.prepare, phases.decompose + resident, phases.run + resident, phases.result + resident + native),
     phases,
