@@ -1856,6 +1856,28 @@ export function preflopCells(node) {
   }
   return { cells, slots };
 }
+/** From when a node's frequencies are called rough (big blinds, of the number as it is shown), and under what reach the node is said to be hardly come to (#626). */
+const PREFLOP_ROUGH = 0.05;
+const PREFLOP_RARE = 1e-6;
+/**
+ * (#626) What a node says of itself: what a hand that comes here would gain were this decision alone changed to the best action per
+ * class (`loss`), that its frequencies are rough when that is much, and that hardly any hand comes here (`reach`). `loss` null: no
+ * average can be had, and the last is all there is to say. Null for a node that says neither: of a result kept before the service
+ * gave them, or of a service of before. A small loss is never said to mean more than it does.
+ */
+export function preflopLossView(node, summary = null) {
+  if (!Number.isFinite(node.reach)) return null;
+  const lines = [];
+  const known = Number.isFinite(node.loss);
+  if (known) {
+    const shown = node.loss.toFixed(3);
+    lines.push(`이 자리의 평균 손실 ${Number(shown) > 0 ? shown : '0.001'}${preflopUnits(summary).unit}${Number(shown) > 0 ? '' : ' 미만'}`);
+    if (Number(shown) >= PREFLOP_ROUGH) lines.push('이 자리의 빈도는 거칩니다.');
+  }
+  if (node.reach < PREFLOP_RARE) lines.push('거의 이르지 않는 자리입니다(100만 핸드에 한 번 미만). 풀이가 이런 자리의 빈도는 거의 다듬지 않습니다.');
+  const note = known ? '이 결정 하나만 패마다 가장 나은 행동으로 바꾸고 나머지는 풀이대로 둘 때, 이 자리에 온 핸드 하나가 더 얻는 값입니다. 위의 좌석별 이득은 나눠 받은 핸드 하나당 값이라 서로 다른 수입니다.' : null;
+  return { lines, note };
+}
 /**
  * What a picked class shows: its action shares and its EV at this node (conditional on reaching it), or why there is none. `summary`:
  * the result's, whose utility says the unit (#498 PR-B2b); without it, chip EV.

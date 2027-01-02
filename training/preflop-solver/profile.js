@@ -14,7 +14,7 @@ const SUM_SLACK = 1e-9;
 
 /**
  * `strategy`: Float64Array, edges x classes in the tree's order (a result's `strategy`); each node's rows add up to 1.
- * Returns { ev, gains, ownReach, cfMass, classValue (nodes x classes), edgeValues (edges x classes), usage, hash }, and
+ * Returns { ev, gains, ownReach, cfMass, classValue (nodes x classes), edgeValues (edges x classes), nodeLosses (nodes), usage, hash }, and
  * for an ICM spec `clip` ([reach mass of the three-seat flop ends, clipped mass, correction]; DESIGN §13.4.6).
  */
 export function evaluateProfile(spec, tables, model, strategy, { exact = false, rank = null } = {}) {
@@ -55,9 +55,12 @@ export function evaluateProfile(spec, tables, model, strategy, { exact = false, 
   const cfMass = new Float64Array(tree.nodes.length * C);
   const classValue = new Float64Array(tree.nodes.length * C);
   const edgeValues = new Float64Array(tree.edges * C);
+  const nodeLosses = new Float64Array(tree.nodes.length);
   for (const part of [root, ...units]) {
     part.edgeList.forEach((e, le) => edgeValues.set(part.T.subarray(le * C, le * C + C), e * C));
+    const losses = part.nodeLosses(BB);
     part.nodeList.forEach((k, j) => {
+      nodeLosses[k] = losses[j];
       ownReach.set(part.nodeOutputs.ownReach.subarray(j * C, j * C + C), k * C);
       cfMass.set(part.nodeOutputs.cfMass.subarray(j * C, j * C + C), k * C);
       classValue.set(part.nodeOutputs.classValue.subarray(j * C, j * C + C), k * C);
@@ -70,6 +73,7 @@ export function evaluateProfile(spec, tables, model, strategy, { exact = false, 
     cfMass,
     classValue,
     edgeValues,
+    nodeLosses,
     usage: joinUsage([root.usage, ...units.map((p) => p.usage)]),
     hash: prep.hash,
     ...(shared.icm === null ? {} : {
