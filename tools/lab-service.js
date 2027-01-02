@@ -1212,11 +1212,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       if (entry.state === 'starting') throw coded('LAB_NOT_READY', 'the solve is still starting');
       // The workers answer: on one thread while a game is played, as they solve.
       if (entry.pending.size < limits.pending) share(entry);
-      // `outsideValues` (#542): this service takes the value of a hand outside the ranges, which is one walk of the tree below
-      // the node, so such a read is a long one (the routes below). A solve's process is started from the files on disk, so one
-      // started by an older service may value it too: asked without this it refuses, as before. A solve of three has no
-      // such refusal, and its requests are as they were.
-      const word = (type === 'node' || type === 'grade') && !namesThreeway(solveId) ? { outsideValues: true } : {};
+      // `outsideValues` (#542): a node or a grade that names a hand says this service takes the value of one outside the ranges,
+      // which is one walk of the tree below the node, so such a read is a long one (the routes below). A solve's process is
+      // started from the files on disk, so one started by an older service may value it too: asked without this it refuses,
+      // as before. A read without a hand and a solve of three have no such refusal, and their requests are as they were.
+      const word = hand !== null && (type === 'node' || type === 'grade') && !namesThreeway(solveId) ? { outsideValues: true } : {};
       const asking = () => ask(entry, type, type === 'deal' ? body : { ...body, hand, ...word });
       // A long read that waited for its turn may find a measurement run open by then: it asks the gate again before anything
       // is sent to the solver (what keeps it out is said in there), and the solve as it stands then (#445 PR-D design 2a).
