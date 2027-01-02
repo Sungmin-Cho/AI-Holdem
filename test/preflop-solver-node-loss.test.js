@@ -102,11 +102,13 @@ test('one deal, all-in or fold, valued by hand: 0.25 BB for the small blind, 3 B
   // big blind: fold -1; call 0.6 x 15 - 0.4 x 15 = 3; its mix -0.75 + 0.75 = 0; it is reached with probability 0.5
   assert.ok(maxDiff(nodeLosses, Float64Array.of(0.25, 1.5)) <= 1e-12, `${[...nodeLosses]}`);
   assert.ok(Math.abs(ownReach[2 + 1] * cfMass[2 + 1] - 0.5) <= 1e-15);
-  // reached once in 10^16 hands the big blind's decision loses a hand that comes there as much
-  const rare = evaluateProfile(spec, tables, model, profileOf(tree, 2, (node, c, i) => (node.seat === 0 ? [1, 1e-16] : [0.75, 0.25])[i]));
-  const reach = rare.ownReach[2 + 1] * rare.cfMass[2 + 1];
-  assert.ok(Math.abs(reach / 1e-16 - 1) <= 1e-12);
-  assert.ok(Math.abs(rare.nodeLosses[1] / reach - 3) <= 1e-9, `${rare.nodeLosses[1] / reach}`);
+  // however seldom it is reached, the big blind's decision loses a hand that comes there as much
+  for (const seldom of [1e-16, 1e-300]) {
+    const rare = evaluateProfile(spec, tables, model, profileOf(tree, 2, (node, c, i) => (node.seat === 0 ? [1, seldom] : [0.75, 0.25])[i]));
+    const reach = rare.ownReach[2 + 1] * rare.cfMass[2 + 1];
+    assert.ok(Math.abs(reach / seldom - 1) <= 1e-12);
+    assert.ok(Math.abs(rare.nodeLosses[1] / reach - 3) <= 1e-9, `${seldom}: ${rare.nodeLosses[1] / reach}`);
+  }
 });
 
 test('actions worth the same, whose mix rounds above them, lose nothing: never less than 0', () => {
@@ -167,6 +169,7 @@ test('the sums have the same bits with any number of holders and any order of th
     split.step(25);
     assert.throws(() => lossesRequest(split.core), (error) => error.code === 'PREFLOP_NOT_DONE');
     split.step();
+    assert.deepEqual(lossesRequest(split.core), { seq: split.core.state.seq + 1, kind: 'nodeLosses', iteration: 30, units: [] }, 'of the iteration the result is of, after all the solve asked');
     const answers = split.holders.flatMap((holder) => holder.handle(lossesRequest(split.core)).units);
     assert.equal(answers.length, split.prep.tree.units.length);
     assert.equal(sha(gatherLosses(split.prep.tree, split.core, shuffled(seed)(answers))), want, `${threads} holders`);
@@ -214,6 +217,7 @@ test('nothing of the sums is computed or answered before they are asked for, onc
       assert.equal(asked, 0, `${name}: the solve asks for none`);
       await assert.rejects(solver.nodeLosses(), (error) => error.code === 'PREFLOP_INTERNAL', name);
       assert.ok(asked > 0, name);
+      assert.equal(solver.state, 'broken', name);
     } finally { await solver.close(); }
   }
 });
@@ -225,13 +229,33 @@ test('the sums are asked for one operation at a time, as the result is: while th
     const stepping = solver.step(30);
     await assert.rejects(solver.nodeLosses(), (error) => error.code === 'PREFLOP_BUSY');
     await stepping;
-    assert.ok(await solver.nodeLosses() instanceof Float64Array);
+    const asking = solver.nodeLosses();
+    await assert.rejects(solver.result(), (error) => error.code === 'PREFLOP_BUSY', 'nor is anything else while they are asked for');
+    assert.ok(await asking instanceof Float64Array);
+    assert.equal(solver.state, 'ready');
   } finally { await solver.close(); }
   const given = new AbortController();
   const local = await createPreflopWorkerSolver({ spec, tables, model: four.model({ icm: true }), threads: 0, signal: given.signal });
   await local.step(30);
   given.abort();
   await assert.rejects(local.nodeLosses(), (error) => error.code === 'PREFLOP_CLOSED');
+  // (a failure of theirs ends a solver without workers too)
+  const short = await createPreflopWorkerSolver({ spec, tables, model: four.model({ icm: true }), threads: 0 });
+  await short.step(30);
+  const Doubles = globalThis.Float64Array;
+  let failing;
+  try {
+    globalThis.Float64Array = class { constructor() { throw new RangeError('Array buffer allocation failed'); } };
+    failing = short.nodeLosses();
+  } finally { globalThis.Float64Array = Doubles; }
+  await assert.rejects(failing, /Array buffer allocation failed/);
+  assert.equal(short.state, 'broken');
+  // (closed before it stopped: closed, as its result says)
+  for (const threads of [0, 2]) {
+    const early = await createPreflopWorkerSolver({ spec, tables, model: four.model({ shared: threads > 0, icm: true }), threads, createWorker: fakeWorkerFactory() });
+    await early.close();
+    for (const asked of ['result', 'nodeLosses']) await assert.rejects(early[asked](), (error) => error.code === 'PREFLOP_CLOSED', `${threads} workers: ${asked}`);
+  }
 });
 
 test('a solver that broke gives the failure it broke with, not that it has not stopped', () => {

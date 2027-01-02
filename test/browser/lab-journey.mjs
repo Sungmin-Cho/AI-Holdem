@@ -84,11 +84,12 @@ const PRE_SUBMIT = (seats, stacks, payouts, custom = '') => `(() => { const seat
   const basis = document.querySelector('#pre-payouts'); basis.value = ${JSON.stringify(payouts)}; basis.dispatchEvent(new Event('change'));
   document.querySelector('#pre-custom').value = ${JSON.stringify(custom)};
   document.querySelector('#pre-submit').click(); return inputs.length; })()`;
-// How wide the window is, and the order down the page: the seats' gains, what the decision loses (#626), the grid, as each box ends and begins.
+// How wide the window is, the order down the page (the seats' gains, what the decision loses (#626), the grid, as each box ends and begins), and how the lines of the loss are set.
 const PRE_ORDER = `JSON.stringify((() => { const at = (selector) => document.querySelector(selector).getBoundingClientRect();
   const [gains, loss, grid] = [at('#lab-view .lab-pre-seats'), at('#lab-view .lab-pre-loss'), at('#lab-view .lab-matrix')];
   const read = [...document.querySelectorAll('#lab-view .lab-pre-loss p')].map((node) => node.getBoundingClientRect());
-  return { width: innerWidth, read: read.length > 1 && read.every((line) => line.height >= 10 && line.width >= 100), ordered: gains.height > 0 && loss.height > 0 && gains.bottom <= loss.top && loss.bottom <= grid.top }; })())`;
+  const box = getComputedStyle(document.querySelector('#lab-view .lab-pre-loss'));
+  return { width: innerWidth, spaced: box.display === 'grid' && parseFloat(box.rowGap) > 0, digits: box.fontVariantNumeric, read: read.length > 1 && read.every((line) => line.height >= 10 && line.width >= 100), ordered: gains.height > 0 && loss.height > 0 && gains.bottom <= loss.top && loss.bottom <= grid.top }; })())`;
 // The files of the user's cache folder, under any subfolder: the results', and those of what the decisions of each lose (#626).
 const allFiles = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
   .map((entry) => path.join(entry.parentPath ?? entry.path, entry.name));
@@ -250,7 +251,7 @@ export async function runLabJourney(outDir) {
     assert.match(preSolved.loss.at(-1), /^이 결정 하나만 .+ 위의 좌석별 이득은 .+ 서로 다른 수입니다\.$/);
     for (const [width, height] of [[390, 844], [1280, 900]]) {
       await browser(['set', 'viewport', String(width), String(height)]);
-      assert.deepEqual(JSON.parse(await evaluate(PRE_ORDER)), { width, read: true, ordered: true });
+      assert.deepEqual(JSON.parse(await evaluate(PRE_ORDER)), { width, spaced: true, digits: 'tabular-nums', read: true, ordered: true });
       if (width === 390) await browser(['screenshot', path.join(outDir, 'preflop-loss-390.png')]);
     }
     check('preflop-loss-of-a-decision', { loss: preSolved.loss });

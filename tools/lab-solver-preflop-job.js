@@ -46,7 +46,7 @@ const codeOf = (error) => {
   return KEPT.has(error?.code) ? error.code : 'LAB_FAILED';
 };
 
-/** What `ask()` gives within `ms`, or null: when it throws, rejects or takes longer. */
+/** What `ask()` gives before a timer of `ms` has run, or null: when it throws, rejects or has not come by then. */
 async function within(ms, ask) {
   let timer;
   const late = new Promise((resolve) => { timer = setTimeout(resolve, ms, null); });
@@ -183,8 +183,9 @@ export function createPreflopJob({
       times.encodeMs = now() - encoding;
       inTime();
       activeUsed = solver.active;
-      // (#626: asked for after the last look at the deadline, which is the result's, and waited for only so long, out of the time the
-      // service leaves for the result to come: whatever keeps them from being had is no failure of the solve's.)
+      // (#626: asked for after the last look at the deadline, which is the result's, and waited for only so long. The wait, a good
+      // answer's milliseconds too, comes out of the time the service leaves for the result to come. Whatever keeps them from being
+      // had is no failure of the solve's.)
       const losses = await within(PREFLOP_JOB_LIMITS.lossesMs, () => solver.nodeLosses());
       close();
       bytes = encoded;

@@ -139,7 +139,7 @@ export function summaryOf(result, request) {
   };
 }
 
-/** The smallest reach a loss is divided by: the smallest normal double, so never by 0 or by one that has lost digits (#626). */
+/** The smallest reach a loss is divided by: the smallest normal double, so never by 0 nor by a subnormal one (#626). */
 export const MIN_REACH = 2 ** -1022;
 
 /** Whether `losses` is a loss for each of `nodes` nodes, as gatherLosses gives them: doubles, finite and none below 0 (#626). */

@@ -21,8 +21,8 @@ export const nodeLossFileOf = (hash, options) => contentFileOf(NODE_LOSSES, hash
 
 /** Keeps the losses of the result of that spec hash whose bytes have that SHA-256: true when the file is in place. Never throws. */
 export function writeCachedNodeLosses(hash, losses, { resultSha256, ...options } = {}) {
-  if (!isSha(resultSha256) || !nodeLossesOk(losses, losses?.length)) return false;
   try {
+    if (!isSha(resultSha256) || !nodeLossesOk(losses, losses?.length)) return false;
     const content = Buffer.alloc(SHA_BYTES + losses.length * 8);
     content.write(resultSha256, 0, 'hex');
     losses.forEach((loss, k) => content.writeDoubleLE(loss, SHA_BYTES + k * 8));

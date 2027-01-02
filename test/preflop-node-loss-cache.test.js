@@ -69,6 +69,9 @@ test('numbers that are no losses are neither written nor read back; nor a file b
   assert.equal(writeCachedNodeLosses(KEY, new Float64Array(most + 1), { dir: large, resultSha256: RESULT }), false);
   const odd = Object.assign(Float64Array.of(1), { forEach: () => { throw new RangeError('Array buffer allocation failed'); } });
   assert.equal(writeCachedNodeLosses(KEY, odd, { dir: large, resultSha256: RESULT }), false);
+  const gone = Float64Array.of(1);
+  structuredClone(gone.buffer, { transfer: [gone.buffer] });
+  assert.equal(writeCachedNodeLosses(KEY, gone, { dir: large, resultSha256: RESULT }), false, 'an array whose memory was given away');
   assert.deepEqual(there(large), []);
   assert.equal(writeCachedNodeLosses(KEY, new Float64Array(most), { dir: large, resultSha256: RESULT }), true);
   // a file whose envelope is whole and whose numbers are not losses
