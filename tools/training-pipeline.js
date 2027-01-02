@@ -769,16 +769,18 @@ export async function reconcileSession({
 
 // 게시 경로는 매 턴 호출된다. 여기서 던지면 training 장애가 턴 게시 장애가 된다 —
 // training은 자기 소비자에게 계속 크게 실패하되, 게임 진행은 막지 않는다.
-function authorityForPublish(sessionDir) {
+// An authority that is not there and one that cannot be read both give nothing to publish, but only the
+// second leaves something unjudged: the annotation hold is told which (#504).
+function readAuthorityForPublish(sessionDir) {
   try {
-    return createTrainingControl().loadAuthority(sessionDir);
+    return { auth: createTrainingControl().loadAuthority(sessionDir), unreadable: false };
   } catch {
-    return null;
+    return { auth: null, unreadable: true };
   }
 }
 
 export function unpublishedEnvelope(sessionDir, { gameEpoch } = {}) {
-  const auth = authorityForPublish(sessionDir);
+  const { auth } = readAuthorityForPublish(sessionDir);
   if (!auth) return null;
   const unpublished = Object.values(auth.items)
     .filter((item) => item.status !== 'published' && auth.publishQueue[item.evaluationId] && item.summary)
@@ -820,15 +822,16 @@ export function unpublishedEnvelope(sessionDir, { gameEpoch } = {}) {
   };
 }
 
-function annotationEnvelopeState(sessionDir, { gameEpoch } = {}) {
-  const auth = authorityForPublish(sessionDir);
+// `held` names the items that stay behind this time (#504): they are not in the envelope, and a canonical file
+// of theirs that is missing is no reason to reconcile now.
+function annotationEnvelopeState(sessionDir, auth, { gameEpoch, held = [] } = {}) {
   if (!auth) return { envelope: null, recoveryNeeded: false };
   const entries = [];
   const soloEntries = [];
   let recoveryNeeded = false;
   for (const [evaluationId, fields] of Object.entries(auth.annotationQueue ?? {})) {
     const item = auth.items[evaluationId];
-    if (!item) continue;
+    if (!item || held.includes(evaluationId)) continue;
     for (const [field, queued] of Object.entries(fields ?? {})) {
       if (queued?.published) continue;
       let canonical;
@@ -901,7 +904,7 @@ function annotationEnvelopeState(sessionDir, { gameEpoch } = {}) {
 }
 
 export function annotationEnvelope(sessionDir, options = {}) {
-  return annotationEnvelopeState(sessionDir, options).envelope;
+  return annotationEnvelopeState(sessionDir, readAuthorityForPublish(sessionDir).auth, options).envelope;
 }
 
 export function writeTrainingEnvelope(sessionDir, envelope, { kind = 'mixed' } = {}) {
@@ -1011,11 +1014,12 @@ export async function reconcileAnnotationQueue(sessionDir, {
   storeDir,
   trainingControl,
   onNotice,
+  except = [],
 } = {}) {
   const tc = trainingControl?.reconcileAnnotationQueue
     ? trainingControl
     : createTrainingControl({ storeDir });
-  const result = await tc.reconcileAnnotationQueue(sessionDir);
+  const result = await tc.reconcileAnnotationQueue(sessionDir, { except });
   for (const notice of result?.notices ?? []) onNotice?.(notice);
   return result;
 }
@@ -1057,8 +1061,11 @@ export async function flushMachinePublish(sessionDir, {
   });
 }
 
+// `hold` is asked on every pass, with the one read of the authority the envelope of that pass is then built from
+// (#504): an annotation sealed after that read is in neither. Its answer is null, or what stays behind:
+// `{ items }` names the items to leave out, and `items: null` holds everything, the reconciliation included.
 export async function flushAnnotationPublish(sessionDir, {
-  gameEpoch, executePublish, storeDir, shouldStop, trainingControl, onNotice, retirePending,
+  gameEpoch, executePublish, storeDir, shouldStop, hold, trainingControl, onNotice, retirePending,
 }) {
   return withAnnotationFlushLock(sessionDir, async () => {
     const tc = trainingControl ?? createTrainingControl({ storeDir });
@@ -1086,10 +1093,14 @@ export async function flushAnnotationPublish(sessionDir, {
     };
     for (;;) {
       if (shouldStop?.()) return;
-      const state = annotationEnvelopeState(sessionDir, { gameEpoch });
+      const read = readAuthorityForPublish(sessionDir);
+      const holding = hold?.(read) ?? null;
+      if (holding && holding.items === null) return;
+      const held = holding?.items ?? [];
+      const state = annotationEnvelopeState(sessionDir, read.auth, { gameEpoch, held });
       if (state.recoveryNeeded) {
         await reconcileAnnotationQueue(sessionDir, {
-          storeDir, trainingControl: tc, onNotice,
+          storeDir, trainingControl: tc, onNotice, except: held,
         });
         continue;
       }

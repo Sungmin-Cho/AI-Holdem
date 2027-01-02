@@ -6,6 +6,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { mountLab } from '../server/drill-public/lab.js';
 import { LAB_HONESTY_KO, PREFLOP_HONESTY_KO, abstractionLine } from '../server/drill-public/lab-format.js';
 import { startReplayHeartbeat } from '../server/drill-public/replay-library-state.js';
@@ -60,7 +62,7 @@ function buildPage() {
   return doc;
 }
 
-async function open(t, { script = {}, presets = PRESETS } = {}) {
+async function open(t, { script = {}, presets = PRESETS, mount = mountLab } = {}) {
   const doc = buildPage();
   const sent = [];
   const deadlines = [];
@@ -77,7 +79,7 @@ async function open(t, { script = {}, presets = PRESETS } = {}) {
   const location = { href: `http://127.0.0.1:1/lab.html#token=${TOKEN}`, reload() {} };
   const repeats = [];
   const paintErrors = [];
-  const controller = mountLab({ doc, location, history: { replaceState() {} }, fetcher,
+  const controller = mount({ doc, location, history: { replaceState() {} }, fetcher,
     controllerOptions: { setTimer: (fn) => setTimeout(fn, 2), clearTimer: (id) => clearTimeout(id), setDeadline: (fn) => { const e = { fn, live: true }; deadlines.push(e); return e; }, clearDeadline: (e) => { e.live = false; },
       onPaintError: (error) => paintErrors.push(error), random: () => 0 },
     every: (fn) => { repeats.push(fn); return repeats.length; }, stopEvery() {},
@@ -664,4 +666,43 @@ test('a read of a finished solve that failed waits for the user, however often i
   page.$('lab-retry').click();
   await until(() => page.cells().length === 169, 'the grid again');
   assert.deepEqual([nodes(), state.pre.error, page.$('lab-retry').hidden], [before + 2, null, true]);
+});
+
+test('#626: a node that says how rough it is: between its actions and the grid, under the seats\' gains; one of an older result or service says nothing', async (t) => {
+  const said = { 0: { reach: 1, loss: 0.0621 }, 2: { reach: 1e-9, loss: null } };
+  const open2 = async (withThem, summary, mount = mountLab) => {
+    const page = await open(t, { mount, script: { '/api/lab/preflop-solve': (path, init) => (init.method === 'POST' ? { ok: true, preflop: META('done') } : { ok: true, preflop: META('done'), summary }),
+      '/api/lab/preflop-node': (path, init) => { const answer = nodeAnswer(path, init); return answer.ok && withThem ? { ...answer, node: { ...answer.node, ...said[answer.node.index] } } : answer; } } });
+    page.$('tab-preflop').click();
+    page.$('pre-form').dispatch('submit');
+    await until(() => page.cells().length === 169, 'the grid');
+    return page;
+  };
+  const page = await open2(true, SUMMARY());
+  const view = page.view();
+  const order = ['좌석별 EV(', '첫 행동 · SB의 결정', '이 행동 뒤', '이 자리의 평균 손실 0.062BB', '이 자리의 빈도는 거칩니다.', '이 결정 하나만', '칸을 누르면'].map((text) => view.indexOf(text));
+  assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), `${order}`);
+  assert.doesNotMatch(view, /거의 이르지 않는/);
+  // the node after the raise: nobody comes there, and that is all it says
+  [...page.$('lab-view').querySelectorAll('button')].filter((b) => b.textContent === '이 행동 뒤')[1].click();
+  await until(() => page.cells()[0]?.dataset.labCell === 'pre:2:AA', 'the node after the raise');
+  assert.match(page.view(), /거의 이르지 않는 자리입니다/);
+  assert.doesNotMatch(page.view(), /평균 손실|이 결정 하나만/);
+  // the unit is the result's
+  const icm = await open2(true, icmSummary('two', { gains: [0.004, 0.004] }));
+  assert.match(icm.view(), /이 자리의 평균 손실 0\.062 상금 등가 BB/);
+  const before = await open2(false, SUMMARY());
+  assert.doesNotMatch(before.view(), /평균 손실|거칩니다|거의 이르지 않는/);
+  assert.equal(before.$('lab-view').querySelectorAll('.lab-pre-loss').length, 0);
+  // a page whose words are of before (the service reads its files from the disk as they are asked for): the node whole, without these lines
+  const copy = createOwnedTempDir('lab-preflop-mixed');
+  fs.writeFileSync(path.join(copy, 'package.json'), '{ "type": "module" }');
+  for (const folder of ['server', 'shared']) fs.cpSync(new URL(`../${folder}`, import.meta.url), path.join(copy, folder), { recursive: true });
+  const words = path.join(copy, 'server', 'drill-public', 'lab-format.js');
+  const text = fs.readFileSync(words, 'utf8');
+  assert.match(text, /^export function preflopLossView\(/m);
+  fs.writeFileSync(words, text.replace(/^export function preflopLossView\(/m, 'function preflopLossView('));
+  const mixed = await open2(true, SUMMARY(), (await import(pathToFileURL(path.join(copy, 'server', 'drill-public', 'lab.js')).href)).mountLab);
+  assert.match(mixed.view(), /첫 행동 · SB의 결정/);
+  assert.doesNotMatch(mixed.view(), /평균 손실/);
 });

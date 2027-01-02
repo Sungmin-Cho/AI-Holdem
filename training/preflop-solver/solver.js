@@ -200,6 +200,27 @@ export function buildResult(prep, core, partUsages) {
   };
 }
 
+/** (#626) The request that asks the holders of a stopped core for what the decisions of their units lose (split.js createHolder). */
+export function lossesRequest({ state }) {
+  if (!state.done) throw new PreflopError('PREFLOP_NOT_DONE', 'the solve has not stopped');
+  return { seq: state.seq + 1, kind: 'nodeLosses', iteration: state.t, units: [] };
+}
+
+/**
+ * (#626) What each node's decision alone loses, of a stopped core, in the tree's order: kernel.js nodeLosses of the root part and of
+ * the units, `units` the holders' answers to lossesRequest in any order. Beside the result and never in it: a key of the result would
+ * be in its bytes (result.js encodeResult).
+ */
+export function gatherLosses(tree, { root }, units) {
+  const out = new Float64Array(tree.nodes.length);
+  const of = new Map(units.map(({ unit, nodeLoss }) => [unit, nodeLoss]));
+  for (const [nodes, losses] of [[root.nodeList, root.nodeLosses(BB)], ...tree.units.map((unit, u) => [unit.nodes, of.get(u)])]) {
+    if (!(losses instanceof Float64Array) || losses.length !== nodes.length) throw internal('the losses of a part are not a double for each of its nodes');
+    nodes.forEach((k, j) => { out[k] = losses[j]; });
+  }
+  return out;
+}
+
 /**
  * The solver in this thread. `trace` (tests only, DESIGN §4.10 B1): called after each iteration with
  * { iteration, sigma, values } — copies of the strategy before the update and of every edge's action values
@@ -249,6 +270,11 @@ export function createPreflopSolver(spec, tables, model, { exact = false, rank =
         finished = buildResult(prep, core, [core.root.usage, ...[...transport.holder.parts.values()].map((p) => p.usage)]);
       }
       return copyResult(finished);
+    },
+    /** What each node's decision alone loses (gatherLosses), once the solve has stopped. */
+    nodeLosses() {
+      guard();
+      return gatherLosses(prep.tree, core, transport.send(lossesRequest(core)).units);
     },
     hash: prep.hash,
     tree: prep.tree,

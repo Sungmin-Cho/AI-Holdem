@@ -10,8 +10,9 @@
 //                  service of before says nothing of them. Only the pinned ones are read, FACTORS_PINS, and prepareSolve looks at
 //                  them once more; any other is as none)
 //                → { status } once the solve is prepared; a second one: LAB_BUSY
-//   result       → { bytes } (the result's encoding) once the solve is done; before: LAB_NOT_READY. Once that answer
-//                  was written, `measured` (below) is said once
+//   result       → { bytes, nodeLosses? } once the solve is done: the result's encoding, and beside it what each node's decision
+//                  alone loses (#626, solver.js gatherLosses; left out when it cannot be had, and passed over by a service of
+//                  before); before: LAB_NOT_READY. Once that answer was written, `measured` (below) is said once
 //   status       → { status, maxRssBytes }
 //   threads      { active }: a notice (no answer but `heard`), from the runner's next batch of requests to its workers on
 // and says, unasked: progress { status } (at most every PROGRESS_MS), done { status } (converged or out of iterations),
@@ -36,7 +37,7 @@ import { sha256Hex } from '../training/preflop-solver/identity.js';
 import { SPEC_SCHEMA } from '../training/preflop-solver/versions.js';
 import { preflopResultBytes, startPreflopSolve } from './lab-solver-preflop.js';
 
-export const PREFLOP_JOB_LIMITS = Object.freeze({ stepIterations: 25, progressMs: 400 });
+export const PREFLOP_JOB_LIMITS = Object.freeze({ stepIterations: 25, progressMs: 400, lossesMs: 5_000 });
 // What a failure is told as: these codes as they are, any other as LAB_FAILED.
 const KEPT = new Set(['LAB_TIMEOUT', 'LAB_TOO_LARGE', 'PFLAB_TABLE_MISMATCH', 'LAB_BUSY', 'LAB_NOT_READY', 'LAB_SPEC_INVALID']);
 const coded = (code, message) => Object.assign(new Error(message), { code });
@@ -44,6 +45,13 @@ const codeOf = (error) => {
   if (error?.code === 'PREFLOP_TOO_LARGE') return 'LAB_TOO_LARGE';
   return KEPT.has(error?.code) ? error.code : 'LAB_FAILED';
 };
+
+/** What `ask()` gives before a timer of `ms` has run, or null: when it throws, rejects or has not come by then. */
+async function within(ms, ask) {
+  let timer;
+  const late = new Promise((resolve) => { timer = setTimeout(resolve, ms, null); });
+  try { return await Promise.race([ask(), late]); } catch { return null; } finally { clearTimeout(timer); }
+}
 
 /**
  * The model a solve of `seats` reads, built from the opened tables (on shared memory when workers read it; made for ICM
@@ -70,6 +78,7 @@ export function createPreflopJob({
   let solver = null;
   let active = null;
   let bytes = null;
+  let nodeLosses = null;
   let failed = null;
   const state = { phase: null, iteration: 0, maxIterations: null, startedAt: null };
   const times = { prepMs: null, iterateMs: null, maxStepMs: 0, encodeMs: null };
@@ -174,8 +183,13 @@ export function createPreflopJob({
       times.encodeMs = now() - encoding;
       inTime();
       activeUsed = solver.active;
+      // (#626: asked for after the last look at the deadline, which is the result's, and waited for only so long. The wait, a good
+      // answer's milliseconds too, comes out of the time the service leaves for the result to come. Whatever keeps them from being
+      // had is no failure of the solve's.)
+      const losses = await within(PREFLOP_JOB_LIMITS.lossesMs, () => solver.nodeLosses());
       close();
       bytes = encoded;
+      nodeLosses = losses;
       state.phase = null;
       say('done');
     } catch (error) {
@@ -190,7 +204,7 @@ export function createPreflopJob({
     result() {
       if (failed) throw coded('LAB_FAILED', 'the solve failed');
       if (bytes === null) throw coded('LAB_NOT_READY', 'the solve is not done');
-      return { bytes };
+      return { bytes, ...(nodeLosses === null ? {} : { nodeLosses }) };
     },
     status() { return { status: status(), maxRssBytes: rss() }; },
   };

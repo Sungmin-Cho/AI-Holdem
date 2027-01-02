@@ -5477,6 +5477,14 @@ export function mountLab({ doc = document, location = window.location, history =
       list.append(item);
     });
     lab.append(list);
+    // (#626) how rough this decision is, when the node says it (read as `labFormat.<name>`: a page with the module of before has none)
+    const rough = labFormat.preflopLossView?.(node, summary) ?? null;
+    if (rough) {
+      const box = el('div', null, 'lab-pre-loss');
+      for (const line of rough.lines) box.append(el('p', line));
+      if (rough.note) box.append(el('p', rough.note, 'ui-caption'));
+      lab.append(box);
+    }
     renderPreGrid(lab, node, pre.picked);
     lab.append(el('p', '칸을 누르면 그 패의 행동 빈도와 이 자리에 왔을 때의 EV를 봅니다. 흐린 칸은 이 자리에 오지 않거나 드물게 오는 패입니다.', 'ui-caption'));
     const detail = pre.picked ? preflopDetail(node, pre.picked, summary) : null;
