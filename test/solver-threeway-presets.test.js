@@ -252,7 +252,37 @@ test('the lab solves the presets the limits were set for, by the tree of the ver
   const depthsWhere = (cells, holds) => Object.entries(cells).filter(([, [yes, no]]) => holds(yes, no)).map(([depth]) => Number(depth));
   const takes = Object.fromEntries(Object.entries(taken).map(([street, trees]) => [street, Object.fromEntries(Object.entries(trees).map(([tree, cells]) => [tree,
     { all: depthsWhere(cells, (yes, no) => yes > 0 && no === 0), some: depthsWhere(cells, (yes, no) => yes > 0 && no > 0) }]))]));
-  assert.deepEqual(limits.THREEWAY_TAKES, takes);
+  const { sidePots: _apart, ...told } = limits.THREEWAY_TAKES;
+  assert.deepEqual(told, takes);
+});
+
+test('where every spot with a side pot of a smallest stack is said to be solved, or some, or none, that is what their trees say, whoever has it and whatever the two others have', () => {
+  // How much more the second smallest starts with: closely where its bets come and go, then far. (What the third has above it nobody can bet.)
+  const ups = (street) => [0.25, 0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 9, 11, 13, 16, 20, 25, 30, 36, 43, 50, 60, 80, 100, 130, 170, 220, 300, 500, 1000, 1800].filter((_, k) => street === 'turn' || k % 2 === 0);
+  const sized = new Map();
+  const taken = (street, tree, { pot, stacks }) => {
+    const [least, next] = [...stacks].sort((a, b) => a - b);
+    // (Who of the three has the least counts as well: the one who acts first is asked first.)
+    const played = stacks.map((stack) => Math.min(stack, next));
+    const key = `${street} ${tree} ${pot} ${played}`;
+    if (!sized.has(key)) sized.set(key, next === least ? null : limits.threewayHands({ street, tree, sidePots: true, ends: threewayShape({ street, pot, stacks: played, tree }).ends }) > 0);
+    return sized.get(key);
+  };
+  const takes = {};
+  for (const street of ['flop', 'turn', 'river']) for (const tree of Object.keys(THREEWAY_TREES)) {
+    const found = (takes[street] ??= {})[tree] = { all: [], some: [] };
+    for (const depth of threewayPresetOptions().depths[street]) {
+      const seen = new Set();
+      for (const more of [[0, 0, 0], ...ups(street).flatMap((up) => [[0, up, up], [up, 0, up], [up, up, 0]])]) for (const caller of ['SB', 'BTN']) for (const ante of [null, 'bb']) for (const line of linesOf(street)) {
+        if (seen.size === 2) break;
+        const spot = counted({ depth, caller, ante, ...line }, more);
+        const answer = spot === null ? null : taken(street, tree, spot);
+        if (answer !== null) seen.add(answer);
+      }
+      if (seen.has(true)) found[seen.has(false) ? 'some' : 'all'].push(depth);
+    }
+  }
+  assert.deepEqual(limits.THREEWAY_TAKES.sidePots, takes);
 });
 
 test('where every preset of a depth is said to be solved, or none, that holds of tournaments too: whatever the three stacks that make no side pot', () => {
@@ -286,13 +316,13 @@ test('where every preset of a depth is said to be solved, or none, that holds of
   assert.ok(looked > 15_000 && compared > 600, `${looked} ${compared}`);
 });
 // By street, tree and depth: how many of the spots are solved, and how many are refused for their tree. A flop is solved with
-// little behind only. A turn of the large tree is solved from 40 and 60 big blinds where a bet on the flop left as little to
+// little behind only. A turn of the large tree is solved from 40, 60 and 100 big blinds where a bet on the flop left as little to
 // play for as a start from 20: what decides is the tree there is, not the depth's name.
 const RIVER = { 5: [6, 0], 10: [19, 0], 20: [32, 0], 40: [36, 0], 60: [36, 0], 100: [36, 0], 150: [36, 0], 200: [36, 0] };
 const TURN = { 5: [5, 0], 10: [11, 0], 20: [12, 0], 40: [12, 0], 60: [12, 0], 100: [12, 0], 150: [12, 0], 200: [12, 0] };
-const FLOP = { 5: [4, 0], 10: [1, 3], 20: [0, 4], 40: [0, 4], 60: [0, 4], 100: [0, 4] };
+const FLOP = { 5: [4, 0], 10: [4, 0], 20: [2, 2], 40: [0, 4], 60: [0, 4], 100: [0, 4] };
 const TAKEN = {
-  flop: { small: FLOP, medium: FLOP, large: { ...FLOP, 5: [0, 4], 10: [0, 4] } },
-  turn: { small: TURN, medium: TURN, large: { ...TURN, 40: [8, 4], 60: [4, 8], 100: [0, 12], 150: [0, 12], 200: [0, 12] } },
+  flop: { small: FLOP, medium: FLOP, large: { ...FLOP, 5: [0, 4], 10: [0, 4], 20: [0, 4] } },
+  turn: { small: TURN, medium: TURN, large: { ...TURN, 40: [8, 4], 60: [5, 7], 100: [1, 11], 150: [0, 12], 200: [0, 12] } },
   river: { small: RIVER, medium: RIVER, large: RIVER },
 };

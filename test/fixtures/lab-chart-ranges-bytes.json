@@ -501,20 +501,20 @@
       "bytes": 15267
     },
     "presets": {
-      "sha256": "43c245091bbc240333bc9fb6c86ce323bc96fbd7230d71eba46caf70837bfafe",
-      "bytes": 10560
+      "sha256": "9cdbd15702c206436885d1736b716a0707844df070b07f5c023b2bddd2e630ac",
+      "bytes": 11017
     },
     "presets?solvedRanges=0": {
-      "sha256": "43c245091bbc240333bc9fb6c86ce323bc96fbd7230d71eba46caf70837bfafe",
-      "bytes": 10560
+      "sha256": "9cdbd15702c206436885d1736b716a0707844df070b07f5c023b2bddd2e630ac",
+      "bytes": 11017
     },
     "presets?solvedRanges=": {
-      "sha256": "43c245091bbc240333bc9fb6c86ce323bc96fbd7230d71eba46caf70837bfafe",
-      "bytes": 10560
+      "sha256": "9cdbd15702c206436885d1736b716a0707844df070b07f5c023b2bddd2e630ac",
+      "bytes": 11017
     },
     "presets?other=1": {
-      "sha256": "43c245091bbc240333bc9fb6c86ce323bc96fbd7230d71eba46caf70837bfafe",
-      "bytes": 10560
+      "sha256": "9cdbd15702c206436885d1736b716a0707844df070b07f5c023b2bddd2e630ac",
+      "bytes": 11017
     }
   }
 }
