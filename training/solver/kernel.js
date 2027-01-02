@@ -1412,9 +1412,9 @@ function createOnePart({ spot, utility, lanes, role, entries, binding, locks, he
     return total;
   }
   // The opponent's reaches at the root of a block: a traversal makes no level there and the query arena counts none (its
-  // vectors are below the root). The arena of the three passes holds them (a part on a heap has its own in the heap);
-  // nothing walks a block in passes during this.
-  const loneRoots = heap ? Array.from({ length: largest }, (_, a) => new Float64Array(memory, layout.reach + a * rowBytes, maxN)) : reachViews;
+  // vectors are below the root). Nothing walks a block in passes during this, so rows of the passes' arenas hold them; a
+  // part on a heap has the views of its value arena already, and makes none for this.
+  const loneRoots = heap ? hotValues : reachViews;
   function lone(t, node, R, S, off, ord, pl, opp, depth) {
     // Entering a block: its vectors are the query arena's, as a query that starts inside one takes them.
     const within = blocks[t] && node === 0 ? queryBase() : depth;
@@ -1429,7 +1429,7 @@ function createOnePart({ spot, utility, lanes, role, entries, binding, locks, he
       const e = T.exitIndex[node];
       const c = T.exitTemplate[e];
       const C = Ls[c];
-      const reach = levels ? levels[1] : scratch(within, 1);
+      const reach = levels ? levels[1] : levelOf(within, 2)[1];
       const cards = 52 - board.length - dealt.length - 4;
       const [a1, a2] = loneRun.mine;
       let childOff = off + Ls[t].exitBase[e];

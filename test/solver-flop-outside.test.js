@@ -144,6 +144,21 @@ test('and byte for byte when a shard is in several WebAssembly heaps', { timeout
   }
 });
 
+test('a query of a hand outside the ranges is answered by a solver that has not iterated, and it iterates after', async () => {
+  const made = await opened(FLOP, { threads: 0, iterations: 0 });
+  try {
+    const { kernel, lazy, kernelSpot } = made;
+    // After a check on the flop: every turn below holds a decision of the opponent's beside a deal of the river.
+    const node = lazy.root.children[0];
+    const opp = new Float64Array(kernelSpot.hands[1 - node.player].c1.length).fill(1);
+    const values = await kernel.outsideBelow(lazy.addressOf(node), node.player, [0, 13], opp);
+    assert.equal(values.length, node.children.length);
+    assert.ok([...values].every(Number.isFinite), `${[...values]}`);
+    await kernel.iterate();
+    assert.equal(kernel.iteration, 1);
+  } finally { await made.kernel.close(); }
+});
+
 test('a hand the opponent cannot meet has no values, by either path, and no worker is asked', async () => {
   // Every AA left by the board holds the Ah or the Ad.
   const blocked = { ...FLOP, board: ['As', '9d', '4c'], ranges: [{ KQs: 1, '76s': 1 }, { AA: 1 }] };
