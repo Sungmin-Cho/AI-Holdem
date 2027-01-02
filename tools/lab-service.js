@@ -45,7 +45,7 @@ import { PUSHFOLD_LIMITS } from './pushfold-lab-service.js';
 import { createIcmSlot, ICM_LIMITS } from './lab-icm-slot.js';
 import { fgsRequest, fieldRequest } from './lab-icm-input.js';
 import { gameRunning, isMemoryShare, lookUpSolverThreads, MEMORY_SHARES, solverMemory, solverThreads } from './solver-resources.js';
-import { APART_KIND, apartRow, appendTrainerRow, countApart, readTrainerLog, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
+import { APART_KIND, apartRow, appendTrainerRow, readTrainerLog, summarizeApart, summarizeTrainer, trainerRow, TRAINER_LIMITS, TRAINER_PERIODS } from './lab-trainer-log.js';
 import { labDescriptor, labSpecOf, labUtilityOf, LAB_ANTE_PERCENT, LAB_STACK_BB, preflopLabRequest } from '../training/preflop-solver/request.js';
 import { DEFAULT_GAIN_TARGET } from '../training/preflop-solver/spec.js';
 import { decodeResult } from '../training/preflop-solver/result.js';
@@ -1210,10 +1210,14 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     try {
       entry = liveSolve(solveId);
       if (entry.state === 'starting') throw coded('LAB_NOT_READY', 'the solve is still starting');
-      // The workers answer: on one thread while a game is played, as they solve. (A hand outside the ranges, whose value would
-      // read the whole tree below the node, the solver refuses: flop-hand.)
+      // The workers answer: on one thread while a game is played, as they solve.
       if (entry.pending.size < limits.pending) share(entry);
-      const asking = () => ask(entry, type, type === 'deal' ? body : { ...body, hand });
+      // `outsideValues` (#542): a node or a grade that names a hand says this service takes the value of one outside the ranges,
+      // which is one walk of the tree below the node, so such a read is a long one (the routes below). A solve's process is
+      // started from the files on disk, so one started by an older service may value it too: asked without this it refuses,
+      // as before. A read without a hand and a solve of three have no such refusal, and their requests are as they were.
+      const word = hand !== null && (type === 'node' || type === 'grade') && !namesThreeway(solveId) ? { outsideValues: true } : {};
+      const asking = () => ask(entry, type, type === 'deal' ? body : { ...body, hand, ...word });
       // A long read that waited for its turn may find a measurement run open by then: it asks the gate again before anything
       // is sent to the solver (what keeps it out is said in there), and the solve as it stands then (#445 PR-D design 2a).
       result = await (long ? longRead(entry, asking, () => passes(send, judge)) : asking());
@@ -2575,7 +2579,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       }
       const body = { path, side, hand, detail, revision, ...(more ? { extra: extra === true, equity: equity === true } : {}) };
       return content(solveId, 'node', body, (result) => ({ node: result.node, ...(extra === true ? { extra: result.extra } : {}),
-        ...(equity === true ? { equity: result.equity } : {}) }), send, { long: equity === true, revision: more ? revision : null, views: more });
+        ...(equity === true ? { equity: result.equity } : {}) }), send, { long: equity === true || (hand !== null && namesFlop(solveId)), revision: more ? revision : null, views: more });
     },
 
     /** One action of one hand against the solution, with the node it was taken at. Nothing is recorded. */
@@ -2583,7 +2587,7 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       if (namesThreeway(solveId)) { open(); return refuseThree(solveId, 'threeway-trainer', send); }
       // (A loss of the whole pool is worked out of the solver's unrounded one: an answer without that is none.)
       const said = (result, entry) => ({ grade: publicGrade(result.grade, entry.entry) });
-      return content(solveId, 'grade', { path, side, hand, action, revision }, said, send, { revision: namesFlop(solveId) ? revision : null, sound: said });
+      return content(solveId, 'grade', { path, side, hand, action, revision }, said, send, { long: namesFlop(solveId), revision: namesFlop(solveId) ? revision : null, sound: said });
     },
 
     /**
@@ -2776,10 +2780,11 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       if (!TRAINER_PERIODS.includes(period)) throw coded('LAB_SPEC_INVALID', 'period');
       let summary;
       await release([], handing(send, () => {
-        summary = summarizeTrainer(readTrainerLog(trainerRoot, { limits: trainerLimits }), { now: now(), period, current: { chart: chartOf } });
-        // The answers kept apart are not compared with these: how many there are is said, only when there are any.
-        const apart = countApart(readTrainerLog(trainerRoot, { limits: trainerLimits, kind: APART_KIND }));
-        if (apart > 0) summary = { ...summary, flopIcm: { answers: apart } };
+        const asked = { now: now(), period, current: { chart: chartOf } };
+        summary = summarizeTrainer(readTrainerLog(trainerRoot, { limits: trainerLimits }), asked);
+        // The answers kept apart are not mixed with these: they are summed by themselves, and only when there are any.
+        const apart = summarizeApart(readTrainerLog(trainerRoot, { limits: trainerLimits, kind: APART_KIND }), asked);
+        if (apart !== null) summary = { ...summary, flopIcm: apart };
         send(summary);
       }));
       return summary;

@@ -7,9 +7,12 @@
 //           over the decision the action is taken at. (The mix of a node is not used: it is missing where a node is seldom reached.)
 //           Only an action that always leads to a decision is counted so: a bet, a raise, an all-in that is not a call.
 //   value   What a flop is worth to a player is read of the values an item has, which are missing where the range hardly ever takes
-//           an action. How each was read, and the weight of the flops that have none, is said with it.
+//           an action. What of the range took such an action may be wrong by all a hand can be worth: that bound is said with the
+//           value, and a value that may be off by more than REPORT_LIMITS.bound of the pot is not said. The bound is of those
+//           actions alone: what the stored numbers were rounded by (millionths of a share, thousandths of a value) is not in it.
 import { cardInt } from '../../../shared/poker-eval.js';
 import { pairMass } from '../cfr.js';
+import { icmModel } from '../icm-table.js';
 import { rangeHands } from '../ranges.js';
 import { CONVERGED_SHARE } from '../solution.js';
 import { shapeOf } from './flop-pick.js';
@@ -19,8 +22,8 @@ import { UNITS, flopLines } from './item.js';
 export const REPORT_LIMITS = Object.freeze({
   // A decision reached in less than this share of the deals has no rate: its millionths are mostly rounding.
   reached: 0.001,
-  // The least share of the weight that must have a value for the sum to be said.
-  valued: 0.9,
+  // A value is said when it can be off by no more than this share of the starting pot.
+  bound: 0.03,
   // Fewer flops than this in a group are too few to say anything of.
   group: 3,
 });
@@ -61,51 +64,82 @@ function placesOf(lines) {
   };
 }
 
+/** How far apart two things a hand of each player can be worth are, at any decision of a flop: in big blinds (prize-equivalent in a tournament). */
+export function valueWidths({ pot, stack, utility }) {
+  // In chips a hand loses at most its stack and wins at most the pot and the other's.
+  if (utility === undefined) return [pot + 2 * stack, pot + 2 * stack];
+  const { win, lose } = icmModel({ pot, utility }).terminal('showdown', null, pot / 2 + stack);
+  return [win[0] - lose[0], win[1] - lose[1]];
+}
+
 /**
- * How the value of a decision to the one who makes it is read, in thousandths of a big blind: { how: 'mixed' } the mean over the
- * classes of what each gets with its own mix; 'one' the only action that has a value, as if every hand took it, when some class has
- * no value of its own; or null.
+ * Parts of a whole, each { weight, value, missing, unread }, as one: `value` the mean of what was read (null when nothing was),
+ * `missing` the share of the weight that may be off by all a hand can be worth, `unread` that of which nothing was read (a part of
+ * `missing`). Each part counts in the mean by what was read of it: then the whole is off by at most `missing` of that width.
  */
-export function nodeValue([, , classes]) {
-  const total = classes.reduce((sum, [, share]) => sum + share, 0);
-  if (total === 0) return null;
-  const mean = (of) => classes.reduce((sum, row) => sum + row[1] * of(row), 0) / total;
-  if (classes.every(([, , value]) => value !== null)) return { how: 'mixed', value: mean(([, , value]) => value) };
-  const actions = classes[0][4].map((_, action) => action).filter((action) => classes.some((row) => row[4][action] !== null));
-  if (actions.length !== 1 || classes.some((row) => row[4][actions[0]] === null)) return null;
-  return { how: 'one', action: actions[0], value: mean((row) => row[4][actions[0]]) };
-}
-
-/** What a flop is worth to the two players, each { how, value } in big blinds or null. */
-function flopValues(nodes, lines, spot) {
-  const said = (found, value) => ({ how: found.how, value });
-  const first = nodeValue(nodes[0]);
-  const oop = first === null ? null : said(first, first.value / UNITS.value);
-  if (spot.utility === undefined) return [oop, first === null ? null : said(first, spot.pot - first.value / UNITS.value)];
-  // In a tournament the two do not sum to the pot: the second player's is what the decisions after the first action are worth.
-  const after = lines.flatMap((line, at) => (line.from === 0 && nodes[at][0] > 0 ? [at] : []));
-  const found = after.map((at) => nodeValue(nodes[at]));
-  if (found.length === 0 || found.includes(null)) return [oop, null];
-  const reach = after.reduce((sum, at) => sum + nodes[at][0], 0);
-  return [oop, { how: found.every(({ how }) => how === 'mixed') ? 'mixed' : 'one', value: after.reduce((sum, at, i) => sum + nodes[at][0] * found[i].value, 0) / reach / UNITS.value }];
-}
-
-/** The two values summed over `flops`: { value (or null), mixed, one, none } the last three the shares of the weight. */
-function sumValue(flops, player) {
-  const weight = { mixed: 0, one: 0, none: 0 };
-  let sum = 0;
-  for (const { mass, values } of flops) {
-    const found = values[player];
-    weight[found?.how ?? 'none'] += mass;
-    if (found !== null) sum += mass * found.value;
+function together(parts) {
+  let weight = 0, read = 0, sum = 0, missing = 0, unread = 0;
+  for (const part of parts) {
+    weight += part.weight;
+    missing += part.weight * part.missing;
+    unread += part.weight * part.unread;
+    if (part.value === null) continue;
+    read += part.weight * (1 - part.unread);
+    sum += part.weight * (1 - part.unread) * part.value;
   }
-  const all = weight.mixed + weight.one + weight.none;
-  const valued = weight.mixed + weight.one;
-  return { value: valued >= REPORT_LIMITS.valued * all ? sum / valued : null, mixed: weight.mixed / all, one: weight.one / all, none: weight.none / all };
+  return weight === 0 ? { value: null, missing: 1, unread: 1 } : { value: read > 0 ? sum / read : null, missing: missing / weight, unread: unread / weight };
+}
+const NOTHING = Object.freeze({ value: null, missing: 1, unread: 1 });
+
+/**
+ * What a decision is worth to the one who makes it: { value (thousandths of a big blind, or null), missing, unread } as `together`,
+ * or null when no hand is there. A class counts with the value of its own mix; one that has none with the largest value of an
+ * action that has one (`byBest`, or when one action alone has a value), its share of the actions without one being what is missing.
+ */
+export function nodeValue([, , classes], byBest) {
+  if (classes.reduce((sum, [, share]) => sum + share, 0) === 0) return null;
+  const valued = classes[0][4].filter((_, action) => classes.some((row) => row[4][action] !== null)).length;
+  return together(classes.map(([, share, value, freq, ev]) => {
+    if (value !== null) return { weight: share, value, missing: 0, unread: 0 };
+    // Facing a bet the hands of one class part ways (some call, some fold): the mean of an action over them says nothing of what they get.
+    const known = byBest || valued === 1 ? ev.filter((x) => x !== null) : [];
+    if (known.length === 0) return { weight: share, ...NOTHING };
+    // (Each frequency was rounded: half a ten-thousandth more for each.)
+    const missing = ev.reduce((sum, x, action) => (x === null ? sum + (freq[action] + 0.5) / UNITS.freq : sum), 0);
+    return { weight: share, value: Math.max(...known), missing: Math.min(1, missing), unread: 0 };
+  }));
+}
+
+/** What a flop is worth to the two players, each { value (big blinds, or null), missing, unread, width }. */
+function flopValues(nodes, lines, spot) {
+  const widths = valueWidths(spot);
+  const first = nodeValue(nodes[0], true) ?? NOTHING;
+  let second;
+  if (spot.utility === undefined) second = { ...first, value: first.value === null ? null : spot.pot * UNITS.value - first.value };
+  // In a tournament the two do not sum to the pot: the second player's is what the decisions after the first action are worth.
+  else {
+    second = together(lines.flatMap((line, at) => (line.from === 0 && nodes[at][0] > 0
+      ? [{ weight: nodes[at][0], ...(nodeValue(nodes[at], line.toCall === 0) ?? NOTHING) }] : [])));
+  }
+  return [first, second].map(({ value, missing, unread }, player) => ({ value: value === null ? null : value / UNITS.value, missing, unread, width: widths[player] }));
+}
+
+/** A value and what it may be off by, as it is said: { value (null when `bound`, in big blinds, is too large), bound, missing, unread }. */
+export function saidValue({ value, missing, unread }, width, pot) {
+  const bound = missing * width;
+  // (`missing` is a mean of floats: one that comes to just the limit may land a hair above it.)
+  return { value: value !== null && bound <= REPORT_LIMITS.bound * pot * (1 + 1e-9) ? value : null, bound, missing, unread };
+}
+
+/** The two values summed over `flops`, as `saidValue`. */
+function sumValue(flops, player, pot) {
+  const sum = together(flops.map(({ mass, values }) => ({ weight: mass, ...values[player] })));
+  // (The width is the same on every flop of a configuration: the pot, the stacks and the prizes are its.)
+  return saidValue(sum, flops[0].values[player].width, pot);
 }
 
 /** The rates and values of some flops together. */
-function summed(flops, lines, places) {
+function summed(flops, lines, places, pot) {
   const whole = flops.reduce((sum, { mass }) => sum + mass, 0);
   const reached = (list) => flops.reduce((sum, { mass, nodes }) => sum + mass * list.reduce((all, at) => all + nodes[at][0], 0) / UNITS.share, 0);
   // (Every reach was rounded by itself, so that those after a decision may come to a little more than its own, and than all there is.)
@@ -121,7 +155,7 @@ function summed(flops, lines, places) {
     checked: betting(places.checked),
     // null: no bet after a check can be raised.
     checkRaise: places.raisable.length === 0 ? null : rate(places.raisable.flatMap(places.bets), places.raisable),
-    ev: [sumValue(flops, 0), sumValue(flops, 1)],
+    ev: [sumValue(flops, 0, pot), sumValue(flops, 1, pot)],
   };
 }
 
@@ -139,11 +173,13 @@ export const GROUP_KEYS = Object.freeze({ suit: ['rainbow', 'two', 'mono'], pair
  * The report of a configuration over a whole set: `contents` the content of every flop of it (item.js), as Map flop -> content.
  *   { set, flops, all, groups: [{ by, key, flops, ...(as `all`) or few: true }], rows: [{ flop, share, gapShare, iterations, ...(as `all`) }],
  *     accuracy: { most, mean, unconverged }, errors }
- * `all`: { first, checked: { rate, reached, sizes: [{ kind, to, rate, reached }] }, checkRaise: { rate, reached } or null, ev: [first to act, last] }.
+ * `all`: { first, checked: { rate, reached, sizes: [{ kind, to, rate, reached }] }, checkRaise: { rate, reached } or null,
+ * ev: [first to act, last] } each of `ev` as `saidValue`.
  */
 export function libraryReport(set, contents) {
   const spots = FLOP_SETS[set].map(([flop, share]) => ({ flop, share, content: contents.get(flop) }));
   const lines = flopLines(spots[0].content.spec.spot);
+  const { pot } = spots[0].content.spec.spot;
   const places = placesOf(lines);
   const flops = spots.map(({ flop, share, content }) => {
     const { spot } = content.spec;
@@ -154,12 +190,12 @@ export function libraryReport(set, contents) {
   const gaps = flops.map(({ end }) => end.gapShare / UNITS.share);
   return {
     set, flops: flops.length, errors: SET_ERRORS[set],
-    all: summed(flops, lines, places),
+    all: summed(flops, lines, places, pot),
     groups: Object.entries(GROUP_KEYS).flatMap(([by, keys]) => keys.map((key) => {
       const those = flops.filter(({ shape }) => GROUPS[by](shape) === key);
-      return those.length < REPORT_LIMITS.group ? { by, key, flops: those.length, few: true } : { by, key, flops: those.length, ...summed(those, lines, places) };
+      return those.length < REPORT_LIMITS.group ? { by, key, flops: those.length, few: true } : { by, key, flops: those.length, ...summed(those, lines, places, pot) };
     })),
-    rows: flops.map((one) => ({ flop: one.flop, share: one.mass / whole, gapShare: one.end.gapShare / UNITS.share, iterations: one.end.iterations, ...summed([one], lines, places) })),
+    rows: flops.map((one) => ({ flop: one.flop, share: one.mass / whole, gapShare: one.end.gapShare / UNITS.share, iterations: one.end.iterations, ...summed([one], lines, places, pot) })),
     accuracy: { most: Math.max(...gaps), mean: gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length, unconverged: gaps.filter((gap) => gap > CONVERGED_SHARE).length },
   };
 }

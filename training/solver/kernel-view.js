@@ -24,7 +24,7 @@ import { plainTyped } from './kernel-base.js';
 import { icmKey, spotIcm } from './icm-table.js';
 import { SOLUTION_LIMITS } from './solution.js';
 
-export const VIEW_LIMITS = Object.freeze({ passes: 4, strategies: SOLUTION_LIMITS.maxPath + 1, valueDecisions: 1 });
+export const VIEW_LIMITS = Object.freeze({ passes: 4, strategies: SOLUTION_LIMITS.maxPath + 1, valueDecisions: 1, outsideDecisions: 1 });
 
 function coded(code, message) {
   const error = new Error(message);
@@ -106,11 +106,35 @@ export function createKernelView({ lazy, kernel, spot, check = () => {}, utility
       } else pass.missedValues.push({ node: parent.node, p, opp: Float64Array.from(opp) });
       return pass.zero(p);
     },
+    /**
+     * The values of the hand `cards` (two card ints, not of the range) at each child of `node`, from the opponent's reach
+     * `opp` (kernel-split.js outsideBelow): one vector of a value for each child. One decision and one hand to an answer.
+     */
+    outsideValues(node, p, cards, opp) {
+      if (!pass) throw coded('SOLVER_INTERNAL', 'read outside an answer');
+      if (node.type !== 'decision' || node.player !== p) throw coded('SOLVER_INTERNAL', 'a hand that is not of the ranges at a decision of another player');
+      if (plainTyped(opp, 'Float64Array')?.length !== size[1 - p]) throw fatal('reach');
+      const same = (entry) => entry.cards[0] === cards[0] && entry.cards[1] === cards[1] && sameBytes(entry.opp, opp);
+      const known = pass.outsides.get(node);
+      if (known) {
+        if (same(known)) return known.list;
+        pass.wrong ??= 'another hand or reach of the same decision';
+        return new Float64Array(node.actions.length);
+      }
+      const missed = pass.missedOutsides.find((entry) => entry.node === node);
+      if (missed) {
+        if (!same(missed)) pass.wrong ??= 'another hand or reach of the same decision';
+      } else if (pass.outsides.size + pass.missedOutsides.length >= VIEW_LIMITS.outsideDecisions) {
+        pass.wrong ??= 'hands outside the ranges at too many decisions';
+      } else pass.missedOutsides.push({ node, p, cards: [...cards], opp: Float64Array.from(opp) });
+      return new Float64Array(node.actions.length);
+    },
   };
 
   async function answer(run) {
     const strategies = new Map();
     const values = new Map();
+    const outsides = new Map();
     const zeros = [null, null];
     const zero = (p) => (zeros[p] ??= new Float64Array(size[p]));
     // Everything an answer is made of comes from the strategy of this iteration.
@@ -118,11 +142,11 @@ export function createKernelView({ lazy, kernel, spot, check = () => {}, utility
     const same = () => { if (kernel.iteration !== iteration) throw coded('SOLVER_INTERNAL', 'the solve iterated during an answer'); };
     for (let n = 0; n < VIEW_LIMITS.passes; n += 1) {
       if (n > 0) { check(); same(); }
-      pass = { strategies, values, zero, missedStrategies: new Map(), missedValues: [] };
+      pass = { strategies, values, outsides, zero, missedStrategies: new Map(), missedValues: [], missedOutsides: [] };
       let result;
       let failure = null;
       try { result = run(); } catch (error) { failure = error; }
-      const { missedStrategies, missedValues, fatal: ended, wrong } = pass;
+      const { missedStrategies, missedValues, missedOutsides, fatal: ended, wrong } = pass;
       pass = null;
       if (ended) throw ended;
       if (missedStrategies.size > 0) {
@@ -137,6 +161,13 @@ export function createKernelView({ lazy, kernel, spot, check = () => {}, utility
         for (const entry of missedValues) {
           const list = await kernel.valuesBelow(lazy.addressOf(entry.node), entry.p, entry.opp);
           values.set(entry.node, { opp: entry.opp, list });
+        }
+        if (missedOutsides.length === 0) continue;
+      }
+      if (missedOutsides.length > 0) {
+        for (const entry of missedOutsides) {
+          const list = await kernel.outsideBelow(lazy.addressOf(entry.node), entry.p, entry.cards, entry.opp);
+          outsides.set(entry.node, { cards: entry.cards, opp: entry.opp, list });
         }
         continue;
       }

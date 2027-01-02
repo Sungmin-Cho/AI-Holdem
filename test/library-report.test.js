@@ -2,12 +2,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cardInt } from '../shared/poker-eval.js';
+import { icmModel } from '../training/solver/icm-table.js';
 import { labChart } from '../tools/drill-cli.js';
 import { rangeHands } from '../training/solver/ranges.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
 import { configOf, configSpot } from '../training/solver/library/grid.js';
 import { decodeItem, encodeItem, flopLines, itemHash, itemSpec } from '../training/solver/library/item.js';
-import { GROUP_KEYS, REPORT_LIMITS, SET_ERRORS, libraryReport, nodeValue, wholeSet } from '../training/solver/library/report.js';
+import { GROUP_KEYS, REPORT_LIMITS, SET_ERRORS, libraryReport, nodeValue, saidValue, valueWidths, wholeSet } from '../training/solver/library/report.js';
 import { madeUpItem } from './helpers/library-item.mjs';
 
 const FLOPS = FLOP_SETS['fs1-25'].map(([flop]) => flop);
@@ -138,58 +139,131 @@ test('a decision hardly ever reached has no rate, and a rate never says more tha
   assert.equal(libraryReport('fs1-25', over).all.checked.rate, 1);
 });
 
-test('the value of a decision: what each hand gets with its own mix, or the one action everybody has a value for, or none', () => {
-  const row = (cls, share, value, ev) => [cls, share, value, ev.map(() => 5000), ev];
-  assert.deepEqual(nodeValue([1e6, [5000, 5000], [row(0, 250_000, 4000, [1, 1]), row(1, 750_000, 2000, [1, 1])]]), { how: 'mixed', value: 2500 });
+/** What a frequency of `ten` thousandths of the actions without a value may leave out: each was rounded. */
+const off = (...ten) => ten.reduce((sum, x) => sum + (x + 0.5) / 1e4, 0);
+
+test('the value of a decision: what each hand gets with its own mix, and of one without a value the largest it has a value for', () => {
+  const row = (cls, share, value, ev, freq = ev.map(() => 5000)) => [cls, share, value, freq, ev];
+  const of = (classes, byBest = true) => nodeValue([1e6, [5000, 5000], classes], byBest);
+  assert.deepEqual(of([row(0, 250_000, 4000, [1, 1]), row(1, 750_000, 2000, [1, 1])]), { value: 2500, missing: 0, unread: 0 });
   // (Shares need not add up to a million: they are rounded one by one.)
-  assert.deepEqual(nodeValue([1e6, [5000, 5000], [row(0, 100, 4000, [1, 1]), row(1, 300, 2000, [1, 1])]]), { how: 'mixed', value: 2500 });
+  assert.deepEqual(of([row(0, 100, 4000, [1, 1]), row(1, 300, 2000, [1, 1])]), { value: 2500, missing: 0, unread: 0 });
   // (Nothing won and nothing lost is a value.)
-  assert.deepEqual(nodeValue([1e6, [5000, 5000], [row(0, 500_000, 0, [1, 1]), row(1, 500_000, 2000, [1, 1])]]), { how: 'mixed', value: 1000 });
-  // The bet has no value, so that no hand that ever bets has one of its own: every hand's value of a check then.
-  assert.deepEqual(nodeValue([1e6, [9960, 40], [row(0, 250_000, null, [3000, null]), row(1, 750_000, 1000, [1000, null])]]), { how: 'one', action: 0, value: 1500 });
-  assert.deepEqual(nodeValue([1e6, [40, 9960], [row(0, 500_000, null, [null, 3000]), row(1, 500_000, null, [null, 1000])]]), { how: 'one', action: 1, value: 2000 });
-  // (Each class is looked at, not the first of them.)
-  assert.deepEqual(nodeValue([1e6, [9960, 40], [row(0, 250_000, 3000, [3000, null]), row(1, 750_000, null, [1000, null])]]), { how: 'one', action: 0, value: 1500 });
-  for (const [why, classes] of [
-    ['an action that the first class has no value for has one for another', [row(0, 500_000, null, [3000, null]), row(1, 500_000, null, [1000, 2000])]],
-    ['two actions have values', [row(0, 500_000, null, [3000, 2000, null]), row(1, 500_000, 100, [1000, 100, null])]],
-    ['the only action that has one lacks it for a class', [row(0, 500_000, null, [3000, null]), row(1, 500_000, null, [null, null])]],
-    ['and when that is the first of them', [row(0, 500_000, null, [null, null]), row(1, 500_000, null, [3000, null])]],
-    ['one has a value for all, another for some', [row(0, 500_000, null, [3000, 2000]), row(1, 500_000, null, [1000, null])]],
-    ['none has any', [row(0, 500_000, null, [null, null])]],
-    ['nobody is there', [row(0, 0, 100, [100, 100])]],
-    ['no class', []],
-  ]) assert.equal(nodeValue([1e6, null, classes]), null, why);
+  assert.deepEqual(of([row(0, 500_000, 0, [1, 1]), row(1, 500_000, 2000, [1, 1])], false), { value: 1000, missing: 0, unread: 0 });
+  // A class without one: the larger of its two actions that have one, and what of it takes the third may be all wrong.
+  const three = [row(0, 250_000, null, [3000, 1000, null], [9000, 960, 40]), row(1, 750_000, 1000, [1000, 1000, null], [9000, 1000, 0])];
+  const read = of(three);
+  assert.deepEqual([read.value, read.unread], [1500, 0]);
+  near(read.missing, 0.25 * off(40), 1e-12);
+  // Facing a bet the hands of a class part ways, so that no action of it says what they get: nothing of the class is read.
+  assert.deepEqual(of(three, false), { value: 1000, missing: 0.25, unread: 0.25 });
+  // Unless one action alone has a value, at every class: the others are hardly ever taken, whoever has bet.
+  for (const byBest of [true, false]) {
+    const one = of([row(0, 250_000, null, [3000, null], [9960, 40]), row(1, 750_000, 1000, [1000, null], [10000, 0])], byBest);
+    assert.deepEqual([one.value, one.unread], [1500, 0], `${byBest}`);
+    near(one.missing, 0.25 * off(40), 1e-12, `${byBest}`);
+  }
+  // Each action without a value counts, and each was rounded by itself.
+  near(of([row(0, 1e6, null, [1000, null, null], [9800, 120, 80])]).missing, off(120, 80), 1e-12);
+  // (No more than the whole of a class can be missing.)
+  assert.equal(of([row(0, 1e6, null, [1000, null], [0, 10000])]).missing, 1);
+  // A class no action of which has a value is not read, and neither is it part of the mean.
+  assert.deepEqual(of([row(0, 250_000, null, [null, null]), row(1, 750_000, 2000, [1, 1])]), { value: 2000, missing: 0.25, unread: 0.25 });
+  assert.deepEqual(of([row(0, 500_000, null, [null, null]), row(1, 500_000, null, [null, null])]), { value: null, missing: 1, unread: 1 });
+  // (An action is one with a value when any class has one: the only one of the node is the other class's here.)
+  assert.deepEqual(of([row(0, 500_000, null, [null, 3000]), row(1, 500_000, null, [1000, null])], false), { value: null, missing: 1, unread: 1 });
+  // Nobody is there.
+  for (const classes of [[row(0, 0, 100, [100, 100])], []]) assert.equal(of(classes), null);
+});
+
+test('a value is said when what it may be off by is no more than 3% of the starting pot', () => {
+  // A hand can be worth that much more or less: 100, of a pot of 100.
+  const said = (missing, value = 7) => saidValue({ value, missing, unread: 0.01 }, 100, 100);
+  assert.deepEqual(said(0), { value: 7, bound: 0, missing: 0, unread: 0.01 });
+  assert.deepEqual(said(0.03), { value: 7, bound: 3, missing: 0.03, unread: 0.01 });
+  assert.deepEqual([said(0.0301).value, said(0.0301).bound], [null, 0.0301 * 100]);
+  assert.deepEqual([said(0.01, 0).value, said(0.01, null).value], [0, null]);
+  // Exactly 3% is no more than 3%, here as the mean over three classes comes to it.
+  const third = (cls) => [cls, 333_333, null, [9993, 7], [2000, null]];
+  const read = nodeValue([1e6, [9993, 7], [third(0), third(1), third(2)]], true);
+  const tie = saidValue({ ...read, value: read.value / 1000 }, 200, 5);
+  near(tie.bound, 0.15, 1e-12, 'the tie');
+  near(tie.value, 2, 1e-12, 'the value at the tie');
+});
+
+test('two things a hand can be worth are no further apart than the pot and both stacks, or the prizes they are worth', () => {
+  const { spot } = contentsOf('btn-bb-srp-20-light').get(FLOPS[0]).spec;
+  assert.deepEqual(valueWidths(spot), [spot.pot + 2 * spot.stack, spot.pot + 2 * spot.stack]);
+  // A winner who takes all: prizes are chips, and the width is the same.
+  const stacks = Array(6).fill(20);
+  const all = { pot: spot.pot, stack: 17.5, utility: { stacks: stacks.map((bb) => bb - 2.5), payouts: [10000], seats: [0, 3] } };
+  for (const width of valueWidths(all)) near(width, spot.pot + 2 * 17.5, 1e-9, 'winner takes all');
+  // Of prizes that pay more places the chips a player wins are worth less than the ones they lose: narrower or wider, not that.
+  const prizes = contentsOf('btn-bb-srp-20-light-icm').get(FLOPS[0]).spec.spot;
+  const widths = valueWidths(prizes);
+  const model = icmModel(prizes);
+  const { win, lose } = model.terminal('showdown', null, prizes.pot / 2 + prizes.stack);
+  assert.deepEqual(widths, [win[0] - lose[0], win[1] - lose[1]]);
+  // Each player's own: where one has more behind at the table than the other, the two are not the same.
+  const uneven = { ...prizes, utility: { ...prizes.utility, stacks: prizes.utility.stacks.map((bb, seat) => (seat === prizes.utility.seats[1] ? bb + 30 : bb)) } };
+  const both = icmModel(uneven).terminal('showdown', null, uneven.pot / 2 + uneven.stack);
+  assert.deepEqual(valueWidths(uneven), [both.win[0] - both.lose[0], both.win[1] - both.lose[1]]);
+  assert.ok(Math.abs(valueWidths(uneven)[0] - valueWidths(uneven)[1]) > 0.1, `${valueWidths(uneven)}`);
+  // Nothing a hand can end with lies outside it: every fold and every showdown of every amount.
+  for (const amount of [prizes.pot / 2, prizes.pot / 2 + prizes.stack / 2, prizes.pot / 2 + prizes.stack]) {
+    for (const player of [0, 1]) {
+      const ends = [model.terminal('fold', 0, amount).u[player], model.terminal('fold', 1, amount).u[player], ...['win', 'lose', 'tie'].map((how) => model.terminal('showdown', null, amount)[how][player])];
+      for (const end of ends) assert.ok(end >= lose[player] - 1e-9 && end <= win[player] + 1e-9, `${end} of ${player} at ${amount}`);
+    }
+  }
 });
 
 /** Gives a decision of a content the values `value(i)` for its classes, or takes the values of all but one action from it. */
 const setValues = (content, k, value) => { for (const [i, row] of content.nodes[k][2].entries()) row[2] = value(i); };
-const onlyAction = (content, k, action, ev) => { for (const row of content.nodes[k][2]) { row[2] = null; row[4] = row[4].map((_, a) => (a === action ? ev : null)); } };
+/** No class has a value of its own, one action alone has one (`ev`), and `ten` thousandths of each class take each other. */
+const onlyAction = (content, k, action, ev, ten = 40) => { for (const row of content.nodes[k][2]) { row[2] = null; row[4] = row[4].map((_, a) => (a === action ? ev : null)); row[3] = row[3].map((_, a) => (a === action ? 10000 - ten * (row[3].length - 1) : ten)); } };
+const noValue = (content, k) => { for (const row of content.nodes[k][2]) { row[2] = null; row[4] = row[4].map(() => null); } };
 
-test('what the flops are worth together, with the weight that has no value said, and nothing said when that is a tenth or more', () => {
+test('what the flops are worth together, with what it may be off by, and nothing said when that is more than 3% of the pot', () => {
   const contents = contentsOf('btn-bb-srp-20-light');
   [...contents.values()].forEach((content, i) => setValues(content, 0, () => 1000 + 100 * i));
   const weights = weightsOf(contents);
   const whole = weights.reduce((sum, w) => sum + w, 0);
-  const { pot } = contents.get(FLOPS[0]).spec.spot;
+  const { pot, stack } = contents.get(FLOPS[0]).spec.spot;
+  const width = pot + 2 * stack;
   const [oop, ip] = libraryReport('fs1-25', contents).all.ev;
   near(oop.value, meanOf(FLOPS.map((_, i) => 1 + i / 10), weights), 1e-9);
   near(ip.value, pot - oop.value, 1e-9, 'the rest of the pot');
-  assert.deepEqual([oop.mixed, oop.one, oop.none, ip.mixed], [1, 0, 0, 1]);
-  // One flop read of its check alone, one with no value.
+  assert.deepEqual([oop.bound, oop.missing, oop.unread, ip.bound, ip.missing], [0, 0, 0, 0, 0]);
+  // One flop read of its check alone: what took the other actions there may be wrong by all of the width.
   onlyAction(contents.get(FLOPS[0]), 0, 0, 7000);
-  for (const row of contents.get(FLOPS[1]).nodes[0][2]) { row[2] = null; row[4] = row[4].map(() => null); }
-  const { all, rows } = libraryReport('fs1-25', contents);
-  near(all.ev[0].one, weights[0] / whole, 1e-12); near(all.ev[0].none, weights[1] / whole, 1e-12);
-  near(all.ev[0].value, meanOf(FLOPS.slice(1).map((_, i) => (i === 0 ? 7 : 1 + (i + 1) / 10)), weights.filter((_, i) => i !== 1)), 1e-9);
-  assert.deepEqual([rows[0].ev[0], rows[0].ev[1], rows[1].ev[0]], [{ value: 7, mixed: 0, one: 1, none: 0 }, { value: pot - 7, mixed: 0, one: 1, none: 0 }, { value: null, mixed: 0, one: 0, none: 1 }]);
-  assert.deepEqual(rows[2].ev.map(({ mixed, one, none }) => [mixed, one, none]), [[1, 0, 0], [1, 0, 0]], 'a flop by itself is all there is of it');
-  // More of them without: no sum, but how much is missing is still said.
-  let without = weights[1] / whole;
-  for (let i = 2; without <= 1 - REPORT_LIMITS.valued; i += 1) { for (const row of contents.get(FLOPS[i]).nodes[0][2]) { row[2] = null; row[4] = row[4].map(() => null); } without += weights[i] / whole; }
-  const less = libraryReport('fs1-25', contents).all.ev;
-  assert.deepEqual([less[0].value, less[1].value], [null, null]);
-  near(less[0].none, without, 1e-12);
+  const [root] = flopLines(contents.get(FLOPS[0]).spec.spot);
+  const missed = off(...Array(root.actions.length - 1).fill(40));
+  const one = libraryReport('fs1-25', contents);
+  near(one.rows[0].ev[0].value, 7, 1e-12); near(one.rows[0].ev[1].value, pot - 7, 1e-12);
+  for (const player of [0, 1]) {
+    const { missing, bound, unread } = one.rows[0].ev[player];
+    near(missing, missed, 1e-12); near(bound, missed * width, 1e-10); assert.equal(unread, 0);
+    near(one.all.ev[player].missing, (weights[0] / whole) * missed, 1e-12);
+    near(one.all.ev[player].bound, (weights[0] / whole) * missed * width, 1e-10);
+  }
+  near(one.all.ev[0].value, meanOf(FLOPS.map((_, i) => (i === 0 ? 7 : 1 + i / 10)), weights), 1e-9);
+  assert.deepEqual(one.rows[2].ev.map(({ bound }) => bound), [0, 0], 'a flop by itself is all there is of it');
+  // A flop of which nothing is read is no part of the mean, and all of it may be wrong.
+  noValue(contents.get(FLOPS[1]), 0);
+  const two = libraryReport('fs1-25', contents);
+  assert.deepEqual(two.rows[1].ev, [0, 1].map(() => ({ value: null, bound: width, missing: 1, unread: 1 })));
+  near(two.all.ev[0].unread, weights[1] / whole, 1e-12);
+  near(two.all.ev[0].missing, (weights[0] * missed + weights[1]) / whole, 1e-12);
+  assert.deepEqual([two.all.ev[0].value, two.all.ev[1].value], [null, null], 'one flop in twenty-five with no value is too much of a pot this small');
+  // Just under and just over what may be off: of one flop by itself, by what took the other actions.
+  const most = (REPORT_LIMITS.bound * pot) / width;
+  for (const [ten, said] of [[Math.floor((most * 1e4) / (root.actions.length - 1) - 0.5), true], [Math.floor((most * 1e4) / (root.actions.length - 1) - 0.5) + 1, false]]) {
+    onlyAction(contents.get(FLOPS[0]), 0, 0, 7000, ten);
+    const { value, bound } = libraryReport('fs1-25', contents).rows[0].ev[0];
+    assert.equal(value !== null, said, `${ten}: ${bound} of ${pot}`);
+    assert.equal(bound <= REPORT_LIMITS.bound * pot, said);
+  }
   // What the first player does not get is of the pot there is.
   for (const [id, size] of [['btn-bb-3bp-20-light', 17.5], ['sb-bb-srp-20-light', 5]]) {
     const others = contentsOf(id);
@@ -198,44 +272,77 @@ test('what the flops are worth together, with the weight that has no value said,
   }
 });
 
+test('a group of flops sums the values of its own flops, and what those may be off by, for both players', () => {
+  const contents = contentsOf('btn-bb-srp-20-light');
+  [...contents.values()].forEach((content, i) => setValues(content, 0, () => 1000 + 100 * i));
+  const weights = weightsOf(contents);
+  const { pot, stack } = contents.get(FLOPS[0]).spec.spot;
+  const suitsOf = (flop) => new Set([flop[1], flop[3], flop[5]]).size;
+  const having = (suits) => FLOPS.flatMap((flop, i) => (suitsOf(flop) === suits ? [i] : []));
+  // One flop of two suits is read of its check alone: only its group has something to be off by.
+  const [marked] = having(2);
+  onlyAction(contents.get(FLOPS[marked]), 0, 0, 7000);
+  const [root] = flopLines(contents.get(FLOPS[0]).spec.spot);
+  const missed = off(...Array(root.actions.length - 1).fill(40));
+  const { groups } = libraryReport('fs1-25', contents);
+  for (const [key, suits] of [['rainbow', 3], ['two', 2]]) {
+    const those = having(suits);
+    const its = those.map((i) => weights[i]);
+    const value = meanOf(those.map((i) => (i === marked ? 7 : 1 + i / 10)), its);
+    const missing = those.includes(marked) ? (weights[marked] / its.reduce((sum, w) => sum + w, 0)) * missed : 0;
+    const { ev } = groups.find((one) => one.by === 'suit' && one.key === key);
+    near(ev[0].value, value, 1e-9, key); near(ev[1].value, pot - value, 1e-9, key);
+    for (const { missing: gone, bound } of ev) { near(gone, missing, 1e-12, key); near(bound, missing * (pot + 2 * stack), 1e-10, key); }
+  }
+});
+
 test('in a tournament the second player\'s value is of the decisions after the first action, by how often each is reached', () => {
   const contents = contentsOf('btn-bb-srp-20-light-icm', (i, line) => (line.path.length === 0 ? [0.75, 0.25] : null));
   const [content] = contents.values();
-  const lines = flopLines(content.spec.spot);
+  const { spot } = content.spec;
+  const widths = valueWidths(spot);
+  const lines = flopLines(spot);
   const [check, bet] = ['0', '1'].map((path) => lines.findIndex(at(path)));
+  assert.deepEqual([lines[check].toCall, lines[bet].toCall > 0, lines[bet].actions.length >= 3], [0, true, true]);
   for (const one of contents.values()) { setValues(one, 0, () => 2000); setValues(one, check, () => 3000); setValues(one, bet, () => 1000); }
   const { ev } = libraryReport('fs1-25', contents).all;
   near(ev[0].value, 2, 1e-9);
   near(ev[1].value, 0.75 * 3 + 0.25 * 1, 1e-5);
-  assert.deepEqual([ev[0].mixed, ev[1].mixed], [1, 1]);
-  // One of the two read of a single action: so is the whole. One without a value: none, whatever the first player's is.
-  onlyAction(content, bet, 0, 0);
-  assert.deepEqual(libraryReport('fs1-25', contents).rows[0].ev[1], { value: 2.25, mixed: 0, one: 1, none: 0 });
-  // (Whichever of the two it is: here the other one, on the second flop.)
-  onlyAction(contents.get(FLOPS[1]), check, 0, 3000);
-  setValues(contents.get(FLOPS[1]), bet, () => 0);
-  const both = libraryReport('fs1-25', contents);
-  assert.deepEqual(both.rows[1].ev[1], { value: 2.25, mixed: 0, one: 1, none: 0 });
-  const weights = weightsOf(contents);
-  near(both.all.ev[1].one, (weights[0] + weights[1]) / weights.reduce((sum, w) => sum + w, 0), 1e-12);
-  for (const row of content.nodes[bet][2]) row[4] = row[4].map(() => null);
-  const [row] = libraryReport('fs1-25', contents).rows;
-  assert.deepEqual([row.ev[0].value, row.ev[1]], [2, { value: null, mixed: 0, one: 0, none: 1 }]);
+  assert.deepEqual([ev[0].bound, ev[1].bound], [0, 0]);
+  // One of the two read of a single action: what took another there may be wrong, by the second player's width, as often as it comes up.
+  onlyAction(contents.get(FLOPS[0]), bet, 0, 0);
+  const read = libraryReport('fs1-25', contents).rows[0].ev[1];
+  near(read.value, 2.25, 1e-5);
+  const missed = off(...Array(lines[bet].actions.length - 1).fill(40));
+  near(read.missing, 0.25 * missed, 1e-5);
+  near(read.bound, 0.25 * missed * widths[1], 1e-4);
+  assert.equal(read.unread, 0);
+  // After a check nobody has bet: a class without a value is read of the largest it has one for.
+  for (const row of content.nodes[check][2]) { row[2] = null; row[4] = row[4].map((_, a) => (a === 0 ? 3000 : 2000)); }
+  near(libraryReport('fs1-25', contents).rows[0].ev[1].value, 2.25, 1e-5);
+  // Facing the bet, with two actions that have values, nothing is read: as often as it comes up, the value may be wrong.
+  for (const row of content.nodes[bet][2]) { row[2] = null; row[4] = row[4].map((_, a) => (a < 2 ? 500 : null)); }
+  const [first, second] = libraryReport('fs1-25', contents).rows[0].ev;
+  near(first.value, 2, 1e-12);
+  assert.equal(second.value, null);
+  near(second.unread, 0.25, 1e-5); near(second.bound, second.missing * widths[1], 1e-9);
   // A decision that never comes up is not missed.
   const always = contentsOf('btn-bb-srp-20-light-icm', (i, line) => (line.path.length === 0 ? [1, 0] : null));
   for (const one of always.values()) setValues(one, check, () => 3000);
+  assert.deepEqual([libraryReport('fs1-25', always).all.ev[1].bound, libraryReport('fs1-25', always).all.ev[1].missing], [0, 0]);
   near(libraryReport('fs1-25', always).all.ev[1].value, 3, 1e-9);
-  // One that comes up in less than a thousandth shows nothing, and is missed.
-  const seldom = contentsOf('btn-bb-srp-20-light-icm', (i, line) => (line.path.length === 0 ? [0.9995, 0.0005] : null));
-  assert.equal(libraryReport('fs1-25', seldom).all.ev[1].value, null);
-  // So is one that comes up once in a million.
-  const once = contentsOf('btn-bb-srp-20-light-icm', (i, line) => (line.path.length === 0 ? [0.999999, 0.000001] : null));
-  assert.equal(once.get(FLOPS[0]).nodes[bet][0], 1);
-  for (const one of once.values()) setValues(one, check, () => 3000);
-  assert.equal(libraryReport('fs1-25', once).all.ev[1].value, null);
+  // One that comes up in less than a thousandth shows nothing: that much of the value may be wrong, and no more.
+  for (const reach of [0.0005, 0.000001]) {
+    const seldom = contentsOf('btn-bb-srp-20-light-icm', (i, line) => (line.path.length === 0 ? [1 - reach, reach] : null));
+    assert.equal(seldom.get(FLOPS[0]).nodes[bet][2].every(([, share]) => share === 0), true);
+    for (const one of seldom.values()) setValues(one, check, () => 3000);
+    const said = libraryReport('fs1-25', seldom).all.ev[1];
+    near(said.value, 3, 1e-9); near(said.unread, reach, 1e-9); near(said.bound, reach * widths[1], 1e-7);
+  }
   // And where no decision after the first action comes up at all, there is none.
+  const once = contentsOf('btn-bb-srp-20-light-icm', (i, line) => (line.path.length === 0 ? [0.999999, 0.000001] : null));
   for (const one of once.values()) lines.forEach((line, k) => { if (line.from === 0) one.nodes[k][0] = 0; });
-  assert.deepEqual(libraryReport('fs1-25', once).rows[0].ev[1], { value: null, mixed: 0, one: 0, none: 1 });
+  assert.deepEqual(libraryReport('fs1-25', once).rows[0].ev[1], { value: null, bound: widths[1], missing: 1, unread: 1 });
 });
 
 test('flops that look alike are counted by the same rule among themselves, and too few of them are not', () => {
@@ -277,7 +384,7 @@ test('what a report says of its own error is what was measured, and where it say
     assert.deepEqual([of, errors, errors.all.usual, flops], [set, SET_ERRORS[set], usual, FLOP_SETS[set].length], `the errors of a report of ${set}`);
     near(accuracy.mean, 0.0028, 1e-12, `all of them solved as well, in ${set}`);
   }
-  assert.deepEqual(REPORT_LIMITS, { reached: 0.001, valued: 0.9, group: 3 });
+  assert.deepEqual(REPORT_LIMITS, { reached: 0.001, bound: 0.03, group: 3 });
 });
 
 test('a flop is in the group its cards say: paired or not, its highest card, how many straights two cards more can make', () => {
@@ -334,6 +441,6 @@ test('whatever the numbers of an item are, those of the report are finite', () =
     for (const content of contents.values()) { for (const [, , classes] of content.nodes) classes.forEach(change); decodeItem(encodeItem(content), itemHash(content.spec)); }
     const report = libraryReport('fs1-25', contents);
     assert.ok(finite(report), why);
-    if (why !== 'the ends of the ranges') assert.deepEqual([report.all.ev[0].value, report.all.ev[0].none], [null, 1], why);
+    if (why !== 'the ends of the ranges') assert.deepEqual([report.all.ev[0].value, report.all.ev[0].unread], [null, 1], why);
   }
 });

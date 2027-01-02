@@ -21,7 +21,8 @@
 // ordering tensors W x P(ordering o) in WEAK_ORDERINGS order (`orders`; the thirteenth is W less them) and the
 // pair-tie tensors WT01, WT02, WT12 (W x P(the two seats tie)); independent no Q (ICM reads the orderings) and P2's
 // ordering rows outside the model object (orderRowsOf), for the preparation only: a model goes to the worker threads
-// as data, and the rows are let go once the decomposition is made (releaseOrderRows). A chip model is what it was.
+// as data, and the rows are let go once the decomposition is made (releaseOrderRows; giveBackOrderRows when their memory can
+// be given back: ordering-rows.js). A chip model is what it was.
 //
 // A synthetic model is a bundle of sources of the same shape as P2's ({ players, classes, rankVectors, weight(),
 // outcomes() }): a pair source, and a triple source for three seats. Its identity hashes every cell's weight and
@@ -30,6 +31,7 @@ import { WEAK_ORDERINGS } from '../pushfold/allin-format.js';
 import { canonicalJson, float64LeStream, sha256Hex } from './identity.js';
 import { MODEL_VERSION } from './versions.js';
 import { invalid } from './errors.js';
+import { OrderingRows } from './ordering-rows.js';
 
 const PAIR_ORDERINGS = 3;
 const TRIPLE_ORDERINGS = 13;
@@ -350,6 +352,16 @@ const ORDER_ROWS = new WeakMap();
 export const orderRowsOf = (model) => ORDER_ROWS.get(model) ?? null;
 /** Let go of a model's ordering rows (a solve that keeps no exact mode, once it is prepared). */
 export const releaseOrderRows = (model) => { ORDER_ROWS.delete(model); };
+/**
+ * Gives the memory of a model's ordering rows back (#581) and lets go of them, when they are OrderingRows; others stay as they are. Such
+ * rows are one solve's: no other solve of that model that needs them can be prepared afterwards, and one that reads them still would fail.
+ */
+export function giveBackOrderRows(model) {
+  const rows = orderRowsOf(model);
+  if (!(rows instanceof OrderingRows)) return;
+  releaseOrderRows(model);
+  rows.giveBack();
+}
 
 /** The marginal of every class, a copy of the given weights normalized to sum 1 (an independent model's weight). */
 function normalized(weights) {
@@ -360,7 +372,8 @@ function normalized(weights) {
 }
 
 /**
- * An independent-seats model from P2's model snapshot ({ weight, pair, triple: { probs, scale } | null }), with the
+ * An independent-seats model from P2's model snapshot ({ weight, pair, triple: { probs, scale } | null; `triple` may be
+ * OrderingRows, the same numbers), with the
  * identity of its tables ({ pair: sha256, triple: sha256 | null }) or of its content (a synthetic snapshot).
  * `shared`: S and Q on shared memory. `icm`: the pair win and tie rows, no Q, and the ordering rows kept beside it.
  */
@@ -400,6 +413,7 @@ export function independentModel(snapshot, tables = null, { shared = false, icm 
     kind: 'independent', classes: C, identity, sampledTriple: tables !== null && triple !== null, m, pairE: E, S, Q,
     ...(icm === true ? { pairWin: win, pairTie: tie } : {}),
   });
-  if (icm === true && triple !== null) ORDER_ROWS.set(model, Object.freeze({ probs: triple.probs, scale: triple.scale }));
+  // (OrderingRows as they are: what is given back is then gone for every reader)
+  if (icm === true && triple !== null) ORDER_ROWS.set(model, triple instanceof OrderingRows ? triple : Object.freeze({ probs: triple.probs, scale: triple.scale }));
   return model;
 }

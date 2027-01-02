@@ -12,7 +12,7 @@ import { flopOf } from '../training/solver/library/flops.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
 import { BUNDLES, CONFIGS, bundleItems, bundleOf, bundleReference, configOf, configSpot } from '../training/solver/library/grid.js';
 import { UNITS, flopLines, itemHash, itemSpec } from '../training/solver/library/item.js';
-import { libraryReport, nodeValue, wholeSet } from '../training/solver/library/report.js';
+import { libraryReport, nodeValue, saidValue, valueWidths, wholeSet } from '../training/solver/library/report.js';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
 
 /** How long a batch that waits for a game to end counts as something the service is needed for, from when it last solved. */
@@ -25,10 +25,11 @@ const gib = (bytes) => Math.round(bytes / GIB * 10) / 10;
 
 const over = (value, unit) => (value === null ? null : value / unit);
 /** A decision of an item as the lab says one: { ...line, reach, overall, classes: [{ cls, share, value, freq, ev }], worth }, in shares and big blinds. */
-function decisionOf(line, node) {
+function decisionOf(line, node, widths, pot) {
   const [reach, overall, classes] = node;
-  const worth = nodeValue(node);
-  return { ...line, reach: reach / UNITS.share, overall: overall === null ? null : overall.map((x) => x / UNITS.freq), worth: worth && { ...worth, value: worth.value / UNITS.value },
+  const found = nodeValue(node, line.toCall === 0);
+  const worth = found && saidValue({ ...found, value: found.value === null ? null : found.value / UNITS.value }, widths[line.player], pot);
+  return { ...line, reach: reach / UNITS.share, overall: overall === null ? null : overall.map((x) => x / UNITS.freq), worth,
     classes: classes.map(([cls, share, value, freq, ev]) => ({ cls: HAND_CLASSES[cls], share: share / UNITS.share, value: over(value, UNITS.value), freq: freq.map((x) => x / UNITS.freq), ev: ev.map((x) => over(x, UNITS.value)) })) };
 }
 
@@ -260,7 +261,7 @@ export function createLibraryLab({ store, place, playing, measuring, codeSame, c
       if (content === null) throw coded('LIBRARY_ITEM_MISSING', 'the flop is not solved');
       const { spec, end, nodes } = content;
       return { config: about(config), source: spec.source, from, board: spec.spot.board, end: { iterations: end.iterations, gapShare: end.gapShare / UNITS.share },
-        nodes: flopLines(spec.spot).map((line, at) => decisionOf(line, nodes[at])) };
+        nodes: flopLines(spec.spot).map((line, at) => decisionOf(line, nodes[at], valueWidths(spec.spot), spec.spot.pot)) };
     },
 
     /** No file is read and no item written from now on. The children are the lab's to end. */

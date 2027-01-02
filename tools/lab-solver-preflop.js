@@ -28,7 +28,7 @@ import {
 import { encodeResult } from '../training/preflop-solver/result.js';
 import { usageOfEnds } from '../training/preflop-solver/labels.js';
 import { estimatePreflopBytes } from '../training/preflop-solver/footprint.js';
-import { releaseOrderRows } from '../training/preflop-solver/model.js';
+import { giveBackOrderRows, releaseOrderRows } from '../training/preflop-solver/model.js';
 import { PROTOCOL, ROLE } from './lab-solver-preflop-thread.js';
 
 const WORKER_URL = new URL('./lab-solver-preflop-thread.js', import.meta.url);
@@ -37,6 +37,10 @@ export const PREFLOP_WORKER_LIMITS = Object.freeze({
   terminateMs: 5_000,
   // as the kernel's workers (tools/solver-workers.js): the storage and the shared tensors are typed arrays outside it
   maxOldGenerationSizeMb: 512,
+  // (ICM of four seats or more, #581) the young heap of a worker. At nine seats of 100BB on five workers, its factors kept, a
+  // solve took 163 MB less at its most for 0.6% more time (medians of three runs, in turn with three without a limit); with 4 MB it
+  // took 314 MB less, for 2.6%.
+  icmYoungGenerationSizeMb: 8,
 });
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -45,10 +49,12 @@ const asCoded = (error) => (error instanceof PreflopError ? error : coded('PREFL
 const activeOk = (count) => count === Infinity || (Number.isSafeInteger(count) && count >= 1);
 const timerOk = (ms) => typeof ms === 'number' && ms > 0 && ms <= MAX_TIMER_MS;
 
-export const preflopWorkerOptions = () => ({
-  execArgv: [], resourceLimits: { maxOldGenerationSizeMb: PREFLOP_WORKER_LIMITS.maxOldGenerationSizeMb }, workerData: { role: ROLE },
+/** `youngMb`: a limit on the young heap, null for V8's own. */
+export const preflopWorkerOptions = ({ youngMb = null } = {}) => ({
+  execArgv: [], workerData: { role: ROLE },
+  resourceLimits: { maxOldGenerationSizeMb: PREFLOP_WORKER_LIMITS.maxOldGenerationSizeMb, ...(youngMb === null ? {} : { maxYoungGenerationSizeMb: youngMb }) },
 });
-export const defaultCreateWorker = () => new Worker(WORKER_URL, preflopWorkerOptions());
+export const defaultCreateWorker = (options) => new Worker(WORKER_URL, preflopWorkerOptions(options));
 
 /** The descriptor of a built model (what estimatePreflopBytes reads); `icm` only for a model made for ICM. */
 export function descriptorOf(model, tableBytes = {}) {
@@ -123,7 +129,7 @@ function ownBuffers(reply) {
  *   signal                an AbortSignal: aborting closes the solver (PREFLOP_CLOSED)
  *   roundTripMs           how long a worker may take to answer a request (Infinity: no timer)
  *   terminateMs           how long to wait for every worker's end when closing
- *   createWorker          () => a Worker, or what behaves as one (tests inject faults here)
+ *   createWorker          ({ youngMb }) => a Worker, or what behaves as one (tests inject faults here)
  *   room                  what gives the memory of the WebAssembly loops (loops.js loopsRoom; tests give others)
  * A start that fails ends the workers it started and rejects; the error carries `confirmed` and `close()`.
  */
@@ -153,6 +159,10 @@ export async function createPreflopWorkerSolver({
     prep = prepareSolve(spec, tables, model, { exact, rank, shared: threads > 0, factors, threads, room });
     plan = planSplit(prep.tree, { threads });
   } catch (error) { throw asCoded(error); }
+  // (ICM, #581) what was prepared has read the ordering rows, and only the kernels of an exact solve read them still: their memory goes
+  // back before a worker starts and takes its own. An exact solve (tests, oracles) keeps its model and its workers as they were.
+  if (!exact) giveBackOrderRows(model);
+  const youngMb = !exact && model.kind === 'independent' && model.pairWin !== undefined ? PREFLOP_WORKER_LIMITS.icmYoungGenerationSizeMb : null;
   return threads === 0
     ? localSolver({ prep, estimate: bytes, signal })
     : workerSolver({
@@ -162,7 +172,7 @@ export async function createPreflopWorkerSolver({
       signal,
       roundTripMs,
       terminateMs,
-      createWorker,
+      createWorker: () => createWorker({ youngMb }),
       active,
     });
 }

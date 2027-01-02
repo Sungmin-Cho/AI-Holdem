@@ -182,6 +182,10 @@ test('a flop question is asked of the solver with the revision, the side and the
     { path: [], side: null, hand: null, detail: null, revision, extra: true, equity: true },
     { path: [0], side: null, hand: null, detail: null, revision },
   ]);
+  // One that names a hand says the service takes the value of a hand outside the ranges (#542), and so does a grade.
+  await service.node({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], revision }, () => {});
+  await service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision }, () => {});
+  assert.deepEqual([postedOf(made[0], 'node').at(-1).outsideValues, postedOf(made[0], 'grade').at(-1).outsideValues], [true, true]);
 });
 
 test('an answer held at the gate while the solve goes past the revision it was asked at is not said: no question, no record, no chart view', async (t) => {
@@ -492,8 +496,12 @@ test('a flop question: dealt with a flop\'s id, answered once and recorded apart
   assert.equal(fileOf(store, 'lab-trainer.json'), null, 'the record compared over time has nothing of it');
   // The trends count it apart, and only that.
   const trends = await json('POST', 'trainer-history', { period: 'all' });
-  assert.deepEqual(trends.flopIcm, { answers: 1 });
+  assert.deepEqual([trends.flopIcm.answers, trends.flopIcm.flop.totals.answers, trends.flopIcm.flop.totals.excluded.otherVersion, trends.flopIcm.tournament.totals.answers], [1, 1, 0, 0]);
   assert.equal(trends.totals.answers, 0);
+  // While a measurement run is open nothing of them is said.
+  session(store, openRun());
+  assert.deepEqual(await json('POST', 'trainer-history', { period: 'all' }), { status: 409, ok: false, code: 'GRID_LOCKED' });
+  session(store, null);
 });
 
 test('a flop solve\'s question on the turn has a flop\'s id too; one past the revision it was drawn at, or of a solve replaced, is gone; during a run it is GRID_LOCKED', async (t) => {

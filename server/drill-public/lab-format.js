@@ -521,7 +521,7 @@ export const LAB_SOLVED_LIST_KO = '아래 목록에서는 프리플랍 풀이의
 const SOLVED_HELP = Object.freeze({
   'help-post-solve': ['풀이', ': 고른 벳 크기만 있는 2인 게임을 반복 계산(CFR)으로 푼 근사 균형입니다. 이 스팟의 두 레인지는 프리플랍 탭에서 끝난 풀이가 그 자리까지 데려온 것입니다(플랍은 그대로, 턴·리버는 플랍 이후의 공개 행동으로 다시 어림한 것. 레인지 편집으로 고쳤다면 그 레인지). 세 명 이상이 남은 팟은 풀지 않습니다.'],
   'help-post-edit': ['레인지 편집', ': "스팟 풀이" 탭에서 두 시작 레인지를 13×13 격자로 고쳐 새 스팟으로 풀 수 있습니다. 한쪽만 고치면 다른 쪽은 고치기 전 그대로입니다. 고친 레인지는 저장되지 않고(새로고침하면 사라집니다), 편집기를 열어도 아무것도 기록하지 않습니다.'],
-  'help-post-mine': ['내 핸드', ': 프리플랍 풀이의 레인지로는 2인 테이블의 플랍·턴·리버 결정을 풉니다(림프 팟부터 4벳 팟까지, 앤티가 있어도 됩니다). 그 핸드의 스택과 앤티로 푼 프리플랍 결과가 있어야 하고, 없으면 그 판부터 풀 수 있습니다. 상대의 실제 패는 쓰지 않습니다. 토너먼트 핸드도 칩 EV로 풉니다. 내 패가 그 레인지에 없으면 턴·리버에서는 그 패가 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교로 표시하고, 플랍에서는 견주지 않고 그 결정의 레인지 노드를 보입니다.'],
+  'help-post-mine': ['내 핸드', ': 프리플랍 풀이의 레인지로는 2인 테이블의 플랍·턴·리버 결정을 풉니다(림프 팟부터 4벳 팟까지, 앤티가 있어도 됩니다). 그 핸드의 스택과 앤티로 푼 프리플랍 결과가 있어야 하고, 없으면 그 판부터 풀 수 있습니다. 상대의 실제 패는 쓰지 않습니다. 토너먼트 핸드도 칩 EV로 풉니다. 내 패가 그 레인지에 없으면 그 패가 이후를 스스로 가장 좋게 플레이한다고 가정한 가상 비교로 표시합니다(업데이트 뒤 학습 서비스를 아직 다시 시작하지 않았다면 플랍에서는 견주지 않고 그 결정의 레인지 노드를 보입니다).'],
   'help-record': ['기록', ': 연구실은 점수·목표·복습·학습 효과 평가·플레이 리포트에 아무것도 넣지 않습니다. 이 스팟은 기준표의 레인지를 쓰지 않으므로 열람도 트레이너의 답도 남기지 않습니다(답은 이 창에서만 셉니다). 평가·재평가·일반화 연습이 진행 중일 때는 연구실의 내용을 볼 수 없습니다.'],
 });
 /**
@@ -1161,22 +1161,17 @@ const HISTORY_UNAVAILABLE = {
 };
 const SEATS = { ip: '나중에 행동(IP)', oop: '먼저 행동(OOP)' };
 const day = (iso) => { const at = new Date(iso); return Number.isNaN(at.getTime()) ? '—' : `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`; };
-const counted = (cell) => `답 ${cell.answers}개, 견줄 수 있었던 답 ${cell.comparable}개${cell.comparable
-  ? ` · 평균 차이 팟의 ${pct(cell.meanGapShare, 1)} · 거의 같음 ${pct(cell.closeShare)}` : ''}`;
+// (`of`: what a gap is a share of. A tournament spot's is what the pot is worth to whoever answered, as its grading says.)
+const countedIn = (of) => (cell) => `답 ${cell.answers}개, 견줄 수 있었던 답 ${cell.comparable}개${cell.comparable
+  ? ` · 평균 차이 ${of} ${pct(cell.meanGapShare, 1)} · 거의 같음 ${pct(cell.closeShare)}` : ''}`;
 
-/**
- * The trends of the trainer record as lines of text: `unavailable` (why it cannot be read), or a headline, what was
- * left out, the rows by kind of spot, bet sizes and day (those with answers), and what the record still holds.
- */
-export function trainerHistoryView(summary) {
-  // (The answers to flop and tournament spots are kept in a file of their own and counted in none of the trends: how many, when
-  // any — also when the trends' own record cannot be read, for that file is read apart.)
-  const apart = Number.isSafeInteger(summary?.flopIcm?.answers) && summary.flopIcm.answers > 0
-    ? `플랍·토너먼트($EV) 스팟의 답 ${summary.flopIcm.answers}개는 따로 남겼고 위 추세에 넣지 않았습니다.` : null;
-  if (!summary?.available) return { unavailable: HISTORY_UNAVAILABLE[summary?.reason] ?? HISTORY_UNAVAILABLE.unavailable, ...(apart ? { apart } : {}) };
+/** The trends of one set of answers: why they cannot be read, or their headline, what was left out, their rows and what is held. */
+function historyBody(summary, of = '팟의') {
+  if (!summary?.available) return { unavailable: HISTORY_UNAVAILABLE[summary?.reason] ?? HISTORY_UNAVAILABLE.unavailable };
+  const counted = countedIn(of);
   const { totals, metrics, retention } = summary;
   const headline = metrics.answers
-    ? `견줄 수 있었던 답 ${metrics.answers}개 · 모델과의 평균 차이 팟의 ${pct(metrics.meanGapShare, 1)} · 거의 같음(팟의 1% 이하) ${pct(metrics.closeShare)}`
+    ? `견줄 수 있었던 답 ${metrics.answers}개 · 모델과의 평균 차이 ${of} ${pct(metrics.meanGapShare, 1)} · 거의 같음(${of} 1% 이하) ${pct(metrics.closeShare)}`
       + ` · 구간: 거의 같음 ${metrics.bands.close} · 차이 있음 ${metrics.bands.clear} · 큰 차이 ${metrics.bands.wide}`
     : totals.answers ? '이 기간에 견줄 수 있었던 답이 없습니다.' : '이 기간에 기록된 답이 없습니다.';
   const { otherVersion, edited, incomparable, unconverged } = totals.excluded;
@@ -1193,7 +1188,36 @@ export function trainerHistoryView(summary) {
   if (typeof retention.oldestKeptDate === 'string') kept.push(`가장 오래된 답 ${retention.oldestKeptDate}`);
   else if (retention.oldestKeptAt) kept.push(`가장 오래된 답 ${day(retention.oldestKeptAt)}`);
   if (retention.skippedRows) kept.push(`읽지 못한 행 ${retention.skippedRows}개`);
-  return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · '), ...(apart ? { apart } : {}) };
+  return { unavailable: null, headline, excluded, kinds, trees, days, retention: kept.join(' · ') };
+}
+
+export const LAB_HISTORY_PRIZE_SHARE_KO = '차이는 그 팟이 자신에게 갖는 상금 가치에 대한 비율이라 짧은 스택에서는 100%를 넘을 수 있습니다.';
+const APART_SECTIONS = [['flop', '플랍 스팟(칩 EV) 답', '팟의', null], ['tournament', '토너먼트($EV) 스팟 답', '각자 몫의 팟 값의', LAB_HISTORY_PRIZE_SHARE_KO]];
+
+/** What is said of the answers kept apart: how many, and their own trends (a service that sends none says only how many). */
+function apartView(apart) {
+  if (typeof apart?.unavailable === 'string') {
+    return { apart: `플랍·토너먼트($EV) 스팟의 답을 따로 남긴 기록을 읽을 수 없습니다. ${HISTORY_UNAVAILABLE[apart.unavailable] ?? HISTORY_UNAVAILABLE.unavailable}` };
+  }
+  if (!Number.isSafeInteger(apart?.answers) || apart.answers <= 0) return {};
+  const said = `플랍·토너먼트($EV) 스팟의 답 ${apart.answers}개는 따로 남겼고 위 추세`;
+  // (A section is shown when it has answers, whatever the period holds of them.)
+  const sections = APART_SECTIONS.filter(([name]) => apart[name] && !(apart[name].available && apart[name].retention.kept === 0))
+    .map(([name, title, of, caption]) => ({ key: name, title, caption, ...historyBody(apart[name], of) }));
+  if (!sections.length) return { apart: `${said}에 넣지 않았습니다.` };
+  const { dropped, skippedRows } = apart.retention;
+  const whole = [dropped ? `따로 남긴 기록에서 오래되어 지운 행 ${dropped}개` : null, skippedRows ? `따로 남긴 기록에서 읽지 못한 행 ${skippedRows}개` : null].filter(Boolean).join(' · ');
+  return { apart: `${said}와 섞지 않고 아래에 따로 셉니다.`, sections, ...(whole ? { apartKept: whole } : {}) };
+}
+
+/**
+ * The trends of the trainer record as lines of text: `unavailable` (why it cannot be read), or a headline, what was
+ * left out, the rows by kind of spot, bet sizes and day (those with answers), and what the record still holds. Of the
+ * answers to flop and tournament spots, kept in a file of their own and counted in none of those: `apart` (how many, or why
+ * that file cannot be read), and `sections`, their own trends — said also when the first record cannot be read.
+ */
+export function trainerHistoryView(summary) {
+  return { ...historyBody(summary), ...apartView(summary?.flopIcm) };
 }
 
 // ---- the push/fold and ICM tabs (#413 PR-C) ------------------------------------------------------------------
@@ -2401,9 +2425,37 @@ function sizesText({ sizes }, { pot }) {
 }
 /** The same in a cell, of the pot alone: "33% 80 · 올인 20", in parts of a hundred of the bets. */
 const sizesCell = ({ sizes }, { pot }) => sizes.map(({ kind, to, rate }) => `${kind === 'allin' ? '올인' : `${Math.round(to / pot * 100)}%`} ${rate === null ? '—' : Math.round(rate * 100)}`).join(' · ') || '—';
-/** The value of the spot to a player over some flops, with what it was read of: that is said whether there is a value or not. */
-export const libraryValueText = ({ value, mixed, one, none }, config) => `${value === null ? '내지 않음' : `${value.toFixed(2)}${unitOf(config)}`} — 플랍 무게의 ${pct(mixed, 1)}는 섞은 전략의 값, ${
-  pct(one, 1)}는 모든 패가 한 행동만 한다고 친 값, ${pct(none, 1)}는 값 없음`;
+/*
+ * A value comes in one of two shapes. A study service of before #640 says what it was read of ({ value, mixed, one, none }, of a
+ * decision { how, value, action }), and that is said as it was. Now it says what the value may be off by
+ * ({ value, bound, missing, unread }: `bound` in big blinds, the shares of the weight that took an action without a value and,
+ * of that, of which nothing was read).
+ */
+const bounded = (said) => typeof said.bound === 'number';
+/** Rounded up to `digits` places: what is shown of a bound is never less than it. */
+const up = (x, digits) => (Math.ceil(x * 10 ** digits - 1e-7) / 10 ** digits).toFixed(digits);
+const estimated = (said) => bounded(said) && said.value !== null && said.bound > 0;
+/** The value as the lab says it, with what it may be off by beside it, or why it is not said. */
+function boundedText({ value, bound, missing, unread }, config) {
+  const off = `±${up(bound, 2)}${unitOf(config)}(시작 팟의 ${up(bound / config.pot * 100, 1)}%)까지`;
+  const share = `${up(missing * 100, 2)}%`;
+  if (value === null) {
+    const why = unread > 0 ? `값을 읽을 수 없는 자리가 ${share}여서` : `레인지가 거의 쓰지 않는 행동(${share})에 값이 없어`;
+    return `내지 않음 — ${why} ${off} 틀릴 수 있습니다. 3%를 넘으면 값을 내지 않습니다.`;
+  }
+  const said = `${value.toFixed(2)}${unitOf(config)}`;
+  if (bound === 0) return said;
+  return `${said} — 어림, ${off}. ${unread > 0 ? `값을 읽을 수 없는 자리가 ${share} 있습니다.` : `레인지가 거의 쓰지 않는 행동(${share})에는 값이 없습니다.`}`;
+}
+/** The value of the spot to a player over some flops. */
+export function libraryValueText(said, config) {
+  if (bounded(said)) return boundedText(said, config);
+  const { value, mixed, one, none } = said;
+  return `${value === null ? '내지 않음' : `${value.toFixed(2)}${unitOf(config)}`} — 플랍 무게의 ${pct(mixed, 1)}는 섞은 전략의 값, ${
+    pct(one, 1)}는 모든 패가 한 행동만 한다고 친 값, ${pct(none, 1)}는 값 없음`;
+}
+/** What is said once where an estimated value is shown: the bound leaves out what reading a class of hands by its means leaves out. */
+export const LIBRARY_ESTIMATE_KO = '어림한 값에는 손패 분류의 평균을 쓰는 데서 오는 차이가 더 있습니다. 값이 다 있는 첫 결정 607곳에서 잰 차이는 시작 팟의 0.21% 안이었습니다.';
 
 const GROUP_NAMES = {
   suit: { rainbow: '세 무늬', two: '두 무늬', mono: '한 무늬' }, pair: { none: '페어 없음', paired: '페어 있음' },
@@ -2427,6 +2479,8 @@ const PRIZES_LINE = '6인이 같은 스택으로 남아 상금 50·30·20%를 �
 export const flopCards = (flop) => flop.match(/../g) ?? [];
 /** The report of a configuration as text: what it is of and what it is not (`lines`), and its three tables. */
 export function libraryReportView({ config, source, from = null, report }) {
+  const values = [...report.all.ev, ...report.rows.flatMap(({ ev }) => ev)];
+  const byBound = report.all.ev.every(bounded);
   const { all, groups, rows, accuracy, errors, flops } = report;
   const measures = libraryMeasures(config);
   // (Where there is more than one size to bet, which were chosen has a column of its own beside how often a bet was made.)
@@ -2448,6 +2502,7 @@ export function libraryReportView({ config, source, from = null, report }) {
       rows: measures.map(({ key, name }) => [name, measured(all, key), all[key] === null ? '—' : pct(all[key].reached, 1), all[key]?.sizes ? sizesText(all[key], config) : '—']),
     },
     values: config.positions.map((position, player) => `${position}의 값: ${libraryValueText(all.ev[player], config)}`),
+    note: values.some(estimated) ? LIBRARY_ESTIMATE_KO : null,
     groups: {
       heads: ['질감', '플랍', ...head],
       rows: groups.map(({ by, key, flops: n, few, ...sums }) => [GROUP_NAMES[by][key], `${n}개`, ...(few ? ['표본 적음', ...head.slice(1).map(() => '—')] : cells(sums))]),
@@ -2455,18 +2510,24 @@ export function libraryReportView({ config, source, from = null, report }) {
     flops: {
       heads: ['플랍', '대표하는 몫', ...head, ...config.positions.map((position) => `${position}의 값`), config.icm ? '균형까지의 거리' : '착취 가능성'],
       rows: rows.map(({ flop, share, gapShare, ...sums }) => ({ flop, cells: [pct(share, 1), ...cells(sums),
-        ...sums.ev.map(({ value, one }) => (value === null ? '—' : `${value.toFixed(2)}${one > 0 ? '*' : ''}`)), gapText(gapShare)] })),
-      starred: rows.some(({ ev }) => ev.some(({ value, one }) => value !== null && one > 0)),
+        ...sums.ev.map(cellText), gapText(gapShare)] })),
+      starred: rows.some(({ ev }) => ev.some(starred)),
+      starNote: byBound ? LIBRARY_BOUND_STAR_KO : LIBRARY_STAR_KO,
     },
   };
 }
 export const LIBRARY_STAR_KO = '* 모든 패가 한 행동만 한다고 쳤을 때의 값입니다.';
+export const LIBRARY_BOUND_STAR_KO = '* 어림한 값입니다. ±는 값이 없는 행동 때문에 틀릴 수 있는 폭입니다.';
+const starred = (said) => (bounded(said) ? estimated(said) : said.value !== null && said.one > 0);
+/** A value in a cell of the table of flops. */
+const cellText = (said) => (said.value === null ? '—' : `${said.value.toFixed(2)}${estimated(said) ? ` ±${up(said.bound, 2)}` : ''}${starred(said) ? '*' : ''}`);
 /**
  * Reports of one situation at several depths, over the same set, side by side: { title, lines, heads, rows }. What a report says
  * of its own numbers is said here too, of these: they may be of fewer flops than the one that is read below them.
  */
 export function libraryCompareView(reports) {
-  const [{ config: first, source, from = null, report: { flops } }] = reports;
+  const [{ config: first, source, from = null, report: { flops, all: { ev: [sample] } } }] = reports;
+  const byBound = bounded(sample);
   const measures = libraryMeasures(first);
   const row = (name, of) => [name, ...reports.map(of)];
   return {
@@ -2474,7 +2535,9 @@ export function libraryCompareView(reports) {
     lines: [
       `모든 깊이를 같은 플랍 묶음으로 냈습니다. ${flopsLine(reports[0].report, '체크레이즈와 크기의 차이, 깊이를 견준 차이가 얼마나 맞는지는 재지 않았습니다.')}`,
       originLine(from),
-      `${first.icm ? '값은 상금 등가 BB를 저마다의 시작 팟(칩, BB)으로 나눈 것입니다.' : '값은 저마다의 시작 팟에 대한 비율입니다.'} 값이 있는 플랍이 무게의 90%보다 적으면 내지 않습니다.`,
+      `${first.icm ? '값은 상금 등가 BB를 저마다의 시작 팟(칩, BB)으로 나눈 것입니다.' : '값은 저마다의 시작 팟에 대한 비율입니다.'} ${
+        byBound ? '값이 없는 행동 때문에 시작 팟의 3%를 넘게 틀릴 수 있으면 내지 않습니다.' : '값이 있는 플랍이 무게의 90%보다 적으면 내지 않습니다.'}`,
+      ...(reports.some(({ report }) => report.all.ev.some(estimated)) ? [LIBRARY_ESTIMATE_KO] : []),
       rangesLine(source, reports.map(({ config }) => config.depth)),
       treeLine(first.tree),
       ...(first.icm ? [PRIZES_LINE] : []),
@@ -2483,8 +2546,15 @@ export function libraryCompareView(reports) {
     heads: row('무엇', ({ config }) => `${config.depth}BB`),
     rows: [...measures.flatMap(({ key, name }) => [row(name, ({ report }) => measured(report.all, key)),
       ...(reports[0].report.all[key]?.sizes ? [row(`${name}의 크기(팟의 %와 고른 몫)`, ({ config, report }) => sizesCell(report.all[key], config))] : [])]),
-      ...first.positions.flatMap((position, player) => [row(`${position}의 값(팟 대비)`, ({ config, report }) => { const { value } = report.all.ev[player]; return value === null ? '내지 않음' : pct(value / config.pot, 0); }),
-        row(`${position}의 값을 낸 플랍의 무게(섞은 전략의 값 · 모든 패가 한 행동만 한다고 친 값 · 값 없음)`, ({ report }) => { const { mixed, one, none } = report.all.ev[player]; return [mixed, one, none].map((share) => pct(share, 1)).join(' · '); })]),
+      ...first.positions.flatMap((position, player) => [row(`${position}의 값(팟 대비)`, ({ config, report }) => {
+        const said = report.all.ev[player];
+        const off = bounded(said) && said.bound > 0 ? `±${up(said.bound / config.pot * 100, 1)}%` : null;
+        if (said.value === null) return off === null ? '내지 않음' : `내지 않음(${off})`;
+        // (Beside what it may be off by, the value is said as finely as that is: 22% ±0.1% would leave a value of 22.4% outside.)
+        return off === null ? pct(said.value / config.pot, 0) : `${pct(said.value / config.pot, 1)} ${off}`;
+      }),
+      // (A service of before #640 says what its values were read of instead of what they may be off by.)
+      ...(byBound ? [] : [row(`${position}의 값을 낸 플랍의 무게(섞은 전략의 값 · 모든 패가 한 행동만 한다고 친 값 · 값 없음)`, ({ report }) => { const { mixed, one, none } = report.all.ev[player]; return [mixed, one, none].map((share) => pct(share, 1)).join(' · '); })])]),
       row('시작 팟 · 남은 스택', ({ config }) => `${bb(config.pot)} · ${bb(config.stack)}BB`),
       row('푼 정확도(가장 큰 플랍 · 평균)', ({ report: { accuracy } }) => `${gapText(accuracy.most)} · ${gapText(accuracy.mean)}`),
       ...(reports.some(({ report }) => report.accuracy.unconverged > 0) ? [row('덜 풀린 플랍', ({ report }) => `${report.accuracy.unconverged}개`)] : [])],
@@ -2506,8 +2576,10 @@ export function libraryNodeView(node, config) {
   if (node.overall === null) return { reached: `${own} — 거의 이르지 않아 전략을 싣지 않았습니다.`, mix: [], value: '' };
   const { worth } = node;
   const value = worth === null ? '이 자리에서는 값을 내지 않습니다.'
-    : worth.how === 'mixed' ? `이 자리의 값 ${worth.value.toFixed(2)}${unitOf(config)}` : `모두가 ${actionLabel(node.actions[worth.action], node)}만 한다고 쳤을 때의 값 ${worth.value.toFixed(2)}${unitOf(config)}`;
-  return { reached: own, mix: node.overall.map((share, a) => ({ label: actionLabel(node.actions[a], node), share: pct(share, 1) })), value };
+    : bounded(worth) ? `이 자리의 값${worth.value === null ? ':' : ''} ${boundedText(worth, config)}`
+      : worth.how === 'mixed' ? `이 자리의 값 ${worth.value.toFixed(2)}${unitOf(config)}` : `모두가 ${actionLabel(node.actions[worth.action], node)}만 한다고 쳤을 때의 값 ${worth.value.toFixed(2)}${unitOf(config)}`;
+  return { reached: own, mix: node.overall.map((share, a) => ({ label: actionLabel(node.actions[a], node), share: pct(share, 1) })), value,
+    ...(worth !== null && estimated(worth) ? { note: LIBRARY_ESTIMATE_KO } : {}) };
 }
 /** What a picked class does at a decision, action by action; null for one that is not there. */
 export function libraryClassView(node, cls, config) {

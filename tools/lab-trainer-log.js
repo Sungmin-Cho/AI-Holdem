@@ -1,7 +1,8 @@
 // The solver lab's trainer record: one row per answer to a trainer question, kept in `<store>/.training/lab-trainer.json`.
 // The answers to the questions of a flop spot or of a tournament spot are kept apart, in `lab-trainer-flop-icm.json`
 // (#445 PR-D): the same envelope of another kind, written and kept by the same code, never read by the trends of the
-// first (a build that knows only the first never sees them, and its trends and what it keeps are the same).
+// first (a build that knows only the first never sees them, and its trends and what it keeps are the same). Their own
+// trends are summed by the same code as the first's, the flop (chips) and the tournament answers each by themselves (#543).
 //
 // Only the lab reads, sums up and writes this file (tools/lab-service.js is the one module that imports this one). It is
 // a tally of its own: no score, goal, spaced review, learning-effect evaluation or play report reads it, and it is not
@@ -15,7 +16,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { lstatExact } from '../shared/exact-stat.js';
 import { openContained, readContained, writeContained } from './training-store.js';
 import { cardInt, classOfCards } from '../shared/poker-eval.js';
-import { PRESET_SEATED, STREET_LINES, TREE_PRESETS, postflopOrder } from '../training/solver/presets.js';
+import { FLOP_TREE_PRESETS, PRESET_SEATED, STREET_LINES, TREE_PRESETS, postflopOrder, treePreset } from '../training/solver/presets.js';
 import { POT_TYPES, situationKeys } from '../training/solver/preflop.js';
 import { normalizeTreeConfig } from '../training/solver/tree.js';
 import { CONVERGED_SHARE, DISPLAY_BANDS } from '../training/solver/solution.js';
@@ -391,7 +392,6 @@ const anyShare = (value) => typeof value === 'number' && Number.isFinite(value) 
  * Whether a row of the record kept apart is one of its format (apartRow): the keys and types of a row of the first, a
  * spot that says its utility, depth and ante, and streets from the flop on. A share has no upper bound here: what a
  * tournament spot's pot is worth to a short stack can be a small part of the gap (a share of hundreds is a true one).
- * Nothing reads these rows for a trend: they are counted.
  */
 export function apartRowOk(row) {
   try {
@@ -432,9 +432,9 @@ export function countApart(read) {
 
 // 3–4. What the row says under the rules of this build: a spot a preset makes, the sides in the order the tree puts
 // them, a question and a grade the trainer can give, and the chart keys the preset reads, in order.
-function meaningOk(row) {
+function meaningOk(row, { streets, treesOf }) {
   const { spot, versions, question, answer, grade } = row;
-  if (!PRESET_SEATED.includes(spot.seated) || !POT_TYPES.includes(spot.potType) || !STREET_KINDS.includes(spot.street) || !TREE_NAMES.includes(spot.tree)) return false;
+  if (!PRESET_SEATED.includes(spot.seated) || !POT_TYPES.includes(spot.potType) || !streets.includes(spot.street) || !treesOf(spot.street).includes(spot.tree)) return false;
   if (spot.lines.some((line) => !Object.hasOwn(STREET_LINES, line.line))) return false;
   const [first, second] = spot.positions;
   if (first === second || (spot.opener !== first && spot.opener !== second)) return false;
@@ -445,7 +445,7 @@ function meaningOk(row) {
   const sides = order.indexOf(spot.opener) < order.indexOf(defender) ? [spot.opener, defender] : [defender, spot.opener];
   if (first !== sides[0] || second !== sides[1]) return false;
   if (question.position !== spot.positions[question.side] || question.inPosition !== (question.side === 1)) return false;
-  if (spot.street === 'river' ? question.street !== 'river' : !STREET_KINDS.includes(question.street)) return false;
+  if (!STARTS.slice(STARTS.indexOf(spot.street)).includes(question.street)) return false;
   if (question.cls !== classOfCards(question.hand)) return false;
   const menu = menuLimit(versions.tree);
   if (!ACTION_KINDS.has(answer.kind) || answer.action >= menu) return false;
@@ -458,17 +458,33 @@ function meaningOk(row) {
   return versions.charts.length === keys.length && versions.charts.every((chart, at) => chart.spotKey === keys[at]);
 }
 
+// What the rows of each record may be, and what the tree a row names is now. The record kept apart has the flop too, with a
+// tree of its own (`minimal`) or sizes given by hand (`custom`): those are what the row says they are, under today's defaults.
+const COMPARED = Object.freeze({
+  format: formatOk, streets: STREET_KINDS, treesOf: () => TREE_NAMES, trees: TREE_NAMES,
+  treeNow: ({ spot }) => normalizeTreeConfig(TREE_PRESETS[spot.tree]),
+});
+const APART = Object.freeze({
+  format: apartRowOk, streets: STARTS, treesOf: (street) => (street === 'flop' ? [...Object.keys(FLOP_TREE_PRESETS), 'custom'] : TREE_NAMES),
+  trees: Object.freeze([...Object.keys(FLOP_TREE_PRESETS), 'custom']),
+  treeNow: ({ spot, versions: { tree } }) => {
+    if (spot.tree !== 'custom') return normalizeTreeConfig(treePreset(spot.tree, spot.street));
+    // Sizes of a row that no tree of today can be made of are another tree, not a chart that cannot be read.
+    try { return normalizeTreeConfig({ bet: tree.bet, raise: tree.raise, maxRaises: tree.maxRaises }); } catch { return null; }
+  },
+});
+
 /**
  * How one row is counted: `skip` (not a row of this format, or not one these rules could have written), or its one
  * reason to be left out, in this order — `otherVersion` (other rules, other charts, another method or tree), `edited`,
- * `incomparable`, `unconverged` — or `comparable`.
+ * `incomparable`, `unconverged` — or `comparable`. `record`: which of the two records the row is of.
  */
-export function classifyRow(row, { chart, rules = LAB_TRAINER_RULES, method = COACH_RANGE_METHOD } = {}) {
+export function classifyRow(row, { chart, rules = LAB_TRAINER_RULES, method = COACH_RANGE_METHOD } = {}, record = COMPARED) {
   try {
-    if (!formatOk(row)) return 'skip';
+    if (!record.format(row)) return 'skip';
     // Other rules: not measured against this build's vocabulary at all (a line name may have been retired).
     if (row.versions.rules !== rules) return 'otherVersion';
-    if (!meaningOk(row)) return 'skip';
+    if (!meaningOk(row, record)) return 'skip';
   } catch { return 'skip'; }
   // The charts in use now. A chart that cannot be read is not the row's fault: that error is thrown (no row is counted
   // as unreadable for it); a chart key this build does not have is another version.
@@ -478,7 +494,7 @@ export function classifyRow(row, { chart, rules = LAB_TRAINER_RULES, method = CO
       return Boolean(source) && source.id === kept.id && source.version === kept.version && source.contentSha256 === kept.contentSha256;
     });
     if (!charts || row.versions.method.id !== method.id || row.versions.method.version !== method.version
-      || !isDeepStrictEqual(row.versions.tree, normalizeTreeConfig(TREE_PRESETS[row.spot.tree]))) return 'otherVersion';
+      || !isDeepStrictEqual(row.versions.tree, record.treeNow(row))) return 'otherVersion';
     if (row.spot.edited.some(Boolean)) return 'edited';
     if (!row.grade.comparable || row.grade.outside || row.grade.alternatives < 2) return 'incomparable';
     if (row.solve.exploitabilityShare > CONVERGED_SHARE) return 'unconverged';
@@ -513,7 +529,7 @@ function cell(t) {
  * service's clock; `current.chart(spotKey)` the chart in use now. Days are the service's local days: `7d` is today
  * and the six days before it, `30d` thirty days, `all` everything kept (its day table is thirty days too).
  */
-export function summarizeTrainer(read, { now, period, current }) {
+export function summarizeTrainer(read, { now, period, current }, record = COMPARED) {
   if (!TRAINER_PERIODS.includes(period)) throw coded('LAB_SPEC_INVALID', 'period');
   if (read.status !== 'ok' && read.status !== 'absent') return { available: false, reason: read.status };
   const rows = read.status === 'ok' ? read.doc.rows : [];
@@ -527,8 +543,8 @@ export function summarizeTrainer(read, { now, period, current }) {
   const overall = tally();
   const bands = { close: 0, clear: 0, wide: 0 };
   const byDay = new Map(dates.map((date) => [date, tally()]));
-  const byKind = new Map(STREET_KINDS.flatMap((street) => POT_TYPES.flatMap((pot) => SEATS.map((seat) => [`${street}|${pot}|${seat}`, tally()]))));
-  const byTree = new Map(TREE_NAMES.map((name) => [name, tally()]));
+  const byKind = new Map(record.streets.flatMap((street) => POT_TYPES.flatMap((pot) => SEATS.map((seat) => [`${street}|${pot}|${seat}`, tally()]))));
+  const byTree = new Map(record.trees.map((name) => [name, tally()]));
   const rules = current?.rules ?? LAB_TRAINER_RULES;
   let skippedRows = 0;
   let oldest = null;
@@ -541,7 +557,7 @@ export function summarizeTrainer(read, { now, period, current }) {
   const looking = { ...current, chart };
   for (const row of rows) {
     let kind;
-    try { kind = classifyRow(row, looking); } catch { return { available: false, reason: 'charts' }; }
+    try { kind = classifyRow(row, looking, record); } catch { return { available: false, reason: 'charts' }; }
     if (kind === 'skip') { skippedRows += 1; continue; }
     const ms = Date.parse(row.at);
     if (oldest === null || ms < oldest) oldest = ms;
@@ -574,4 +590,21 @@ export function summarizeTrainer(read, { now, period, current }) {
     retention: { kept: rows.length, dropped: read.status === 'ok' ? read.doc.dropped : 0, lastDroppedAt: read.status === 'ok' ? read.doc.lastDroppedAt : null,
       oldestKeptAt: oldest === null ? null : new Date(oldest).toISOString(), oldestKeptDate: oldest === null ? null : localDate(oldest), skippedRows },
   };
+}
+
+/**
+ * The trends of the record kept apart (pure): what summarizeTrainer says, of the flop answers in chips and of the answers of
+ * tournament spots each by themselves, by the same rules. `read` is readTrainerLog's answer of APART_KIND, read once for all
+ * of it. null when there is no answer to tell of; `{ unavailable }` when the file is there and cannot be read; else
+ * { answers, flop, tournament, retention }, `retention` what the file as a whole cut off or holds unreadable.
+ */
+export function summarizeApart(read, options) {
+  if (read.status === 'absent') return null;
+  if (read.status !== 'ok') return { unavailable: read.status };
+  const answers = countApart(read);
+  if (answers === 0) return null;
+  const rows = read.doc.rows.filter((row) => apartRowOk(row));
+  const of = (utility) => summarizeTrainer({ status: 'ok', doc: { ...read.doc, dropped: 0, lastDroppedAt: null, rows: rows.filter((row) => row.spot.utility === utility) } }, options, APART);
+  return { answers, flop: of('chip'), tournament: of('icm'),
+    retention: { dropped: read.doc.dropped, lastDroppedAt: read.doc.lastDroppedAt, skippedRows: read.doc.rows.length - rows.length } };
 }

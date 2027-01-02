@@ -3,7 +3,7 @@
 // library says (test/helpers/lab-library-page.mjs). The words by themselves are test/lab-library-format.test.js.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ANALYSIS_LIVE_KO, LAB_HONESTY_KO, LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STAR_KO, LIBRARY_STOP_SENT_KO, libraryBundleRows, libraryConfigLabel, libraryError, libraryNodeView, libraryPlace, libraryReportView } from '../server/drill-public/lab-format.js';
+import { ANALYSIS_LIVE_KO, LAB_HONESTY_KO, LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_BOUND_STAR_KO, LIBRARY_ESTIMATE_KO, LIBRARY_STAR_KO, LIBRARY_STOP_SENT_KO, libraryBundleRows, libraryConfigLabel, libraryError, libraryNodeView, libraryPlace, libraryReportView } from '../server/drill-public/lab-format.js';
 import { CONFIG, libraryService, libraryTab, reported } from './helpers/lab-library-page.mjs';
 import { HTML, PRESETS, flopSpot, riverThenFlopForm, stoppedFlop } from './helpers/lab-page-harness.mjs';
 
@@ -556,7 +556,7 @@ test('another configuration is set beside its own depths, and its flops are read
   assert.deepEqual(page.lib().compare.map(({ config }) => config.id), [it, deeper]);
   const { rows } = page.lib().report.report;
   const { flop } = rows[2];
-  assert.ok(!page.view().includes(LIBRARY_STAR_KO));
+  assert.ok(![LIBRARY_STAR_KO, LIBRARY_BOUND_STAR_KO, LIBRARY_ESTIMATE_KO].some((said) => page.view().includes(said)));
   page.cell(`lib:${flop}`).click();
   await page.settled();
   assert.equal(svc.values().at(-1), `library-flop?config=${it}&board=${flop}`);
@@ -572,10 +572,17 @@ test('another configuration is set beside its own depths, and its flops are read
   Object.assign(end, { iterations: 80, gapShare: 0.0017 });
   press('AKs');
   assert.ok(page.view().includes('착취 가능성(시작 팟 대비) 0.17% · 반복 80번'));
-  rows[2].ev[1] = { ...rows[2].ev[1], value: 1, one: 0.5 };
+  rows[2].ev[1] = { ...rows[2].ev[1], value: 1, bound: 0.25, missing: 0.002 };
+  // And of the decision on screen, when its value is estimated: what it may be off by, and once what that leaves out.
+  Object.assign(page.lib().flop.nodes[0], { worth: { value: 1.5, bound: 0.25, missing: 0.002, unread: 0 } });
+  press('AKs');
+  press('AKs');
+  assert.match(page.view(), /이 자리의 값 1\.50BB — 어림, ±0\.25BB\(시작 팟의 1\.5%\)까지\./);
+  assert.equal(page.view().split(LIBRARY_ESTIMATE_KO).length, 2);
   page.press('리포트로 돌아가기');
   await page.settled();
-  assert.ok(page.view().includes(LIBRARY_STAR_KO));
+  assert.ok(page.view().includes(LIBRARY_BOUND_STAR_KO) && !page.view().includes(LIBRARY_STAR_KO));
+  assert.equal(page.view().split(LIBRARY_ESTIMATE_KO).length, 2);
   page.cell(`lib:${flop}`).click();
   await page.settled();
   page.press('이 플랍을 스팟 풀이에서 열기');

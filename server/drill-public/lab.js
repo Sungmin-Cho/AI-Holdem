@@ -1338,7 +1338,7 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
     // What is read for the tab as it is now is not shown if the tab is left meanwhile.
     const mine = turn;
     const latest = () => mine === turn;
-    // (A flop decision whose hand is outside its range has no comparison: the range's node is read instead.)
+    // (A service or a flop solve started before #542 has no comparison of a hand outside its range: the range's node is read instead.)
     if (state.spot.hero) {
       // A flop's comparison made again (its view or filter changed), or refused for a hand outside the range, goes back to where
       // the user was on its tree afterwards.
@@ -1840,8 +1840,8 @@ export function createLabController({ api, onState = () => {}, setTimer = (fn, m
   async function compareNow(latest = () => true, { views = true } = {}) {
     const hero = state.spot.hero;
     if (!hero || state.mode !== 'mine') return;
-    // A flop decision whose hand is outside its range is not compared (design 9): why is said on its own, and the range's node is
-    // read afresh in place of the comparison, which goes first.
+    // A service or a flop solve started before #542 does not compare a hand outside its range (design 9): why is said on its
+    // own, and the range's node is read afresh in place of the comparison, which goes first.
     const flop = isFlop();
     let outside = null;
     await content('/api/lab/grade', reading({ path: hero.path, side: hero.side, hand: hero.hand, action: hero.action }), () => enqueue(show), latest,
@@ -4967,21 +4967,32 @@ export function mountLab({ doc = document, location = window.location, history =
     const summary = state.history?.period === state.historyPeriod ? state.history : null;
     if (summary) {
       const view = trainerHistoryView(summary);
-      if (view.unavailable) {
-        card.append(el('p', `기록을 읽을 수 없습니다. ${view.unavailable}`, 'ui-banner ui-banner--warn lab-history-unavailable'));
-        if (view.apart) card.append(el('p', view.apart, 'ui-caption lab-history-apart'));
-      } else {
-        card.append(el('p', view.headline, 'lab-history-headline'));
-        if (view.excluded) card.append(el('p', view.excluded, 'ui-caption'));
-        for (const [title, rows] of [['스팟 종류별', view.kinds], ['벳 크기 설정별', view.trees], ['날짜별', view.days]]) {
+      // One set of trends: its headline, what was left out, its rows and what is held.
+      const body = (part, headline) => {
+        headline(part.headline);
+        if (part.excluded) card.append(el('p', part.excluded, 'ui-caption'));
+        for (const [title, rows] of [['스팟 종류별', part.kinds], ['벳 크기 설정별', part.trees], ['날짜별', part.days]]) {
           if (!rows.length) continue;
           const list = el('ul', null, 'lab-history-rows');
           for (const row of rows) { const item = el('li'); item.append(el('strong', row.label), el('span', ` — ${row.text}`)); list.append(item); }
           card.append(el('p', title, 'lab-history-title'), list);
         }
-        card.append(el('p', view.retention, 'ui-caption lab-history-kept'));
-        if (view.apart) card.append(el('p', view.apart, 'ui-caption lab-history-apart'));
+        card.append(el('p', part.retention, 'ui-caption lab-history-kept'));
+      };
+      if (view.unavailable) {
+        card.append(el('p', `기록을 읽을 수 없습니다. ${view.unavailable}`, 'ui-banner ui-banner--warn lab-history-unavailable'));
+      } else body(view, (text) => card.append(el('p', text, 'lab-history-headline')));
+      if (view.apart) card.append(el('p', view.apart, 'ui-caption lab-history-apart'));
+      // The flop answers and the tournament answers, each by themselves: a service that sends none leaves the line above alone.
+      for (const part of view.sections ?? []) {
+        const title = el('h3', part.title, 'lab-history-section ui-h3');
+        title.dataset.section = part.key;
+        card.append(title);
+        if (part.caption) card.append(el('p', part.caption, 'ui-caption'));
+        if (part.unavailable) card.append(el('p', `기록을 읽을 수 없습니다. ${part.unavailable}`, 'ui-banner ui-banner--warn'));
+        else body(part, (text) => card.append(el('p', text, 'lab-history-section-headline')));
       }
+      if (view.apartKept) card.append(el('p', view.apartKept, 'ui-caption'));
     }
     card.append(el('p', LAB_TRAINER_HISTORY_NOTE_KO, 'ui-caption'));
     historyPainted = { node: card, summary };
@@ -5742,7 +5753,7 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   function paintLibReport(lab, asking) {
     const view = libraryReportView(state.lib.report);
-    lab.append(card(view.title, listOf(view.lines), wide(fiTable(view.all.heads, view.all.rows)), listOf(view.values)),
+    lab.append(card(view.title, listOf(view.lines), wide(fiTable(view.all.heads, view.all.rows)), listOf(view.values), ...(view.note ? [el('p', view.note, 'ui-caption')] : [])),
       card('질감별', wide(fiTable(view.groups.heads, view.groups.rows))));
     const rows = view.flops.rows.map(({ flop, cells }) => {
       const b = button('', () => controller.libFlop(flop));
@@ -5752,7 +5763,7 @@ export function mountLab({ doc = document, location = window.location, history =
       b.disabled = !asking || state.lib.reading;
       return [b, ...cells];
     });
-    lab.append(card('플랍마다', wide(fiTable(view.flops.heads, rows)), ...(view.flops.starred ? [el('p', LIBRARY_STAR_KO, 'ui-caption')] : []), el('p', LIBRARY_WEIGHT_KO, 'ui-caption')));
+    lab.append(card('플랍마다', wide(fiTable(view.flops.heads, rows)), ...(view.flops.starred ? [el('p', view.flops.starNote ?? LIBRARY_STAR_KO, 'ui-caption')] : []), el('p', LIBRARY_WEIGHT_KO, 'ui-caption')));
   }
   function paintLibFlop(lab, asking) {
     const { flop, at, picked } = state.lib;
@@ -5773,7 +5784,7 @@ export function mountLab({ doc = document, location = window.location, history =
     lab.append(card(config.name, head, el('p', libraryFlopEnd(flop), 'ui-caption')), places);
     const node = nodes[at];
     const view = libraryNodeView(node, config);
-    lab.append(card(libraryPlace(nodes, at, config), el('p', view.reached), ...(view.mix.length ? [listOf(view.mix.map(({ label, share }) => `${label} ${share}`), 'lab-pre-freq')] : []), ...(view.value ? [el('p', view.value)] : [])));
+    lab.append(card(libraryPlace(nodes, at, config), el('p', view.reached), ...(view.mix.length ? [listOf(view.mix.map(({ label, share }) => `${label} ${share}`), 'lab-pre-freq')] : []), ...(view.value ? [el('p', view.value)] : []), ...(view.note ? [el('p', view.note, 'ui-caption')] : [])));
     if (node.classes.length === 0) return;
     renderMatrix(lab, node, 'strategy', { picked, select: (cls) => controller.libView({ picked: cls === picked ? null : cls }), key: `lib:${at}` });
     const one = picked === null ? null : libraryClassView(node, picked, config);
