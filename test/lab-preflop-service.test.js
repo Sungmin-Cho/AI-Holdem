@@ -1332,7 +1332,7 @@ test('B2b: a nine-seat admission in prize money tries its thread counts on end-s
   assert.ok(i < 2.5 * c, `the admission in prize money took ${Math.round(i)} ms, in chips ${Math.round(c)} ms`);
 });
 
-// (#498 PR-B2b, the coordinator's ruling on B10, DESIGN §13.6) A nine-seat ICM estimate counts its workers' native bytes: on a limit that
+// (#498 PR-B2b, DESIGN §13.6) A nine-seat ICM estimate counts its workers' native bytes: on a limit that
 // one thread's allowance passes by a byte the solve is refused, with what one thread needs and the limit. It counts its ordering rows no
 // more once its workers run (#581): the limit of a machine of 8 GiB, which that allowance passed before, is one it fits.
 test('B2b: a nine-seat solve in prize money is refused with what one thread needs and the limit when that is a byte too much', async (t) => {
