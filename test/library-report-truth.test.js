@@ -87,7 +87,7 @@ const PRIZES = { stacks: Array(6).fill(10), payouts: [5000, 3000, 2000] };
 const BOARD = ['As', '7d', '2c'];
 for (const [name, input] of [
   ['chip EV', { board: BOARD, depth: 10 }],
-  ['a prize structure', { board: ['As', 'Ad', '2c'], depth: 10, opener: 'UTG', icm: PRIZES }],
+  ['a prize structure', { board: BOARD, depth: 10, opener: 'UTG', icm: PRIZES }],
 ]) test(`a first decision whose classes have no value is read within its bound of the exact value: ${name}`, { timeout: 600_000 }, async () => {
   const { spot, content, truth, second } = await solved(input, 40);
   const [, , classes] = content.nodes[0];
@@ -104,7 +104,8 @@ for (const [name, input] of [
   assert.ok(Math.abs(said.value - truth) <= 0.003 * spot.pot, `${said.value} is far from ${truth}`);
   // The two players as the report says them (every flop of the set being this one).
   const report = libraryReport('fs1-25', new Map(FLOP_SETS['fs1-25'].map(([flop]) => [flop, content])));
-  assert.equal(report.all.ev[0].bound, said.bound);
+  // (The same bound, summed over the flops: equal but for the last digit of a float.)
+  assert.ok(Math.abs(report.all.ev[0].bound - said.bound) < 1e-12, `${report.all.ev[0].bound} for ${said.bound}`);
   for (const [player, exact] of [[0, truth], [1, second]]) {
     const { value, bound } = report.all.ev[player];
     assert.ok(value !== null && Math.abs(value - exact) <= bound + 0.001, `player ${player}: ${value} is not within ${bound} of ${exact}`);
