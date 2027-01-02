@@ -31,7 +31,7 @@ const size = (maxEnds, hands, nanos, iterations, measured = true) => Object.free
  *   measured    false: its spots did not come to 0.5 % of the pot in the time meant for them, and are refused. What is said of
  *               them is a least: `nanos` is that of the street. `iterations`, the fewest that one of them did, is not said: ranges
  *               that are nearly one hand each take fewer
- * Three things were settled after the numbers were seen, and not as the rules written down before them say:
+ * Three things were settled after the numbers were seen, and not as the rules written down before them say (the third is the turn of THREEWAY_ICM_FACTOR):
  *   - The medium flop of 688,563 ends is two sizes, by the hands. Two spots were solved: 962 hands, on 2s3s4s, were at 0.5 % of the
  *     pot after 1,020 s and took 160 iterations to 0.3 %; 1,388 hands were there after 703 s, in 80. As one size it would be said to take 1,388 hands
  *     160 iterations, 2,152 s, and what was solved in 703 s would be refused by the deadline. For a board as slow as the first with up to 1,388 hands
@@ -47,13 +47,13 @@ export const THREEWAY_CLASSES = Object.freeze({
     large: Object.freeze([]),
   }),
   turn: Object.freeze({
-    small: Object.freeze([size(5385, 1346, 62, 80), size(11_433, 1506, 78, 120), size(11_433, 3384, 39, 120)]),
+    small: Object.freeze([size(5385, 1346, 68, 80), size(11_433, 1506, 78, 120), size(11_433, 3384, 39, 120)]),
     medium: Object.freeze([size(7407, 1346, 50, 80), size(41_532, 1506, 41, 160)]),
     large: Object.freeze([size(7407, 1346, 53, 60), size(36_813, 1506, 50, 180), size(47_898, 1346, 39, 180)]),
   }),
   river: Object.freeze({
     small: Object.freeze([size(19, 1325, 102, 40), size(31, 1325, 74, 80), size(31, 3243, 72, 60)]),
-    medium: Object.freeze([size(13, 1325, 102, 40), size(73, 3243, 61, 100)]),
+    medium: Object.freeze([size(13, 1325, 102, 40), size(73, 3243, 83, 100)]),
     large: Object.freeze([size(13, 1325, 102, 40), size(97, 1325, 59, 100), size(181, 3243, 58, 120)]),
   }),
   // The same of the spots whose side pot is played for (threeway-spot.js version 2): an end with two pots takes longer.
@@ -78,14 +78,12 @@ export const THREEWAY_CLASSES = Object.freeze({
 /** How many times faster two to five workers are than one; more count as five. A river is solved by one. */
 export const THREEWAY_SPEEDUP = Object.freeze({ flop: Object.freeze([1, 1.74, 2.52, 3.1, 3.71]), turn: Object.freeze([1, 1.92, 2.81, 3.57, 3.92]), river: Object.freeze([1]) });
 /**
- * How much longer an iteration is in a tournament spot than the chip times above say, by street: what is below a fold counts too, and who
- * wins it. Those times are of the sums before issue 548; with the sums since, a tournament spot takes up to 1.9 times what the chip spot
- * took before on the flop, 2.16 on the turn (three aces) and 2.3 on the river (two pairs, where many hands tie and the chip time above is
- * somewhat short as well). The next tenth above; no flop on which many hands tie was measured, and it has the number of the turn. It was one
- * number until this was measured: a river lasts seconds, and turns would have been refused for it. On a river that everybody ties on it is
- * 3 times. It says whether a solve may start; what ends one that takes longer is its deadline.
+ * How much longer an iteration is in a tournament spot than the chip times above say: the most that was measured, to the next tenth, by street and
+ * apart for spots with a side pot (a river with one has the number of the others: none was measured). The turn's is less than that on purpose, as 3.2
+ * would refuse spots that are solved in time: on 2c2d2h2s it was 3.18, on AsAhKdKc 2.69 and on AsAhAdKh 2.55, on the smallest turn tree alone.
+ * It says whether a solve may start; what ends one that takes longer is its deadline.
  */
-export const THREEWAY_ICM_FACTOR = Object.freeze({ flop: 2.6, turn: 2.2, river: 2.4, sidePots: Object.freeze({ flop: 2.3, turn: 2.3, river: 2.4 }) });
+export const THREEWAY_ICM_FACTOR = Object.freeze({ flop: 2.6, turn: 2.2, river: 2.6, sidePots: Object.freeze({ flop: 2.3, turn: 2.3, river: 2.6 }) });
 /** The gains are looked at every twentieth iteration: six traversals, and one iteration's work again. */
 const CHECKED = 1.16;
 

@@ -338,6 +338,25 @@ test('a solve that failed says nothing of what it found, whenever it failed: no 
   bare((await wrong.lab.ask('status')).result.status);
 });
 
+test('a turn in prize money that its deadline stops ends with what each player could still gain, as not solved far enough', async () => {
+  // Some boards take longer than is said of them (THREEWAY_ICM_FACTOR): this is what becomes of such a solve.
+  let clock = 0;
+  const lab = drive({ held: true, now: () => clock });
+  const ended = lab.ends(0);
+  await begin(lab, normalizeThreewaySpot({ ...ICM, street: 'turn', board: ICM.board.slice(0, 4) }), { target: 60, deadlineMs: 1000 });
+  await lab.release();
+  clock = 1001;
+  await lab.release();
+  const { event, status } = await ended;
+  assert.deepEqual([event, status.stopped, status.running, status.converged, status.measuredAt], ['done', 'deadline', false, false, status.iteration]);
+  assert.ok(status.iteration > 0 && status.iteration < 60, String(status.iteration));
+  assert.deepEqual(status.gains, (await lab.kernel.gains()).gains, 'they are those of the strategies it stopped at');
+  assert.ok(status.gains.length === 3 && status.gains.every((gain) => Number.isFinite(gain) && gain >= 0), String(status.gains));
+  assert.equal(status.maxGainShare, Math.max(...status.gainShares));
+  assert.ok(status.maxGainShare > 0.005, String(status.maxGainShare));
+  assert.equal((await lab.ask('node', { path: [], revision: status.revision })).ok, true, 'and the strategies can be read');
+});
+
 test('a stop, a deadline and a request to go on that comes after a stop', async () => {
   let clock = 0;
   const lab = drive({ held: true, now: () => clock });

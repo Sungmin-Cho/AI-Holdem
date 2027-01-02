@@ -267,7 +267,7 @@ test('more hands take longer, and so does prize money', () => {
   for (const street of Object.keys(CARDS)) {
     const [chips, money] = [false, true].map((utility) => threewayEstimate(prepareThreewaySpot(measuredSpec({ trio: 'co', street, tree: 'small', depth: '5', icm: utility })), { threads: 5 }));
     assert.deepEqual([chips.solveBound, money.solveBound], ['about', 'about'], street);
-    assert.ok(Math.abs(money.solveMs / chips.solveMs - { flop: 2.2, turn: 2.2, river: 2.4 }[street]) < 1e-12, street);
+    assert.ok(Math.abs(money.solveMs / chips.solveMs - { flop: 2.6, turn: 2.2, river: 2.6 }[street]) < 1e-12, street);
   }
   assert.ok(prize.bytes > a.bytes);
   // Of a tree that is not taken nothing is added for it: it is the least the solve would take.
@@ -355,7 +355,21 @@ test('the workers and the prize money are worth what was measured', () => {
     const said = threewayEstimate(measuredSpot(row), { threads: row.threads });
     if (said.solveBound === 'about') assert.ok(said.perIterationMs >= row.perIterationMs, `${label(row)}: ${said.perIterationMs} ${row.perIterationMs}`);
   }
-  // PRIZES
+  // Prize money: how much longer an iteration was than the chip time of its size, by the board. The factor is the most of them to the next tenth.
+  // That of the turn is less than the most: these three boards take longer than is said, by no more than this, and no other does.
+  const short = { '2c2d2h2s': 1.45, AsAhKdKc: 1.23, AsAhAdKh: 1.17 };
+  for (const [sidePots, street] of [[false, 'flop'], [false, 'turn'], [false, 'river'], [true, 'flop'], [true, 'turn']]) {
+    const factor = (sidePots ? THREEWAY_ICM_FACTOR.sidePots : THREEWAY_ICM_FACTOR)[street];
+    const times = everyRow.filter((row) => row.icm && row.street === street && sidePotsOf(row) === sidePots).map((row) => [row.trio.split('@')[1] ?? 'the preset board', nanosOf(row, row.medianMs) / classOf(row).nanos]);
+    assert.ok(times.length > 0, `${street} ${sidePots}`);
+    if (street === 'turn' && !sidePots) {
+      assert.deepEqual(new Set(times.filter(([, most]) => most > factor).map(([board]) => board)), new Set(Object.keys(short)));
+      for (const [board, most] of times) assert.ok(most <= factor * (short[board] ?? 1), `${board}: ${most}`);
+    } else assert.equal(factor, Math.ceil(Math.max(...times.map(([, most]) => most)) * 10) / 10, `${street} ${sidePots}`);
+  }
+  // No river with a side pot was measured in prize money: it has the number of the others.
+  assert.equal(everyRow.some((row) => row.icm && row.street === 'river' && sidePotsOf(row)), false);
+  assert.equal(THREEWAY_ICM_FACTOR.sidePots.river, THREEWAY_ICM_FACTOR.river);
   // The least that is said of a refused spot: nine tenths of what the fastest end took.
   for (const street of Object.keys(CARDS)) {
     const fastest = Math.min(...everyRow.filter((row) => row.street === street && !row.icm).map((row) => nanosOf(row)));
