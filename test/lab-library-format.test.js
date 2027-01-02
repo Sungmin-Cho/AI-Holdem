@@ -224,9 +224,9 @@ test('a report, its flops, a decision and depths side by side carry the bound, a
   assert.equal(libraryReportView(TOLD).note, null);
 
   const beside = (a, b) => libraryCompareView([{ ...TOLD, report: report(a, a) }, { ...TOLD, config: { ...CONFIG, depth: 40, pot: 11 }, report: report(b, b) }]);
-  const compared = beside([off(2.2, 0.0569, 0.0003), off(null, 0.4, 0.02)], [off(5.5), off(null, 10, 0.25, 0.25)]);
+  const compared = beside([off(2.2349, 0.0569, 0.0003), off(null, 0.4, 0.02)], [off(5.5), off(null, 10, 0.25, 0.25)]);
   const values = compared.rows.filter(([name]) => name.includes('의 값'));
-  assert.deepEqual(values, [['BB의 값(팟 대비)', '40% ±1.1%', '50%'], ['BTN의 값(팟 대비)', '내지 않음(±7.3%)', '내지 않음(±91.0%)']]);
+  assert.deepEqual(values, [['BB의 값(팟 대비)', '40.6% ±1.1%', '50%'], ['BTN의 값(팟 대비)', '내지 않음(±7.3%)', '내지 않음(±91.0%)']]);
   assert.match(compared.lines.join('\n'), /값이 없는 행동 때문에 시작 팟의 3%를 넘게 틀릴 수 있으면 내지 않습니다\./);
   assert.doesNotMatch(compared.lines.join('\n'), /90%/);
   assert.equal(compared.lines.filter((line) => line === LIBRARY_ESTIMATE_KO).length, 1);

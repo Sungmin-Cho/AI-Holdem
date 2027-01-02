@@ -8,7 +8,8 @@
 //           Only an action that always leads to a decision is counted so: a bet, a raise, an all-in that is not a call.
 //   value   What a flop is worth to a player is read of the values an item has, which are missing where the range hardly ever takes
 //           an action. What of the range took such an action may be wrong by all a hand can be worth: that bound is said with the
-//           value, and a value that may be off by more than REPORT_LIMITS.bound of the pot is not said.
+//           value, and a value that may be off by more than REPORT_LIMITS.bound of the pot is not said. The bound is of those
+//           actions alone: what the stored numbers were rounded by (millionths of a share, thousandths of a value) is not in it.
 import { cardInt } from '../../../shared/poker-eval.js';
 import { pairMass } from '../cfr.js';
 import { icmModel } from '../icm-table.js';

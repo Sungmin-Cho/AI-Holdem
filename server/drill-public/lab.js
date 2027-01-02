@@ -5749,7 +5749,7 @@ export function mountLab({ doc = document, location = window.location, history =
       b.disabled = !asking || state.lib.reading;
       return [b, ...cells];
     });
-    lab.append(card('플랍마다', wide(fiTable(view.flops.heads, rows)), ...(view.flops.starred ? [el('p', view.flops.starNote, 'ui-caption')] : []), el('p', LIBRARY_WEIGHT_KO, 'ui-caption')));
+    lab.append(card('플랍마다', wide(fiTable(view.flops.heads, rows)), ...(view.flops.starred ? [el('p', view.flops.starNote ?? labFormat.LIBRARY_STAR_KO, 'ui-caption')] : []), el('p', LIBRARY_WEIGHT_KO, 'ui-caption')));
   }
   function paintLibFlop(lab, asking) {
     const { flop, at, picked } = state.lib;

@@ -2468,7 +2468,8 @@ export function libraryCompareView(reports) {
         const said = report.all.ev[player];
         const off = bounded(said) && said.bound > 0 ? `±${up(said.bound / config.pot * 100, 1)}%` : null;
         if (said.value === null) return off === null ? '내지 않음' : `내지 않음(${off})`;
-        return `${pct(said.value / config.pot, 0)}${off === null ? '' : ` ${off}`}`;
+        // (Beside what it may be off by, the value is said as finely as that is: 22% ±0.1% would leave a value of 22.4% outside.)
+        return off === null ? pct(said.value / config.pot, 0) : `${pct(said.value / config.pot, 1)} ${off}`;
       }),
       // (A service of before #640 says what its values were read of instead of what they may be off by.)
       ...(byBound ? [] : [row(`${position}의 값을 낸 플랍의 무게(섞은 전략의 값 · 모든 패가 한 행동만 한다고 친 값 · 값 없음)`, ({ report }) => { const { mixed, one, none } = report.all.ev[player]; return [mixed, one, none].map((share) => pct(share, 1)).join(' · '); })])]),
