@@ -12,15 +12,15 @@ import { labChart, labGate } from '../tools/drill-cli.js';
 import { EXPLOIT_POLICY_IDS } from '../training/solver/exploit.js';
 import { HAND_CLASSES } from '../shared/poker-eval.js';
 import * as limits from '../training/solver/threeway-limits.js';
-import { admitThreeway, THREEWAY_CLASSES, THREEWAY_DEADLINES, threewayEstimate } from '../training/solver/threeway-limits.js';
+import { admitThreeway, THREEWAY_DEADLINES, threewayEstimate, threewayMostEnds, threewayPlan } from '../training/solver/threeway-limits.js';
 import { threewayPresetKeys, threewayPresetOptions, threewayPresetSpot } from '../training/solver/threeway-presets.js';
-import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
 import { CONVERGED_SHARE } from '../training/solver/solution.js';
 import { createOwnedTempDir } from './helpers/owned-fixtures.mjs';
 import { flopWorkers, openRun } from './helpers/lab-flop-worker.mjs';
 import { GAME, SRP, gameOf, scripted } from './helpers/lab-analysis-game.mjs';
 import { TERMS } from './helpers/lab-analysis-service.mjs';
+import { threewayRounds } from './helpers/solver-threeway-fixtures.mjs';
 
 const holdLoop = setInterval(() => {}, 1000);
 after(() => clearInterval(holdLoop));
@@ -32,7 +32,10 @@ const RIVER = { players: 3, seated: 6, opener: 'CO', caller: 'BTN', street: 'riv
 const TURN = { players: 3, seated: 6, opener: 'CO', caller: 'BTN', street: 'turn', flopLine: 'xx', board: BOARD.slice(0, 4), tree: 'small', depth: 5 };
 const FLOP = { players: 3, seated: 6, opener: 'CO', caller: 'BTN', street: 'flop', board: BOARD.slice(0, 3), tree: 'small', depth: 5 };
 const HEADSUP = { seated: 6, potType: 'srp', opener: 'BTN', defender: 'BB', street: 'river', flopLine: 'xx', turnLine: 'xx', board: BOARD, tree: 'light' };
+// (The big blind has the least behind, by the ante: a side pot, which is played for.)
 const ICM = { ...RIVER, ante: 'bb', icm: { stacks: [30, 25, 20, 22, 8, 20], payouts: [5000, 3000, 2000] } };
+// A side pot of one big blind whose tree is larger than any that is solved: it is left out.
+const CAPPED = { ...FLOP, tree: 'medium', depth: 10, ante: 'bb' };
 // The prizes are all but equal: the pot is worth less than a thousandth of a big blind to each.
 const FLAT = { ...RIVER, seated: 3, opener: 'BTN', caller: 'SB', icm: { stacks: [20, 20, 20], payouts: [3334, 3333, 3333] } };
 // A few hands for each of the three (the big blind acts first, then the cutoff and the button).
@@ -88,20 +91,21 @@ async function served(t, { workers = {}, gains = null, heard = (message) => mess
 }
 // (The lab's charts are the pinned dataset's cells, not the values they were rounded from.)
 const presetOf = (input) => threewayPresetSpot(input, labChart);
-const prepared = (input) => prepareThreewaySpot(normalizeThreewaySpot(presetOf(input).spec));
+const prepared = (input) => threewayPlan(presetOf(input).spec).spot;
 // The spot `few` makes, and what its pot is worth to each of the three.
-const fewOf = (input) => prepareThreewaySpot(normalizeThreewaySpot({ ...presetOf(input).spec, ranges: FEW }));
+const fewOf = (input) => threewayPlan({ ...presetOf(input).spec, ranges: FEW }).spot;
 const worthOf = (input) => { const model = threewayModel(fewOf(input)); return [0, 1, 2].map((p) => model.potValue(p)); };
 
 // ---------------------------------------------------------------- the spot
 test('a preset spot of three: its id says that it is one on every street, its three charts are on record, and it comes with what a solve of it takes', async (t) => {
-  for (const input of [RIVER, TURN, FLOP, ICM]) {
+  for (const [input, version, sidePot] of [[RIVER, 1, undefined], [TURN, 1, undefined], [FLOP, 1, undefined], [ICM, 2, 'exact'], [CAPPED, 1, undefined]]) {
     const { store, json } = await served(t);
     const made = await json('POST', 'spot', input);
     assert.equal(made.status, 200, JSON.stringify(made));
     assert.match(made.spotId, ID);
     const expected = presetOf(input);
-    assert.deepEqual(made.spec, normalizeThreewaySpot(expected.spec));
+    assert.deepEqual(made.spec, threewayPlan(expected.spec).spec);
+    assert.deepEqual([made.spec.schemaVersion, made.spec.sidePot], [version, sidePot]);
     assert.deepEqual(made.context, JSON.parse(JSON.stringify(expected.context)));
     const { fits, reason, threads, limit, limitMs, mostHands, decisions, ends, hands, cells, bytes, perIterationMs, solveMs, solveBound } = admitThreeway(prepared(input), { threads: 2, limit: 4 * GIB });
     assert.deepEqual(made.estimate, { players: 3, street: input.street, fits, reason, threads, limit, limitMs, mostHands, decisions, ends, hands, cells, bytes, perIterationMs, solveMs, solveBound });
@@ -116,23 +120,43 @@ test('what cannot be a spot of three, or is one the lab does not solve, is refus
   const invalid = (reason) => [400, { ok: false, code: 'LAB_SPEC_INVALID', ...(reason ? { reason } : {}) }];
   for (const [change, reason] of [[{ opener: 'BTN', caller: 'CO' }, 'threeway-line'], [{ caller: 'BB' }, 'threeway-line'], [{ flopLine: 'bet33-fold' }, 'threeway-line'], [{ potType: '3bp' }, 'threeway-line'],
     [{ seated: 2, opener: 'SB', caller: 'BB' }, 'threeway-line'], [{ depth: 5, turnLine: 'bet75-call' }, 'depth'], [{ depth: 30 }, null], [{ tree: 'light' }, null], [{ street: 'flop' }, null],
-    [{ icm: { stacks: [30, 25, 20], payouts: [5000, 3000, 2000] } }, 'icm-stacks'], [{ icm: { ...ICM.icm, payouts: [10000] } }, 'icm-chip'],
-    // One of the three has ten big blinds more than the least, the next one two: what those two could bet is left out no further than one.
-    [{ icm: { stacks: [30, 25, 20, 22, 8, 30], payouts: [5000, 3000, 2000] } }, 'side-pot']]) {
+    [{ icm: { stacks: [30, 25, 20], payouts: [5000, 3000, 2000] } }, 'icm-stacks'], [{ icm: { ...ICM.icm, payouts: [10000] } }, 'icm-chip']]) {
     assert.deepEqual(await refused(change), invalid(reason), JSON.stringify(change));
   }
   // A tree larger than any that is solved: no spot is made of it, whatever its ranges. Its ends are said and the most a tree of
   // that name may have, and nothing that comes from the ranges, for no view of those goes on record.
-  for (const [change, base, mostEnds] of [[{ depth: 20 }, FLOP, 73_062], [{ tree: 'large' }, FLOP, 0], [{ tree: 'large', depth: 100 }, TURN, 36_813]]) {
+  // (Where there is a side pot and neither tree is solved, both numbers are of trees with one, and it says so: an ante, or two who have more than one
+  // big blind above the least.)
+  const [even, apart] = [20, 22].map((more) => ({ stacks: [30, 25, 20, more, 8, 30], payouts: [5000, 3000, 2000] }));
+  const most = (street, tree, sidePots) => threewayMostEnds({ street, tree, sidePots });
+  for (const [change, base, mostEnds, more = {}] of [[{ depth: 20 }, FLOP, most('flop', 'small')], [{ tree: 'large' }, FLOP, 0], [{ tree: 'large', depth: 100 }, TURN, most('turn', 'large')],
+    [{ depth: 20, icm: even }, FLOP, most('flop', 'small')], [{ depth: 20, icm: apart }, FLOP, most('flop', 'small', true), { sidePots: 1 }],
+    [{ depth: 40, ante: 'bb' }, FLOP, most('flop', 'small', true), { sidePots: 1 }], [{ tree: 'large', ante: 'bb' }, FLOP, 0, { sidePots: 1 }], [{ tree: 'large', depth: 100, ante: 'bb' }, TURN, most('turn', 'large', true), { sidePots: 1 }]]) {
     const { reason, ends } = admitThreeway(prepared({ ...base, ...change }), { threads: 2, limit: 4 * GIB });
     assert.equal(reason, 'threeway-tree');
-    assert.deepEqual(await refused(change, base), [413, { ok: false, code: 'LAB_TOO_LARGE', reason, ends, mostEnds }], JSON.stringify(change));
+    assert.deepEqual(await refused(change, base), [413, { ok: false, code: 'LAB_TOO_LARGE', reason, ends, mostEnds, ...more }], JSON.stringify(change));
   }
   assert.deepEqual(ledger(store), [], 'nothing was shown');
   // Without a board it is given one, of as many cards as its street has.
   const { board, ...boardless } = TURN;
   const given = await json('POST', 'spot', boardless);
   assert.deepEqual([given.status, given.spec.board.length, new Set(given.spec.board).size], [200, board.length, 4]);
+});
+
+test('a refusal says that its tree has a side pot by a 1 and no other way, nothing else a thrown error carries, and without a side pot what it always said', async (t) => {
+  const { service, ask } = await served(t);
+  // (Word for word as before there were side pots to play for.)
+  assert.deepEqual(await ask('POST', 'spot', { ...FLOP, depth: 20 }), [413, '{"ok":false,"code":"LAB_TOO_LARGE","reason":"threeway-tree","ends":943455,"mostEnds":547143}']);
+  assert.deepEqual(await ask('POST', 'spot', { ...FLOP, tree: 'large' }), [413, '{"ok":false,"code":"LAB_TOO_LARGE","reason":"threeway-tree","ends":73062,"mostEnds":0}']);
+  const [status, text] = await ask('POST', 'spot', { ...FLOP, tree: 'large', ante: 'bb' });
+  assert.equal(status, 413);
+  assert.match(text, /^\{"ok":false,"code":"LAB_TOO_LARGE","reason":"threeway-tree","ends":\d+,"mostEnds":0,"sidePots":1\}$/);
+  // Of an error with more on it the names of the list go out, as numbers, and no others.
+  const thrown = (fields) => { service.spot = async () => { throw Object.assign(new Error('no'), { code: 'LAB_TOO_LARGE', ...fields }); }; return ask('POST', 'spot', RIVER); };
+  const carried = { ends: 5, mostEnds: 4, hands: 9, stacks: [1, 2, 3], ranges: 'AA', sidePot: 'exact' };
+  assert.deepEqual(await thrown({ reason: 'threeway-tree', ...carried, sidePots: 1 }), [413, '{"ok":false,"code":"LAB_TOO_LARGE","reason":"threeway-tree","ends":5,"mostEnds":4,"sidePots":1}']);
+  for (const sidePots of [true, 'yes', [1], { hands: 1 }, undefined]) assert.deepEqual(await thrown({ reason: 'threeway-tree', ...carried, sidePots }), [413, '{"ok":false,"code":"LAB_TOO_LARGE","reason":"threeway-tree","ends":5,"mostEnds":4}'], JSON.stringify(sidePots));
+  for (const reason of ['memory', 'shape', 'threeway-game']) assert.doesNotMatch((await thrown({ reason, sidePots: 1 }))[1], /sidePots/, reason);
 });
 
 test('the number of players is said by a spot to make, and a request that says one is told of three from the first word: a run that is open is all it hears of', async (t) => {
@@ -166,7 +190,7 @@ test('a spot of two is made as it was: the same keys, the same form of id, nothi
   assert.equal(Object.hasOwn(made.context, 'players') || Object.hasOwn(made.spec, 'kind'), false);
   const presets = await json('GET', 'presets');
   assert.deepEqual(presets.threeway, { ...JSON.parse(JSON.stringify(threewayPresetOptions())), deadlineMs: { ...THREEWAY_DEADLINES }, takes: JSON.parse(JSON.stringify({ takes: limits.THREEWAY_TAKES })).takes });
-  assert.deepEqual(presets.threeway.takes.flop, { small: { all: [5], some: [10] }, medium: { all: [5], some: [10] }, large: { all: [], some: [] } });
+  assert.deepEqual(presets.threeway.takes.flop, { small: { all: [5, 10], some: [20] }, medium: { all: [5, 10], some: [20] }, large: { all: [], some: [] } });
   assert.equal(presets.labViews, 1);
 });
 
@@ -211,6 +235,25 @@ test('the three ranges are edited together: the spot says whose were, and the bi
     hands: slow.hands, mostHands: slow.mostHands, solveMs: slow.solveMs, limitMs: slow.limitMs, solveBound: 'about' });
 });
 
+test('an edit asks again whether the side pot is played for: fewer hands can make it so, the ranges of before take it back, and the spot says which it is', async (t) => {
+  const { json } = await served(t);
+  const all = Object.fromEntries(HAND_CLASSES.map((cls) => [cls, 1]));
+  // A turn whose tree with the side pot is solved for fewer hands than the one without it: the button has one big blind less than the two others.
+  const input = { ...TURN, opener: 'BTN', caller: 'SB', tree: 'large', depth: 40, flopLine: 'bet75-call', icm: { stacks: [30, 25, 20, 40, 41, 41], payouts: [5000, 3000, 2000] } };
+  const { spec } = presetOf(input);
+  assert.deepEqual([threewayPlan(spec).spec.sidePot, threewayPlan({ ...spec, ranges: [all, all, all] }).spec.sidePot], ['exact', undefined], 'there is such a turn');
+  const base = await json('POST', 'spot', input);
+  const edit = async (spotId, ranges) => { const made = await json('POST', 'spot-edit', { spotId, ranges }); assert.equal(made.ok, true, JSON.stringify(made)); return made; };
+  const kind = ({ spec }) => [spec.schemaVersion, spec.sidePot];
+  const wide = await edit(base.spotId, [all, all, all]);
+  const back = await edit(wide.spotId, base.spec.ranges);
+  assert.deepEqual([kind(base), kind(wide), kind(back)], [[2, 'exact'], [1, undefined], [2, 'exact']]);
+  assert.deepEqual(back.spec, base.spec);
+  for (const made of [base, wide]) assert.equal(made.estimate.ends, threewayPlan(made.spec).spot.layout.ends);
+  assert.ok(base.estimate.hands <= base.estimate.mostHands && wide.estimate.hands <= wide.estimate.mostHands, 'each is of a size that is solved for its hands');
+  assert.ok(wide.estimate.ends < base.estimate.ends);
+});
+
 // ---------------------------------------------------------------- the solve
 test('a solve of three from start to end: what the solver is told, what is said of it, and a node', async (t) => {
   for (const [input, threads] of [[RIVER, 1], [TURN, 2], [ICM, 1]]) {
@@ -232,7 +275,8 @@ test('a solve of three from start to end: what the solver is told, what is said 
     assert.deepEqual(done.icm, input === ICM ? { potValues: worth } : undefined);
     assert.deepEqual([new Set(worth).size, worth[0] === presetOf(input).spec.pot], input === ICM ? [3, false] : [1, true]);
     const { hands, layout } = fewOf(input);
-    assert.deepEqual([done.hands, done.decisions, done.approximate], [hands.map((h) => h.c1.length), layout.decisionInstances, { sidePot: input === ICM }]);
+    assert.deepEqual([done.hands, done.decisions, done.approximate], [hands.map((h) => h.c1.length), layout.decisionInstances, { sidePot: false }]);
+    assert.equal(start.spec.sidePot, input === ICM ? 'exact' : undefined);
     assert.doesNotMatch(JSON.stringify(done), /exploitab/i);
     // The same session has these charts on record already; another one has not, and a node shows all three.
     const read = () => json('POST', 'node', { solveId: begun.solveId, path: [], revision: 20 });
@@ -510,7 +554,7 @@ test('an answer may take six iterations on one thread and a minute more, and so 
   for (const input of [FLOP, TURN, ICM]) {
     const { few, solved, json } = await served(t);
     const spotId = await few(input);
-    const { perIterationMs } = threewayEstimate(prepareThreewaySpot(normalizeThreewaySpot({ ...presetOf(input).spec, ranges: FEW })), { threads: 1 });
+    const { perIterationMs } = threewayEstimate(fewOf(input), { threads: 1 });
     const patience = Math.ceil(perIterationMs * 6 + 60_000);
     assert.ok(patience > 60_000);
     const count = (ms) => waits.filter((wait) => wait === ms).length;
@@ -524,7 +568,7 @@ test('an answer may take six iterations on one thread and a minute more, and so 
     assert.deepEqual([count(patience), count(THREEWAY_DEADLINES[input.street] + patience)], [3, 2], input.street);
   }
   // The next request to solve waits for a start to be answered: the largest that is taken, in prize money, is within its time.
-  const longest = Math.max(...Object.values(THREEWAY_CLASSES).flatMap((trees) => Object.values(trees)).flat().filter(({ measured }) => measured).map(({ maxWork, nanos }) => (maxWork * nanos * 2 * 6) / 1e6 + 60_000));
+  const longest = Math.max(...threewayRounds());
   assert.ok(longest > 400_000 && longest < LAB_LIMITS.queueMs, String(longest));
 });
 
@@ -581,7 +625,7 @@ test('a solver that does not say it solves three players is let go of', async (t
 test('what a solver of three says of its solve is looked at as it is heard: one that says what none could say is let go of, and nothing it found is told', async (t) => {
   let change = null;
   const { json, few, over, solved, made } = await served(t, { heard: (message) => (change ? change(message) : message) });
-  const [river, icm] = [await few(), await few(ICM)];
+  const [river, icm, capped] = [await few(), await few(ICM), await few(CAPPED)];
   // (A field said to be `undefined` is not there. A time that no solve took marks a word that is wrong: it is not to be kept.)
   const WRONG = 987_654;
   const changed = (status, edit) => Object.fromEntries(Object.entries({ ...status, elapsedMs: WRONG, ...edit(status) }).filter(([, value]) => value !== undefined));
@@ -645,15 +689,15 @@ test('what a solver of three says of its solve is looked at as it is heard: one 
     'begun, and not said to run': answer((message) => ({ ...message, result: { ...message.result, status: changed(message.result.status, () => ({ running: undefined })) } })),
     'begun without a word': answer((message) => ({ ...message, result: {} })),
   };
-  const failed = async (label, spotId, count) => {
-    const { solve } = await json('POST', 'solve', { spotId, iterations: 20 });
+  const failed = async (label, spotId, count, iterations = 20) => {
+    const { solve } = await json('POST', 'solve', { spotId, iterations });
     const { solveId, state, ...rest } = await over(solve.solveId);
     assert.deepEqual([state, rest.players, FOUND.filter((key) => Object.hasOwn(rest, key))], ['failed', 3, []], label);
     assert.ok(![WRONG, 'long'].includes(rest.elapsedMs), `${label}: what was wrong is not kept`);
     if (label === 'it goes back') assert.equal(rest.iteration, 30, 'what it said before that was heard');
     assert.doesNotMatch(JSON.stringify(rest), /exploitab/i, label);
     if (label.startsWith('begun') || label.startsWith('done before')) assert.deepEqual(rest, { spotId, players: 3 }, label);
-    assert.equal((await json('POST', 'node', { solveId, path: [], revision: 20 })).code, 'LAB_FAILED', label);
+    assert.equal((await json('POST', 'node', { solveId, path: [], revision: iterations })).code, 'LAB_FAILED', label);
     await until(() => made[count].terminated, label);
   };
   for (const [k, [label, edit]] of Object.entries(cases).entries()) { change = edit; await failed(label, river, k); }
@@ -662,9 +706,11 @@ test('what a solver of three says of its solve is looked at as it is heard: one 
     'what the pot is worth to another': ({ icm: { potValues } }) => ({ icm: { potValues: [potValues[1], potValues[0], potValues[2]] } }),
     'no word of what the pot is worth': () => ({ icm: undefined }),
     'shares of the pot in chips': ({ gains }) => { const gainShares = gains.map((gain) => gain / presetOf(ICM).spec.pot); return { gainShares, maxGainShare: Math.max(...gainShares), converged: Math.max(...gainShares) <= CONVERGED_SHARE }; },
-    'no word of the side pot it leaves out': () => ({ approximate: { sidePot: false } }),
+    'a side pot left out that is played for': () => ({ approximate: { sidePot: true } }),
   };
   for (const [label, edit] of Object.entries(ofPrizes)) { change = said('done', edit); await failed(label, icm, made.length); }
+  change = said('done', () => ({ approximate: { sidePot: false } }));
+  await failed('no word of the side pot it leaves out', capped, made.length, 1);
   // A gain that is a number, and too large for its share to be one: as text it would be said to be null, of a solve that converged.
   const flat = await few(FLAT);
   for (const p of [0, 1, 2]) {
@@ -679,10 +725,10 @@ test('what a solver of three says of its solve is looked at as it is heard: one 
   const besides = (status) => ({ ...status, exploitabilityBb: 1, secret: 'x', ...(status.icm ? {} : { icm: { potValues: [1, 2, 3] } }) });
   change = (message) => (message.status ? { ...message, status: besides(message.status) } : message.result?.status ? { ...message, result: { ...message.result, status: besides(message.result.status) } } : message);
   const keys = ['solveId', 'spotId', 'state', 'players', 'iteration', 'revision', 'target', 'running', 'stopped', ...FOUND, 'approximate', 'elapsedMs', 'decisions', 'hands'];
-  for (const [spotId, more] of [[river, []], [icm, ['icm']]]) {
-    const done = await solved(spotId);
+  for (const [spotId, more, iterations] of [[river, [], 20], [icm, ['icm'], 20], [capped, [], 1]]) {
+    const done = await solved(spotId, { iterations });
     for (const told of [done, (await json('POST', 'stop', { solveId: done.solveId })).solve]) {
-      assert.deepEqual([told.state, Object.keys(told).sort(), told.approximate], ['done', [...keys, ...more].sort(), { sidePot: spotId === icm }]);
+      assert.deepEqual([told.state, Object.keys(told).sort(), told.approximate], ['done', [...keys, ...more].sort(), { sidePot: spotId === capped }]);
     }
     // (It is lost, so that the next one finds the place free.)
     made.at(-1).emit('exit', 1);
@@ -950,7 +996,7 @@ test('a solve of three that runs and is to have more keeps the time it has, and 
   t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => { waits.push(ms); return real(run, ms, ...rest); });
   const { json, few, over, made } = await served(t, { gains: () => [1, 1, 1], workers: { pause: () => new Promise((resolve) => { real(resolve, 2); }) } });
   const spotId = await few();
-  const { perIterationMs } = threewayEstimate(prepareThreewaySpot(normalizeThreewaySpot({ ...presetOf(RIVER).spec, ranges: FEW })), { threads: 1 });
+  const { perIterationMs } = threewayEstimate(fewOf(RIVER), { threads: 1 });
   const watch = THREEWAY_DEADLINES.river + Math.ceil(perIterationMs * 6 + 60_000);
   const watched = () => waits.filter((ms) => ms === watch).length;
   const { solve: { solveId } } = await json('POST', 'solve', { spotId, iterations: 900 });
