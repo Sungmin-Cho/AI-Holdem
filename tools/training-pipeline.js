@@ -599,10 +599,10 @@ async function runSolveTaskUnlocked({
   // 않고 pending을 그대로 둔다 — cutoff 시 pending 유지가 계약이다.
   if (shouldStop?.()) return { ok: false, code: 'SOLVE_CUTOFF' };
   const tc = createTrainingControl({ storeDir });
-  const keepPending = async (code) => {
+  const keepPending = async (code, causeCode) => {
     try {
       await tc.recordPending(sessionDir, decisionId, {
-        handNo, reason: code, adapterId, gameEpoch, owner,
+        handNo, reason: code, causeCode, adapterId, gameEpoch, owner,
       });
     } catch { /* the existing pending entry is already the record */ }
   };
@@ -642,7 +642,7 @@ async function runSolveTaskUnlocked({
       });
     } catch (error) {
       const code = error.code ?? 'SOLVE_ACCEPT_FAILED';
-      await keepPending(code);
+      await keepPending(code, error.causeCode);
       return { ok: false, code };
     }
     if (typeof publish === 'function') await publish('machine');

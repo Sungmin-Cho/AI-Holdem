@@ -361,6 +361,28 @@ export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
   }
 }
 
+// A proof read taken while the game goes on (#648): the engine's own processes replace state.json and the hand records
+// by rename, so one read can meet the replacement — the file looked at is not the one opened, or the one opened has
+// lost its name (UNSAFE_PATH); on Windows the name can also be missing or held for a moment (ENOENT, EPERM, EACCES,
+// EBUSY). Such a read is taken again from the start, every check with it. What still fails on the last try is thrown as
+// `openContained` threw it: a link, a hard link or a file that is not there is refused, or absent, as before, after at
+// most REPLACED_READ_TRIES - 1 waits of REPLACED_READ_WAIT_MS (8 ms; Windows may stretch a wait to a timer tick).
+export const REPLACED_READ_TRIES = 5;
+const REPLACED_READ_WAIT_MS = 2;
+const REPLACED_READ_CODES = new Set(['UNSAFE_PATH', 'ENOENT', 'EPERM', 'EACCES', 'EBUSY']);
+const replacedReadWait = new Int32Array(new SharedArrayBuffer(4));
+
+export function openContainedSettled(root, segments, options) {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return openContained(root, segments, options);
+    } catch (error) {
+      if (tries >= REPLACED_READ_TRIES || !REPLACED_READ_CODES.has(error?.code)) throw error;
+      Atomics.wait(replacedReadWait, 0, 0, REPLACED_READ_WAIT_MS);
+    }
+  }
+}
+
 /**
  * Write `bytes` under `root` by single-component segments.
  * `create` uses link(tmp, dest) (EEXIST → EXISTS); `replace` uses rename.

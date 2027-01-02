@@ -4253,7 +4253,7 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
     task = Promise.resolve()
       .then(() => (typeof work === 'function' ? work() : work))
       .catch((error) => {
-        log('training-error', { handNo, code: error.code ?? 'ERROR' });
+        log('training-error', { handNo, code: error.code ?? 'ERROR', ...(error.causeCode ? { causeCode: error.causeCode } : {}) });
       })
       .finally(() => trainingTasks.delete(task));
     trainingTasks.add(task);
