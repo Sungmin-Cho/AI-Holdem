@@ -162,12 +162,12 @@ for (const [seats, tuples, request, tables] of [
     while (job.progress().phase === 'running') job.advance({ budgetMs: 200 });
     const node = job.result().nodes[0].key;
     calls.asked = 0;
+    // The model any answer makes is of the game that was solved, whatever has become of the caller's request meanwhile.
+    asked.stacksBb[0] += 3;
     const first = job.grid({ node, cls: 1, action: 1 });
     assert.deepEqual([first.accurate, first.refused], [true, null], 'a decision that is compared, so both changed profiles are evaluated');
     assert.equal(calls.asked, 0, 'no model beside the solve\'s own, for the evaluation of the profile or of the changed ones');
-    // Nothing of it is kept for the next question: a decision is asked once, in a thread of its own. The model another answer
-    // makes is of the game that was solved, whatever has become of the caller's request meanwhile.
-    asked.stacksBb[0] += 3;
+    // Nothing of it is kept for the next question: a decision is asked once, in a thread of its own.
     const again = job.grid({ node, cls: 1, action: 1 });
     assert.equal(calls.asked, tuples, 'one model for all of it');
     assert.deepEqual(again, first);
@@ -200,48 +200,48 @@ test('the model of a solve is lent only to who asks for it, and nothing a solve 
 test('what a solve holds goes with the answer, however the answer ends', async () => {
   setFlagsFromString('--expose-gc');
   const gc = runInNewContext('gc');
-  // The solve's own functions close over its solver; the lent one closes over the model.
+  // A model keeps the table it reads: the one the solve opened is held exactly as long as the solve's model is, by whatever.
   const watched = (change = () => ({})) => {
-    const refs = [];
-    const job = createPushFoldAnalysisJob(REQUEST, TABLES, { make: (...args) => {
-      const lab = createPushFoldJob(...args);
-      refs.push(new WeakRef(lab.grid));
-      return { ...lab, analyzer: () => { const lent = lab.analyzer(); refs.push(new WeakRef(lent)); return lent; }, ...change(lab) };
-    } });
-    return { job, refs };
+    const opened = [];
+    const open = { pair: (bytes, sha256) => { const table = openAllin2(bytes, sha256); opened.push(new WeakRef(table)); return table; } };
+    const job = createPushFoldAnalysisJob(REQUEST, TABLES, { open, make: (...args) => { const lab = createPushFoldJob(...args); return { ...lab, ...change(lab) }; } });
+    return { job, held: async () => {
+      await new Promise((resolve) => { setImmediate(resolve); });
+      gc();
+      return opened[0].deref() !== undefined;
+    } };
   };
-  const over = ({ job, refs }) => { while (job.progress().phase === 'running') job.advance({ budgetMs: 200 }); return { job, refs }; };
-  const gone = async ({ refs }, count, how) => {
-    await new Promise((resolve) => { setImmediate(resolve); });
-    gc();
-    assert.deepEqual(refs.map((ref) => ref.deref() === undefined), new Array(count).fill(true), how);
-  };
+  const over = (one) => { while (one.job.progress().phase === 'running') one.job.advance({ budgetMs: 200 }); return one; };
   const question = { node: '0:', cls: 0, action: 1 };
   const said = over(watched());
+  assert.equal(await said.held(), true, 'a solve that has not been asked holds it');
   assert.equal(said.job.grid(question).accurate, true);
-  await gone(said, 2, 'an answer');
+  assert.equal(await said.held(), false, 'an answer');
   const refused = over(watched());
   assert.throws(() => refused.job.grid({ ...question, node: '9:' }), { code: 'LAB_FAILED' });
-  await gone(refused, 2, 'a question that is refused');
+  assert.equal(await refused.held(), false, 'a question that is refused');
+  const unread = over(watched());
+  assert.throws(() => unread.job.grid(null), TypeError);
+  assert.equal(await unread.held(), false, 'a question that cannot be read');
   const differing = over(watched((lab) => ({ result: () => { const result = lab.result(); return result.phase === 'done' ? { ...result, gains: [result.gains[0], result.gains[1] + 1e-12] } : result; } })));
   assert.throws(() => differing.job.grid(question), { code: 'LAB_FAILED' });
-  await gone(differing, 2, 'a game that is not the one that was solved');
+  assert.equal(await differing.held(), false, 'a game that is not the one that was solved');
   const short = over(watched((lab) => ({ result: () => { const result = lab.result(); return result.phase === 'done' ? { ...result, claim: false } : result; } })));
   assert.equal(short.job.grid(question).accurate, false);
-  await gone(short, 1, 'a solve that did not reach what the lab claims');
+  assert.equal(await short.held(), false, 'a solve that did not reach what the lab claims');
   assert.deepEqual([short.job.grid(question).accurate, short.job.result().claim], [false, false]);
-  const stopped = watched();
-  stopped.job.advance({ budgetMs: 0 });
-  assert.throws(() => stopped.job.grid(question), { code: 'PFLAB_NOT_READY' });
-  over(stopped);
-  assert.equal(stopped.job.grid(question).accurate, true, 'asked while it ran, it went on and is answered');
+  const running = watched();
+  running.job.advance({ budgetMs: 0 });
+  assert.throws(() => running.job.grid(question), { code: 'PFLAB_NOT_READY' });
+  assert.equal(await running.held(), true, 'asked while it runs, it keeps its solve');
+  assert.equal(over(running).job.grid(question).accurate, true, 'and goes on to an answer');
   const halted = watched();
   halted.job.advance({ budgetMs: 0 });
-  halted.job.stop();
+  assert.equal(halted.job.stop().phase, 'stopped');
+  assert.equal(await halted.held(), false, 'a solve that was stopped, before anything is asked of it');
   assert.throws(() => halted.job.grid(question), { code: 'PFLAB_NOT_READY' });
-  await gone(halted, 1, 'a solve that was stopped');
-  assert.throws(() => halted.job.grid(question), { code: 'PFLAB_NOT_READY' });
-  assert.deepEqual([halted.job.progress().phase, halted.job.result().phase], ['stopped', 'stopped']);
+  halted.job.advance({ budgetMs: 200 });
+  assert.deepEqual([halted.job.progress().phase, halted.job.stop().phase, halted.job.result().phase], ['stopped', 'stopped', 'stopped']);
 });
 
 test('one model says of every profile what a model of its own would, in any order and after a refused one', () => {

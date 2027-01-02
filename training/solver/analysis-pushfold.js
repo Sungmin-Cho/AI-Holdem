@@ -39,8 +39,8 @@ const ROUNDING = 1e-8;
 
 const failed = (message) => Object.assign(new Error(message), { code: 'LAB_FAILED' });
 
-function evaluator(request, tables, open, lent) {
-  const { seats, stacks, ante, utility } = validatePushFoldRequest(request);
+function evaluator(game, tables, open, lent) {
+  const { seats, stacks, ante, utility } = game;
   const spec = { players: seats, sb: SB, bb: BB, ante: ante ? BB : 0, stacks, utility };
   const opened = { pair: () => (open?.pair ?? openAllin2)(tables.pair.bytes, tables.pair.sha256), triple: () => (open?.triple ?? openAllin3)(tables.triple.bytes, tables.triple.sha256) };
   if (seats <= 3) {
@@ -72,17 +72,15 @@ function profileOf(job, nodes) {
  *       lossBb, marginBb (all-in minus fold), best, compared (1: the other action is hardly played), frequency (of the action)
  */
 export function createPushFoldAnalysisJob(request, tables, { make = createPushFoldJob, ...options } = {}) {
+  // Read once, as the solve reads it: every evaluation is of the solved game, whatever becomes of the caller's object.
+  const game = validatePushFoldRequest(request);
   let job = make(request, tables, { ...options, lendModel: true });
   let over = null;
 
   function finish() {
     if (over !== null) return over;
     const result = job.result();
-    if (result.phase !== 'done') {
-      // A stopped solve is over and has no value: its solver goes. One that still runs keeps it.
-      if (result.phase === 'stopped') job = frozen(job.progress(), result);
-      throw Object.assign(new Error('the solve is not over'), { code: 'PFLAB_NOT_READY' });
-    }
+    if (result.phase !== 'done') throw Object.assign(new Error('the solve is not over'), { code: 'PFLAB_NOT_READY' });
     if (!result.claim) {
       job = frozen(job.progress(), result);
       return over = { result };
@@ -92,7 +90,7 @@ export function createPushFoldAnalysisJob(request, tables, { make = createPushFo
     // it. 4 or more lend none, and their job's model (hundreds of megabytes of tables) goes before another is made.
     const lent = job.analyzer?.();
     job = frozen(job.progress(), result);
-    const evaluate = evaluator(request, tables, options.open, lent);
+    const evaluate = evaluator(game, tables, options.open, lent);
     const base = evaluate(acts);
     if (base.gains.length !== result.gains.length || !base.gains.every((gain, seat) => Object.is(gain, result.gains[seat]))) {
       throw failed('the evaluated game is not the one that was solved');
@@ -105,8 +103,10 @@ export function createPushFoldAnalysisJob(request, tables, { make = createPushFo
     try { return answerOf(question); } finally { over?.evaluate?.release(); }
   }
 
-  function answerOf({ node: key, cls, action }) {
+  function answerOf(question) {
+    // Before the question is read: one that cannot be read ends with the solve let go of like any other.
     const { result, acts, evaluate, base } = finish();
+    const { node: key, cls, action } = question;
     const maxGainBb = result.maxGain;
     const solved = { maxGainBb, iterations: result.iterations,
       model: { kind: modelKindOf(result.request.seats), maxIn: result.model.maxIn, tables: Object.fromEntries(Object.entries(result.model.tables).map(([name, { sha256 }]) => [name, sha256])) } };
@@ -141,7 +141,14 @@ export function createPushFoldAnalysisJob(request, tables, { make = createPushFo
     return { ...said, refused: null, lossBb: best === action ? 0 : Math.abs(margin), marginBb: margin, best, compared, frequency: action === 1 ? act[cls] : 1 - act[cls] };
   }
 
-  return { advance: (turn) => job.advance(turn), progress: () => job.progress(), stop: () => job.stop(), result: () => job.result(), grid: answer };
+  // A stopped solve has no value to give: its solver goes as it stops.
+  function stop() {
+    const progress = job.stop();
+    if (progress.phase === 'stopped') job = frozen(progress, job.result());
+    return progress;
+  }
+
+  return { advance: (turn) => job.advance(turn), progress: () => job.progress(), stop, result: () => job.result(), grid: answer };
 }
 
 // A job that is over, without its solver.
