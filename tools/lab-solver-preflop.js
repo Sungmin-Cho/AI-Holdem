@@ -159,9 +159,9 @@ export async function createPreflopWorkerSolver({
     prep = prepareSolve(spec, tables, model, { exact, rank, shared: threads > 0, factors, threads, room });
     plan = planSplit(prep.tree, { threads });
   } catch (error) { throw asCoded(error); }
-  // (ICM, #581) what was prepared has read the ordering rows, unless the kernels read them (the exact mode): their memory goes back
-  // before a worker starts and takes its own. An exact solve, of tests and oracles, keeps its model and its workers as they were.
-  if (!exact && prep.orderRows === null) giveBackOrderRows(model);
+  // (ICM, #581) what was prepared has read the ordering rows, and only the kernels of an exact solve read them still: their memory goes
+  // back before a worker starts and takes its own. An exact solve (tests, oracles) keeps its model and its workers as they were.
+  if (!exact) giveBackOrderRows(model);
   const youngMb = !exact && model.kind === 'independent' && model.pairWin !== undefined ? PREFLOP_WORKER_LIMITS.icmYoungGenerationSizeMb : null;
   return threads === 0
     ? localSolver({ prep, estimate: bytes, signal })
