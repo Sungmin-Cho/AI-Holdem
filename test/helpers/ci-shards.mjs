@@ -101,7 +101,10 @@ export const NAMED = {
     // library-batch and library-child (#577): a bundle that is solved, one of them in a real solver child; 1.2 and 1.5 min at most on
     // Windows and 1.1 and 1.4 on Linux over the six runs named at library-service in study-c. They came from learning-b (the hash),
     // whose tests took 33.6 min on Windows Node 20 in run 53103405539. On Linux they are in mixed.
-    'library-batch.test.js', 'library-child.test.js'],
+    'library-batch.test.js', 'library-child.test.js',
+    // library-report-truth (#640): two flops solved to hold a report's values to the exact ones, 1 min on a fast Mac. The hash
+    // would put it in study-b; this shard had the lowest Windows max of the fourteen runs above (28.9 / 30.2).
+    'library-report-truth.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',

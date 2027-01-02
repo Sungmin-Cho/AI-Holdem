@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { libraryBundleRows, libraryClassView, libraryCompareView, libraryConfigLabel, libraryConfigs, libraryDepths, libraryError, libraryFlopEnd, libraryMeasures, libraryNodeView, libraryOrigins, libraryPlace, libraryReportView, libraryRunView,
-  libraryValueText, libraryWhole } from '../server/drill-public/lab-format.js';
+  libraryValueText, libraryWhole, LIBRARY_BOUND_STAR_KO, LIBRARY_ESTIMATE_KO, LIBRARY_STAR_KO } from '../server/drill-public/lab-format.js';
 
 const CONFIG = { id: 'btn-bb-srp-20-light', name: 'BTN 대 BB 싱글레이즈 20BB light', depth: 20, tree: 'light', icm: false, positions: ['BB', 'BTN'], aggressor: 1, pot: 5.5, stack: 17.5 };
 const NODES = [
@@ -185,6 +185,60 @@ test('what is said of another configuration is its own: its tree, pot, sizes, ac
 test('a value goes with what it was read of, and that is said of one that too few flops have too', () => {
   assert.equal(libraryValueText({ value: null, mixed: 0.31, one: 0.19, none: 0.5 }, CONFIG), '내지 않음 — 플랍 무게의 31.0%는 섞은 전략의 값, 19.0%는 모든 패가 한 행동만 한다고 친 값, 50.0%는 값 없음');
   assert.match(libraryValueText({ value: 1, mixed: 1, one: 0, none: 0 }, { ...CONFIG, icm: true }), /^1\.00 상금 등가 BB — 플랍 무게의 100\.0%는 섞은 전략의 값, 0\.0%/);
+});
+
+// (#640: a service now says what a value may be off by; one of before says what it was read of, as the tests above have it.)
+const off = (value, bound = 0, missing = bound / 20, unread = 0) => ({ value, bound, missing, unread });
+
+test('a value is said with what it may be off by beside it, and why one is not said', () => {
+  const said = (v, config = CONFIG) => libraryValueText(v, config);
+  assert.equal(said(off(9.55, 0)), '9.55BB');
+  assert.equal(said(off(9.551, 0.0569, 0.0003)), '9.55BB — 어림, ±0.06BB(시작 팟의 1.1%)까지. 레인지가 거의 쓰지 않는 행동(0.03%)에는 값이 없습니다.');
+  // What is shown of a bound is never less than it: rounded up, a whole number of the last place as it is.
+  assert.match(said(off(1, 0.0001, 0.000001)), /±0\.01BB\(시작 팟의 0\.1%\)까지\. 레인지가 거의 쓰지 않는 행동\(0\.01%\)/);
+  assert.match(said(off(1, 0.06, 0.0007)), /±0\.06BB\(시작 팟의 1\.1%\)까지\. 레인지가 거의 쓰지 않는 행동\(0\.07%\)/);
+  assert.match(said(off(1, 0.11, 0.0029), { ...CONFIG, pot: 11 }), /±0\.11BB\(시작 팟의 1\.0%\)까지\. .*\(0\.29%\)/);
+  assert.equal(said(off(2.5, 0.06, 0.0007, 0.0004)), '2.50BB — 어림, ±0.06BB(시작 팟의 1.1%)까지. 값을 읽을 수 없는 자리가 0.07% 있습니다.');
+  assert.equal(said(off(null, 0.4, 0.02)), '내지 않음 — 레인지가 거의 쓰지 않는 행동(2.00%)에 값이 없어 ±0.40BB(시작 팟의 7.3%)까지 틀릴 수 있습니다. 3%를 넘으면 값을 내지 않습니다.');
+  assert.equal(said(off(null, 10.125, 0.25, 0.25)), '내지 않음 — 값을 읽을 수 없는 자리가 25.00%여서 ±10.13BB(시작 팟의 184.1%)까지 틀릴 수 있습니다. 3%를 넘으면 값을 내지 않습니다.');
+  assert.equal(said(off(3, 0.06, 0.0007), { ...CONFIG, icm: true }), '3.00 상금 등가 BB — 어림, ±0.06 상금 등가 BB(시작 팟의 1.1%)까지. 레인지가 거의 쓰지 않는 행동(0.07%)에는 값이 없습니다.');
+});
+
+test('a report, its flops, a decision and depths side by side carry the bound, and say once what it leaves out', () => {
+  const exact = [off(2.26), off(3.24)];
+  const near_ = [off(2.26, 0.0569, 0.0003), off(3.24)];
+  const report = (all, ...rows) => ({ ...REPORT, all: sums({ ev: all }), rows: rows.map((ev) => ({ ...REPORT.rows[0], ...sums({ ev }) })) });
+  const view = (of) => libraryReportView({ ...TOLD, report: of });
+  const plain = view(report(exact, exact));
+  assert.deepEqual([plain.values, plain.note, plain.flops.starred], [['BB의 값: 2.26BB', 'BTN의 값: 3.24BB'], null, false]);
+  const told = view(report(near_, near_, [off(null, 0.5, 0.012), off(1.5, 0.001, 0.00002)]));
+  assert.equal(told.values[0], 'BB의 값: 2.26BB — 어림, ±0.06BB(시작 팟의 1.1%)까지. 레인지가 거의 쓰지 않는 행동(0.03%)에는 값이 없습니다.');
+  assert.equal(told.note, LIBRARY_ESTIMATE_KO);
+  assert.deepEqual(told.flops.rows.map(({ cells }) => cells.slice(-3, -1)), [['2.26 ±0.06*', '3.24'], ['—', '1.50 ±0.01*']]);
+  assert.deepEqual([told.flops.starred, told.flops.starNote], [true, LIBRARY_BOUND_STAR_KO]);
+  // A flop that alone has an estimate is enough for the note.
+  assert.equal(view(report(exact, exact, near_)).note, LIBRARY_ESTIMATE_KO);
+  // One that is not said has no estimate to note.
+  assert.equal(view(report([off(null, 5, 0.25, 0.25), off(3.24)], exact)).note, null);
+  assert.equal(libraryReportView(TOLD).flops.starNote, LIBRARY_STAR_KO, 'of a service of before, what it always said');
+  assert.equal(libraryReportView(TOLD).note, null);
+
+  const beside = (a, b) => libraryCompareView([{ ...TOLD, report: report(a, a) }, { ...TOLD, config: { ...CONFIG, depth: 40, pot: 11 }, report: report(b, b) }]);
+  const compared = beside([off(2.2, 0.0569, 0.0003), off(null, 0.4, 0.02)], [off(5.5), off(null, 10, 0.25, 0.25)]);
+  const values = compared.rows.filter(([name]) => name.includes('의 값'));
+  assert.deepEqual(values, [['BB의 값(팟 대비)', '40% ±1.1%', '50%'], ['BTN의 값(팟 대비)', '내지 않음(±7.3%)', '내지 않음(±91.0%)']]);
+  assert.match(compared.lines.join('\n'), /값이 없는 행동 때문에 시작 팟의 3%를 넘게 틀릴 수 있으면 내지 않습니다\./);
+  assert.doesNotMatch(compared.lines.join('\n'), /90%/);
+  assert.equal(compared.lines.filter((line) => line === LIBRARY_ESTIMATE_KO).length, 1);
+  assert.equal(beside(exact, exact).lines.includes(LIBRARY_ESTIMATE_KO), false);
+  // One depth with an estimate is enough.
+  assert.equal(beside(exact, near_).lines.includes(LIBRARY_ESTIMATE_KO), true);
+
+  const node = (worth) => libraryNodeView({ ...NODES[0], worth }, CONFIG);
+  assert.deepEqual([node(off(3.25)).value, node(off(3.25)).note], ['이 자리의 값 3.25BB', undefined]);
+  assert.deepEqual([node(off(3.25, 0.06, 0.0007)).value, node(off(3.25, 0.06, 0.0007)).note], ['이 자리의 값 3.25BB — 어림, ±0.06BB(시작 팟의 1.1%)까지. 레인지가 거의 쓰지 않는 행동(0.07%)에는 값이 없습니다.', LIBRARY_ESTIMATE_KO]);
+  assert.deepEqual([node(off(null, 0.4, 0.02)).value, node(off(null, 0.4, 0.02)).note], ['이 자리의 값: 내지 않음 — 레인지가 거의 쓰지 않는 행동(2.00%)에 값이 없어 ±0.40BB(시작 팟의 7.3%)까지 틀릴 수 있습니다. 3%를 넘으면 값을 내지 않습니다.', undefined]);
+  assert.equal(node(null).value, '이 자리에서는 값을 내지 않습니다.');
 });
 
 test('depths side by side, each value by its own pot', () => {

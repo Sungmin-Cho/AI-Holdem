@@ -26,7 +26,7 @@ const { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_KO
   LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_UNREAD_KO, LAB_HAND_READING_KO, LAB_HAND_MISSED_KO, LAB_HAND_UNREAD_KO, LAB_READ_AGAIN_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel,
   ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
   ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisAxes, analysisBounds, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
-  LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STAR_KO, LIBRARY_STOP_SENT_KO, LIBRARY_WEIGHT_KO, flopCards, libraryBundleRows,
+  LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STOP_SENT_KO, LIBRARY_WEIGHT_KO, flopCards, libraryBundleRows,
   libraryClassView, libraryCompareView, libraryConfigLabel, libraryConfigs, libraryOrigins, libraryDepths, libraryError, libraryFlopEnd, libraryNodeView, libraryPlace, libraryReportView, libraryRunView, libraryWhole,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
@@ -5728,7 +5728,7 @@ export function mountLab({ doc = document, location = window.location, history =
   }
   function paintLibReport(lab, asking) {
     const view = libraryReportView(state.lib.report);
-    lab.append(card(view.title, listOf(view.lines), wide(fiTable(view.all.heads, view.all.rows)), listOf(view.values)),
+    lab.append(card(view.title, listOf(view.lines), wide(fiTable(view.all.heads, view.all.rows)), listOf(view.values), ...(view.note ? [el('p', view.note, 'ui-caption')] : [])),
       card('질감별', wide(fiTable(view.groups.heads, view.groups.rows))));
     const rows = view.flops.rows.map(({ flop, cells }) => {
       const b = button('', () => controller.libFlop(flop));
@@ -5738,7 +5738,7 @@ export function mountLab({ doc = document, location = window.location, history =
       b.disabled = !asking || state.lib.reading;
       return [b, ...cells];
     });
-    lab.append(card('플랍마다', wide(fiTable(view.flops.heads, rows)), ...(view.flops.starred ? [el('p', LIBRARY_STAR_KO, 'ui-caption')] : []), el('p', LIBRARY_WEIGHT_KO, 'ui-caption')));
+    lab.append(card('플랍마다', wide(fiTable(view.flops.heads, rows)), ...(view.flops.starred ? [el('p', view.flops.starNote, 'ui-caption')] : []), el('p', LIBRARY_WEIGHT_KO, 'ui-caption')));
   }
   function paintLibFlop(lab, asking) {
     const { flop, at, picked } = state.lib;
@@ -5759,7 +5759,7 @@ export function mountLab({ doc = document, location = window.location, history =
     lab.append(card(config.name, head, el('p', libraryFlopEnd(flop), 'ui-caption')), places);
     const node = nodes[at];
     const view = libraryNodeView(node, config);
-    lab.append(card(libraryPlace(nodes, at, config), el('p', view.reached), ...(view.mix.length ? [listOf(view.mix.map(({ label, share }) => `${label} ${share}`), 'lab-pre-freq')] : []), ...(view.value ? [el('p', view.value)] : [])));
+    lab.append(card(libraryPlace(nodes, at, config), el('p', view.reached), ...(view.mix.length ? [listOf(view.mix.map(({ label, share }) => `${label} ${share}`), 'lab-pre-freq')] : []), ...(view.value ? [el('p', view.value)] : []), ...(view.note ? [el('p', view.note, 'ui-caption')] : [])));
     if (node.classes.length === 0) return;
     renderMatrix(lab, node, 'strategy', { picked, select: (cls) => controller.libView({ picked: cls === picked ? null : cls }), key: `lib:${at}` });
     const one = picked === null ? null : libraryClassView(node, picked, config);

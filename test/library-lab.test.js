@@ -10,7 +10,7 @@ import { createLibraryStore } from '../tools/library-store.js';
 import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
 import { BUNDLES, CONFIGS, bundleItems, bundleOf, bundleReference, configOf, configSpot } from '../training/solver/library/grid.js';
 import { encodeItem, flopLines, itemHash, itemSpec } from '../training/solver/library/item.js';
-import { nodeValue } from '../training/solver/library/report.js';
+import { nodeValue, saidValue, valueWidths } from '../training/solver/library/report.js';
 import { presetSpot } from '../training/solver/presets.js';
 import { HAND_CLASS_INDEX } from '../shared/poker-eval.js';
 import { madeUpItem, packFile } from './helpers/library-item.mjs';
@@ -419,7 +419,12 @@ test('a flop of the library, by its cards in any order and suits, or why there i
     assert.deepEqual(node.classes.map(({ cls, share, value, freq, ev }) => [HAND_CLASS_INDEX[cls], share, value, freq, ev]),
       classes.map(([cls, share, value, freq, ev]) => [cls, share / 1e6, value === null ? null : value / 1e3, freq.map((x) => x / 1e4), ev.map((x) => (x === null ? null : x / 1e3))]));
   });
-  const worths = nodes.map((node) => { const worth = nodeValue(node); return worth && { ...worth, value: worth.value / 1e3 }; });
+  // (A class without a value is read of the largest it has a value for where nobody has bet; facing a bet, of one action alone.)
+  const widths = valueWidths(spec.spot);
+  const worths = flopLines(spec.spot).map((line, at) => {
+    const found = nodeValue(nodes[at], line.toCall === 0);
+    return found && saidValue({ ...found, value: found.value === null ? null : found.value / 1e3 }, widths[line.player], spec.spot.pot);
+  });
   assert.deepEqual(said.nodes.map(({ worth }) => worth), worths);
   assert.ok(worths[0] !== null && worths[0].value !== 0);
   // What an item has no number for is said to be none, and not nothing: a decision nobody comes to, and values that are missing.
@@ -432,7 +437,10 @@ test('a flop of the library, by its cards in any order and suits, or why there i
   const { nodes: shown, end: its } = one.flop(CONFIG, ICM[2].flop);
   assert.deepEqual(its, { iterations: 80, gapShare: 0.0017 });
   assert.deepEqual(shown[0].classes.map(({ share }) => share), [0.5, 0.3, 0.2]);
-  assert.deepEqual([shown[0].classes[0].value, shown[0].classes[0].ev[1], shown[0].worth], [null, null, null]);
+  assert.deepEqual([shown[0].classes[0].value, shown[0].classes[0].ev[1]], [null, null]);
+  // Half the weight has no value for the second action: far more than may be off for a value to be said, and how far is said.
+  assert.equal(shown[0].worth.value, null);
+  assert.ok(shown[0].worth.missing > 0.1 && shown[0].worth.bound > 0.03 * spec.spot.pot && shown[0].worth.unread === 0);
   const { overall, classes: nobody, worth } = shown.find(({ reach }) => reach === 0);
   assert.deepEqual([overall, nobody, worth], [null, [], null]);
   assert.throws(() => one.flop(CONFIG, FLOP_SETS['fs1-25'][1][0]), { code: 'LIBRARY_ITEM_MISSING' });
