@@ -1332,21 +1332,24 @@ test('B2b: a nine-seat admission in prize money tries its thread counts on end-s
   assert.ok(i < 2.5 * c, `the admission in prize money took ${Math.round(i)} ms, in chips ${Math.round(c)} ms`);
 });
 
-// (#498 PR-B2b, the coordinator's ruling on B10, DESIGN §13.6) A seven- to nine-seat ICM estimate counts its workers' native bytes:
-// a nine-seat solve in prize money that one thread fitted on before (1.7 x the estimate of 189b77e1) is refused now, with what one
-// thread needs by the new estimate and the limit it was held to.
-test('B2b: a nine-seat solve in prize money that one thread fitted before is refused with what one thread needs now and the limit', async (t) => {
+// (#498 PR-B2b, DESIGN §13.6) A nine-seat ICM estimate counts its workers' native bytes: on a limit that
+// one thread's allowance passes by a byte the solve is refused, with what one thread needs and the limit. It counts its ordering rows no
+// more once its workers run (#581): the limit of a machine of 8 GiB, which that allowance passed before, is one it fits.
+test('B2b: a nine-seat solve in prize money is refused with what one thread needs and the limit when that is a byte too much', async (t) => {
   const tables = fresh('tables');
   const file = path.join(tables, 'allin3-v1.bin');
   fs.writeFileSync(file, '');
   fs.truncateSync(file, tableBytes(3));
   const NINE_ICM = { seats: 9, stacksBb: Array(9).fill(100), anteBbPercent: 100, payouts: 'mtt-ft-9' };
-  const before = Math.ceil(1.7 * 1724105424); // one thread, 189b77e1's estimate
   const needed = allowanceOf(NINE_ICM, 1);
-  assert.ok(needed > before, `${needed} bytes now against ${before} before`);
-  const it = lab(t, { pushFoldTablesDir: tables, memory: () => before, threads: () => 5 });
+  assert.ok(needed <= 0.4 * 8 * 1024 ** 3, `${needed} bytes`);
+  const it = lab(t, { pushFoldTablesDir: tables, memory: () => needed - 1, threads: () => 5 });
   const refused = await errorOf(it.service.preflopSolve(NINE_ICM, () => {}));
-  assert.deepEqual([refused.code, refused.reason, refused.needed, refused.limit, it.made.length], ['LAB_TOO_LARGE', 'memory', needed, before, 0]);
+  assert.deepEqual([refused.code, refused.reason, refused.needed, refused.limit, it.made.length], ['LAB_TOO_LARGE', 'memory', needed, needed - 1, 0]);
+  // on that byte more it passes the memory and is refused only when the table, a sparse file of the right size, is read
+  const fits = lab(t, { pushFoldTablesDir: tables, memory: () => needed, threads: () => 5 });
+  const passed = await errorOf(fits.service.preflopSolve(NINE_ICM, () => {}));
+  assert.deepEqual([passed.code, passed.table, fits.made.length], ['PFLAB_TABLE_MISMATCH', 'triple', 0]);
   // a chip solve of the same table is admitted on one thread's allowance of before (its estimate has no native bytes): it passes the
   // memory and is refused only when the table, a sparse file of the right size, is read (the closed check of PR-B2b: the control
   // names the step it reaches, and the allowance is pinned to its bytes of 189b77e1)

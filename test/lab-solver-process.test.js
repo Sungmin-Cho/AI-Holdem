@@ -1347,6 +1347,9 @@ test('the relay\'s write queue to a child that reads nothing holds at most 5,685
     { id, type: 'more', target: 1e9, deadlineMs: 1e12 },
     { id, type: 'stop' },
     { id, type: 'status' },
+    // A heads-up flop read carries the word for a hand outside the ranges (#542): the largest of each that does.
+    { id, type: 'grade', path: path24, side: -0, hand: ['Ah', 'Kd'], action: -0, revision, outsideValues: true },
+    { id, type: 'node', path: path24, side: -0, hand: ['Ah', 'Kd'], detail: 'AKs', revision, extra: true, equity: true, outsideValues: true },
   ].map(frame));
   const notice = await frame({ type: 'threads', active: 64 });
   assert.deepEqual([start, Math.max(...requests), notice], [5685, 517, 35], 'the largest of each kind, in bytes');

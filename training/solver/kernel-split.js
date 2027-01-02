@@ -149,6 +149,23 @@ export function valuesQuery(spot, plan, address, pl, opp) {
   return { at, opp: copy };
 }
 
+/**
+ * A query of a hand that is not of the ranges (#542), checked as a values query is: `mine` its two cards (ints), neither
+ * of the board nor dealt since the root. The opponent's reach is a copy with 0 for every hand that holds one of them.
+ * Returns { at, mine, opp }.
+ */
+export function outsideQuery(spot, plan, address, pl, mine, opp) {
+  const query = valuesQuery(spot, plan, address, pl, opp);
+  const cards = Array.isArray(mine) && mine.length === 2 ? listOf(mine, 2) : null;
+  const held = (card) => spot.board.includes(card) || query.at.cards.includes(card);
+  if (!cards || !cards.every((card) => Number.isInteger(card) && card >= 0 && card < 52) || cards[0] === cards[1] || cards.some(held)) {
+    throw coded('SOLVER_SPEC_INVALID', 'hand');
+  }
+  const { c1, c2 } = spot.hands[1 - pl];
+  for (let j = 0; j < query.opp.length; j += 1) if (cards.includes(c1[j]) || cards.includes(c2[j])) query.opp[j] = 0;
+  return { at: query.at, mine: cards, opp: query.opp };
+}
+
 /** A transport that evaluates every entry in this thread: one shard part holding them all. */
 export function sameThreadTransport({ spot, plan, utility, lanes = null, binding = null, locks = null, hot = false }) {
   if (plan.split) throw coded('SOLVER_INTERNAL', 'a split plan needs workers');
@@ -165,12 +182,14 @@ export function sameThreadTransport({ spot, plan, utility, lanes = null, binding
     },
     strategies: ({ groups }) => groups.map(({ addresses }) => addresses.map((address) => shard.averageAt(address))),
     values: ({ address, pl, opp }) => shard.valuesFrom(address, pl, opp),
+    outsideAt: ({ address, pl, mine, opp }) => shard.outsideFrom(address, pl, mine, opp),
+    outside: ({ pl, mine, reach, slots }) => [shard.outsideEvaluate(pl, mine, reach, slots, outs[pl])],
   };
 }
 
 // A request of the order to its transport: an evaluation of the entries, or a query's strategies or values.
-const ask = (transport, request) => (request.kind === 'strategies' ? transport.strategies(request)
-  : request.kind === 'values' ? transport.values(request) : transport.eval(request));
+const ASKED = { strategies: 'strategies', values: 'values', outside: 'outside', outsideAt: 'outsideAt' };
+const ask = (transport, request) => transport[ASKED[request.kind] ?? 'eval'](request);
 
 // `stop()` throws once the solver is broken: checked after every answer (and, asynchronously, after every wait), a
 // failure that lands while a traversal is out (a close over the last answer) ends it there, before the upper part or
@@ -335,6 +354,38 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
       return value;
     }), 'values');
   }
+  // The value of a hand that is not of the ranges at each child of player `pl`'s decision: as valuesSteps reads the
+  // range's, but one number an entry. A slot's is the sum over its cards in the deck's order, over the cards left for the
+  // dealer once both players hold two (cfr.js's chance node, as solution.js outsideNumbers reads it).
+  function* outsideSteps({ holder, part, actions }, pl, mine, opp) {
+    // `used`: the numbers at the front that are the answer (an entry's vector is a traversal's, of `length`).
+    const answered = (value, length, used = length) => {
+      const typed = wholeTyped(value, 'Float64Array', length);
+      if (!typed) throw coded('SOLVER_INTERNAL', 'values of the wrong shape');
+      for (let i = 0; i < used; i += 1) if (!(Math.abs(value[i]) <= limit[pl])) throw coded('SOLVER_INTERNAL', 'a value is out of range');
+      return value;
+    };
+    if (holder !== -1) return answered(yield { kind: 'outsideAt', holder, address: part, pl, mine, opp, actions }, actions);
+    const below = upper.topDownFrom(part, pl, opp, reach[pl]);
+    // The slots' values go into a traversal's slot sums, which the next one adds again.
+    const exits = sums[pl];
+    if (below.length > 0) {
+      const lists = listOf(yield { kind: 'outside', pl, mine, reach: reach[pl], slots: below }, counts.length);
+      if (lists === null) throw coded('SOLVER_INTERNAL', 'values');
+      const checked = lists.map((value, h) => answered(value, counts[h] * size[pl], counts[h]));
+      const cards = 52 - own.board.length - 4;
+      for (const s of below) {
+        let total = 0;
+        for (let k = 0; k < plan.cards.length; k += 1) {
+          const at = 2 * (s * plan.cards.length + k);
+          total += checked[plan.entryAt[at]][plan.entryAt[at + 1]];
+        }
+        exits[s] = total / cards;
+      }
+    }
+    return upper.outsideUpFrom(part, pl, mine, opp, exits);
+  }
+
   // The first failure stays (breakWith may have come first). Whatever was thrown becomes a coded error without
   // converting it to text (asCoded), so a failure is always recorded; an allocation that fails inside a traversal
   // (a RangeError) is SOLVER_TOO_LARGE, as everywhere in the kernel.
@@ -394,6 +445,15 @@ export function createSplitSolver({ spot, plan, upper, transport, utility, intac
     valuesBelow(address, pl, opp) {
       const query = valuesQuery(own, plan, address, pl, opp);
       return run(valuesSteps(query.at, pl, query.opp), (value) => value);
+    },
+    /**
+     * The value of the hand `mine` (two cards the ranges need not hold) at each child of player `pl`'s decision at
+     * `address`, from the opponent's reach `opp` there, the opponent on its average strategy and the hand at its best at
+     * every later decision (solution.js outsideNumbers). Nothing is written.
+     */
+    outsideBelow(address, pl, mine, opp) {
+      const query = outsideQuery(own, plan, address, pl, mine, opp);
+      return run(outsideSteps(query.at, pl, query.mine, query.opp), (value) => value);
     },
     /** Marks the solver broken from outside (a coordinator that lost a worker). */
     breakWith(error) { if (!broken) broken = asCoded(error); },

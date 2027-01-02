@@ -248,7 +248,8 @@ export function planDecision(hand, at, { chartOf, tables, terms }) {
   const shown = { ...show(here), potType: made.context.potType, projected: [...made.context.ranges.projection] };
   // (In this order, as the lab: it refuses the spot before anybody asks it for the hand.)
   if (flop && !kernelShape(prepareKernelSpot(made.spec, { maxBytes: Infinity }), made.depthBb).taken) return tooLarge(shown);
-  // The solver has no value for a flop hand outside its range (tools/lab-solver-job.js flop-hand).
+  // A flop hand outside its range is left out of the analysis: the solver values one (#542), and taking it in would change
+  // what a record says.
   if (flop && outside) return plan(street, shown, { reason: 'hand-outside-range' });
   const table = tableAt(prefix, before, side);
   const prized = prizes.basis === 'icm' ? prizeSpec(made.spec, table, prizes) : null;

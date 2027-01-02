@@ -182,6 +182,10 @@ test('a flop question is asked of the solver with the revision, the side and the
     { path: [], side: null, hand: null, detail: null, revision, extra: true, equity: true },
     { path: [0], side: null, hand: null, detail: null, revision },
   ]);
+  // One that names a hand says the service takes the value of a hand outside the ranges (#542), and so does a grade.
+  await service.node({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], revision }, () => {});
+  await service.grade({ solveId, path: [], side: 0, hand: ['Ah', 'Ad'], action: 0, revision }, () => {});
+  assert.deepEqual([postedOf(made[0], 'node').at(-1).outsideValues, postedOf(made[0], 'grade').at(-1).outsideValues], [true, true]);
 });
 
 test('an answer held at the gate while the solve goes past the revision it was asked at is not said: no question, no record, no chart view', async (t) => {

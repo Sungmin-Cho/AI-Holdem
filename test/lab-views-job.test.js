@@ -147,7 +147,7 @@ test('a flop solve\'s node with its views says what cfr.js on the whole tree say
   }
 });
 
-test('a river solve\'s node with its views says what its solution says; asked of a hand outside a flop range, refused as flop-hand', async () => {
+test('a river solve\'s node with its views says what its solution says; a hand outside a flop range is valued for a service that takes it', async () => {
   const at = reference(RIVER, 30);
   const lab = await solvedTo(RIVER, 30);
   for (const path of [[], [0], [1], [0, 1], [1, 2]]) {
@@ -171,8 +171,17 @@ test('a river solve\'s node with its views says what its solution says; asked of
   assert.equal(JSON.stringify(viewed.result.node), JSON.stringify(plain.result.node));
   // (A river's hand outside its range is valued as before: the views say it has no mix, and the node says what it always said.)
   const flop = await solvedTo(SPEC, 3);
-  const outside = await flop.ask('node', { path: [], revision: 3, extra: true, side: 0, hand: ['2h', '2d'] });
-  assert.deepEqual([outside.ok, outside.code, outside.reason], [false, 'LAB_SPEC_INVALID', 'flop-hand']);
+  // A flop's hand outside its range too (#542), for a service that says it takes the value: the workers value it, and the
+  // views say it has no mix.
+  const request = { path: [], revision: 3, extra: true, side: 0, hand: ['2h', '2d'] };
+  const outside = await flop.ask('node', { ...request, outsideValues: true });
+  assert.deepEqual([outside.ok, outside.result.node.hand.outside, outside.result.extra.hand], [true, true, { value: null, made: null, draws: [] }]);
+  assert.equal(outside.result.node.hand.ev.length, outside.result.node.actions.length);
+  // A service started before that sends no such word: refused as it was, by a node and by a grade.
+  for (const [type, body] of [['node', request], ['grade', { path: [], revision: 3, side: 0, hand: ['2h', '2d'], action: 0 }]]) {
+    const old = await flop.ask(type, body);
+    assert.deepEqual([old.ok, old.code, old.reason], [false, 'LAB_SPEC_INVALID', 'flop-hand'], type);
+  }
 });
 
 test('a line too rare for the strategy display still has its reaches: its hands\' equities and categories are theirs, none only where no opponent hand is met (r2 of #445 PR-D)', async () => {

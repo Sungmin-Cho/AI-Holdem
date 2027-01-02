@@ -580,6 +580,8 @@ test('nodes of three are read one at a time, and one whose turn comes after a ru
   const letGo = made[0].hold();
   const first = json('POST', 'node', { solveId, path: [], revision });
   await until(() => nodes() === 1);
+  // (The word that a heads-up flop read carries for a hand outside the ranges, #542, is not one of three's.)
+  assert.equal('outsideValues' in made[0].posted.find((message) => message.type === 'node'), false);
   // (The gate it passes as it comes in is all that is before the line: it stands in it from there on.)
   const before = passed;
   const second = json('POST', 'node', { solveId, path: [0], revision });
