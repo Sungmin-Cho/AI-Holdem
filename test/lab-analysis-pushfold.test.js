@@ -207,7 +207,8 @@ test('what a solve holds goes with the answer, however the answer ends', () => {
     const lab = { asked: 0 };
     const job = createPushFoldAnalysisJob(REQUEST, TABLES, { open, make: (...args) => {
       const made = createPushFoldJob(...args);
-      return Object.fromEntries(Object.entries({ ...made, ...change(made) }).map(([name, ask]) => [name, (...given) => { lab.asked += 1; return ask(...given); }]));
+      return Object.fromEntries(Object.entries({ ...made, ...change(made) })
+        .map(([name, ask]) => [name, typeof ask !== 'function' ? ask : (...given) => { lab.asked += 1; return ask(...given); }]));
     } });
     return { job, calls, lab };
   };
@@ -280,6 +281,13 @@ test('a request is read once: the solve and every answer are of the same game', 
   const job = solved(createPushFoldAnalysisJob, shifting);
   const steady = solved(createPushFoldAnalysisJob).grid(question);
   assert.deepEqual([job.grid(question), job.grid(question)], [steady, steady]);
+});
+
+test('a request is taken, and refused, as the lab takes and refuses it', () => {
+  const question = { node: '0:', cls: 0, action: 1 };
+  const inherited = solved(createPushFoldAnalysisJob, Object.create(REQUEST));
+  assert.deepEqual(inherited.grid(question), solved(createPushFoldAnalysisJob).grid(question));
+  assert.throws(() => createPushFoldAnalysisJob({ ...REQUEST, extra: () => 0 }, TABLES), { code: 'PFLAB_INVALID' });
 });
 
 test('one model says of every profile what a model of its own would, in any order and after a refused one', () => {

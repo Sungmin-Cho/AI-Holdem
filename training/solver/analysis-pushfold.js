@@ -13,7 +13,7 @@
 import { HAND_CLASSES } from '../../shared/poker-eval.js';
 import { openAllin2, openAllin3 } from '../pushfold/allin-tables.js';
 import { analyzeIndependentProfile } from '../pushfold/pf-indep.js';
-import { LAB_MAX_IN, createPushFoldJob, modelKindOf, validatePushFoldRequest } from '../pushfold/pf-lab-job.js';
+import { LAB_MAX_IN, createPushFoldJob, modelKindOf } from '../pushfold/pf-lab-job.js';
 import { buildIndependentModel } from '../pushfold/pf-model.js';
 import { createProfileAnalyzer } from '../pushfold/pf-solver.js';
 import { pairSource, tripleSource } from '../pushfold/pf-source.js';
@@ -72,11 +72,10 @@ function profileOf(job, nodes) {
  *       lossBb, marginBb (all-in minus fold), best, compared (1: the other action is hardly played), frequency (of the action)
  */
 export function createPushFoldAnalysisJob(request, tables, { make = createPushFoldJob, ...options } = {}) {
-  // One copy of the request, read once: the solve and every evaluation of it are of the same game, whatever becomes of the
-  // caller's object.
-  const asked = structuredClone(request);
-  const game = validatePushFoldRequest(asked);
-  let job = make(asked, tables, { ...options, lendModel: true });
+  let job = make(request, tables, { ...options, lendModel: true });
+  // The game as the job read it. The request is read there alone, so that the solve and every evaluation of it are of the
+  // same game, whatever becomes of the caller's object.
+  const { game } = job;
   let ended = null; // { result, acts, lent } of a solve that is over
   let over = null;
 

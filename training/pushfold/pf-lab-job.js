@@ -174,8 +174,9 @@ const LAYOUT = (() => {
 
 /**
  * createPushFoldJob(request, tables, { open, lendModel }): makes the model (this takes a few seconds with 4 or more seats: it
- * reads the three-seat table) and the solver. `open` swaps the table readers (tests). With `lendModel` a job of 2 or 3 seats
- * has `analyzer()`, its solver's (the analysis asks for it; a page's job keeps its model to itself).
+ * reads the three-seat table) and the solver. `open` swaps the table readers (tests). With `lendModel` a job has `game`, the
+ * request as it was read, and, of 2 or 3 seats, `analyzer()`, its solver's (the analysis asks for both; a page's job keeps
+ * its model to itself).
  */
 export function createPushFoldJob(rawRequest, tables, options = {}) {
   const request = requestOf(rawRequest);
@@ -286,5 +287,5 @@ export function createPushFoldJob(rawRequest, tables, options = {}) {
   }
 
   return { advance, progress, stop() { stopped = true; return progress(); }, result, grid,
-    ...(options.lendModel === true ? { analyzer: solver.analyzer } : {}) };
+    ...(options.lendModel === true ? { analyzer: solver.analyzer, game: request } : {}) };
 }
