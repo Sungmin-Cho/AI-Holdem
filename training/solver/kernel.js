@@ -236,9 +236,8 @@ function joined(parts, starts, count) {
     averageAt(address) { const [part, at] = placed(address); return part.averageAt(at); },
     valuesFrom(address, pl, opp) { const [part, at] = placed(address); return part.valuesFrom(at, pl, opp); },
     outsideFrom(address, pl, mine, opp) { const [part, at] = placed(address); return part.outsideFrom(at, pl, mine, opp); },
-    outsideEvaluate(pl, mine, reach, slots) {
-      const out = new Float64Array(count);
-      parts.forEach((part, h) => out.set(part.outsideEvaluate(pl, mine, reach, slots), starts[h]));
+    outsideEvaluate(pl, mine, reach, slots, out) {
+      parts.forEach((part, h) => part.outsideEvaluate(pl, mine, reach, slots, out.subarray(starts[h], starts[h + 1] ?? count)));
       return out;
     },
   };

@@ -6,6 +6,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cardStr } from '../shared/poker-eval.js';
 import { FLOP_HOT } from '../training/solver/flop-limits.js';
+import { HOT_LIMIT, heapPlan } from '../training/solver/kernel-heap.js';
+import { planSplit } from '../training/solver/kernel-split.js';
 import { layStorage, lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
 import { VIEW_LIMITS, createKernelView } from '../training/solver/kernel-view.js';
 import { handIndex } from '../training/solver/ranges.js';
@@ -18,6 +20,8 @@ const FLOP = spec({ street: 'flop', board: ['Ks', '9d', '4c'], pot: 5.5, stack: 
   ranges: [{ AA: 1, KQs: 1, T9s: 0.5, '76s': 1 }, { QQ: 1, AKs: 1, '76s': 1, 55: 1 }], tree: { bet: [0.5], raise: [], maxRaises: 0 } });
 // A raise in the tree, so the hand's own choices below a decision are more than call or fold.
 const RAISED = { ...FLOP, pot: 10, stack: 20, tree: { bet: [0.5, 1], raise: [0.6], maxRaises: 1 } };
+// Enough storage to be put in several WebAssembly heaps by a small limit.
+const SPLIT = { ...FLOP, stack: 8, ranges: [{ KQs: 1, '76s': 1 }, { QQ: 1, '76s': 0.5 }], tree: { bet: [0.33, 0.66, 1], raise: [], maxRaises: 0 } };
 const prized = (description, stack) => ({ ...description,
   utility: { kind: 'icm', stacks: [stack, 25, 40, 30], seats: [0, 1], payouts: [5000, 3000, 2000] } });
 
@@ -26,7 +30,7 @@ const OUTSIDE = ['2c2d', 'Jh9h', '7c2d', '8h3s', 'Kd8c', 'Ac5c'].map((hand) => h
 
 async function opened(description, { threads, hot = false, iterations = 3, createWorker = undefined }) {
   const kernelSpot = prepareKernelSpot(description);
-  const kernel = await createWorkerSolver({ kernelSpot, threads, ...(hot ? { hot: FLOP_HOT } : {}), ...(createWorker ? { createWorker } : {}) });
+  const kernel = await createWorkerSolver({ kernelSpot, threads, ...(hot ? { hot: hot === true ? FLOP_HOT : hot } : {}), ...(createWorker ? { createWorker } : {}) });
   for (let it = 0; it < iterations; it += 1) await kernel.iterate();
   const reference = referenceFor(kernelSpot, description);
   layStorage(kernelSpot, reference.nodes, await kernel.copyStorage());
@@ -121,6 +125,23 @@ test('and byte for byte at every thread count and with raises in the tree', { ti
     ['prizes', prized(FLOP, 5), 211, [[0, false]]],
     ['prizes raised', prized(RAISED, 20), 401, [[2, false]]],
   ]);
+});
+
+test('and byte for byte when a shard is in several WebAssembly heaps', { timeout: 600_000 }, async () => {
+  const kernelSpot = prepareKernelSpot(SPLIT);
+  for (const threads of [0, 2]) {
+    const shards = planSplit(kernelSpot, { threads }).entries;
+    const whole = Math.max(...shards.map((entries) => heapPlan(kernelSpot, entries, HOT_LIMIT).heaps[0].bytes));
+    const limit = Math.ceil(whole / 2.5 / 65536) * 65536;
+    for (const entries of shards) assert.ok(heapPlan(kernelSpot, entries, limit).heaps.length >= 2, `${threads} threads: several heaps`);
+    const made = await opened(SPLIT, { threads, hot: { limit } });
+    try {
+      assert.equal(made.kernel.engine?.name, 'wasm');
+      const before = await made.kernel.copyStorage();
+      await compareOutside(made, { every: 211, label: `heaps threads ${threads}` });
+      assert.deepEqual(await made.kernel.copyStorage(), before, 'the queries wrote nothing');
+    } finally { await made.kernel.close(); }
+  }
 });
 
 test('a hand the opponent cannot meet has no values, by either path, and no worker is asked', async () => {
