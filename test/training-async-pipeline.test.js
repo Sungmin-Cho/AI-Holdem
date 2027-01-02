@@ -2356,10 +2356,11 @@ const explanationOf = (gameDir, item) => createTrainingControl().loadAuthority(g
 const authorityItems = (gameDir) => Object.values(createTrainingControl().loadAuthority(gameDir)?.items ?? {});
 
 // #648: what a solve that never became an item leaves behind, for the failure's message.
-function solveDiagnostics(gameDir, solveCalls) {
+function solveDiagnostics(gameDir, solveCalls, runError = null) {
   const attempt = (read) => { try { return read(); } catch (error) { return `unreadable: ${error.code ?? error.message}`; } };
   return JSON.stringify({
     solveCalls,
+    runError,
     pending: attempt(() => createTrainingControl().loadAuthority(gameDir)?.pending ?? null),
     solveTasks: attempt(() => Object.keys(createTrainingControl().loadAuthority(gameDir)?.solveTasks ?? {})),
     halt: attempt(() => readJson(path.join(gameDir, 'loop-state.json')).halt ?? null),
@@ -3046,7 +3047,7 @@ test('an accepted solve runs its hand once more so the solved decision gets expl
   assert.ok(solveCalls.length >= 1, `no solve was called: ${solveDiagnostics(gameDir, solveCalls)}`);
   const decisionId = solveCalls[0];
   const solved = await waitFor(() => authorityItems(gameDir).find((item) => item.decisionId === decisionId), 'the solve was not accepted', 15_000)
-    .catch((error) => assert.fail(`${error.message}: ${solveDiagnostics(gameDir, solveCalls)}`));
+    .catch((error) => assert.fail(`${error.message}: ${solveDiagnostics(gameDir, solveCalls, runError)}`));
   await waitFor(() => explanationOf(gameDir, solved)?.status === 'ready', 'the solved decision was never explained', 15_000);
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(solveCalls.filter((id) => id === decisionId).length, 1, 'the rerun does not solve again');

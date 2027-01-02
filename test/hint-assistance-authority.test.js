@@ -134,8 +134,6 @@ test('#648 a file replaced under every read is refused after a bounded number of
 
 test('#648 a linked proof file stays refused however often it is read, and is never waited for',async t=>{
  const h=await finishedHand(),tc=createTrainingControl();
- // One consumption pass reads the proof for every item under the training lock: a wait per read would add up there.
- const wait=t.mock.method(Atomics,'wait');
  for(const target of [h.state,h.archive]) {
   const real=`${target}.real`,saved=fs.readFileSync(target);
   // A file symlink needs a privilege on Windows (test/training-store.test.js skips its symlink fixtures there).
@@ -143,12 +141,17 @@ test('#648 a linked proof file stays refused however often it is read, and is ne
    h.forget();
    fs.writeFileSync(real,saved);fs.rmSync(target);
    if(link==='symlink')fs.symlinkSync(real,target);else fs.linkSync(real,target);
+   // One consumption pass reads the proof for every item under the training lock: a wait per read would add up
+   // there. The proof read alone is watched; the lock around an acceptance may wait on its own.
+   const wait=t.mock.method(Atomics,'wait');
+   try { assert.throws(()=>verifyEvaluationAssistance(h.f.dir,h.evaluation,h.handNo,h.f.epoch),{code:'ASSISTANCE_INVALID',causeCode:'UNSAFE_PATH'}); }
+   finally { wait.mock.restore(); }
+   assert.equal(wait.mock.callCount(),0);
    await assert.rejects(()=>h.accept(tc),{code:'ASSISTANCE_INVALID',causeCode:'UNSAFE_PATH'},`${path.basename(target)}, ${link}`);
    fs.rmSync(target);fs.writeFileSync(target,saved);
   }
   assert.equal((await h.accept(tc)).accepted.length,1,'the premise: the same file, unlinked, is accepted');
  }
- assert.equal(wait.mock.callCount(),0);
 });
 
 test('#648 a momentary Windows refusal is read again, and never loosens what the proof asks',async t=>{
