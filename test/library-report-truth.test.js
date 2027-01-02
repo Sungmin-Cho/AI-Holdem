@@ -6,8 +6,9 @@ import { createSolver } from '../training/solver/cfr.js';
 import { admitFlop } from '../training/solver/flop-limits.js';
 import { icmModel } from '../training/solver/icm-table.js';
 import { lazyTree, prepareKernelSpot } from '../training/solver/kernel-tree.js';
+import { FLOP_SETS } from '../training/solver/library/flop-sets.js';
 import { SOLVE, UNITS, flopLines, makeItem } from '../training/solver/library/item.js';
-import { nodeValue, saidValue, valueWidths } from '../training/solver/library/report.js';
+import { libraryReport, nodeValue, saidValue, valueWidths } from '../training/solver/library/report.js';
 import { flopWorkers } from './helpers/lab-flop-worker.mjs';
 import { presetItem } from './helpers/library-item.mjs';
 
@@ -58,7 +59,27 @@ async function solved(input, iterations) {
       sum += weight * value;
       whole += weight;
     }
-    return { spot, content, truth: sum / whole };
+    // The second player's, from the decision below each of the first one's actions (a prize structure: the two do not make the pot).
+    const others = hands[1].c1.length;
+    const ofSecond = spot.utility === undefined ? spot.pot / 2 : -icmModel(spot).foldValue(1, [0, 0]);
+    const met = counter.compatibleExact(1, hands[0].weight, new Float64Array(others));
+    const per = new Float64Array(others);
+    for (const [a, node] of tree.root.children.entries()) {
+      const address = tree.addressOf(node);
+      const reach = Float64Array.from(hands[0].weight, (weight, i) => weight * mix[a * count + i]);
+      const facingThere = counter.compatibleExact(1, reach, new Float64Array(others));
+      const [answer] = await kernel.strategies([address]);
+      const there = await kernel.valuesBelow(address, 1, reach);
+      for (let j = 0; j < others; j += 1) {
+        for (let b = 0; b < there.length; b += 1) per[j] += answer[b * others + j] * (there[b][j] + ofSecond * facingThere[j]);
+      }
+    }
+    let last = 0, all = 0;
+    for (let j = 0; j < others; j += 1) {
+      last += hands[1].weight[j] * per[j];
+      all += hands[1].weight[j] * met[j];
+    }
+    return { spot, content, truth: sum / whole, second: last / all };
   } finally { await worker.terminate(); }
 }
 
@@ -68,7 +89,7 @@ for (const [name, input] of [
   ['chip EV', { board: BOARD, depth: 10 }],
   ['a prize structure', { board: ['As', 'Ad', '2c'], depth: 10, opener: 'UTG', icm: PRIZES }],
 ]) test(`a first decision whose classes have no value is read within its bound of the exact value: ${name}`, { timeout: 600_000 }, async () => {
-  const { spot, content, truth } = await solved(input, 40);
+  const { spot, content, truth, second } = await solved(input, 40);
   const [, , classes] = content.nodes[0];
   // The case there is: no class that is there has a value of its own, and two actions have values.
   assert.ok(classes.every(([, share, value]) => share === 0 || value === null), 'no class of this decision has a value');
@@ -81,4 +102,12 @@ for (const [name, input] of [
   assert.ok(Math.abs(said.value - truth) <= said.bound + 0.001, `${said.value} is not within ${said.bound} of ${truth}`);
   // And near it: a tenth of what is allowed, on these two.
   assert.ok(Math.abs(said.value - truth) <= 0.003 * spot.pot, `${said.value} is far from ${truth}`);
+  // The two players as the report says them (every flop of the set being this one).
+  const report = libraryReport('fs1-25', new Map(FLOP_SETS['fs1-25'].map(([flop]) => [flop, content])));
+  assert.equal(report.all.ev[0].bound, said.bound);
+  for (const [player, exact] of [[0, truth], [1, second]]) {
+    const { value, bound } = report.all.ev[player];
+    assert.ok(value !== null && Math.abs(value - exact) <= bound + 0.001, `player ${player}: ${value} is not within ${bound} of ${exact}`);
+    assert.ok(Math.abs(value - exact) <= 0.003 * spot.pot, `player ${player}: ${value} is far from ${exact}`);
+  }
 });

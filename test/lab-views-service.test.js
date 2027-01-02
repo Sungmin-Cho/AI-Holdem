@@ -494,6 +494,10 @@ test('a flop question: dealt with a flop\'s id, answered once and recorded apart
   const trends = await json('POST', 'trainer-history', { period: 'all' });
   assert.deepEqual([trends.flopIcm.answers, trends.flopIcm.flop.totals.answers, trends.flopIcm.flop.totals.excluded.otherVersion, trends.flopIcm.tournament.totals.answers], [1, 1, 0, 0]);
   assert.equal(trends.totals.answers, 0);
+  // While a measurement run is open nothing of them is said.
+  session(store, openRun());
+  assert.deepEqual(await json('POST', 'trainer-history', { period: 'all' }), { status: 409, ok: false, code: 'GRID_LOCKED' });
+  session(store, null);
 });
 
 test('a flop solve\'s question on the turn has a flop\'s id too; one past the revision it was drawn at, or of a solve replaced, is gone; during a run it is GRID_LOCKED', async (t) => {
