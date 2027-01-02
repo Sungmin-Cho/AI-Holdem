@@ -183,6 +183,12 @@ test('a value is said when what it may be off by is no more than 3% of the start
   assert.deepEqual(said(0.03), { value: 7, bound: 3, missing: 0.03, unread: 0.01 });
   assert.deepEqual([said(0.0301).value, said(0.0301).bound], [null, 0.0301 * 100]);
   assert.deepEqual([said(0.01, 0).value, said(0.01, null).value], [0, null]);
+  // Exactly 3% is no more than 3%, though the mean over the classes lands a hair above it in floats.
+  const third = (cls) => [cls, 333_333, null, [9993, 7], [2000, null]];
+  const read = nodeValue([1e6, [9993, 7], [third(0), third(1), third(2)]], true);
+  const tie = saidValue({ ...read, value: read.value / 1000 }, 200, 5);
+  assert.ok(tie.bound > 0.15 && tie.bound < 0.15 + 1e-12, `the float above the tie: ${tie.bound}`);
+  assert.equal(tie.value, 2);
 });
 
 test('two things a hand can be worth are no further apart than the pot and both stacks, or the prizes they are worth', () => {
@@ -258,6 +264,30 @@ test('what the flops are worth together, with what it may be off by, and nothing
     const others = contentsOf(id);
     for (const content of others.values()) setValues(content, 0, () => 3000);
     near(libraryReport('fs1-25', others).all.ev[1].value, size - 3, 1e-9, id);
+  }
+});
+
+test('a group of flops sums the values of its own flops, and what those may be off by, for both players', () => {
+  const contents = contentsOf('btn-bb-srp-20-light');
+  [...contents.values()].forEach((content, i) => setValues(content, 0, () => 1000 + 100 * i));
+  const weights = weightsOf(contents);
+  const { pot, stack } = contents.get(FLOPS[0]).spec.spot;
+  const suitsOf = (flop) => new Set([flop[1], flop[3], flop[5]]).size;
+  const having = (suits) => FLOPS.flatMap((flop, i) => (suitsOf(flop) === suits ? [i] : []));
+  // One flop of two suits is read of its check alone: only its group has something to be off by.
+  const [marked] = having(2);
+  onlyAction(contents.get(FLOPS[marked]), 0, 0, 7000);
+  const [root] = flopLines(contents.get(FLOPS[0]).spec.spot);
+  const missed = off(...Array(root.actions.length - 1).fill(40));
+  const { groups } = libraryReport('fs1-25', contents);
+  for (const [key, suits] of [['rainbow', 3], ['two', 2]]) {
+    const those = having(suits);
+    const its = those.map((i) => weights[i]);
+    const value = meanOf(those.map((i) => (i === marked ? 7 : 1 + i / 10)), its);
+    const missing = those.includes(marked) ? (weights[marked] / its.reduce((sum, w) => sum + w, 0)) * missed : 0;
+    const { ev } = groups.find((one) => one.by === 'suit' && one.key === key);
+    near(ev[0].value, value, 1e-9, key); near(ev[1].value, pot - value, 1e-9, key);
+    for (const { missing: gone, bound } of ev) { near(gone, missing, 1e-12, key); near(bound, missing * (pot + 2 * stack), 1e-10, key); }
   }
 });
 

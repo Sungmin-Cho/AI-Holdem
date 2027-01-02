@@ -127,7 +127,8 @@ function flopValues(nodes, lines, spot) {
 /** A value and what it may be off by, as it is said: { value (null when `bound`, in big blinds, is too large), bound, missing, unread }. */
 export function saidValue({ value, missing, unread }, width, pot) {
   const bound = missing * width;
-  return { value: value !== null && bound <= REPORT_LIMITS.bound * pot ? value : null, bound, missing, unread };
+  // (`missing` is a mean of floats: one that comes to just the limit may land a hair above it.)
+  return { value: value !== null && bound <= REPORT_LIMITS.bound * pot * (1 + 1e-9) ? value : null, bound, missing, unread };
 }
 
 /** The two values summed over `flops`, as `saidValue`. */
