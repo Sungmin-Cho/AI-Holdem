@@ -297,6 +297,7 @@ export function symmetrizeS(model, out) {
  *   leaves()                  end-state, fold and forced-fold values into T, Ts and out
  *   update(t)                 backward pass of iteration t: regrets, strategy sums, sigma; values to the previous edge
  *   measure()                 backward pass of the best response under the average strategy (values T, excess B)
+ *   nodeLosses()              after the last measure(): per node, what its decision alone loses against the best action per class
  */
 export function createPart(shared, unitIndex) {
   const {
@@ -1208,6 +1209,32 @@ export function createPart(shared, unitIndex) {
     releaseContractions();
   }
 
+  /**
+   * (#626) Per node of this part, over its classes: the seat's own reach times what the best action is worth above the average
+   * strategy's mix of them, everything else by the average strategy (big blinds; lab-view.js divides it by the node's reach).
+   * Read from what the last measure() leaves: T is settled and holds the values under the average strategy, later own decisions too
+   * (what the best response makes of those is in B alone).
+   */
+  function nodeLosses(bb) {
+    const out = new Float64Array(preparedNodes.length);
+    preparedNodes.forEach(({ A, le0, prevRow }, k) => {
+      let lost = 0;
+      for (let c = 0; c < C; c += 1) {
+        let v = 0;
+        let best = -Infinity;
+        for (let i = 0; i < A; i += 1) {
+          const x = (le0 + i) * C + c;
+          v += average[x] * T[x];
+          if (T[x] > best) best = T[x];
+        }
+        // (the mix of equal values may round above them)
+        if (best > v) lost += own[prevRow * C + c] * (best - v);
+      }
+      out[k] = lost / bb;
+    });
+    return out;
+  }
+
   /** The counts that size this part's typed arrays (footprint.js partBytes); the caches as they stand. */
   const footprint = () => ({
     edges: tree.edges,
@@ -1241,7 +1268,7 @@ export function createPart(shared, unitIndex) {
   return {
     unitIndex, isRoot, L, I, edgeList, nodeList, preparedNodes, outSize, usage,
     R, S, sigma, average, own, mass, T, Ts, B, out, outB, nodeOutputs,
-    forward, inputsFor, leaves, update, refreshAverage, measure, addSlots, footprint, bytes, clipStats,
+    forward, inputsFor, leaves, update, refreshAverage, measure, nodeLosses, addSlots, footprint, bytes, clipStats,
     // (tests, O16) the ICM contraction of a two-seat flop end after a fold, with its cache
     contractShare,
   };

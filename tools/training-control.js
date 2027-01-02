@@ -689,7 +689,8 @@ function removeQueuedAnnotation(auth, evaluationId, field) {
   if (Object.keys(queued).length === 0) delete auth.annotationQueue[evaluationId];
 }
 
-function reconcileAnnotationQueueUnlocked(sessionDir, auth) {
+// `except`: items the annotation flush holds back (#504). Whether their files can be restored is asked when they may go.
+function reconcileAnnotationQueueUnlocked(sessionDir, auth, { except = [] } = {}) {
   if (!auth) return {
     reconstructed: 0, responseLost: 0, stale: 0, dropped: 0, notices: [],
   };
@@ -702,6 +703,7 @@ function reconcileAnnotationQueueUnlocked(sessionDir, auth) {
   let dropped = 0;
   const notices = [];
   for (const [evaluationId, fields] of Object.entries(auth.annotationQueue ?? {})) {
+    if (except.includes(evaluationId)) continue;
     const item = auth.items?.[evaluationId];
     for (const [field, queued] of Object.entries(fields ?? {})) {
       if (queued?.published) continue;
@@ -2007,10 +2009,10 @@ export function createTrainingControl({ storeDir, io } = {}) {
     });
   }
 
-  async function reconcileAnnotationQueue(sessionDir) {
+  async function reconcileAnnotationQueue(sessionDir, { except = [] } = {}) {
     return withLock(sessionDir, () => {
       const auth = loadAuthorityUnlocked(sessionDir);
-      return reconcileAnnotationQueueUnlocked(sessionDir, auth);
+      return reconcileAnnotationQueueUnlocked(sessionDir, auth, { except });
     });
   }
 
