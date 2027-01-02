@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { independentModel, jointModel, orderRowsOf } from '../training/preflop-solver/model.js';
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
+import { buildTree } from '../training/preflop-solver/tree.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
 import {
   BASE_BYTES, estimatePreflopBytes, modelBytes, preflopEstimator,
@@ -399,7 +400,7 @@ test('O18 runner: the admission lets go of the model\'s ordering rows once the s
 // estimate does not change with ICM.
 const CHIP_ESTIMATES = 'c707bd774c6e5ad003366d4d12a69416ad29d7d18074372053f90b8c6ab88d6f';
 
-test('O18: a chip estimate is B2a\'s, byte for byte (estimates, the lab descriptors and the model bytes, pinned)', () => {
+test('O18: a chip estimate is B2a\'s, byte for byte, but for the losses of its nodes (#626) (estimates, the lab descriptors and the model bytes, pinned)', () => {
   const eqr = buildEqrTable({
     id: 'e', status: 'test', position: 0.1, classes: 5, playByClass: [0, 0.1, -0.1, 0.2, 0.05],
   });
@@ -423,7 +424,15 @@ test('O18: a chip estimate is B2a\'s, byte for byte (estimates, the lab descript
       const model = models[kind]();
       for (const threads of [0, 2, 5]) {
         for (const exact of [false, true]) {
-          out[`${kind} ${stacks} ${ante} eqr ${withEqr} t${threads} exact ${exact}`] = estimatePreflopBytes(spec, tables, descriptorOf(model), { threads, exact });
+          const estimate = estimatePreflopBytes(spec, tables, descriptorOf(model), { threads, exact });
+          const { nodeLosses } = estimate.arrays;
+          assert.equal(nodeLosses, 3 * 8 * buildTree(spec, tables).nodes.length);
+          assert.equal(estimate.total, estimate.phases.result + estimate.resident, 'the result phase is the largest: they are in the total');
+          // without them: the estimate there was
+          delete estimate.arrays.nodeLosses;
+          estimate.phases.result -= nodeLosses;
+          estimate.total = Math.max(estimate.phases.prepare, estimate.phases.decompose + estimate.resident, estimate.phases.run + estimate.resident, estimate.phases.result + estimate.resident);
+          out[`${kind} ${stacks} ${ante} eqr ${withEqr} t${threads} exact ${exact}`] = estimate;
         }
       }
     }
@@ -507,9 +516,12 @@ test('B10 (DESIGN §13.6): a chip lab estimate keeps its bytes; an ICM one is ne
   })));
   assert.equal(cases.length, 16);
   // the totals first: a chip one the same bytes; an ICM one the same but for the loops' areas below seven seats, and above that from seven
+  // (#626: and the losses of its nodes, where the result phase is the largest)
+  const withLosses = ({ total, phases, resident, native = 0, arrays }) => (total === phases.result + resident + native ? arrays.nodeLosses : 0);
   for (const { stacksBb, threads, chip, icm, name } of cases) {
-    assert.equal(chip.total, BEFORE_NATIVE[name('chip')], name('chip'));
-    const before = BEFORE_NATIVE[name('icm')];
+    assert.ok(chip.arrays.nodeLosses > 0 && chip.arrays.nodeLosses === icm.arrays.nodeLosses);
+    assert.equal(chip.total, BEFORE_NATIVE[name('chip')] + withLosses(chip), name('chip'));
+    const before = BEFORE_NATIVE[name('icm')] + withLosses(icm);
     if (stacksBb.length < 7) assert.equal(icm.total, before + (stacksBb.length > 3 ? LOOPS_AREAS[threads] : 0), name('icm'));
     else assert.ok(icm.total > before + LOOPS_AREAS[threads], `${name('icm')}: ${icm.total} against ${before}`);
   }

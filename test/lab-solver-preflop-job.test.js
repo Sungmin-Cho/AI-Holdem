@@ -41,7 +41,7 @@ const STATUS_KEYS = ['elapsedMs', 'iteration', 'maxIterations', 'phase'];
  * The job over a stand-in runner. `steps` how many steps the solve takes (25 iterations each); each waits for the test's
  * `release()`. `onPrepare`, `onStep(n)` and `onResult` run on the clock (`clock.ms`) or throw. `hash` the prepared solve's.
  */
-function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null, threads = 2, made = null, factorsPins = undefined } = {}) {
+function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = () => {}, onResult = () => {}, startError = null, threads = 2, made = null, factorsPins = undefined, nodeLosses = undefined } = {}) {
   const clock = { ms: 1000 };
   const said = [];
   const calls = [];
@@ -67,6 +67,7 @@ function harness({ steps = 3, hash = LAB.hash, onPrepare = () => {}, onStep = ()
     async close() { solver.closed += 1; },
     // (what the solve decomposed, as the runner says it to whoever asked)
     factors: () => made,
+    ...(nodeLosses === undefined ? {} : { nodeLosses }),
   };
   let prepared = null;
   const start = (options) => {
@@ -512,4 +513,80 @@ test('a start with active 1 (a game was running) prepares and iterates on one wo
     if (most !== null) assert.equal(peak, most, 'one worker computes at a time, from the preparation to the end');
     else assert.ok(peak > 1, `the control computes on more than one at once (${peak})`);
   }
+});
+
+test('#626 the losses of the nodes go beside the bytes of the result, as the runner gives them; whatever keeps them from being had costs them alone', async () => {
+  const given = Float64Array.of(0.5, 0, 2.25);
+  const solved = async (nodeLosses) => {
+    const it = harness({ steps: 1, nodeLosses });
+    it.begin();
+    await it.prepare();
+    assert.equal((await it.runOut()).event, 'done');
+    it.ask(7, 'result');
+    const answer = answerTo(it.said, 7);
+    assert.equal(answer.ok, true);
+    assert.equal(sha(answer.result.bytes), sha(encodeResult(RESULT)), 'the same bytes, whatever comes with them');
+    return answer.result;
+  };
+  const whole = await solved(async () => given);
+  assert.deepEqual(Object.keys(whole), ['bytes', 'nodeLosses']);
+  assert.deepEqual(whole.nodeLosses, given);
+  // the deadline is the result's: the losses are asked for after the last look at it, and whatever they take fails nothing
+  const late = harness({ steps: 1, nodeLosses: async () => { late.clock.ms += 120_000; return given; } });
+  late.begin();
+  await late.prepare();
+  assert.equal((await late.runOut()).event, 'done', 'past the deadline of a minute once the result was made in time');
+  late.ask(7, 'result');
+  assert.deepEqual(answerTo(late.said, 7).result.nodeLosses, given);
+  for (const [name, none] of Object.entries({
+    'the runner has none': async () => null, 'refused later': async () => { throw new RangeError('Array buffer allocation failed'); }, 'refused at once': () => { throw new Error('no'); }, 'a runner that knows of none': undefined,
+  })) assert.deepEqual(Object.keys(await solved(none)), ['bytes'], name);
+});
+
+test('#626 a real two-seat solve in this thread gives the losses of its nodes with its bytes', async () => {
+  const said = [];
+  const job = createPreflopJob({ post: (message) => said.push(structuredClone(message)), createWorker: fakeWorkerFactory() });
+  job.handle({ id: 1, type: 'preflopStart', request: { ...REQUEST, gainTarget: 0.009 }, specHash: LAB.hash, tables: { pair: { bytes: PAIR, sha256: PINS.pair } }, deadlineMs: 60_000, workers: 2, active: 2, maxBytes: 2 ** 31 });
+  for (let k = 0; k < 20_000 && !said.some((message) => message.event === 'done' || message.event === 'failed'); k += 1) await sleep(1);
+  job.handle({ id: 2, type: 'result' });
+  const { bytes, nodeLosses } = answerTo(said, 2).result;
+  const model = jointModel(2, { pair: pairSource(openAllin2(PAIR, PINS.pair)) }, { pair: PINS.pair });
+  const alone = createPreflopSolver(LAB.spec, LAB.tables, model);
+  while (!alone.step(25).done);
+  assert.equal(sha(bytes), sha(encodeResult(alone.result())));
+  assert.deepEqual(nodeLosses, alone.nodeLosses());
+  assert.equal(nodeLosses.length, decodeResult(bytes).nodes.length);
+});
+
+test('#626 losses that do not come are waited for 5 seconds: the solve is then done without them, and its solver is closed; the wait goes with an answer or a refusal', async (t) => {
+  const real = { set: globalThis.setTimeout, clear: globalThis.clearTimeout };
+  const waits = [];
+  // (the timers of more than a second are the job's: they are held until the test lets them go)
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...given) => {
+    if (!(ms > 1000)) return real.set(run, ms, ...given);
+    const wait = { ms, go: () => run(...given), cleared: false };
+    waits.push(wait);
+    return wait;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (timer) => { if (waits.includes(timer)) timer.cleared = true; else real.clear(timer); });
+  const begun = async (nodeLosses) => { const it = harness({ steps: 1, nodeLosses }); it.begin(); await it.prepare(); return it; };
+  const it = await begun(() => new Promise(() => {}));
+  await it.release();
+  for (let k = 0; k < 400 && waits.length === 0; k += 1) await sleep(1);
+  assert.deepEqual(waits.map(({ ms }) => ms), [5000]);
+  // a notice heard meanwhile is for a solve that has stopped: how it ran is told as it was
+  it.job.handle({ type: 'threads', active: 1 });
+  await sleep(5);
+  assert.ok(!it.said.some((message) => message.event === 'done'), 'not before');
+  waits[0].go();
+  await it.until((message) => message.event === 'done');
+  assert.equal(it.solver.closed, 1);
+  it.ask(7, 'result');
+  assert.deepEqual(Object.keys(answerTo(it.said, 7).result), ['bytes']);
+  assert.equal((await it.until((message) => message.event === 'measured')).active, 2);
+  for (const nodeLosses of [async () => Float64Array.of(1), async () => { throw new Error('no'); }, () => { throw new Error('no'); }]) {
+    const other = await begun(nodeLosses);
+    assert.equal((await other.runOut()).event, 'done');
+  }
+  assert.deepEqual(waits.map(({ ms, cleared }) => [ms, cleared]), Array(4).fill([5000, true]), 'no timer is left');
 });

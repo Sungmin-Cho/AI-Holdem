@@ -157,6 +157,9 @@ export function createHolder(shared, units, { bb }) {
         }
         return { seq, kind, iteration, units: answers };
       }
+      // (#626) what each node's decision alone loses, asked for once the solve has stopped and its result was given, or never: of the
+      // best-response pass before the result, whose values nothing has changed since
+      if (kind === 'nodeLosses') return { seq, kind, iteration, units: units.map((u) => ({ unit: u, nodeLoss: parts.get(u).nodeLosses(bb) })) };
       const byUnit = new Map(request.units.map((x) => [x.unit, x.inputs]));
       for (const u of units) {
         const p = parts.get(u);

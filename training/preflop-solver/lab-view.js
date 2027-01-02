@@ -139,6 +139,26 @@ export function summaryOf(result, request) {
   };
 }
 
+/** The smallest reach a loss is divided by: the smallest normal double, so never by 0 nor by a subnormal one (#626). */
+export const MIN_REACH = 2 ** -1022;
+
+/** Whether `losses` is a loss for each of `nodes` nodes, as gatherLosses gives them: doubles, finite and none below 0 (#626). */
+export const nodeLossesOk = (losses, nodes) => losses instanceof Float64Array && losses.length === nodes && losses.every((loss) => loss >= 0 && loss < Infinity);
+
+/** The probability that a hand comes to that node under the result's strategy: over its classes, own reach times the others' (#626). */
+export function reachOf(result, index) {
+  const C = HAND_CLASSES.length;
+  let reach = 0;
+  for (let at = index * C; at < (index + 1) * C; at += 1) reach += result.ownReach[at] * result.cfMass[at];
+  return reach;
+}
+
+/** What a hand that comes to the node loses there by the average strategy's mix (#626), or null where no average can be had. */
+function lossAt(sum, reach) {
+  const loss = reach >= MIN_REACH ? sum / reach : null;
+  return Number.isFinite(loss) ? loss : null;
+}
+
 const NAMED = Object.freeze({ f: '폴드', c: '콜', k: '체크', l: '림프', a: '올인' });
 /** The words for an action code of the tree: f c k l a, or r<chips> (a raise to that many chips). */
 export function actionLabel(code) {
@@ -152,9 +172,11 @@ export function actionLabel(code) {
  * One decision node of a checked result: who acts and after what, its actions (with the node each leads to, or null for an
  * end), and per hand class its range mass there (own reach × counterfactual mass), its strategy and its conditional EV
  * (class value / counterfactual mass, BB; null where the mass is 0). Throws a RangeError for an index outside the tree. With `endOf` (solved-ends.js
- * resultEnds, #498 PR-C3) each action says the flop end it leads to besides, `end`, or null.
+ * resultEnds, #498 PR-C3) each action says the flop end it leads to besides, `end`, or null. With `nodeLosses` (solver.js
+ * gatherLosses, #626) the node says besides how likely it is come to, `reach`, and what a hand that comes there would gain were this
+ * decision alone changed to the best action per class, `loss` (the unit of the values), or null where no average can be had.
  */
-export function nodeOf(result, index, seats, { endOf = null } = {}) {
+export function nodeOf(result, index, seats, { endOf = null, nodeLosses = null } = {}) {
   if (!Number.isInteger(index) || index < 0 || index >= result.nodes.length) throw new RangeError('no such node');
   const C = HAND_CLASSES.length;
   const node = result.nodes[index];
@@ -174,5 +196,7 @@ export function nodeOf(result, index, seats, { endOf = null } = {}) {
       value: cf > 0 ? result.classValue[at] / cf : null,
     };
   });
-  return { index, seat: node.seat, position: positionsOf(seats)[node.seat], history: node.history, actions, classes };
+  const reach = nodeLosses === null ? null : reachOf(result, index);
+  return { index, seat: node.seat, position: positionsOf(seats)[node.seat], history: node.history, actions, classes,
+    ...(nodeLosses === null ? {} : { reach, loss: lossAt(nodeLosses[index], reach) }) };
 }
