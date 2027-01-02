@@ -166,20 +166,9 @@ test('#648 a momentary Windows refusal is read again, and never loosens what the
   try { assert.throws(verify,{code:'ASSISTANCE_INVALID'},`a state.json missing for a moment is read again (${method})`); }
   finally { injected.restore(); }
  }
- // A writer between taking the old file away and naming the new one: only its staging file stands there.
- const staging=`${h.state}.4242.tmp`,lstat=fs.lstatSync;
- let looks=0;
- const mock=t.mock.method(fs,'lstatSync',(file,...rest)=>{
-  if(file===h.state&&++looks===1)fs.renameSync(h.state,staging);
-  if(file===h.state&&looks===2)fs.renameSync(staging,h.state);
-  return lstat(file,...rest);
- });
- try { assert.throws(verify,{code:'ASSISTANCE_INVALID'},'a state.json that is being written is read again'); }
- finally { mock.mock.restore(); }
- assert.equal(looks,2);
 });
 
-test('#648 a proof file that is really not there is read once',async t=>{
+test('#648 a proof file that is really not there costs no wait',async t=>{
  const h=await hintedHand(t);
  const empty=path.join(h.f.dir,'no-such-session');
  fs.mkdirSync(empty);
@@ -188,11 +177,13 @@ test('#648 a proof file that is really not there is read once',async t=>{
   if(String(file).startsWith(empty+path.sep))looks.push(path.relative(empty,String(file)));
   return lstat(file,...rest);
  });
+ const wait=t.mock.method(Atomics,'wait');
  const {assistance,...undeclared}=h.evaluation;
  try { assert.equal(verifyEvaluationAssistance(empty,undeclared,h.handNo,h.f.epoch),undefined); }
  finally { mock.mock.restore(); }
- // state.json once; the hand record's directory is not there, so its walk ends at that directory.
- assert.deepEqual(looks,['state.json','hands']);
+ assert.equal(wait.mock.callCount(),0);
+ // Each is read again at once, and no more often than the bound (the hand record's walk ends at its directory).
+ assert.deepEqual(looks,[...Array(REPLACED_READ_TRIES).fill('state.json'),...Array(REPLACED_READ_TRIES).fill('hands')]);
 });
 
 test('#648 a refused solve leaves the code of what could not be read on the pending decision',async t=>{
@@ -207,7 +198,7 @@ test('#648 a refused solve leaves the code of what could not be read on the pend
  } finally { injected.restore(); }
  const pending=tc.loadAuthority(h.f.dir).pending[decisionId];
  assert.deepEqual([pending.reason,pending.causeCode,pending.adapterId],['ASSISTANCE_INVALID','UNSAFE_PATH','fixture-solver']);
- assert.equal(JSON.stringify(pending).includes(h.f.dir),false,'no path in the record');
+ assert.deepEqual(Object.keys(pending).sort(),['adapterId','attempts','causeCode','handNo','lastTriedAt','reason'],'codes only: no path, no content');
  // A later attempt that fails otherwise does not keep the old cause.
  await tc.recordPending(h.f.dir,decisionId,{handNo:h.handNo,reason:'SOLVE_FAILED',adapterId:'fixture-solver',gameEpoch:h.f.epoch,owner:h.owner});
  assert.equal('causeCode' in tc.loadAuthority(h.f.dir).pending[decisionId],false);

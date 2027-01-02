@@ -364,35 +364,23 @@ export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
 // A proof read taken while the game goes on (#648): the engine's own processes replace state.json and the hand records
 // by rename, so one read can meet the replacement — the file looked at is not the one opened, or the one opened has
 // lost its name (UNSAFE_PATH); on Windows the name can also be missing or held for a moment (ENOENT, EPERM, EACCES,
-// EBUSY). Such a read is taken again from the start, every check with it: at most REPLACED_READ_TRIES reads with
-// REPLACED_READ_WAIT_MS between them (8 ms of waiting; Windows may stretch a wait to a timer tick). What still fails
-// on the last read is thrown as `openContained` threw it: a link or a hard link stays refused. A file that is really
-// not there (its directory lists neither it nor a writer's staging file for it) is read once and costs no wait.
+// EBUSY). Such a read is taken again from the start, every check with it, at most REPLACED_READ_TRIES reads in all.
+// What still fails on the last one is thrown as `openContained` threw it: a link or a hard link stays refused, and a
+// file that is not there stays absent. Between reads it waits REPLACED_READ_WAIT_MS (8 ms in all; Windows may stretch a
+// wait to a timer tick), except after ENOENT: a file that is really not there must cost no time, so a name missing for
+// longer than these reads take is read as absent.
 export const REPLACED_READ_TRIES = 5;
 const REPLACED_READ_WAIT_MS = 2;
 const REPLACED_READ_CODES = new Set(['UNSAFE_PATH', 'ENOENT', 'EPERM', 'EACCES', 'EBUSY']);
 const replacedReadWait = new Int32Array(new SharedArrayBuffer(4));
-
-// Whether a name that just read as missing is being written: the directory lists it again, or lists the file a writer
-// renames onto it (`<name>.<pid>.tmp`, engine/state.js writeJsonAtomic).
-function beingReplaced(filePath) {
-  const name = path.basename(filePath);
-  try {
-    return fs.readdirSync(path.dirname(filePath))
-      .some((entry) => entry === name || (entry.startsWith(`${name}.`) && entry.endsWith('.tmp')));
-  } catch {
-    return false;
-  }
-}
 
 export function openContainedSettled(root, segments, options) {
   for (let tries = 1; ; tries += 1) {
     try {
       return openContained(root, segments, options);
     } catch (error) {
-      if (tries >= REPLACED_READ_TRIES || !REPLACED_READ_CODES.has(error?.code)
-        || (error.code === 'ENOENT' && !beingReplaced(path.join(root, ...segments)))) throw error;
-      Atomics.wait(replacedReadWait, 0, 0, REPLACED_READ_WAIT_MS);
+      if (tries >= REPLACED_READ_TRIES || !REPLACED_READ_CODES.has(error?.code)) throw error;
+      if (error.code !== 'ENOENT') Atomics.wait(replacedReadWait, 0, 0, REPLACED_READ_WAIT_MS);
     }
   }
 }

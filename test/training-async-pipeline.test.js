@@ -2360,7 +2360,7 @@ function solveDiagnostics(gameDir, solveCalls) {
   const attempt = (read) => { try { return read(); } catch (error) { return `unreadable: ${error.code ?? error.message}`; } };
   return JSON.stringify({
     solveCalls,
-    pending: attempt(() => createTrainingControl().loadAuthority(gameDir)?.pending),
+    pending: attempt(() => createTrainingControl().loadAuthority(gameDir)?.pending ?? null),
     solveTasks: attempt(() => Object.keys(createTrainingControl().loadAuthority(gameDir)?.solveTasks ?? {})),
     halt: attempt(() => readJson(path.join(gameDir, 'loop-state.json')).halt ?? null),
     deferred: attempt(() => readJson(path.join(gameDir, 'loop-state.json')).trainingDeferredHands ?? null),
@@ -3040,8 +3040,10 @@ test('an accepted solve runs its hand once more so the solved decision gets expl
     .catch((error) => assert.fail(`${error.message}: ${solveDiagnostics(gameDir, solveCalls)}`));
   running.catch((error) => { runError = error.code ?? error.message; });
   await new Promise((resolve) => setImmediate(resolve));
-  // playUntil also returns on a halted or ended run, before any solve.
-  assert.ok(solveCalls.length >= 1, `the game ended before any solve (run error: ${runError}): ${solveDiagnostics(gameDir, solveCalls)}`);
+  // playUntil also returns on a halted or ended run: say so before waiting for the solve.
+  assert.deepEqual([readJson(path.join(gameDir, 'loop-state.json')).halt ?? null, runError], [null, null],
+    `the game halted or its run ended: ${solveDiagnostics(gameDir, solveCalls)}`);
+  assert.ok(solveCalls.length >= 1, `no solve was called: ${solveDiagnostics(gameDir, solveCalls)}`);
   const decisionId = solveCalls[0];
   const solved = await waitFor(() => authorityItems(gameDir).find((item) => item.decisionId === decisionId), 'the solve was not accepted', 15_000)
     .catch((error) => assert.fail(`${error.message}: ${solveDiagnostics(gameDir, solveCalls)}`));
