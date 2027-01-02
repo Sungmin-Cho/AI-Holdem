@@ -118,7 +118,8 @@ test('#648 a linked proof file stays refused however often it is read',async t=>
  const h=await hintedHand(t),tc=createTrainingControl();
  for(const target of [h.state,h.archive]) {
   const real=`${target}.real`,saved=fs.readFileSync(target);
-  for(const link of ['symlink','hard link']) {
+  // A file symlink needs a privilege on Windows (test/training-store.test.js skips its symlink fixtures there).
+  for(const link of process.platform==='win32'?['hard link']:['symlink','hard link']) {
    h.forget();
    fs.writeFileSync(real,saved);fs.rmSync(target);
    if(link==='symlink')fs.symlinkSync(real,target);else fs.linkSync(real,target);
@@ -131,19 +132,27 @@ test('#648 a linked proof file stays refused however often it is read',async t=>
 
 test('#648 a momentary Windows refusal is read again, and never loosens what the proof asks',async t=>{
  const h=await hintedHand(t),tc=createTrainingControl();
- const open=fs.openSync;
- const refuseOnce=(target,code)=>{
-  let left=1;
-  const mock=t.mock.method(fs,'openSync',(file,...rest)=>{
-   if(file===target&&left-->0)throw Object.assign(new Error(code),{code});
-   return open(file,...rest);
+ // `lstat` and `open` are the two calls of a read that can be refused; `times` 0 only counts them.
+ const refuse=(method,target,code,times=1)=>{
+  const real=fs[method],seen={calls:0};
+  const mock=t.mock.method(fs,method,(file,...rest)=>{
+   if(file===target&&++seen.calls<=times)throw Object.assign(new Error(code),{code});
+   return real(file,...rest);
   });
-  return ()=>mock.mock.restore();
+  return {seen,restore:()=>mock.mock.restore()};
  };
- for(const target of [h.state,h.archive])for(const code of ['ENOENT','EPERM','EACCES','EBUSY']) {
-  h.forget();
-  const restore=refuseOnce(target,code);
-  try { assert.equal((await h.accept(tc)).accepted.length,1,`${path.basename(target)} ${code}`); } finally { restore(); }
+ const moment=[['lstatSync','ENOENT'],['openSync','ENOENT'],['openSync','EPERM'],['openSync','EACCES'],['openSync','EBUSY']];
+ for(const target of [h.state,h.archive])for(const [method,code] of moment) {
+  const name=`${path.basename(target)} ${method} ${code}`;
+  const accepted=async times=>{
+   h.forget();
+   const injected=refuse(method,target,code,times);
+   try { assert.equal((await h.accept(tc)).accepted.length,1,name); } finally { injected.restore(); }
+   return injected.seen.calls;
+  };
+  // Read again where it was refused: one call more, not a fallback (an archived hand also stands in state.json).
+  const plain=await accepted(0);
+  assert.equal(await accepted(1),plain+1,name);
  }
  // The state alone says this game carries the hint contract: read as absent, the undeclared hand would pass.
  const record=JSON.parse(fs.readFileSync(h.archive,'utf8'));
@@ -152,8 +161,38 @@ test('#648 a momentary Windows refusal is read again, and never loosens what the
  const {assistance,...undeclared}=h.evaluation;
  const verify=()=>verifyEvaluationAssistance(h.f.dir,undeclared,h.handNo,h.f.epoch);
  assert.throws(verify,{code:'ASSISTANCE_INVALID'});
- const restore=refuseOnce(h.state,'ENOENT');
- try { assert.throws(verify,{code:'ASSISTANCE_INVALID'},'a state.json missing for a moment is read again'); } finally { restore(); }
+ for(const method of ['lstatSync','openSync']) {
+  const injected=refuse(method,h.state,'ENOENT');
+  try { assert.throws(verify,{code:'ASSISTANCE_INVALID'},`a state.json missing for a moment is read again (${method})`); }
+  finally { injected.restore(); }
+ }
+ // A writer between taking the old file away and naming the new one: only its staging file stands there.
+ const staging=`${h.state}.4242.tmp`,lstat=fs.lstatSync;
+ let looks=0;
+ const mock=t.mock.method(fs,'lstatSync',(file,...rest)=>{
+  if(file===h.state&&++looks===1)fs.renameSync(h.state,staging);
+  if(file===h.state&&looks===2)fs.renameSync(staging,h.state);
+  return lstat(file,...rest);
+ });
+ try { assert.throws(verify,{code:'ASSISTANCE_INVALID'},'a state.json that is being written is read again'); }
+ finally { mock.mock.restore(); }
+ assert.equal(looks,2);
+});
+
+test('#648 a proof file that is really not there is read once',async t=>{
+ const h=await hintedHand(t);
+ const empty=path.join(h.f.dir,'no-such-session');
+ fs.mkdirSync(empty);
+ const lstat=fs.lstatSync,looks=[];
+ const mock=t.mock.method(fs,'lstatSync',(file,...rest)=>{
+  if(String(file).startsWith(empty+path.sep))looks.push(path.relative(empty,String(file)));
+  return lstat(file,...rest);
+ });
+ const {assistance,...undeclared}=h.evaluation;
+ try { assert.equal(verifyEvaluationAssistance(empty,undeclared,h.handNo,h.f.epoch),undefined); }
+ finally { mock.mock.restore(); }
+ // state.json once; the hand record's directory is not there, so its walk ends at that directory.
+ assert.deepEqual(looks,['state.json','hands']);
 });
 
 test('#648 a refused solve leaves the code of what could not be read on the pending decision',async t=>{

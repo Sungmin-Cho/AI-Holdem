@@ -3035,9 +3035,13 @@ test('an accepted solve runs its hand once more so the solved decision gets expl
   t.after(() => loop.requestStop().catch(() => {}));
   await loop.bootstrap({ ai: 1, mode: 'cash-training', stackBb: 100, blinds: '50/100', hands: 5, opponentRuntime: 'policy' });
   putUserOnTheButton(gameDir);
-  await playUntil(loop, gameDir, { until: () => solveCalls.length >= 1, timeoutMs: 40_000 });
-  // playUntil also returns on a halted loop, before any solve.
-  assert.ok(solveCalls.length >= 1, `the game halted before any solve: ${solveDiagnostics(gameDir, solveCalls)}`);
+  let runError = null;
+  const { running } = await playUntil(loop, gameDir, { until: () => solveCalls.length >= 1, timeoutMs: 40_000, observeRun: true })
+    .catch((error) => assert.fail(`${error.message}: ${solveDiagnostics(gameDir, solveCalls)}`));
+  running.catch((error) => { runError = error.code ?? error.message; });
+  await new Promise((resolve) => setImmediate(resolve));
+  // playUntil also returns on a halted or ended run, before any solve.
+  assert.ok(solveCalls.length >= 1, `the game ended before any solve (run error: ${runError}): ${solveDiagnostics(gameDir, solveCalls)}`);
   const decisionId = solveCalls[0];
   const solved = await waitFor(() => authorityItems(gameDir).find((item) => item.decisionId === decisionId), 'the solve was not accepted', 15_000)
     .catch((error) => assert.fail(`${error.message}: ${solveDiagnostics(gameDir, solveCalls)}`));
