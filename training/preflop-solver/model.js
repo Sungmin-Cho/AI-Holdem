@@ -352,7 +352,10 @@ const ORDER_ROWS = new WeakMap();
 export const orderRowsOf = (model) => ORDER_ROWS.get(model) ?? null;
 /** Let go of a model's ordering rows (a solve that keeps no exact mode, once it is prepared). */
 export const releaseOrderRows = (model) => { ORDER_ROWS.delete(model); };
-/** Gives the memory of a model's ordering rows back (#581) and lets go of them, when they are OrderingRows; others stay as they are. */
+/**
+ * Gives the memory of a model's ordering rows back (#581) and lets go of them, when they are OrderingRows; others stay as they are. Such
+ * rows are one solve's: no other solve of that model can be prepared afterwards, and one that reads them still would fail.
+ */
 export function giveBackOrderRows(model) {
   const rows = orderRowsOf(model);
   if (!(rows instanceof OrderingRows)) return;

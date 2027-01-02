@@ -549,7 +549,7 @@ test('B10 (DESIGN §13.6): a chip lab estimate keeps its bytes; an ICM one of fo
   }
   // then what the ICM ones add: their workers' native bytes, to the result phase (the run phase is part of it); a chip one has none
   const { ICM_WORKER_NATIVE } = footprint;
-  assert.deepEqual(ICM_WORKER_NATIVE, { 5: 0.65, 6: 0.65, 7: 0.95, 8: 0.95, 9: 0.95 });
+  assert.deepEqual(ICM_WORKER_NATIVE, { 5: 0.3, 6: 0.3, 7: 0.95, 8: 0.95, 9: 0.95 });
   for (const { stacksBb, chip, icm, name } of cases) {
     assert.equal('native' in chip, false, `${name('chip')}: no native bytes`);
     assert.equal('loops' in chip.arrays, false, `${name('chip')}: no working areas`);

@@ -48,11 +48,12 @@ export const ICM_HEADER = Object.freeze({ base: 512, perKey: 128 });
 // of one request (nine seats of 100BB, ante 100%, sng-50-30-20, five threads) took 2422 to 3393 MiB. A chip solve's workers take less
 // (they reuse what the model's build let go of). The shares are multiples of 0.05 with which every run measured is within 1.7 / 1.15
 // of its estimate (DESIGN §12.5). Seven to nine seats need 0.9432 at most (that request with its factors kept; without, 0.7818):
-// 0.95. Six seats need 0.0809, and got a share of their own after it was seen what 0.95 does to them (the coordinator's ruling): on a
-// 6 GiB host eight games of six seats of 60 to 100BB would have got fewer threads than before. 0.65, the share seven to nine seats
-// had before, leaves room for what was measured seldom. Four seats stay within it without a share (1.18 of the estimate at most).
-// Measured on macOS only; elsewhere it may be less.
-export const ICM_WORKER_NATIVE = Object.freeze({ 5: 0.65, 6: 0.65, 7: 0.95, 8: 0.95, 9: 0.95 });
+// 0.95. Five and six seats need 0.0809 at most and have a share of their own, 0.3, set after it was seen what a larger one does to them
+// (the coordinator's rulings): with 0.95, and still with 0.65, hosts of some 6 to 8.5 GiB would have solved six seats on fewer threads
+// than before #581. With these shares no game is refused that was not, and of nine seats alone a host with sixteen threads or more gets
+// one or two fewer, where its memory was counted too low before. Four seats stay within it without a share (1.18 of the estimate at
+// most). Measured on macOS only; elsewhere it may be less.
+export const ICM_WORKER_NATIVE = Object.freeze({ 5: 0.3, 6: 0.3, 7: 0.95, 8: 0.95, 9: 0.95 });
 
 /** The bytes of a part's typed arrays from its footprint counts (kernel.js createPart footprint). */
 export function partBytes(fp, C, r) {
@@ -285,8 +286,9 @@ function estimateOf(spec, tables, descriptor, {
   const icmFactorBytes = lowrank && icm && families.orders ? ICM_FAMILY_MATRICES * 8 * C * C * r + ICM_FAMILY_VALUES * 8 * C * r : 0;
   const factorBytes = lowrank
     ? ((families.S ? 1 : 0) + 2 * (families.Q ? 1 : 0)) * 8 * C * C * r + ((families.S ? 1 : 0) + (families.Q ? 1 : 0)) * 8 * C * r + icmFactorBytes : 0;
-  // (ICM, #581) the lab's model of the tables, unless the solve is exact, whose kernel reads the rows to the end
-  const givenBack = kind === 'independent' && icm && descriptor.source === 'tables' && descriptor.triple && !exact;
+  // (ICM, #581; modelBytes reads it for an independent model alone) the lab's model of the tables, unless the solve is exact, whose kernel reads the rows to the end. (A model of P2's snapshot
+  // under the tables' pins, as a test makes one, holds its rows longer than is counted here.)
+  const givenBack = icm && descriptor.source === 'tables' && descriptor.triple && !exact;
   const model = modelBytes(descriptor, { givenBack, given: factorBytes });
   const rowsOnce = model.rows ?? 0;
   // (ICM, #583) what the memory of the loops holds beyond the factors: a working area for this thread and for each worker, and the

@@ -62,20 +62,22 @@ test('the most threads the estimate fits on, from those there are down to one, o
 });
 
 // (#581) The shares of the workers' bytes change between four and five seats and between six and seven (footprint.js ICM_WORKER_NATIVE).
-// Each of these games fits on another number of threads with the share of the seats beside it, and none on fewer than before #581.
-test('a prize-money game where the share changes fits on the threads it was given, and on no fewer than before the change', () => {
-  for (const [seats, bb, anteBbPercent, gib, before, threads] of [
-    [5, 100, 100, 4, 3, 8], // without a share 10, with seven seats' 6
-    [6, 100, 100, 6, 6, 7], // 10, 5
-    [6, 80, 0, 6, 8, 8], // 10, 6
-    [7, 25, 0, 4, 2, 8], // with six seats' share 10
-    [7, 40, 0, 4, 1, 6], // 8
-    [9, 100, 100, 8, 0, 2], // 3; refused before
+// Each of the first four games fits on another number of threads with the share of the seats beside it. The next two would have got
+// fewer threads than before #581 with a share of 0.65, and the last does: its memory was counted too low before (accepted).
+test('a prize-money game where the share changes fits on the threads it was given; six seats get no fewer than before, nine one fewer of sixteen', () => {
+  for (const [seats, bb, anteBbPercent, gib, most, before, threads] of [
+    [4, 100, 100, 2.25, 10, 0, 7], // with five seats' share 5
+    [5, 100, 0, 3, 10, 0, 6], // without one 9, with seven seats' 3
+    [6, 60, 100, 4, 10, 0, 5], // 9, 2
+    [7, 40, 0, 4, 10, 1, 6], // with six seats' share 10
+    [6, 100, 100, 6.75, 10, 10, 10], // with 0.65 9
+    [6, 100, 100, 8, 16, 16, 16], // 13
+    [9, 100, 100, 15.75, 16, 16, 15],
   ]) {
-    const question = questionOf({ seats, stacksBb: Array(seats).fill(bb), anteBbPercent, payouts: 'sng-50-30-20' }, { most: 10, limit: solverMemory(gib * 1024 ** 3) });
+    const question = questionOf({ seats, stacksBb: Array(seats).fill(bb), anteBbPercent, payouts: 'sng-50-30-20' }, { most, limit: solverMemory(gib * 1024 ** 3) });
     const said = admitPreflop(question);
-    assert.equal(said.threads, threads, `${seats} seats of ${bb}BB, ante ${anteBbPercent}%, on ${gib} GiB`);
-    assert.ok(said.threads >= before);
+    assert.equal(said.threads, threads, `${seats} seats of ${bb}BB, ante ${anteBbPercent}%, ${gib} GiB, ${most} threads`);
+    assert.ok(said.threads >= before || seats === 9);
   }
 });
 

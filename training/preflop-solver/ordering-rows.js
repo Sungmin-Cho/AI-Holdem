@@ -2,10 +2,11 @@
 // (a, b, c) of the hand classes the 13 weak orderings' weights and the row's scale, the numbers of P2's model (pf-model.js
 // buildIndependentModel and its snapshot) to the bit, made once and not twice.
 //
-// They are some 290 MB that nothing reads once a solve is prepared. Memory an array lets go of is the process's for as long as it
-// runs (macOS keeps the block, and little of what comes later fits in it), so these arrays are on resizable buffers: giveBack()
-// shrinks them to nothing, and the system has the memory at once, whenever the next collection is. Every reader goes through the one
-// OrderingRows, whose arrays are null from then on: a read that comes too late throws, where a shrunk array would give undefined.
+// They are some 290 MB that nothing reads once a solve is prepared (but the exact mode of tests and oracles, which keeps them). Memory an
+// array lets go of is the process's for as long as it runs (macOS keeps the block, and little of what comes later fits in it), so these
+// arrays are on resizable buffers: giveBack() shrinks them to nothing, and the system has the memory at once, whenever the next
+// collection is. Every reader goes through the one OrderingRows, whose arrays are null from then on: a read that comes too late throws,
+// where a shrunk array would give undefined.
 import { ORDERINGS } from '../pushfold/allin-format.js';
 import { invalid } from './errors.js';
 

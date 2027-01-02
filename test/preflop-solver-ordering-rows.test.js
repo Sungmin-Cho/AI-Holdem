@@ -14,7 +14,7 @@ import { decomposeIcm, familyEntry } from '../training/preflop-solver/icm-prep.j
 import { factorsKey, factorsWanted } from '../training/preflop-solver/factors.js';
 import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/solver.js';
 import { encodeResult } from '../training/preflop-solver/result.js';
-import { modelBytes } from '../training/preflop-solver/footprint.js';
+import { estimatePreflopBytes, modelBytes } from '../training/preflop-solver/footprint.js';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
 import { createPreflopWorkerSolver, defaultCreateWorker, startPreflopSolve } from '../tools/lab-solver-preflop.js';
 import { modelOf } from '../tools/lab-solver-preflop-job.js';
@@ -75,9 +75,11 @@ test('the lab\'s model in prize money holds such rows, the same as P2\'s over al
   const strict = WEAK_ORDERINGS.map((ranks) => (new Set(ranks).size === 3 ? [0, 1, 2].map((rank) => ranks.indexOf(rank)) : null));
   const prob = new Array(ORDERINGS).fill(0);
   const drawn = [0, 0, 0];
+  let asked = 0;
   const tripleTable = {
     samples: 1000,
     lookup(a, b, c) {
+      asked += 1;
       if (a === b && b === c && a % 7 === 0) return { possible: false, prob };
       drawn[0] = strength[a]; drawn[1] = strength[b]; drawn[2] = strength[c];
       const all = drawn[0] + drawn[1] + drawn[2];
@@ -89,9 +91,12 @@ test('the lab\'s model in prize money holds such rows, the same as P2\'s over al
     },
   };
   const snapshot = modelSnapshot(buildIndependentModel({ pairTable, tripleTable }), true);
-  const model = modelOf(4, { pairTable, tripleTable, pins }, false, true);
+  asked = 0;
+  const model = modelOf(4, { pairTable, tripleTable, pins }, true, true);
+  assert.equal(asked, 169 ** 3, 'each cell of the table is read once: the rows are not made a second time');
   const rows = orderRowsOf(model);
   assert.ok(rows instanceof OrderingRows);
+  assert.ok(model.S.buffer instanceof SharedArrayBuffer, 'the workers read it in place');
   assert.deepEqual([same(rows.probs, snapshot.triple.probs), same(rows.scale, snapshot.triple.scale)], [true, true]);
   const before = independentModel(snapshot, pins, { icm: true });
   assert.deepEqual(Object.keys(model), Object.keys(before));
@@ -201,6 +206,41 @@ test('startPreflopSolve forgets the rows of an exact solve and takes nothing fro
   }
 });
 
+test('an exact solve keeps the rows of its model when no all-in of its tree reads them', async () => {
+  const two = icmSpec({
+    stacks: [1500, 1700, 1500, 1500], prizes: [5000, 3000, 2000], maxIterations: 30, shape: 'pushfold', cap: 2,
+  });
+  const model = rowsModel(true);
+  const held = orderRowsOf(model);
+  for (const threads of [0, 2]) {
+    const solver = await createPreflopWorkerSolver({ ...two, model, threads, exact: true, createWorker: fakeWorkerFactory() });
+    await solver.close();
+    assert.ok(orderRowsOf(model) === held && held.probs.length === C ** 3 * ORDERINGS, `${threads} workers`);
+  }
+});
+
+// total, prepare, decompose, run, result and what stays resident: of main before #581 (e2dd14ff) for the first three, by threads
+const EXACT = {
+  0: [715234724, 667468584, 435068792, 441014028, 443784832, 271449892],
+  2: [1059229432, 667468584, 724677332, 785008736, 787779540, 271449892],
+};
+const PAIR_ONLY = [142887724, 88251504, 67817610, 122209672, 122431900, 20455824];
+const GIVEN_BACK = [557068872, 522758068, 430329496, 211826815, 214597619, 126739376]; // before: 775656051 in all
+
+test('the estimate of an exact solve, and of a model without the three-seat table, is what it was when no rows were given back', () => {
+  const descriptor = labDescriptor(4, { pair: 114952, triple: 19651352 }, { icm: true });
+  const game = icmSpec({ stacks: [1500, 1700, 1500, 1500], prizes: [5000, 3000, 2000] });
+  const two = icmSpec({
+    stacks: [1500, 1700, 1500, 1500], prizes: [5000, 3000, 2000], shape: 'pushfold', cap: 2,
+  });
+  const said = (input, of, options) => { const { total, phases, resident } = estimatePreflopBytes(input.spec, input.tables, of, options); return [total, ...Object.values(phases), resident]; };
+  assert.deepEqual(said(game, descriptor, { threads: 0, exact: true }), EXACT[0]);
+  assert.deepEqual(said(game, descriptor, { threads: 2, exact: true }), EXACT[2]);
+  assert.deepEqual(said(two, { ...descriptor, triple: false }, { threads: 2 }), PAIR_ONLY);
+  // and the lab's solve of the game counts the rows while it is prepared alone
+  assert.deepEqual(said(game, descriptor, { threads: 2 }), GIVEN_BACK);
+});
+
 test('a worker of a prize-money solve of four seats or more has 8 MB of young heap, one of any other solve what V8 gives it', async () => {
   const chips = resolveSpec({
     schema: 1, seats: 4, stacks: [1500, 1700, 1500, 1500], ante: 100, eqr: 'none', maxIterations: 30, gainTarget: 1e-12,
@@ -217,6 +257,11 @@ test('a worker of a prize-money solve of four seats or more has 8 MB of young he
     await solver.close();
     assert.deepEqual(asked, [{ youngMb }, { youngMb }], name);
   }
+  const asked = [];
+  const fake = fakeWorkerFactory();
+  const exact = await createPreflopWorkerSolver({ ...GAME, model: rowsModel(true), threads: 1, exact: true, createWorker: (options) => { asked.push(options); return fake(); } });
+  await exact.close();
+  assert.deepEqual(asked, [{ youngMb: null }], 'an exact solve');
   const limits = [];
   for (const options of [undefined, { youngMb: null }, { youngMb: 8 }]) {
     const worker = defaultCreateWorker(options);
