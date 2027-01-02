@@ -183,12 +183,15 @@ test('a value is said when what it may be off by is no more than 3% of the start
   assert.deepEqual(said(0.03), { value: 7, bound: 3, missing: 0.03, unread: 0.01 });
   assert.deepEqual([said(0.0301).value, said(0.0301).bound], [null, 0.0301 * 100]);
   assert.deepEqual([said(0.01, 0).value, said(0.01, null).value], [0, null]);
-  // Exactly 3% is no more than 3%, though the mean over the classes lands a hair above it in floats.
+  // Exactly 3% is no more than 3%, here as the mean over three classes comes to it.
   const third = (cls) => [cls, 333_333, null, [9993, 7], [2000, null]];
   const read = nodeValue([1e6, [9993, 7], [third(0), third(1), third(2)]], true);
   const tie = saidValue({ ...read, value: read.value / 1000 }, 200, 5);
-  assert.ok(tie.bound > 0.15 && tie.bound < 0.15 + 1e-12, `the float above the tie: ${tie.bound}`);
+  near(tie.bound, 0.15, 1e-12, 'the tie');
   assert.equal(tie.value, 2);
+  // And where such a mean of floats lands one step above it.
+  const over = saidValue({ value: 2, missing: 0.0007500000000000001, unread: 0 }, 200, 5);
+  assert.deepEqual([over.bound > 0.15, over.value], [true, 2]);
 });
 
 test('two things a hand can be worth are no further apart than the pot and both stacks, or the prizes they are worth', () => {
