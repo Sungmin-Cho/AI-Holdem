@@ -220,13 +220,13 @@ test('the stacks of a tournament of three are the starting stack until one is gi
   page.pick('f-street', 'flop');
   page.pick('f-players', '3');
   page.pick('f-utility', 'icm');
-  assert.deepEqual([page.$('f-three-depth').value, stacks()], ['10', Array(6).fill(10)]);
+  assert.deepEqual([page.$('f-three-depth').value, stacks()], ['5', Array(6).fill(5)]);
   await submit(page);
   const { body, answer } = page.svc.sent('/api/lab/spot').at(-1);
-  assert.deepEqual([body.depth, body.icm.stacks, answer.ok], [10, Array(6).fill(10), true], JSON.stringify(answer).slice(0, 300));
+  assert.deepEqual([body.depth, body.icm.stacks, answer.ok], [5, Array(6).fill(5), true], JSON.stringify(answer).slice(0, 300));
   // A stack that is moved by the page, or picked, takes them along.
-  page.pick('f-three-depth', '5');
-  assert.deepEqual(stacks(), Array(6).fill(5));
+  page.pick('f-three-depth', '10');
+  assert.deepEqual(stacks(), Array(6).fill(10));
   page.pick('f-street', 'river');
   page.pick('f-three-depth', '200');
   page.pick('f-street', 'flop');
