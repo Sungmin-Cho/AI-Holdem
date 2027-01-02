@@ -2,6 +2,12 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {createOwnedTempDir} from './helpers/owned-fixtures.mjs';
+import {startHand} from '../engine/hand.js';
+import {resolveSessionReference} from '../tools/reference-source.js';
+import {gameEpochOf} from '../publish-contract.js';
 import {hintFixture} from './helpers/hint-fixture.mjs';
 import {evaluateReference} from '../training/reference-evaluator.js';
 import {loadReferenceDataset} from '../tools/preflop-dataset.js';
@@ -67,12 +73,24 @@ function replaceOnOpen(t,target,moment,when) {
  });
  return {seen,restore:()=>mock.mock.restore()};
 }
-/** A finished hinted hand with the reference evaluation of its one user decision. */
-async function hintedHand(t) {
- const f=await hintFixture(t);await f.prepare();
- f.cli('apply','user','fold');while(f.state().hand){const next=f.cli('step').next;f.cli('apply',next.toAct,'fold');}
- const record=f.state().lastHand,s=record.decisions.find(row=>row.actorId==='user');
- const evaluation=evaluateReference(s,loadReferenceDataset(CANONICAL_REFERENCE_SOURCE),{gameEpoch:f.epoch});
+const ENGINE=fileURLToPath(new URL('../engine/cli.js',import.meta.url));
+/**
+ * A finished hand of a session that carries the hint contract (hints off), with the reference evaluation of its one
+ * user decision. No relay: one would read state.json while the engine writes it, which these tests have no use for.
+ */
+async function finishedHand() {
+ const dir=createOwnedTempDir('holdem-replaced');
+ const cli=(...args)=>JSON.parse(execFileSync(process.execPath,[ENGINE,...args,'--game-dir',dir],{encoding:'utf8',stdio:['ignore','pipe','pipe']}));
+ const current=()=>JSON.parse(fs.readFileSync(path.join(dir,'state.json'),'utf8'));
+ cli('init','--ai','5','--mode','cash-training','--hints','off');
+ const opening=current();opening.button=2;
+ fs.writeFileSync(path.join(dir,'state.json'),JSON.stringify(startHand(opening).state));
+ resolveSessionReference(dir,{createNew:true});
+ cli('step');cli('apply','user','fold');
+ while(current().hand){const next=cli('step').next;cli('apply',next.toAct,'fold');}
+ const epoch=gameEpochOf(opening.sessionToken),f={dir,epoch};
+ const record=current().lastHand,s=record.decisions.find(row=>row.actorId==='user');
+ const evaluation=evaluateReference(s,loadReferenceDataset(CANONICAL_REFERENCE_SOURCE),{gameEpoch:epoch});
  const state=path.join(f.dir,'state.json');
  const archive=path.join(f.dir,'hands',`hand-${String(record.handNo).padStart(4,'0')}.json`);
  const owner='replaced-test',handNo=record.handNo;
@@ -83,7 +101,7 @@ async function hintedHand(t) {
 const moments=process.platform==='win32'?REPLACED_MOMENTS.slice(0,1):REPLACED_MOMENTS;
 
 test('#648 an evaluation is accepted when a proof read meets a replaced file once',async t=>{
- const h=await hintedHand(t),tc=createTrainingControl();
+ const h=await finishedHand(),tc=createTrainingControl();
  assert.ok(fs.existsSync(h.archive),'the premise: the hand is archived');
  // The archive is read by the assistance proof first and by the reference check second.
  const reads=[['state.json, assistance proof',h.state,1,false],['hand record, assistance proof',h.archive,1,false],
@@ -102,7 +120,7 @@ test('#648 an evaluation is accepted when a proof read meets a replaced file onc
 });
 
 test('#648 a file replaced under every read is refused after a bounded number of reads',async t=>{
- const h=await hintedHand(t),tc=createTrainingControl();
+ const h=await finishedHand(),tc=createTrainingControl();
  for(const [target,expected] of [[h.state,'state.json'],[h.archive,'hand record']])for(const moment of moments) {
   h.forget();
   const injected=replaceOnOpen(t,target,moment,()=>true);
@@ -114,8 +132,10 @@ test('#648 a file replaced under every read is refused after a bounded number of
  }
 });
 
-test('#648 a linked proof file stays refused however often it is read',async t=>{
- const h=await hintedHand(t),tc=createTrainingControl();
+test('#648 a linked proof file stays refused however often it is read, and is never waited for',async t=>{
+ const h=await finishedHand(),tc=createTrainingControl();
+ // One consumption pass reads the proof for every item under the training lock: a wait per read would add up there.
+ const wait=t.mock.method(Atomics,'wait');
  for(const target of [h.state,h.archive]) {
   const real=`${target}.real`,saved=fs.readFileSync(target);
   // A file symlink needs a privilege on Windows (test/training-store.test.js skips its symlink fixtures there).
@@ -128,10 +148,11 @@ test('#648 a linked proof file stays refused however often it is read',async t=>
   }
   assert.equal((await h.accept(tc)).accepted.length,1,'the premise: the same file, unlinked, is accepted');
  }
+ assert.equal(wait.mock.callCount(),0);
 });
 
 test('#648 a momentary Windows refusal is read again, and never loosens what the proof asks',async t=>{
- const h=await hintedHand(t),tc=createTrainingControl();
+ const h=await finishedHand(),tc=createTrainingControl();
  // `lstat` and `open` are the two calls of a read that can be refused; `times` 0 only counts them.
  const refuse=(method,target,code,times=1)=>{
   const real=fs[method],seen={calls:0};
@@ -168,8 +189,8 @@ test('#648 a momentary Windows refusal is read again, and never loosens what the
  }
 });
 
-test('#648 a proof file that is really not there costs no wait',async t=>{
- const h=await hintedHand(t);
+test('#648 a proof file that is really not there is read no more than the bound, without a wait',async t=>{
+ const h=await finishedHand();
  const empty=path.join(h.f.dir,'no-such-session');
  fs.mkdirSync(empty);
  const lstat=fs.lstatSync,looks=[];
@@ -187,7 +208,7 @@ test('#648 a proof file that is really not there costs no wait',async t=>{
 });
 
 test('#648 a refused solve leaves the code of what could not be read on the pending decision',async t=>{
- const h=await hintedHand(t),tc=createTrainingControl();
+ const h=await finishedHand(),tc=createTrainingControl();
  const {decisionId}=h.evaluation;
  await tc.recordPending(h.f.dir,decisionId,{handNo:h.handNo,reason:'solve',adapterId:'fixture-solver',gameEpoch:h.f.epoch,owner:h.owner});
  const injected=replaceOnOpen(t,h.state,'before the open',()=>true);

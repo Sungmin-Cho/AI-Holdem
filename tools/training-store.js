@@ -364,15 +364,13 @@ export function readContained(root, segments, { maxBytes, whileOpen } = {}) {
 // A proof read taken while the game goes on (#648): the engine's own processes replace state.json and the hand records
 // by rename, so one read can meet the replacement — the file looked at is not the one opened, or the one opened has
 // lost its name (UNSAFE_PATH); on Windows the name can also be missing or held for a moment (ENOENT, EPERM, EACCES,
-// EBUSY). Such a read is taken again from the start, every check with it, at most REPLACED_READ_TRIES reads in all.
-// What still fails on the last one is thrown as `openContained` threw it: a link or a hard link stays refused, and a
-// file that is not there stays absent. Between reads it waits REPLACED_READ_WAIT_MS (8 ms in all; Windows may stretch a
-// wait to a timer tick), except after ENOENT: a file that is really not there must cost no time, so a name missing for
-// longer than these reads take is read as absent.
+// EBUSY). Such a read is taken again at once from the start, every check with it, at most REPLACED_READ_TRIES reads in
+// all, and what fails on the last one is thrown as `openContained` threw it: a link or a hard link stays refused, a
+// file that is not there stays absent. It never waits: callers hold the training lock, one proof after another, and a
+// file that stays refused must not cost them more than these reads. So a name that stays missing or held for longer
+// than they take is answered as before.
 export const REPLACED_READ_TRIES = 5;
-const REPLACED_READ_WAIT_MS = 2;
 const REPLACED_READ_CODES = new Set(['UNSAFE_PATH', 'ENOENT', 'EPERM', 'EACCES', 'EBUSY']);
-const replacedReadWait = new Int32Array(new SharedArrayBuffer(4));
 
 export function openContainedSettled(root, segments, options) {
   for (let tries = 1; ; tries += 1) {
@@ -380,7 +378,6 @@ export function openContainedSettled(root, segments, options) {
       return openContained(root, segments, options);
     } catch (error) {
       if (tries >= REPLACED_READ_TRIES || !REPLACED_READ_CODES.has(error?.code)) throw error;
-      if (error.code !== 'ENOENT') Atomics.wait(replacedReadWait, 0, 0, REPLACED_READ_WAIT_MS);
     }
   }
 }
