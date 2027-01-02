@@ -26,7 +26,7 @@ const { EDITOR_BRUSHES, EXPLOITABILITY_NOTE_KO, LAB_CHIP_EV_KO, LAB_HAND_ANTE_KO
   LAB_MINE_CHIP_ONLY_KO, LAB_MINE_CHIP_UNKNOWN_KO, LAB_RANGE_CAVEAT_KO, LAB_VIEWS_READING_KO, LAB_VIEWS_MISSED_KO, LAB_VIEWS_UNREAD_KO, LAB_HAND_READING_KO, LAB_HAND_MISSED_KO, LAB_HAND_UNREAD_KO, LAB_READ_AGAIN_KO, VIEW_LABELS, categoryLabel, flopEstimateNotes, inCategory, valueMatrixModel,
   ANALYSIS_EXPOSURE_KO, ANALYSIS_HONESTY_KO, ANALYSIS_LIVE_KO, ANALYSIS_NONE_KO, ANALYSIS_NO_VALUE_KO, ANALYSIS_OUTDATED_KO, ANALYSIS_RESUME_KO, ANALYSIS_ROUNDED_KO,
   ANALYSIS_SMALL_KO, ANALYSIS_SOURCE_KO, ANALYSIS_STALLED_KO, ANALYSIS_STOP_SENT_KO, ANALYSIS_UNSEEN_KO, LAB_OCCUPIED_KO, analysisAxes, analysisBounds, analysisCauseRows, analysisDecisionView, analysisError, analysisGameLabel,
-  LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STOP_SENT_KO, LIBRARY_WEIGHT_KO, flopCards, libraryBundleRows,
+  LIBRARY_EXPOSURE_KO, LIBRARY_HONESTY_KO, LIBRARY_REPLACE_KO, LIBRARY_SLEEP_KO, LIBRARY_STALLED_KO, LIBRARY_STAR_KO, LIBRARY_STOP_SENT_KO, LIBRARY_WEIGHT_KO, flopCards, libraryBundleRows,
   libraryClassView, libraryCompareView, libraryConfigLabel, libraryConfigs, libraryOrigins, libraryDepths, libraryError, libraryFlopEnd, libraryNodeView, libraryPlace, libraryReportView, libraryRunView, libraryWhole,
   analysisLeakRows, analysisMergedView, analysisOrder, analysisOutcome, analysisReasonRows, analysisRowLabel, analysisRunLine, analysisSummaryView,
   PREFLOP_HONESTY_KO, preflopCells, preflopDetail, preflopError, preflopHistoryLine, preflopSlots, preflopStateLine, preflopSummaryView,
@@ -5757,7 +5757,7 @@ export function mountLab({ doc = document, location = window.location, history =
       b.disabled = !asking || state.lib.reading;
       return [b, ...cells];
     });
-    lab.append(card('플랍마다', wide(fiTable(view.flops.heads, rows)), ...(view.flops.starred ? [el('p', view.flops.starNote ?? labFormat.LIBRARY_STAR_KO, 'ui-caption')] : []), el('p', LIBRARY_WEIGHT_KO, 'ui-caption')));
+    lab.append(card('플랍마다', wide(fiTable(view.flops.heads, rows)), ...(view.flops.starred ? [el('p', view.flops.starNote ?? LIBRARY_STAR_KO, 'ui-caption')] : []), el('p', LIBRARY_WEIGHT_KO, 'ui-caption')));
   }
   function paintLibFlop(lab, asking) {
     const { flop, at, picked } = state.lib;
