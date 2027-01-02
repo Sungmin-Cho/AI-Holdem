@@ -1800,7 +1800,8 @@ test('a flop solve\'s question is recorded apart, never in the record compared o
 });
 
 test('the trends of what is kept apart count the rows as the service writes them: the flop\'s, a custom tree\'s and a tournament spot\'s, each with its own', async (t) => {
-  const { store, service, solved, spot } = lab(t);
+  let later = 0; // (days since the answers were given)
+  const { store, service, solved, spot } = lab(t, { now: () => Date.now() + later * 86_400_000 });
   let replace = null;
   const answered = async (spotId, more = {}) => {
     const { solveId, revision } = await solved(spotId, { iterations: 5, ...(replace ? { replace } : {}) });
@@ -1823,6 +1824,13 @@ test('the trends of what is kept apart count the rows as the service writes them
   }
   assert.deepEqual(flop.byTree.filter((cell) => cell.answers > 0).map((cell) => cell.tree), ['minimal', 'custom']);
   assert.deepEqual(tournament.byKind.filter((cell) => cell.answers > 0).map((cell) => cell.street), ['river']);
+  // The period asked is theirs too: ten days on, none of them is of the last week and all of the last thirty days.
+  later = 10;
+  for (const [period, counts] of [['7d', [0, 0]], ['30d', [2, 1]]]) {
+    const { flopIcm } = await service.trainerHistory({ period }, () => {});
+    assert.deepEqual([flopIcm.answers, flopIcm.flop.totals.answers, flopIcm.tournament.totals.answers], [3, ...counts], period);
+  }
+  later = 0;
   // A file that cannot be read is said to be one, and the first record's trends are as they were.
   fs.writeFileSync(training(store, 'lab-trainer-flop-icm.json'), '{');
   const broken = await service.trainerHistory({ period: 'all' }, () => {});

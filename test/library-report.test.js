@@ -204,6 +204,11 @@ test('two things a hand can be worth are no further apart than the pot and both 
   const model = icmModel(prizes);
   const { win, lose } = model.terminal('showdown', null, prizes.pot / 2 + prizes.stack);
   assert.deepEqual(widths, [win[0] - lose[0], win[1] - lose[1]]);
+  // Each player's own: where one has more behind at the table than the other, the two are not the same.
+  const uneven = { ...prizes, utility: { ...prizes.utility, stacks: prizes.utility.stacks.map((bb, seat) => (seat === prizes.utility.seats[1] ? bb + 30 : bb)) } };
+  const both = icmModel(uneven).terminal('showdown', null, uneven.pot / 2 + uneven.stack);
+  assert.deepEqual(valueWidths(uneven), [both.win[0] - both.lose[0], both.win[1] - both.lose[1]]);
+  assert.ok(Math.abs(valueWidths(uneven)[0] - valueWidths(uneven)[1]) > 0.1, `${valueWidths(uneven)}`);
   // Nothing a hand can end with lies outside it: every fold and every showdown of every amount.
   for (const amount of [prizes.pot / 2, prizes.pot / 2 + prizes.stack / 2, prizes.pot / 2 + prizes.stack]) {
     for (const player of [0, 1]) {

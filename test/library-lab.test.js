@@ -34,6 +34,7 @@ function lab(t, options = {}) {
 }
 const settled = async (one) => { for (let i = 0; i < 5000; i += 1) { const said = one.overview(); if (!said.checking) return said; await new Promise(setImmediate); } throw new Error('it never settles'); };
 const of = (said, list, id) => said[list].find((one) => one.id === id);
+const near = (value, wanted, slack) => assert.ok(Math.abs(value - wanted) <= slack, `${value} is not ${wanted}`);
 
 test('what there is: the items that were read and are whole, by bundle and by set', async (t) => {
   const { lab: one, put, at } = lab(t);
@@ -445,6 +446,19 @@ test('a flop of the library, by its cards in any order and suits, or why there i
   assert.deepEqual([overall, nobody, worth], [null, [], null]);
   assert.throws(() => one.flop(CONFIG, FLOP_SETS['fs1-25'][1][0]), { code: 'LIBRARY_ITEM_MISSING' });
   for (const bad of ['AsAsKd', 'As', 'AsKd2c3', 'AsKdXx', '', null]) assert.throws(() => one.flop(CONFIG, bad), { code: 'LIBRARY_ITEM_MISSING' });
+});
+
+test('of a flop facing a bet, a class without a value is not read of the best action it has one for', (t) => {
+  const { lab: one, store } = lab(t);
+  const [{ hash, spec, flop }] = ICM;
+  const at = flopLines(spec.spot).findIndex((line) => line.toCall > 0 && line.actions.length >= 3);
+  const item = structuredClone(madeUpItem(ICM[0]));
+  // Two actions have values and a third, hardly ever taken, has none: where nobody has bet the best of the two would be read.
+  for (const row of item.nodes[at][2]) { row[2] = null; row[3] = row[3].map((_, a) => (a === 0 ? 5000 : a === 1 ? 5000 - 10 * (row[3].length - 2) : 10)); row[4] = row[4].map((_, a) => (a < 2 ? 500 : null)); }
+  assert.ok(store.write(hash, item));
+  const { worth } = one.flop(CONFIG, flop).nodes[at];
+  assert.equal(worth.value, null);
+  near(worth.unread, 1, 1e-9);
 });
 
 test('what a configuration is asked for with makes the spot of its items, on the lab\'s own form', (t) => {
