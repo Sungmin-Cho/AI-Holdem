@@ -24,9 +24,9 @@ import { CONVERGED_SHARE, DISPLAY_BANDS, nodeAt, SOLUTION_LIMITS } from '../trai
 import { pairMass } from '../training/solver/cfr.js';
 import { checkBlocking, FILL_SUM, LOCK_LIMITS, lockDigest } from '../training/solver/locks.js';
 import { checkPolicyCalls, EXPLOIT_POLICY_IDS, exploitRequestHash, policyCalls, replayOf, seedPlan } from '../training/solver/exploit.js';
-import { admitThreeway, THREEWAY_DEADLINES, THREEWAY_TAKES, threewayMostEnds } from '../training/solver/threeway-limits.js';
+import { admitThreeway, THREEWAY_DEADLINES, THREEWAY_TAKES, threewayMostEnds, threewayPlan } from '../training/solver/threeway-limits.js';
 import { editedThreewayContext, threewayPresetOptions, threewayPresetSpot } from '../training/solver/threeway-presets.js';
-import { normalizeThreewaySpot, prepareThreewaySpot } from '../training/solver/threeway-spot.js';
+import { prepareThreewaySpot } from '../training/solver/threeway-spot.js';
 import { threewayModel } from '../training/solver/threeway-utility.js';
 import { recordDiagnosticEvent } from '../shared/platform-files.js';
 import { resolveCurrentSession } from '../engine/session-catalog.js';
@@ -1389,19 +1389,19 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
     return { spec, context: said ? { ...context, prizes: said } : context };
   }
 
-  // A preset spot of three players. It is made only when its tree is one the lab solves, and comes with what a solve of it takes.
+  // A preset spot of three players. It is made only when its tree is one the lab solves, and comes with what a solve of it takes. Where the
+  // stacks leave a side pot, which game it is made as follows from the spot alone (threewayPlan), and its description says so.
   async function threewaySpot(input, send) {
     let made;
     let spec;
     let kernelSpot;
     try {
       made = threewayPresetSpot({ ...input, board: input.board ?? randomBoard(BOARD_CARDS[input.street] ?? 0) }, chartOf);
-      spec = normalizeThreewaySpot(made.spec);
-      kernelSpot = kernelSpotOf(spec);
+      ({ spec, spot: kernelSpot } = threewayPlan(made.spec));
       const { reason, ends } = admit(spec, kernelSpot, settingsOf(true, {}));
       // As with a flop's shape, what is said is of the tree alone: how long a solve would take comes from the ranges, and no view
       // of those goes on record here.
-      if (reason === 'threeway-tree') throw reasoned('LAB_TOO_LARGE', reason, { ends, mostEnds: threewayMostEnds(spec) });
+      if (reason === 'threeway-tree') throw reasoned('LAB_TOO_LARGE', reason, { ends, mostEnds: threewayMostEnds(kernelSpot), ...(kernelSpot.sidePots ? { sidePots: 1 } : {}) });
     } catch (error) { return refuse(send, error); }
     return say(made.spotKeys, send, () => {
       const estimate = estimateOf({ spec, context: made.context }, kernelSpot, settingsOf(true, {}));
@@ -2257,12 +2257,14 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
         base = spotFor(spotId);
         if (!editable(base)) throw coded('LAB_SPEC_INVALID', 'only a preset spot is edited');
         const three = ofThree(base.spec);
-        spec = (three ? normalizeThreewaySpot : normalizeSpec)({ ...base.spec, ranges: copies });
+        // (Of three, whether a side pot is played for depends on the ranges too: it is asked again, as of the spot itself.)
+        if (three) ({ spec, spot: kernelSpot } = threewayPlan({ ...base.spec, ranges: copies }));
+        else spec = normalizeSpec({ ...base.spec, ranges: copies });
         digest = three ? null : digestOf(spec);
         // Refused here, before anything is kept or written: ranges that cannot be dealt together on the board, or a
         // spot past the memory limit. The tree is built again when the solve starts. (A flop's tree is the one its spot
         // was made with, so its shape is taken already; whether its solve fits in memory, the solve says.)
-        if (flop) kernelSpot = kernelSpotOf(spec); else prepareSpot(spec);
+        if (flop) kernelSpot ??= kernelSpotOf(spec); else prepareSpot(spec);
       } catch (error) { if (flop) return refuse(send, error); throw translate(error); }
       const edited = spec.ranges.map((range, side) => !sameRange(range, base.defaults[side]));
       const context = ofThree(spec) ? editedThreewayContext(base.context, edited) : { ...base.context, edited };

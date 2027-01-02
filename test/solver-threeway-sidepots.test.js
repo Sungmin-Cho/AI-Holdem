@@ -8,7 +8,7 @@ import { scoreCards } from '../shared/poker-eval.js';
 import { createLocalSolver } from '../training/solver/kernel-split.js';
 import { NODE } from '../training/solver/kernel-base.js';
 import { prepareKernelSpot } from '../training/solver/kernel-tree.js';
-import { admitThreeway, threewayEstimate, threewayHands, threewayMostEnds } from '../training/solver/threeway-limits.js';
+import { admitThreeway, THREEWAY_CLASSES, threewayEstimate, threewayHands, threewayMostEnds } from '../training/solver/threeway-limits.js';
 import { describeThreeway, makeThreeway, normalizeThreewaySpot, prepareThreewaySpot, threewaySpotOf } from '../training/solver/threeway-spot.js';
 import { createLocalThreeway } from '../training/solver/threeway-split.js';
 import { createTerminals } from '../training/solver/threeway-terminals.js';
@@ -399,16 +399,26 @@ test('a spot of version 1 has the tree it had, and solves to what it did', () =>
   }
 });
 
-test('no spot with a side pot is solved in the lab yet, and none is told the time of another', () => {
+test('a spot with a side pot is judged by the sizes of such spots alone: without one it is refused, and told no more than the least time', () => {
   const options = { threads: 5, limit: 16 * 1024 ** 3 };
   const small = { ...SPOT, tree: 'small', stacks: [3, 2.5, 3] };
   const [exact, capped] = [small, (({ sidePot, ...rest }) => ({ ...rest, schemaVersion: 1 }))(small)].map((spot) => prepareThreewaySpot(spot));
-  assert.equal(admitThreeway(capped, options).fits, true, 'the same without the side pot is');
+  const { sidePots, ...others } = THREEWAY_CLASSES;
+  // Its own size says whether it is solved and how long that takes, and nothing of it is said of the spot without the side pot.
   const answer = admitThreeway(exact, options);
-  assert.deepEqual([answer.fits, answer.reason, answer.solveBound], [false, 'threeway-tree', 'at-least']);
-  assert.ok(answer.solveMs > 0 && Number.isFinite(answer.solveMs) && threewayEstimate(exact, { threads: 1 }).solveBound === 'at-least');
-  for (const street of ['flop', 'turn', 'river']) for (const tree of Object.keys(THREEWAY_TREES)) {
-    assert.deepEqual([threewayMostEnds({ street, tree, sidePots: true }), threewayHands({ street, tree, sidePots: true, ends: 1 })], [0, 0], `${street} ${tree}`);
+  const own = sidePots[exact.street].small.find(({ maxEnds, maxWork }) => answer.ends <= maxEnds && answer.ends * answer.hands <= maxWork);
+  assert.deepEqual([answer.fits, answer.reason, answer.solveBound], [true, null, 'about']);
+  assert.ok(Math.abs(threewayEstimate(exact, { threads: 1 }).perIterationMs / (answer.ends * answer.hands * own.nanos / 1e6) - 1) < 1e-12);
+  assert.deepEqual(admitThreeway(capped, options, others), admitThreeway(capped, options));
+  assert.equal(admitThreeway(capped, options).fits, true);
+  // Without such sizes it is refused, however small its tree, and is not told the time of the spot without one.
+  for (const classes of [others, { ...others, sidePots: {} }]) {
+    const refused = admitThreeway(exact, options, classes);
+    assert.deepEqual([refused.fits, refused.reason, refused.solveBound, refused.mostHands], [false, 'threeway-tree', 'at-least', 0]);
+    assert.ok(refused.solveMs > 0 && Number.isFinite(refused.solveMs) && threewayEstimate(exact, { threads: 1 }, classes).solveBound === 'at-least');
+    for (const street of ['flop', 'turn', 'river']) for (const tree of Object.keys(THREEWAY_TREES)) {
+      assert.deepEqual([threewayMostEnds({ street, tree, sidePots: true }, classes), threewayHands({ street, tree, sidePots: true, ends: 1 }, classes)], [0, 0], `${street} ${tree}`);
+    }
   }
 });
 
