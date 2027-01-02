@@ -63,7 +63,7 @@ test('the most threads the estimate fits on, from those there are down to one, o
 
 // (#581) The shares of the workers' bytes change between four and five seats and between six and seven (footprint.js ICM_WORKER_NATIVE).
 // Each of the first four games fits on another number of threads with the share of the seats beside it. The next two would have got
-// fewer threads than before #581 with a share of 0.65, and the last does: its memory was counted too low before (accepted).
+// fewer threads than before #581 with a share of 0.65, and the last does: each of its workers counts for more than before (accepted).
 test('a prize-money game where the share changes fits on the threads it was given; six seats get no fewer than before, nine one fewer of sixteen', () => {
   for (const [seats, bb, anteBbPercent, gib, most, before, threads] of [
     [4, 100, 100, 2.25, 10, 0, 7], // with five seats' share 5

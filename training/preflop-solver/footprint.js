@@ -44,15 +44,18 @@ const ICM_FAMILY_VALUES = 5;
 export const ICM_HEADER = Object.freeze({ base: 512, perKey: 128 });
 // (ICM, from five seats: #498 PR-B2b, DESIGN §13.6; measured anew for #581) what the workers of an ICM solve hold beyond what is counted
 // here, by the number of seats a share of their estimated bytes. On macOS (Node 26, this machine, in the heavy-run lock) the resident
-// set rises as the workers start by more than V8 counts (heaps and buffers), and by amounts that differ from run to run: eight runs
-// of one request (nine seats of 100BB, ante 100%, sng-50-30-20, five threads) took 2422 to 3393 MiB. A chip solve's workers take less
+// set rises as the workers start by more than V8 counts (heaps and buffers), and by amounts that differ from run to run: eleven runs
+// of one request (nine seats of 100BB, ante 100%, sng-50-30-20, five threads) took 2368 to 3393 MiB. A chip solve's workers take less
 // (they reuse what the model's build let go of). The shares are multiples of 0.05 with which every run measured is within 1.7 / 1.15
 // of its estimate (DESIGN §12.5). Seven to nine seats need 0.9432 at most (that request with its factors kept; without, 0.7818):
-// 0.95. Five and six seats need 0.0809 at most and have a share of their own, 0.3, set after it was seen what a larger one does to them
-// (the coordinator's rulings): with 0.95, and still with 0.65, hosts of some 6 to 8.5 GiB would have solved six seats on fewer threads
-// than before #581. With these shares no game is refused that was not, and of nine seats alone a host with sixteen threads or more gets
-// one or two fewer, where its memory was counted too low before. Four seats stay within it without a share (1.18 of the estimate at
-// most). Measured on macOS only; elsewhere it may be less.
+// 0.95. These runs had no limit on the workers' young heap; nine seats with the limit (preflopWorkerOptions) took 2451 MiB at most in
+// nine runs, which need 0.17, but what made the high one is not known. Five and six seats need 0.0809 at most and have a share of their
+// own, 0.3, set after it was seen what a larger one does to them (the coordinator's rulings): with 0.95, and still with 0.65, hosts of
+// some 6 to 8.5 GiB would have solved six seats on fewer threads than before #581. Of 60 games of four to nine seats in prize money, on
+// 1 to 24 threads and 4 to 64 GiB in steps of a quarter, these shares refuse none that was not refused, and give fewer threads than
+// before to nine seats from fourteen threads on (13.75 to 20.25 GiB, two fewer at most) and to eight seats at one place (24 threads,
+// 14 GiB: one fewer): each worker counts for 0.95 of its bytes more, not for 0.65. On more than five threads nothing was measured. Four
+// seats stay within it without a share (1.18 of the estimate at most). Measured on macOS only; elsewhere it may be less.
 export const ICM_WORKER_NATIVE = Object.freeze({ 5: 0.3, 6: 0.3, 7: 0.95, 8: 0.95, 9: 0.95 });
 
 /** The bytes of a part's typed arrays from its footprint counts (kernel.js createPart footprint). */
