@@ -3655,7 +3655,7 @@ export function mountLab({ doc = document, location = window.location, history =
   controllerOptions = {}, every = (fn, ms) => setInterval(fn, ms), stopEvery = (id) => clearInterval(id), heartbeat = startReplayHeartbeat } = {}) {
   const $ = (id) => doc.getElementById(id);
   // (And an older lab.html: what this page came with last is not in it.)
-  if (missingWords.length > 0 || $('lib-from') === null) { sayFilesApart($('lab-status')); return null; }
+  if (missingWords.length > 0 || ['lib-from', 'help-three-side'].some((id) => $(id) === null)) { sayFilesApart($('lab-status')); return null; }
   // The boxes that hold what the service gave, looked up once: taking it off the page never depends on finding them
   // again.
   const editorBox = $('range-editor');

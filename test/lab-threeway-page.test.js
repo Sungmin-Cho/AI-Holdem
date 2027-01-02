@@ -1237,7 +1237,7 @@ test('of the stacks it says what the game does with them: no side pot, one that 
   const river = (co, btn, bb, more = {}) => of({ ...RIVER, tree: 'medium', ...more, icm: prizes(co, btn, bb) });
   // Two with the least are no side pot, whatever the third has.
   for (const stacks of [[20, 20, 20], [20, 20, 21], [40, 20, 20], [5, 5, 20]]) assert.deepEqual(await river(...stacks, { depth: Math.min(...stacks) }), [[LEAST], false, false], String(stacks));
-  assert.deepEqual(await river(20, 20.0001, 40), [[PLAYED('CO', 17.5, 'BB·BTN', 17.5)], true, false]);
+  assert.deepEqual(await river(20, 20.0001, 40), [[PLAYED('CO', 17.5, 'BB·BTN', 17.5001)], true, false]);
   assert.deepEqual(await river(22, 20, 21), [[PLAYED('BTN', 17.5, 'BB·CO', 18.5)], true, false]);
   assert.deepEqual(await river(20, 60, 45, { tree: 'small' }), [[PLAYED('CO', 17.5, 'BB·BTN', 42.5), NO_RAISES], true, false]);
   // In chips an ante is what makes one.
@@ -1424,7 +1424,8 @@ test('a node with a side pot: who is all in, and the pot by its two parts once t
   await step('올인 7.5');
   assert.equal(at(), 'BTN 차례 · 팟 15.5BB · CO 올인 · 콜 7.5BB');
   await step('올인 8.5');
-  assert.equal(at(), 'BB 차례 · 팟 24BB(메인 23 · 사이드 1) · CO 올인 · 콜 8.5BB');
+  // (If the big blind folds, the one the button has put in above the cutoff goes back.)
+  assert.equal(at(), 'BB 차례 · 팟 24BB(메인 23 · 아직 아무도 맞추지 않은 칩 1) · CO 올인 · 콜 8.5BB');
   // Who has the least and is not all in is not said to be, nor is anything split: the big blind's bet is more than the cutoff has.
   page.controller.back(0);
   await page.settled();
@@ -1433,6 +1434,16 @@ test('a node with a side pot: who is all in, and the pot by its two parts once t
   // Once it folds the two others play for one pot.
   await step('폴드');
   assert.equal(at(), 'BTN 차례 · 팟 16.5BB · 콜 8.5BB · CO 폴드');
+});
+
+test('the side pot is what both others put in above who has the least, and what one of them put in above the other is in no pot, however little it is', () => {
+  // The cutoff is all in with 2.5. Both others put in 4, as where the next street begins; then one of them bets; then there is next to nothing above.
+  const said = (commit, pot) => format.threePotText({ pot, commit, player: 0, classes: [], opponents: [{ player: 1, classes: [], folded: false }, { player: 2, classes: [], folded: false }] }, { stacks: [17.5, 2.5, 17.5], sidePot: 'exact' }, ['BB', 'CO', 'BTN']);
+  assert.equal(said([4, 2.5, 4], 18.5), '팟 18.5BB(메인 15.5 · 사이드 3) · CO 올인');
+  assert.equal(said([4, 2.5, 7], 21.5), '팟 21.5BB(메인 15.5 · 사이드 3 · 아직 아무도 맞추지 않은 칩 3) · CO 올인');
+  assert.equal(said([2.5001, 2.5, 2.5001], 15.5002), '팟 15.5BB(메인 15.5 · 사이드 0.0002) · CO 올인');
+  assert.equal(said([2.5, 2.5, 2.5001], 15.5001), '팟 15.5BB(메인 15.5 · 아직 아무도 맞추지 않은 칩 0.0001) · CO 올인');
+  assert.equal(said([2.5, 2.5, 2.5], 15.5), '팟 15.5BB · CO 올인');
 });
 
 test('an action hardly taken has no value, in the list and of each combo; the line behind it says its board and who acts, that it has no strategy to show, and no range to pick', async (t) => {

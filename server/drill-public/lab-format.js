@@ -736,6 +736,8 @@ export function gainTable(solve, positions, unit = 'BB') {
 const subjectOf = (seat) => `${seat}${/[N1]$/.test(seat) ? '이' : '가'}`;
 // (By the ten-thousandth of a big blind, as the solver has it: training/solver/threeway-spot.js.)
 const tenThousandths = (value) => Math.round(value * 10_000);
+// An amount beside another that is not the same: by the ten-thousandth where two decimals would have them look alike, or this one like nothing.
+const besides = (value, other) => `${rounded(value, bb(value) === bb(other) ? 4 : 2)}`;
 // Who of the three has the least, how much that is and how much the second least; `capped`: the game leaves out what the two others have above it.
 function leastOf({ stacks, sidePot }) {
   const [least, next] = [...stacks].sort((a, b) => a - b);
@@ -748,7 +750,7 @@ function threeStackLines(spec, context, { raises, sidePots }) {
   if (spec.sidePot !== undefined) {
     const seat = context.positions[short];
     const others = context.positions.filter((_, p) => p !== short).join('·');
-    return [`사이드팟까지 계산합니다. 걸 수 있는 돈은 ${seat} ${bb(least)}BB, ${others} ${bb(next)}BB입니다. ${subjectOf(seat)} 올인해 남아 있으면, 나머지 두 사람이 ${seat}보다 더 건 칩은 둘만 다투는 사이드팟입니다.`,
+    return [`사이드팟까지 계산합니다. 걸 수 있는 돈은 ${seat} ${besides(least, next)}BB, ${others} ${besides(next, least)}BB입니다. ${subjectOf(seat)} 올인해 남아 있으면, 나머지 두 사람이 ${seat}보다 더 건 칩은 둘만 다투는 사이드팟입니다.`,
       ...(raises ? [] : ['세 명이 남아 있으면 레이즈가 없습니다. 올인한 사람도 남은 사람으로 세므로 그 뒤 두 사람도 서로 레이즈하지 못합니다.'])];
   }
   if (!capped || !sidePots) return ['올인의 한도는 이 스팟을 시작할 때 세 사람에게 남은 스택 가운데 가장 작은 것이고, 그 사람이 접어도 그대로입니다.'];
@@ -781,15 +783,18 @@ export function threeSpotLines(spec, context, trees = {}, { sidePots = false } =
   return lines;
 }
 /**
- * The pot of a node of three, for its head. Where who has the least is all in and still in the hand, that is said, and what the two others
- * have put in above it is the side pot. (Of a spot whose side pot is not played for nobody can put in more than that.)
+ * The pot of a node of three, for its head. Where who has the least is all in and still in the hand, that is said, and what both others have
+ * put in above it is the side pot; what one of them has put in above the other is in no pot yet, as it goes back if the other folds. (Of a spot
+ * whose side pot is not played for nobody can put in more than who has the least.)
  */
 export function threePotText(node, spec, positions) {
   const all = `팟 ${bb(node.pot)}BB`;
   const { short, least } = leastOf(spec);
   if (spec.sidePot === undefined || seatRange(node, short).folded || tenThousandths(node.commit[short]) < tenThousandths(least)) return all;
-  const side = node.commit.reduce((sum, chips) => sum + Math.max(0, tenThousandths(chips) - tenThousandths(least)), 0) / 10_000;
-  return `${all}${side > 0 ? `(메인 ${bb(node.pot - side)} · 사이드 ${bb(side)})` : ''} · ${positions[short]} 올인`;
+  const [less, more] = node.commit.filter((_, p) => p !== short).map((chips) => Math.max(0, tenThousandths(chips) - tenThousandths(least))).sort((a, b) => a - b);
+  const [side, open] = [(2 * less) / 10_000, (more - less) / 10_000];
+  const parts = [`메인 ${bb(node.pot - side - open)}`, ...(side > 0 ? [`사이드 ${besides(side, 0)}`] : []), ...(open > 0 ? [`아직 아무도 맞추지 않은 칩 ${besides(open, 0)}`] : [])];
+  return `${all}${parts.length > 1 ? `(${parts.join(' · ')})` : ''} · ${positions[short]} 올인`;
 }
 /** The range of a seat at a node of three: { classes, folded }, by who it is (the one who acts has the node's own). */
 export function seatRange(node, seat) {

@@ -146,8 +146,9 @@ export function threewayRounds() {
   return [[THREEWAY_CLASSES, THREEWAY_ICM_FACTOR], [THREEWAY_CLASSES.sidePots, THREEWAY_ICM_FACTOR.sidePots]].flatMap(([classes, factors]) => Object.keys(THREEWAY_DEADLINES).flatMap((street) => (
     Object.values(classes[street]).flat().filter(({ measured }) => measured).flatMap(({ maxWork, nanos, iterations }) => {
       const once = (maxWork * nanos) / 1e6;
-      const prizes = (once * factors[street] * iterations * 1.16) / THREEWAY_SPEEDUP[street].at(-1) <= THREEWAY_DEADLINES[street];
-      return [once, ...(prizes ? [once * factors[street]] : [])].map((ms) => ms * 6 + 60_000);
+      // (In prize money the largest of a size may be past its deadline, and one for fewer hands not: as long as one may be that still starts.)
+      const prizes = Math.min(once * factors[street], (THREEWAY_DEADLINES[street] * THREEWAY_SPEEDUP[street].at(-1)) / (iterations * 1.16));
+      return [once, prizes].map((ms) => ms * 6 + 60_000);
     }))));
 }
 

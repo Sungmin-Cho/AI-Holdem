@@ -57,8 +57,11 @@ test('a page whose words lack a name it needs says so in one sentence, asks the 
 });
 
 test('a page that is older than its program says the same: what came to it last is not there', async () => {
-  const page = mounted(await pageWithout(() => false), { without: ['lib-from'] });
-  assert.deepEqual([page.controller, page.$('lab-status').textContent, page.asked, page.did], [null, SAID, [], []]);
+  // (The page of before three players were played for side pots had none of these.)
+  for (const without of [['lib-from'], ['f-three-stacks-note', 'help-three-capped', 'help-three-side']]) {
+    const page = mounted(await pageWithout(() => false), { without });
+    assert.deepEqual([page.controller, page.$('lab-status').textContent, page.asked, page.did], [null, SAID, [], []], without[0]);
+  }
 });
 
 test('the names the page can do without keep it whole: it starts, and says nothing of its files (#590)', async (t) => {
