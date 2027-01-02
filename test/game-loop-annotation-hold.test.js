@@ -715,8 +715,14 @@ test('#504 a second look cut short says what is still queued, and nothing when e
   assert.deepEqual(await cut(null, null), [HELD(3), said(3)], 'a queue that cannot be read takes nothing back');
   assert.deepEqual(await cut(HELD(1), 2), [HELD(2), said(2)], 'one waits for its row, another was not reached');
   const late = { error: 'FINALIZATION_DEADLINE_EXCEEDED', held: null };
-  assert.deepEqual(await cut(late, 1), [late, said(1)], 'every row was there and the time ran out in the middle of a publish');
-  assert.deepEqual(await cut(late, null), [late, said(3)]);
+  const failed = (rows) => ({ ...late, held: { reason: 'MACHINE_ROW_UNPUBLISHED', rows } });
+  assert.deepEqual(await cut(late, 1), [failed(1), said(1)], 'every row was there and the time ran out in the middle of a publish');
+  assert.deepEqual(await cut(late, null), [failed(3), said(3)]);
+  assert.deepEqual(await cut(failed(1), 2), [failed(2), said(2)], 'the answer and the notice give one count');
+  assert.deepEqual(await cut(failed(1), null), [failed(1), said(1)], 'the last count taken');
+  const unreadable = { reason: 'AUTHORITY_UNREADABLE', rows: 0 };
+  assert.deepEqual(await cut({ error: unreadable.reason, rows: 0 }, null),
+    [{ error: unreadable.reason, rows: 3 }, ['training annotation publish held: AUTHORITY_UNREADABLE (3)']], 'a look that could not count takes no count back');
   assert.deepEqual(await cut(late, 0), [late, []], 'the failure is the answer, and nothing stayed behind');
   const inTime = finalFlush([HELD(3), HELD(1)], { waiting: () => assert.fail('a look that was not cut short is believed as it is') });
   assert.deepEqual([await inTime.run(), inTime.notices], [HELD(1), said(1)]);

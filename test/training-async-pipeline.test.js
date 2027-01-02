@@ -1703,7 +1703,7 @@ test('#478 time left after the result-wait cutoff is time for the final flush: i
 // behind a row the publisher refuses until the first look has held both. `onQueued` hears how many are still queued each
 // time the loop reads its clock once the row can go: the flush reads it before every envelope. `onPublish` hears the
 // same just before each publisher starts.
-async function waiverWithTwoEnvelopes(t, { onQueued = () => {}, onPublish = () => {} }) {
+async function waiverWithTwoEnvelopes(t, { onQueued = () => {}, onPublish = () => {} }, publisherOptions = {}) {
   let gameDir = null;
   let skewNs = 0n;
   let held = false;
@@ -1715,12 +1715,12 @@ async function waiverWithTwoEnvelopes(t, { onQueued = () => {}, onPublish = () =
       if (held) onQueued(queued(), { stop, expire, gameDir });
       return process.hrtime.bigint() + skewNs;
     },
-    onPublishInvoke: () => { if (held) onPublish(queued(), { expire }); },
+    onPublishInvoke: (args) => { if (held) onPublish(queued(), { expire, args }); },
     log: (record) => {
       logs.push(record);
       if (record.event === 'training-annotation-held' && !held) { publisher.release(); held = true; }
     },
-  }));
+  }), publisherOptions);
   gameDir = setup.gameDir;
   stop = () => { setup.loop.requestStop().catch(() => {}); };
   const { tc } = setup;
@@ -1736,22 +1736,48 @@ async function waiverWithTwoEnvelopes(t, { onQueued = () => {}, onPublish = () =
   assert.equal(queued(), 2);
   const sent = () => setup.publisher.entries().filter((row) => row.kind === 'annotation').map((row) => [row.ids.length, row.answer]);
   const notices = () => (readJson(path.join(gameDir, 'loop-state.json')).notices ?? []).filter((text) => text.includes('publish held'));
-  return { ...setup, queued, sent, notices };
+  return { ...setup, queued, sent, notices, stop };
 }
 
 test('#504 a stop requested while the final flush is sending starts no publisher for the next envelope, and what is left is said', { timeout: 120_000 }, async (t) => {
   let stopped = false;
   let startedAfterStop = 0;
-  const { loop, sent, queued, notices } = await waiverWithTwoEnvelopes(t, {
+  const { loop, logs, sent, queued, notices } = await waiverWithTwoEnvelopes(t, {
     onQueued: (left, { stop }) => { if (left === 1 && !stopped) { stopped = true; stop(); } },
     onPublish: () => { if (stopped) startedAfterStop += 1; },
   });
   await loop.run().catch(() => {});
   assert.equal(stopped, true, 'the stop came once the first envelope was marked');
   assert.equal(startedAfterStop, 0, 'whether or not it would have lived to record an answer');
+  assert.deepEqual(logs.filter((record) => record.event === 'training-annotation-publish-error'), [], 'it ended between two envelopes, not in one');
   assert.deepEqual(sent(), [[1, 'ok']]);
   assert.equal(queued(), 1);
   assert.deepEqual(notices(), ['training annotation publish held: MACHINE_ROW_UNPUBLISHED (1)']);
+});
+
+test('#504 a stop requested as the final flush hears that another publisher holds the lock starts no second try of that envelope', { timeout: 120_000 }, async (t) => {
+  // The loop parses the answer of a publisher that has exited: the stop comes there, before anything is decided on it.
+  let annotating = false;
+  let stopped = false;
+  let startedAfterStop = 0;
+  const { loop, sent, queued, notices, stop } = await waiverWithTwoEnvelopes(t, {
+    onPublish: (left, { args }) => {
+      if (stopped) startedAfterStop += 1;
+      annotating = args.some((arg) => path.basename(arg).startsWith('.publish-envelope-annotation.'));
+    },
+  }, { failAnnotationTimes: 1 });
+  const parse = JSON.parse;
+  t.mock.method(JSON, 'parse', (...args) => {
+    const value = parse(...args);
+    if (!stopped && annotating && value?.ok === false && value.code === 'LOCK_TIMEOUT') { stopped = true; stop(); }
+    return value;
+  });
+  await loop.run().catch(() => {});
+  assert.equal(stopped, true, 'the stop came with the refusal');
+  assert.equal(startedAfterStop, 0);
+  assert.deepEqual(sent(), [[1, 'LOCK_TIMEOUT']]);
+  assert.equal(queued(), 2);
+  assert.deepEqual(notices(), ['training annotation publish held: MACHINE_ROW_UNPUBLISHED (2)']);
 });
 
 test('#504 a final flush whose time runs out just after its last envelope was marked says nothing stayed behind', { timeout: 120_000 }, async (t) => {

@@ -1234,9 +1234,9 @@ function heldIn(outcome, before = null) {
 // deadline, or a stop request), the first look is the last one, and a second look starts no further
 // publisher. One that ends once the time is gone was stopped before it judged anything, between two
 // envelopes, in the middle of one, or after the last one went: what is still queued (`waiting`, null when
-// that cannot be read) tells which. Nothing left is nothing to say; otherwise the last reason given stands,
-// for what is left, and a publish that failed is still the answer. What is left stays queued, and the game
-// says so.
+// that cannot be read: the last count taken then stands) tells which. Nothing left is nothing to say; otherwise
+// the last reason given stands, for what is left, and a publish that failed is still the answer, with that same
+// count. What is left stays queued, and the game says so.
 export function annotationFlushAtFinalization({ flush, settle, stopped = () => false, waiting = () => null, notice }) {
   return async () => {
     let outcome = await flush({ rowsFirst: true });
@@ -1253,9 +1253,9 @@ export function annotationFlushAtFinalization({ flush, settle, stopped = () => f
         } else {
           const left = waiting();
           const last = heldIn(second, held) ?? held;
-          held = left === 0 ? null : { reason: last.reason, rows: left ?? last.rows };
+          held = left === 0 ? null : { reason: last.reason, rows: left ?? (last.rows || held.rows) };
           const failed = second !== null && !HOLD_REASONS.has(second.error);
-          outcome = failed ? second : held && { error: held.reason, rows: held.rows };
+          outcome = failed ? { ...second, held } : held && { error: held.reason, rows: held.rows };
         }
       }
     }
@@ -4177,7 +4177,9 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
         storeDir,
         shouldStop: () => publishStopped() || shouldStop(),
         hold: (read) => { held = annotationHold(read, { rowsFirst }); return held; },
-        executePublish,
+        // The final flush asks before every publisher, the second try of one envelope included: one refused for another
+        // publisher's lock is not started again once a stop is requested.
+        executePublish: (args) => executePublish(args, { beforeStart: () => { if (shouldStop()) assertNotStopping(); } }),
         retirePending: settleRejectedPendingAnnotation,
         onNotice: appendNotice,
       });
@@ -4695,13 +4697,14 @@ export function createGameLoop({ gameDir, lockDir = gameDir, initialLockHandle =
   };
 
   let publishTail = Promise.resolve();
-  const executePublish = async (args) => {
+  const executePublish = async (args, { beforeStart = null } = {}) => {
     let release;
     const slot = new Promise((resolve) => { release = resolve; });
     const prev = publishTail;
     publishTail = slot;
     await prev.catch(() => {});
     try {
+      beforeStart?.();
       return await executePublishUnlocked(args);
     } finally {
       release();
