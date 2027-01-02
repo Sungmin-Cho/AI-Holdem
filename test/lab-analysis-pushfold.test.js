@@ -205,7 +205,7 @@ test('what a solve holds goes with the answer, however the answer ends', async (
     const opened = [];
     const open = { pair: (bytes, sha256) => { const table = openAllin2(bytes, sha256); opened.push(new WeakRef(table)); return table; } };
     const job = createPushFoldAnalysisJob(REQUEST, TABLES, { open, make: (...args) => { const lab = createPushFoldJob(...args); return { ...lab, ...change(lab) }; } });
-    return { job, held: async () => {
+    return { job, opened, held: async () => {
       await new Promise((resolve) => { setImmediate(resolve); });
       gc();
       return opened[0].deref() !== undefined;
@@ -222,7 +222,9 @@ test('what a solve holds goes with the answer, however the answer ends', async (
   assert.equal(await refused.held(), false, 'a question that is refused');
   const unread = over(watched());
   assert.throws(() => unread.job.grid(null), TypeError);
+  assert.equal(unread.opened.length, 1, 'no evaluation is made for a question that cannot be read');
   assert.equal(await unread.held(), false, 'a question that cannot be read');
+  assert.equal(unread.job.grid(question).accurate, true, 'and the next one is answered');
   const differing = over(watched((lab) => ({ result: () => { const result = lab.result(); return result.phase === 'done' ? { ...result, gains: [result.gains[0], result.gains[1] + 1e-12] } : result; } })));
   assert.throws(() => differing.job.grid(question), { code: 'LAB_FAILED' });
   assert.equal(await differing.held(), false, 'a game that is not the one that was solved');
@@ -233,6 +235,7 @@ test('what a solve holds goes with the answer, however the answer ends', async (
   const running = watched();
   running.job.advance({ budgetMs: 0 });
   assert.throws(() => running.job.grid(question), { code: 'PFLAB_NOT_READY' });
+  assert.throws(() => running.job.grid(null), TypeError);
   assert.equal(await running.held(), true, 'asked while it runs, it keeps its solve');
   assert.equal(over(running).job.grid(question).accurate, true, 'and goes on to an answer');
   const halted = watched();
