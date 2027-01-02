@@ -6,6 +6,7 @@ import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {createOwnedTempDir} from './helpers/owned-fixtures.mjs';
 import {startHand} from '../engine/hand.js';
+import {commitTmp} from '../engine/state.js';
 import {resolveSessionReference} from '../tools/reference-source.js';
 import {gameEpochOf} from '../publish-contract.js';
 import {hintFixture} from './helpers/hint-fixture.mjs';
@@ -58,10 +59,10 @@ test('default off contract archives explicit false and remains independently lea
 // #648: the engine replaces state.json and the hand records by rename while a proof reads them. The proof reads
 // (tools/assistance-proof.js and the reference check of tools/training-control.js) take such a read again.
 const REPLACED_MOMENTS=['before the open','after the open'];
-/** Replaces `target` as engine/state.js does (a new file renamed over it) around the opens `when(nth)` picks. */
+/** Replaces `target` with the engine's own rename (it waits a Windows sharing violation out) around the opens `when(nth)` picks. */
 function replaceOnOpen(t,target,moment,when) {
  const open=fs.openSync,seen={opens:0};
- const replace=()=>{fs.copyFileSync(target,`${target}.next`);fs.renameSync(`${target}.next`,target);};
+ const replace=()=>{fs.copyFileSync(target,`${target}.next`);commitTmp(`${target}.next`,target);};
  const mock=t.mock.method(fs,'openSync',(file,...rest)=>{
   if(file!==target)return open(file,...rest);
   const hit=when(++seen.opens);
