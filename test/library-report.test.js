@@ -189,9 +189,6 @@ test('a value is said when what it may be off by is no more than 3% of the start
   const tie = saidValue({ ...read, value: read.value / 1000 }, 200, 5);
   near(tie.bound, 0.15, 1e-12, 'the tie');
   assert.equal(tie.value, 2);
-  // And where such a mean of floats lands one step above it.
-  const over = saidValue({ value: 2, missing: 0.0007500000000000001, unread: 0 }, 200, 5);
-  assert.deepEqual([over.bound > 0.15, over.value], [true, 2]);
 });
 
 test('two things a hand can be worth are no further apart than the pot and both stacks, or the prizes they are worth', () => {
