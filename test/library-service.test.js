@@ -17,6 +17,7 @@ import { createDrillHandler, startDrillServer } from '../tools/drill-server.js';
 import { createLabService, LAB_LIMITS } from '../tools/lab-service.js';
 import { BATCH_LIMITS, startLibraryBatch } from '../tools/library-batch.js';
 import { serviceLibrary } from '../tools/library-lab.js';
+import { packItems } from '../tools/library-pack.js';
 import { createLibraryStore } from '../tools/library-store.js';
 import { createPushFoldLab } from '../tools/pushfold-lab-service.js';
 import { solverMemory } from '../tools/solver-resources.js';
@@ -769,7 +770,7 @@ test('over HTTP: what is there, a report, a flop, a start and a stop', async (t)
   fill(30);
   assert.equal((await json('health')).capabilities.labLibrary, 1);
   const there = await until(async () => { const said = await json('lab/library'); return said.checking ? null : said; }, 'the files are read');
-  assert.deepEqual(Object.keys(there).sort(), ['bundles', 'checking', 'configs', 'ok', 'run', 'status']);
+  assert.deepEqual(Object.keys(there).sort(), ['bundles', 'checking', 'configs', 'imports', 'ok', 'run', 'status']);
   assert.deepEqual([there.bundles.find(({ id }) => id === BUNDLE).have, there.configs.find(({ id }) => id === CONFIG).have], [30, { 25: 25, 49: 30, 95: 30 }]);
   assert.equal(views(store), 0, 'what is there says nothing of a chart');
   const missing = await json('lab/library-report?config=btn-bb-srp-20-light');
@@ -802,6 +803,26 @@ test('over HTTP: what is there, a report, a flop, a start and a stop', async (t)
   assert.equal((await json('lab/library-stop', {})).run.state, 'stopped');
   const { run: next } = await json('lab/library-start', { bundle: 'base' });
   assert.deepEqual([next.bundle, next.total, (await json('lab/library-stop', {})).run.bundle], ['base', 735, 'base'], 'the bundle that was asked for');
+});
+
+test('over HTTP: a report and a flop of a file that came from elsewhere, each a view of its charts', async (t) => {
+  const { json, files, store } = await served(t);
+  const id = files.keepImport(packItems(ITEMS.slice(0, 25).map((item) => [item.hash, madeUpItem(item)])));
+  const there = await until(async () => { const said = await json('lab/library'); return said.checking ? null : said; }, 'the file is read');
+  assert.deepEqual(there.imports.map(({ id: which, items, have }) => [which, items, have[CONFIG][25]]), [[id, 25, 25]]);
+  assert.deepEqual([(await json(`lab/library-report?config=${CONFIG}`)).code, views(store)], ['LIBRARY_SET_MISSING', 0]);
+  const told = await json(`lab/library-report?config=${CONFIG}&from=${id}`);
+  assert.deepEqual([told.from, told.report.set, views(store)], [id, 'fs1-25', told.source.spotKeys.length]);
+  assert.equal((await json(`lab/library-report?from=${id}&most=25&config=${CONFIG}`)).report.set, 'fs1-25');
+  // (A store that saw no report: the same charts are not written down twice within the hour.)
+  const other = await served(t);
+  other.files.keepImport(files.readImport(id));
+  const flop = await other.json(`lab/library-flop?config=${CONFIG}&board=${ITEMS[3].flop}&from=${id}`);
+  assert.deepEqual([flop.status, flop.from, views(other.store)], [200, id, told.source.spotKeys.length]);
+  const none = await json(`lab/library-report?config=${CONFIG}&from=${'0'.repeat(64)}`);
+  assert.deepEqual([none.status, none.code], [404, 'LIBRARY_IMPORT_MISSING']);
+  run(store, true);
+  for (const route of [`library-report?config=${CONFIG}&from=${id}`, `library-flop?config=${CONFIG}&board=${ITEMS[3].flop}&from=${id}`, `library-report?config=${CONFIG}&from=x`]) assert.equal((await json(`lab/${route}`)).code, 'GRID_LOCKED', route);
 });
 
 test('over HTTP: a report of no more flops than are asked for, with the errors of that set', async (t) => {
@@ -866,6 +887,7 @@ test('a run that opens as an answer is made: it is not written, and no view is r
 test('the forms the routes take, and no others', async (t) => {
   const { ask, json, made } = await served(t);
   for (const [route, body] of [['library?x=1'], ['library-report'], [`library-report?config=${CONFIG}&config=${CONFIG}`], [`library-report?config=${CONFIG}&most=0`], [`library-report?config=${CONFIG}&most=1e3`], [`library-report?config=${CONFIG}&x=1`],
+    ...['', 'x', 'F'.repeat(64), 'f'.repeat(63), `${'f'.repeat(64)}&from=${'f'.repeat(64)}`].flatMap((from) => [[`library-report?config=${CONFIG}&from=${from}`], [`library-flop?config=${CONFIG}&board=Ks9d4c&from=${from}`]]), [`library-report?from=${'f'.repeat(64)}`], [`library?from=${'f'.repeat(64)}`],
     [`library-flop?config=${CONFIG}`], [`library-flop?config=${CONFIG}&board=Ks9d4c&x=1`], ['library-start', {}], ['library-start', { bundle: 7 }], ['library-start', { bundle: 'x'.repeat(33) }], ['library-start', { bundle: BUNDLE, replace: 'x' }], ['library-start', { bundle: BUNDLE, spotId: `flop-${'a'.repeat(24)}` }],
     ['library-stop', { id: 1 }]]) {
     assert.deepEqual([(await json(`lab/${route}`, body)).code], ['USAGE'], route);

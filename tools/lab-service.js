@@ -3124,15 +3124,15 @@ export function createLabService({ storeDir, readHand = null, readGame = null, r
       return say([], send, () => ({ run: shelf.run() }));
     },
 
-    /** The report of a configuration over the largest set of flops that is whole, of `most` at the most. */
-    async libraryReport({ config, most }, send) {
-      const told = await theShelf().report(config, { most });
+    /** The report of a configuration over the largest set of flops that is whole, of `most` at the most; of the imported file `from`, if one is named. */
+    async libraryReport({ config, most, from }, send) {
+      const told = await theShelf().report(config, { most, from });
       return say(told.source.spotKeys, send, () => told);
     },
 
     /** One solved flop of a configuration, every decision of it. */
-    async libraryFlop({ config, board }, send) {
-      const told = theShelf().flop(config, board);
+    async libraryFlop({ config, board, from }, send) {
+      const told = theShelf().flop(config, board, { from });
       return say(told.source.spotKeys, send, () => told);
     },
 

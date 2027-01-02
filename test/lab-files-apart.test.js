@@ -26,8 +26,9 @@ async function pageWithout(lacks, page = (source) => source) {
   return import(pathToFileURL(path.join(files, 'lab.js')).href);
 }
 /** The page opened with that module: what it holds, what it asked for, and what it did to the address. */
-function mounted({ mountLab }) {
+function mounted({ mountLab }, { without = [] } = {}) {
   const doc = buildPage();
+  for (const id of without) doc.getElementById(id).remove();
   // (As the page is built: the title and the status deep in it, the panels beside them, the help in a box of its own.)
   const [header, main, setup, panels, foot] = ['header', 'main', 'section', 'div', 'footer'].map((tag) => doc.createElement(tag));
   for (const node of [...doc.body.children]) (['lab-title', 'lab-status', 'spot-form'].includes(node.id) ? setup : node.id === 'back-study' ? header : node.id === 'lab-honesty' ? foot : panels).append(node);
@@ -53,6 +54,11 @@ test('a page whose words lack a name it needs says so in one sentence, asks the 
     assert.deepEqual(Object.entries(page.boxes).filter(([, box]) => !box.hidden).map(([name]) => name), ['main', 'setup'], what);
     assert.ok(page.boxes.header.children.some((node) => node.id === 'back-study'), 'the link to the study page is in the header, as on the page');
   }
+});
+
+test('a page that is older than its program says the same: what came to it last is not there', async () => {
+  const page = mounted(await pageWithout(() => false), { without: ['lib-from'] });
+  assert.deepEqual([page.controller, page.$('lab-status').textContent, page.asked, page.did], [null, SAID, [], []]);
 });
 
 test('the names the page can do without keep it whole: it starts, and says nothing of its files (#590)', async (t) => {
