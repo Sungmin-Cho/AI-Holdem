@@ -367,6 +367,7 @@ export async function runLabJourney(outDir) {
     assert.deepEqual(help.shown, ['help-three-solve', 'help-three-gain', 'help-three-value', 'help-three-use', 'help-record']);
     assert.equal(HEADS_UP.exec(help.said)?.[0] ?? null, null);
     assert.match(help.said, /칩 스팟의 폴드는 드물게 쓰여도 0이고, 그 뒤에 다른 사람의 결정이 없는 행동은 드물게 쓰여도 값을 냅니다/);
+    assert.match(help.said, /사이드팟까지 계산합니다/);
     check('three-help-is-its-own', { shown: help.shown });
 
     await browser(['set', 'viewport', '360', '800']);
@@ -385,9 +386,9 @@ export async function runLabJourney(outDir) {
     await press('#tab-spot');
     await evaluate("(() => { const node = document.querySelector('#f-street'); node.value = 'flop'; node.dispatchEvent(new Event('change')); return true; })()");
     const flopDepths = await three((value) => value.depths.length === 6, 'the depths of a flop');
-    assert.deepEqual(flopDepths.depths.slice(0, 3), [['5', '5BB', false], ['10', '10BB (일부만 받음)', false], ['20', '20BB (받지 않음)', true]]);
+    assert.deepEqual(flopDepths.depths.slice(0, 4), [['5', '5BB', false], ['10', '10BB', false], ['20', '20BB (일부만 받음)', false], ['40', '40BB (받지 않음)', true]]);
     assert.equal(flopDepths.depth, '5');
-    assert.match(flopDepths.why, /작은 트리는 시작 스택 5BB와, 10BB 가운데 팟이 큰 일부를 받습니다\./);
+    assert.match(flopDepths.why, /작은 트리는 시작 스택 5~10BB와, 20BB 가운데 팟이 큰 일부를 받습니다\./);
     check('three-depths-not-taken', { depths: flopDepths.depths, why: flopDepths.why });
 
     const errors = await browser(['errors']);

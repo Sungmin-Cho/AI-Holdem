@@ -190,7 +190,7 @@ test('a spot of two is made as it was: the same keys, the same form of id, nothi
   assert.equal(Object.hasOwn(made.context, 'players') || Object.hasOwn(made.spec, 'kind'), false);
   const presets = await json('GET', 'presets');
   assert.deepEqual(presets.threeway, { ...JSON.parse(JSON.stringify(threewayPresetOptions())), deadlineMs: { ...THREEWAY_DEADLINES }, takes: JSON.parse(JSON.stringify({ takes: limits.THREEWAY_TAKES })).takes });
-  assert.deepEqual(presets.threeway.takes.flop, { small: { all: [5], some: [10] }, medium: { all: [5], some: [10] }, large: { all: [], some: [] } });
+  assert.deepEqual(presets.threeway.takes.flop, { small: { all: [5, 10], some: [20] }, medium: { all: [5, 10], some: [20] }, large: { all: [], some: [] } });
   assert.equal(presets.labViews, 1);
 });
 

@@ -345,6 +345,7 @@ test('a turn in prize money that its deadline stops ends with what each player c
   const ended = lab.ends(0);
   await begin(lab, normalizeThreewaySpot({ ...ICM, street: 'turn', board: ICM.board.slice(0, 4) }), { target: 60, deadlineMs: 1000 });
   await lab.release();
+  await lab.paused(); // (the first iteration is done in time: it is at the next that the clock says it is over)
   clock = 1001;
   await lab.release();
   const { event, status } = await ended;

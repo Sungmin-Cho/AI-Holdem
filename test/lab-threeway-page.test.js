@@ -28,9 +28,9 @@ const ADVICE = /더 가벼운|올리거나|줄이|줄여|늘려|골라 주세요
 const ALL_IN = '기본 크기입니다. 남은 스택이 팟에 비해 깊지 않은 자리에서는 이 크기가 올인으로 바뀌거나 올인이 따로 들어갈 수 있습니다. 전략을 보여 주는 노드에서 실제 선택지를 확인할 수 있습니다.';
 const LEAST = '올인의 한도는 이 스팟을 시작할 때 세 사람에게 남은 스택 가운데 가장 작은 것이고, 그 사람이 접어도 그대로입니다.';
 const STACKS_NOTE = '세 사람의 남은 스택이 1BB 넘게 다르면 위 표시와 달리 받지 않을 수 있습니다. 스팟을 만들 때 트리의 크기로 정합니다.';
-const FLOP_TAKES = '작은 트리는 시작 스택 5BB와, 10BB 가운데 팟이 큰 일부를 받습니다.';
+const FLOP_TAKES = '작은 트리는 시작 스택 5~10BB와, 20BB 가운데 팟이 큰 일부를 받습니다.';
 const FLOP_FIRST = '3인 플랍은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다.';
-const SIDE_TAKES = '5BB의 일부를';
+const SIDE_TAKES = '5~10BB의 일부를';
 const LARGE_FLOP = '3인 플랍은 큰 트리로 풀지 않습니다. 목표 시간 안에 풀리는 것을 확인한 크기가 없습니다.';
 const TRAINER_ELSEWHERE = '지금 만들어 둔 것은 3인 스팟입니다. "스팟 풀이" 탭에서 봅니다. 트레이너는 두 명이 남은 팟에서만 씁니다.';
 
@@ -220,17 +220,17 @@ test('the stacks of a tournament of three are the starting stack until one is gi
   page.pick('f-street', 'flop');
   page.pick('f-players', '3');
   page.pick('f-utility', 'icm');
-  assert.deepEqual([page.$('f-three-depth').value, stacks()], ['5', Array(6).fill(5)]);
+  assert.deepEqual([page.$('f-three-depth').value, stacks()], ['10', Array(6).fill(10)]);
   await submit(page);
   const { body, answer } = page.svc.sent('/api/lab/spot').at(-1);
-  assert.deepEqual([body.depth, body.icm.stacks, answer.ok], [5, Array(6).fill(5), true], JSON.stringify(answer).slice(0, 300));
+  assert.deepEqual([body.depth, body.icm.stacks, answer.ok], [10, Array(6).fill(10), true], JSON.stringify(answer).slice(0, 300));
   // A stack that is moved by the page, or picked, takes them along.
-  page.pick('f-three-depth', '10');
-  assert.deepEqual(stacks(), Array(6).fill(10));
+  page.pick('f-three-depth', '5');
+  assert.deepEqual(stacks(), Array(6).fill(5));
   page.pick('f-street', 'river');
   page.pick('f-three-depth', '200');
   page.pick('f-street', 'flop');
-  assert.deepEqual([page.$('f-three-depth').value, stacks()], ['5', Array(6).fill(5)]);
+  assert.deepEqual([page.$('f-three-depth').value, stacks()], ['10', Array(6).fill(10)]);
   // One that was given stays, a larger or a smaller one, and so do the others.
   for (const given of [8, 4]) {
     page.pick('f-three-depth', '5');
@@ -489,21 +489,21 @@ test('a stack or a tree that is not taken cannot be picked, and why is said; wha
   assert.deepEqual(picked(), ['large', '100', '']);
   // The tree is moved first, then the stack of that tree.
   page.pick('f-street', 'flop');
-  assert.deepEqual(picked(), ['small', '5', '큰 트리는 이 스트리트에서 받지 않아 작은 트리로 바꿨습니다. 시작 스택 100BB는 이 스트리트와 트리에서 받지 않아 5BB로 바꿨습니다.']);
-  assert.deepEqual(options(page, 'f-three-depth'), depths([10], [20, 40, 60, 100], [5]));
+  assert.deepEqual(picked(), ['small', '10', '큰 트리는 이 스트리트에서 받지 않아 작은 트리로 바꿨습니다. 시작 스택 100BB는 이 스트리트와 트리에서 받지 않아 10BB로 바꿨습니다.']);
+  assert.deepEqual(options(page, 'f-three-depth'), depths([20], [40, 60, 100], [5, 10]));
   assert.deepEqual(options(page, 'f-three-tree').map(([value, text, off]) => [value, /\(받지 않음\)$/.test(text), off]), [['small', false, false], ['medium', false, false], ['large', true, true]]);
   assert.deepEqual(why(), [`${FLOP_FIRST} ${FLOP_TAKES}`, LARGE_FLOP]);
-  page.pick('f-three-depth', '10');
-  assert.deepEqual(picked(), ['small', '10', '']);
+  page.pick('f-three-depth', '20');
+  assert.deepEqual(picked(), ['small', '20', '']);
   page.pick('f-three-tree', 'medium');
-  assert.deepEqual([picked(), why()[0]], [['medium', '10', ''], `${FLOP_FIRST} ${FLOP_TAKES.replace('작은', '중간')}`]);
+  assert.deepEqual([picked(), why()[0]], [['medium', '20', ''], `${FLOP_FIRST} ${FLOP_TAKES.replace('작은', '중간')}`]);
   page.pick('f-street', 'turn');
-  assert.deepEqual([picked(), why()], [['medium', '10', ''], null]);
+  assert.deepEqual([picked(), why()], [['medium', '20', ''], null]);
   page.pick('f-three-depth', '150');
   page.pick('f-three-tree', 'large');
   assert.deepEqual([picked(), why()], [['large', '20', '시작 스택 150BB는 이 스트리트와 트리에서 받지 않아 20BB로 바꿨습니다.'],
-    ['3인 턴은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다. 큰 트리는 시작 스택 5~20BB와, 40~60BB 가운데 팟이 큰 일부를 받습니다.']]);
-  assert.deepEqual(options(page, 'f-three-depth'), depths([40, 60], [100, 150, 200], [5, 10, 20]));
+    ['3인 턴은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다. 큰 트리는 시작 스택 5~20BB와, 40~100BB 가운데 팟이 큰 일부를 받습니다.']]);
+  assert.deepEqual(options(page, 'f-three-depth'), depths([40, 60, 100], [150, 200], [5, 10, 20]));
   // (A move is said until the user picks again; it is not brought back by a paint, nor by going to two players and back.)
   page.controller.repaint();
   assert.notEqual(picked()[2], '');
@@ -511,7 +511,7 @@ test('a stack or a tree that is not taken cannot be picked, and why is said; wha
   page.pick('f-players', '3');
   assert.deepEqual(picked(), ['large', '20', '']);
   // A value no choice offers asks for nothing.
-  page.$('f-three-depth').value = '100';
+  page.$('f-three-depth').value = '150';
   await submit(page);
   assert.equal(page.svc.sent('/api/lab/spot').length, 0);
 });
@@ -596,14 +596,14 @@ test('why a spot of three was refused, in the numbers the service gave, one reas
   const DEPTH = '앞 스트리트의 벳과 콜 뒤에 남는 스택이 없거나 너무 적어 만들 수 없습니다.';
   const spec = (reason) => ['LAB_SPEC_INVALID', reason];
   const table = [
-    [{ ...FLOP, depth: 10 }, ['LAB_TOO_LARGE', 'threeway-tree'], `${FLOP_FIRST} 이 스팟의 트리는 그보다 큽니다. ${FLOP_TAKES}`],
+    [{ ...FLOP, depth: 20 }, ['LAB_TOO_LARGE', 'threeway-tree'], `${FLOP_FIRST} 이 스팟의 트리는 그보다 큽니다. ${FLOP_TAKES}`],
     [{ ...FLOP, tree: 'large' }, ['LAB_TOO_LARGE', 'threeway-tree'], LARGE_FLOP],
-    [{ ...TURN, tree: 'large', depth: 200 }, ['LAB_TOO_LARGE', 'threeway-tree'], '3인 턴은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다. 이 스팟의 트리는 그보다 큽니다. 큰 트리는 시작 스택 5~20BB와, 40~60BB 가운데 팟이 큰 일부를 받습니다.'],
+    [{ ...TURN, tree: 'large', depth: 200 }, ['LAB_TOO_LARGE', 'threeway-tree'], '3인 턴은 목표 시간 안에 풀리는 것을 확인한 크기까지만 받습니다. 이 스팟의 트리는 그보다 큽니다. 큰 트리는 시작 스택 5~20BB와, 40~100BB 가운데 팟이 큰 일부를 받습니다.'],
     [{ ...RIVER, depth: 5, flopLine: 'bet75-call', turnLine: 'bet75-call' }, spec('depth'), DEPTH],
     [{ ...RIVER, caller: 'UTG' }, spec('threeway-line'), '이 세 자리나 이전 라인으로는 3인 스팟을 만들 수 없습니다.'],
     // (A side pot: how large the tree is, the largest that is solved, and of which stacks some are. 2 big blinds, and the 1 of an ante.)
     [{ ...FLOP, depth: 20, icm: { stacks: [30, 25, 20, 22, 8, 22], payouts: [5000, 3000, 2000] } }, ['LAB_TOO_LARGE', 'threeway-tree'], SIDE_FLOP],
-    [{ ...FLOP, depth: 20, ante: 'bb' }, ['LAB_TOO_LARGE', 'threeway-tree'], SIDE_FLOP],
+    [{ ...FLOP, depth: 40, ante: 'bb' }, ['LAB_TOO_LARGE', 'threeway-tree'], SIDE_FLOP],
     [{ ...FLOP, tree: 'large', ante: 'bb' }, ['LAB_TOO_LARGE', 'threeway-tree'], SIDE_LARGE],
     [icm([30, 25, 20, 19, 8, 20.5]), spec('icm-stacks'), STACKS],
     [icm([30, 25, 20, 22, 8, 20.5], { icm: { stacks: [30, 25, 20, 22, 8, 20.5], payouts: [5000, 3000] } }), spec('icm-payouts'), '상금 구조를 이 인원에 쓸 수 없습니다. 입상 자리 수와 지분(합 10000)을 확인해 주세요.'],
