@@ -1233,10 +1233,11 @@ function heldIn(outcome, before = null) {
 // before it failed releases the hold at the second look. Out of time (`stopped`: the finalization's
 // deadline, or a stop request), the first look is the last one, and a second look starts no further
 // publisher. One that ends once the time is gone was stopped before it judged anything, between two
-// envelopes, in the middle of one, or after the last one went: what is still queued (`waiting`, null when
-// that cannot be read: the last count taken then stands) tells which. Nothing left is nothing to say; otherwise
-// the last reason given stands, for what is left, and a publish that failed is still the answer, with that same
-// count. What is left stays queued, and the game says so.
+// envelopes, in the middle of one, or after the last one went: what is still queued (`waiting`) tells which.
+// Nothing left is nothing to say; otherwise the last reason given stands, for what is left, and a publish that
+// failed is still the answer, with that same count. When the queue cannot be read (null), the count is the one the
+// second look ended on, or the first look's when it ended on none: that one is of everything that was queued, so it
+// can be more than what is left. What is left stays queued, and the game says so.
 export function annotationFlushAtFinalization({ flush, settle, stopped = () => false, waiting = () => null, notice }) {
   return async () => {
     let outcome = await flush({ rowsFirst: true });
