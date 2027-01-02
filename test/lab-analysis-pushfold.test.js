@@ -206,9 +206,14 @@ test('what a solve holds goes with the answer, however the answer ends', async (
     const open = { pair: (bytes, sha256) => { const table = openAllin2(bytes, sha256); opened.push(new WeakRef(table)); return table; } };
     const job = createPushFoldAnalysisJob(REQUEST, TABLES, { open, make: (...args) => { const lab = createPushFoldJob(...args); return { ...lab, ...change(lab) }; } });
     return { job, opened, held: async () => {
-      await new Promise((resolve) => { setImmediate(resolve); });
-      gc();
-      return opened[0].deref() !== undefined;
+      // One collection can leave what it had already marked, and what deref() gave stays to the end of its job: several
+      // rounds, each in a job of its own.
+      for (let round = 0; round < 20; round += 1) {
+        await new Promise((resolve) => { setImmediate(resolve); });
+        gc();
+        if (opened[0].deref() === undefined) return false;
+      }
+      return true;
     } };
   };
   const over = (one) => { while (one.job.progress().phase === 'running') one.job.advance({ budgetMs: 200 }); return one; };
