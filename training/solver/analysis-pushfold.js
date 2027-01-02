@@ -39,16 +39,16 @@ const ROUNDING = 1e-8;
 
 const failed = (message) => Object.assign(new Error(message), { code: 'LAB_FAILED' });
 
-function evaluator(request, tables, open) {
+function evaluator(request, tables, open, lent) {
   const { seats, stacks, ante, utility } = validatePushFoldRequest(request);
   const spec = { players: seats, sb: SB, bb: BB, ante: ante ? BB : 0, stacks, utility };
   const opened = { pair: () => (open?.pair ?? openAllin2)(tables.pair.bytes, tables.pair.sha256), triple: () => (open?.triple ?? openAllin3)(tables.triple.bytes, tables.triple.sha256) };
   if (seats <= 3) {
     const source = seats === 2 ? pairSource(opened.pair()) : tripleSource(opened.triple());
-    // The model of these games (every dealt tuple of classes, hundreds of megabytes for three seats) is made at the first
-    // evaluation and shared until `release` (#591).
-    let analyze = null;
-    return Object.assign((acts) => (analyze ??= createProfileAnalyzer(spec, source))(acts), { release: () => { analyze = null; } });
+    // The model of these games (every dealt tuple of classes, hundreds of megabytes for three seats) is the solve's own,
+    // lent to the first answer and held until `release`; another answer makes one (#591).
+    let analyze = lent;
+    return Object.assign((acts) => (analyze ??= createProfileAnalyzer(spec, source))(acts), { release: () => { analyze = undefined; } });
   }
   const model = buildIndependentModel({ pairTable: opened.pair(), tripleTable: opened.triple(),
     tables: { pair: { file: 'allin2-v1.bin', sha256: tables.pair.sha256 }, triple: { file: 'allin3-v1.bin', sha256: tables.triple.sha256 } } });
@@ -72,18 +72,27 @@ function profileOf(job, nodes) {
  *       lossBb, marginBb (all-in minus fold), best, compared (1: the other action is hardly played), frequency (of the action)
  */
 export function createPushFoldAnalysisJob(request, tables, { make = createPushFoldJob, ...options } = {}) {
-  let job = make(request, tables, options);
+  let job = make(request, tables, { ...options, lendModel: true });
   let over = null;
 
   function finish() {
     if (over !== null) return over;
     const result = job.result();
-    if (result.phase !== 'done') throw Object.assign(new Error('the solve is not over'), { code: 'PFLAB_NOT_READY' });
-    if (!result.claim) return over = { result };
+    if (result.phase !== 'done') {
+      // A stopped solve is over and has no value: its solver goes. One that still runs keeps it.
+      if (result.phase === 'stopped') job = frozen(job.progress(), result);
+      throw Object.assign(new Error('the solve is not over'), { code: 'PFLAB_NOT_READY' });
+    }
+    if (!result.claim) {
+      job = frozen(job.progress(), result);
+      return over = { result };
+    }
     const acts = profileOf(job, result.nodes);
-    // The job's own model goes before a second one is made (4 or more seats: hundreds of megabytes of tables).
+    // 2 or 3 seats: the model the solve was made with goes straight to the evaluator, so that no second one stands beside
+    // it. 4 or more lend none, and their job's model (hundreds of megabytes of tables) goes before another is made.
+    const lent = job.analyzer?.();
     job = frozen(job.progress(), result);
-    const evaluate = evaluator(request, tables, options.open);
+    const evaluate = evaluator(request, tables, options.open, lent);
     const base = evaluate(acts);
     if (base.gains.length !== result.gains.length || !base.gains.every((gain, seat) => Object.is(gain, result.gains[seat]))) {
       throw failed('the evaluated game is not the one that was solved');

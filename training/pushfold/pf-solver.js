@@ -297,7 +297,10 @@ function profileFrom(model, sigma, extra) {
  * memory; no answer leaves anything of its profile in it. It is held as long as the function is.
  */
 export function createProfileAnalyzer(spec, source, options) {
-  const model = prepare(spec, source, options);
+  return analyzerOf(prepare(spec, source, options));
+}
+
+function analyzerOf(model) {
   return (acts) => {
     const sigma = new Float64Array(model.m * model.C);
     model.nodes.forEach((node, k) => {
@@ -410,5 +413,7 @@ export function createSolver(rawSpec, source, options) {
     },
     progress: () => ({ iterations: t, done, converged }),
     result,
+    // `createProfileAnalyzer` over the model this solver was made with, for a caller that would otherwise make a second one.
+    analyzer: () => analyzerOf(model),
   };
 }
