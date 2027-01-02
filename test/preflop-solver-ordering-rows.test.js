@@ -16,7 +16,9 @@ import { createPreflopSolver, prepareSolve } from '../training/preflop-solver/so
 import { encodeResult } from '../training/preflop-solver/result.js';
 import { estimatePreflopBytes, modelBytes } from '../training/preflop-solver/footprint.js';
 import { resolveSpec } from '../training/preflop-solver/spec.js';
-import { createPreflopWorkerSolver, defaultCreateWorker, startPreflopSolve } from '../tools/lab-solver-preflop.js';
+import {
+  createPreflopWorkerSolver, defaultCreateWorker, preflopWorkerOptions, startPreflopSolve,
+} from '../tools/lab-solver-preflop.js';
 import { modelOf } from '../tools/lab-solver-preflop-job.js';
 import { labDescriptor } from '../training/preflop-solver/request.js';
 import { independentInput, syntheticBundle } from './helpers/preflop-sources.mjs';
@@ -105,7 +107,7 @@ test('the lab\'s model in prize money holds such rows, the same as P2\'s over al
   // what the estimate says of it (footprint.js modelBytes)
   const bytes = (arrays) => arrays.reduce((sum, x) => sum + (ArrayBuffer.isView(x) ? x.byteLength : 0), 0);
   const said = modelBytes(labDescriptor(4, { pair: 1000, triple: 2000 }, { icm: true }), { givenBack: true, given: 500 });
-  assert.deepEqual([said.kept, said.rows], [bytes(Object.values(model)), bytes([rows.probs, rows.scale])]);
+  assert.deepEqual([said.kept, said.shared, said.rows], [bytes(Object.values(model)), model.S.byteLength, bytes([rows.probs, rows.scale])]);
   // the files as they came, their arrays and the readers' copies; the given bytes as they came and their array; P2's model of the pair table and its snapshot
   assert.equal(said.peak - said.kept - said.rows, 3 * 3000 + 2 * 500 + 2 * (3 * 8 * 169 ** 2 + 2 * 8 * 169));
   giveBackOrderRows(model);
@@ -159,6 +161,7 @@ test('a model whose rows were given back has none: what held them fails to read,
   const p2 = p2Model();
   giveBackOrderRows(p2);
   assert.equal(orderRowsOf(p2).probs, snapshot.triple.probs);
+  assert.ok(Object.isFrozen(orderRowsOf(p2)));
   assert.equal(snapshot.triple.probs.length, C ** 3 * ORDERINGS);
 });
 
@@ -174,13 +177,16 @@ test('the rows are gone when the first worker starts, and the solve gives the by
         const name = `exact ${exact}, ${threads} workers, factors ${factors === null ? 'not asked for' : factors.bytes === null ? 'asked for' : 'given'}`;
         const model = rowsModel(threads > 0);
         const held = orderRowsOf(model);
-        const left = [];
+        const buffers = [held.probs.buffer, held.scale.buffer];
+        const full = buffers.map((buffer) => buffer.byteLength);
+        const left = []; // as each worker starts
         const fake = fakeWorkerFactory();
-        const solver = await createPreflopWorkerSolver({ ...GAME, model, threads, exact, factors, createWorker: (...rest) => { left.push(held.probs); return fake(...rest); } });
+        const solver = await createPreflopWorkerSolver({ ...GAME, model, threads, exact, factors, createWorker: (...rest) => { left.push(buffers.map((buffer) => buffer.byteLength)); return fake(...rest); } });
         try {
           assert.equal(left.length, threads, name);
-          if (exact) assert.ok(left.every((probs) => probs?.length === C ** 3 * ORDERINGS) && orderRowsOf(model) === held, name);
-          else assert.deepEqual([left.every((probs) => probs === null), held.probs, held.scale, orderRowsOf(model)], [true, null, null, null], name);
+          assert.deepEqual(left, left.map(() => (exact ? full : [0, 0])), name);
+          if (exact) assert.ok(held.probs.length === C ** 3 * ORDERINGS && orderRowsOf(model) === held, name);
+          else assert.deepEqual([held.probs, held.scale, orderRowsOf(model)], [null, null, null], name);
           await solver.step(30);
           assert.equal(Buffer.compare(encodeResult(await solver.result()), expected), 0, name);
           if (exact) assert.equal(held.probs.length, C ** 3 * ORDERINGS, `${name}: to its end`);
@@ -262,6 +268,7 @@ test('a worker of a prize-money solve of four seats or more has 8 MB of young he
   const exact = await createPreflopWorkerSolver({ ...GAME, model: rowsModel(true), threads: 1, exact: true, createWorker: (options) => { asked.push(options); return fake(); } });
   await exact.close();
   assert.deepEqual(asked, [{ youngMb: null }], 'an exact solve');
+  for (const options of [undefined, { youngMb: null }]) assert.deepEqual(preflopWorkerOptions(options).resourceLimits, { maxOldGenerationSizeMb: 512 });
   const limits = [];
   for (const options of [undefined, { youngMb: null }, { youngMb: 8 }]) {
     const worker = defaultCreateWorker(options);

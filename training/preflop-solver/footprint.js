@@ -51,11 +51,12 @@ export const ICM_HEADER = Object.freeze({ base: 512, perKey: 128 });
 // 0.95. These runs had no limit on the workers' young heap; nine seats with the limit (preflopWorkerOptions) took 2451 MiB at most in
 // nine runs, which need 0.17, but what made the high one is not known. Five and six seats need 0.0809 at most and have a share of their
 // own, 0.3, set after it was seen what a larger one does to them (the coordinator's rulings): with 0.95, and still with 0.65, hosts of
-// some 6 to 8.5 GiB would have solved six seats on fewer threads than before #581. Of 60 games of four to nine seats in prize money, on
-// 1 to 24 threads and 4 to 64 GiB in steps of a quarter, these shares refuse none that was not refused, and give fewer threads than
-// before to nine seats from fourteen threads on (13.75 to 20.25 GiB, two fewer at most) and to eight seats at one place (24 threads,
-// 14 GiB: one fewer): each worker counts for 0.95 of its bytes more, not for 0.65. On more than five threads nothing was measured. Four
-// seats stay within it without a share (1.18 of the estimate at most). Measured on macOS only; elsewhere it may be less.
+// some 6 to 8.5 GiB would have solved six seats on fewer threads than before #581. With these shares, of 60 games of four to nine seats in
+// prize money on 1 to 24 threads, whatever the host's memory, none is refused that was not, and two kinds get fewer threads than before,
+// since each worker counts for 0.95 of its bytes more and not for 0.65: nine seats from thirteen threads on, on hosts of 13.28 to 20.42
+// GiB (two fewer at most), and eight seats from 22 threads on, on hosts of 13.25 to 14.08 GiB (one fewer). On more than five threads
+// nothing was measured. Four seats stay within it without a share (1.18 of the estimate at most). Measured on macOS only; elsewhere it
+// may be less.
 export const ICM_WORKER_NATIVE = Object.freeze({ 5: 0.3, 6: 0.3, 7: 0.95, 8: 0.95, 9: 0.95 });
 
 /** The bytes of a part's typed arrays from its footprint counts (kernel.js createPart footprint). */

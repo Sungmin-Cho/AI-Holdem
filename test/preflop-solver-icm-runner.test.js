@@ -462,7 +462,8 @@ const NINE_100 = Array(9).fill(100);
 const MIXED_9 = [30, 100, 50, 15, 100, 70, 20, 100, 40];
 
 // The largest max RSS of the solver process measured for each setting (#581: gain target 0.009, Node 26, macOS, in the heavy-run lock), in
-// whole MiB. A setting measured once is not its largest run. Every one is within 1.7 / 1.15 of the estimate it is admitted on.
+// whole MiB, without the limit that the workers' young heap has since. A setting measured once is not its largest run.
+// Every one is within 1.7 / 1.15 of the estimate it is admitted on.
 const MEASURED_ICM = [
   [Array(4).fill(100), 100, 'sng-50-30-20', 5, 577],
   [Array(4).fill(15), 100, 'sng-50-30-20', 5, 627],
@@ -491,7 +492,7 @@ const MEASURED_ICM = [
   [MIXED_9, 100, 'sng-50-30-20', 1, 1010],
 ];
 
-test('B10 (DESIGN §13.6, #581): an ICM estimate of four to nine seats covers the largest max RSS measured of each setting, 115 x RSS <= 170 x estimate', () => {
+test('B10 (DESIGN §13.6, #581): an ICM estimate of four to nine seats covers the largest max RSS measured of each setting without a limit on the young heap, 115 x RSS <= 170 x estimate', () => {
   const ratios = MEASURED_ICM.map(([stacksBb, ante, payouts, threads, mib]) => {
     const rss = (mib + 0.5) * 2 ** 20;
     const estimate = labEstimate(stacksBb, ante, payouts, threads);
