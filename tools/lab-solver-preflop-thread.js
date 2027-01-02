@@ -51,13 +51,13 @@ export function createPreflopWorkerHandler(post) {
   const handlers = {
     __proto__: null,
     init({
-      spec, tables, model, factors, Ssym, exact, units, treeHash, clip, orderRows,
+      spec, tables, model, factors, Ssym, exact, units, treeHash, clip, orderRows, loops,
     }) {
       const tree = buildTree(spec, tables);
       if (tree.hash !== treeHash) throw new Error('the tree built here has another hash');
       const icm = spec.utility?.kind === 'icm';
       shared = prepareShared({
-        tree, tables, model, exact: exact === true, factors: factors ?? null, Ssym: Ssym ?? null, ...(icm ? { clip: clip ?? null, orderRows: orderRows ?? null } : {}),
+        tree, tables, model, exact: exact === true, factors: factors ?? null, Ssym: Ssym ?? null, ...(icm ? { clip: clip ?? null, orderRows: orderRows ?? null, loops: loops ?? null } : {}),
       });
       holder = createHolder(shared, units, { bb: BB });
       // whether every big array arrived on shared memory: read in place, not copied into this worker
@@ -72,6 +72,8 @@ export function createPreflopWorkerHandler(post) {
           units: [...holder.units],
           bytes: [...holder.parts.values()].reduce((s, p) => s + p.bytes(), 0) + shared.bytes(),
           sharedInputs: big.every((x) => x.buffer instanceof SharedArrayBuffer),
+          // whether this worker runs the loops in WebAssembly, in its area of the factors' memory (loops.js)
+          loops: shared.loops !== null,
         },
       };
     },

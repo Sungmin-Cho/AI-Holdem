@@ -106,10 +106,16 @@ function checkPages(holders) {
 // its part (kernel-heap.js openHeaps); the others are the coordinator's.
 const WORKER_REASONS = Object.freeze(['no-webassembly', 'not-compiled', 'no-memory', 'shape']);
 const REASONS = Object.freeze([...WORKER_REASONS, 'not-admitted', 'check-failed', 'pin-stale']);
-/** What the shards' engines are together: { name: 'wasm' | 'js' | 'mixed', reason }. `note` is what the check at the start noted. */
-function engineOf(engines, note = null) {
-  const names = new Set(engines.map(({ name }) => name));
-  const reasons = [...engines.map(({ reason }) => reason), note].filter((reason) => reason !== null);
+/**
+ * What the shards' engines are together: { name: 'wasm' | 'js' | 'mixed', reason }. `note` is what the check at the start
+ * noted. A shard with no entries runs nothing and says null (kernel.js createPart): it is passed over, and when no shard
+ * says anything neither does the solver.
+ */
+export function engineOf(engines, note = null) {
+  const said = engines.filter((engine) => engine !== null);
+  if (said.length === 0) return null;
+  const names = new Set(said.map(({ name }) => name));
+  const reasons = [...said.map(({ reason }) => reason), note].filter((reason) => reason !== null);
   return Object.freeze({ name: names.size === 1 ? [...names][0] : 'mixed', reason: REASONS.find((reason) => reasons.includes(reason)) ?? null });
 }
 /** The engine a worker says its shard runs on, read once: SOLVER_WORKER_FAILED for anything a worker cannot say. */
@@ -179,6 +185,9 @@ export async function createWorkerSolver({ kernelSpot, threads = 0, active = Inf
     if (hot) {
       const budget = kernelBudget(spot, { ...options, hot });
       // The check of the machine is within the limit too (a solve of the lab says no limit here: tools/lab-solver-job.js).
+      // It is held against the check's own largest alone, not with what this call holds by then (the utility's and the
+      // entries' tables and the spot's copy, tens of KB on a small spot): that is within the precision of a process's own
+      // share (BASE_BYTES, 64 MiB), and it can only tell under a limit of about 113 MB (#568).
       if (budget.total <= maxBytes && (maxBytes === Infinity || hotCheckBytes() <= maxBytes)) { estimate = budget.hot; bytes = budget.total; } else {
         hot = false;
         engine = engineOf([{ name: 'js', reason: 'not-admitted' }]);

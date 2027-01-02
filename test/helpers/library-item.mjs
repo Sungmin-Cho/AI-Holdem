@@ -1,5 +1,6 @@
 // Items of the precomputed library (#577) for its tests: contents that no solver made but that are as one says them, and the
 // configurations small enough to solve in a test.
+import crypto from 'node:crypto';
 import { labChart } from '../../tools/drill-cli.js';
 import { presetSpot } from '../../training/solver/presets.js';
 import { flopLines, itemHash, itemSpec, makeItem } from '../../training/solver/library/item.js';
@@ -41,3 +42,12 @@ export function madeUpAnswers({ spec }, { seed = 1, mix = null } = {}) {
   });
 }
 export const madeUpItem = (item, options = {}) => makeItem(item.spec, { iterations: options.iterations ?? 120, gapShare: options.gapShare ?? 0.0028 }, madeUpAnswers(item, options));
+/** A file of many items as its bytes say it is, right or wrong: `entries` are [hash, encoded content, the length it gives for it]. */
+export function packFile(entries, { magic = 'P8LX', version = 1, count = entries.length, more = Buffer.alloc(0) } = {}) {
+  const head = Buffer.alloc(12);
+  head.write(magic, 0, 'latin1');
+  head.writeUInt32LE(version, 4);
+  head.writeUInt32LE(count, 8);
+  const body = Buffer.concat([head, ...entries.flatMap(([hash, content, length = content.length]) => { const entry = Buffer.alloc(36); entry.write(hash, 0, 'hex'); entry.writeUInt32LE(length, 32); return [entry, content]; }), more]);
+  return Buffer.concat([body, crypto.createHash('sha256').update(body).digest()]);
+}

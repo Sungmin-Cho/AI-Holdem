@@ -9,7 +9,7 @@ import { startAppService } from "../../tools/app-service.js";
 import { shareText } from "../../server/public/final-summary.js";
 import { standingsOf } from "../../shared/tournament-equity.js";
 import { legalFor } from "../../engine/hand.js";
-import { CLOSED_DECISION_NOTICES, DOCK_SCRIPT, HOST_TURN_OPEN, NOTICE_SCRIPT, damageEngineState, dockOf, openStreamGate, pollResumedTurn, resumePollScript } from "./lobby-engine-fault.mjs";
+import { CLOSED_DECISION_NOTICES, DOCK_SCRIPT, HOST_TURN_OPEN, NOTICE_SCRIPT, NOTICE_SETTLED, damageEngineState, dockOf, openStreamGate, pollResumedTurn, resumePollScript } from "./lobby-engine-fault.mjs";
 import {
   inspectStudyService,
   stopStudyService,
@@ -30,6 +30,7 @@ export const requiredJourneyChecks = [
   "host-iframe-survives-error-resume",
   "resumed-turn-action-dock",
   "closed-decision-notice-connected",
+  "lobby-header-connection",
   "host-embed-fit",
   "setup-back-no-resume",
   "menu-close-reopen",
@@ -357,9 +358,22 @@ export async function runLobbyJourney(outDir) {
     await wait(async()=>String(observed=await seen()).startsWith('waiting: notice')).catch(()=>{});
     assert.ok(CLOSED_DECISION_NOTICES.some((notice)=>observed===`waiting: notice ${notice}`),`the tab is connected and says that its decision has closed: ${observed}`);
     // And the host sees it, in these words.
+    const noticeStarted=Date.now();
+    await wait(()=>evaluate(NOTICE_SETTLED));
     const notice=JSON.parse(await evaluate(NOTICE_SCRIPT));
     assert.ok(['차례가 바뀌었습니다. 현재 화면을 확인하세요.','이 차례는 이미 끝났습니다. 다음 차례를 기다려 주세요.'].includes(notice?.text)&&observed===`waiting: notice ${notice.text}`,`the notice's words: ${JSON.stringify(notice)}`);
     assert.deepEqual({hidden:notice.hidden,styled:notice.styled,inFrame:notice.inFrame,frameInPage:notice.frameInPage,painted:notice.painted},{hidden:false,styled:true,inFrame:true,frameInPage:true,painted:true},`the notice is there to see: ${JSON.stringify(notice)}`);
+    // Its words stand out from what is behind them by 4.5:1, WCAG's floor for small text.
+    assert.ok(notice.contrast>=4.5,`the notice's words can be read: ${JSON.stringify(notice)}`);
+    // A gradient behind the words counts: one of their own colour leaves them unreadable.
+    const pictured=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.backgroundImage='linear-gradient(currentColor, currentColor)';try{return ${NOTICE_SCRIPT};}finally{n.style.backgroundImage='';}})()`));
+    assert.deepEqual([pictured.painted,pictured.contrast<4.5],[true,true],`words over their own colour cannot be read: ${JSON.stringify(pictured)}`);
+    // The probe tells words drawn in no colour from words that can be read: for one evaluation, they cannot.
+    for(const property of ['color','-webkit-text-fill-color']){
+      const unseen=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.transition='none';n.style.setProperty('${property}','transparent');try{return ${NOTICE_SCRIPT};}finally{n.style.removeProperty('${property}');n.style.transition='';}})()`));
+      assert.deepEqual([unseen.text,unseen.styled,unseen.painted,unseen.contrast<4.5],[notice.text,true,true,true],`words in no ${property} cannot be read: ${JSON.stringify(unseen)}`);
+    }
+    console.log(`closed-decision notice checks: ${Date.now()-noticeStarted} ms`);
     // The probe tells a notice clipped away from one painted: clipped for one evaluation, it is not painted.
     const clipped=JSON.parse(await evaluate(`(()=>{const n=document.querySelector('#table').contentDocument.getElementById('action-notice');n.style.clipPath='inset(50%)';try{return ${NOTICE_SCRIPT};}finally{n.style.clipPath='';}})()`));
     assert.deepEqual([clipped.text,clipped.styled,clipped.inFrame,clipped.painted],[notice.text,true,true,false],`a clipped notice is not painted: ${JSON.stringify(clipped)}`);
@@ -381,6 +395,31 @@ export async function runLobbyJourney(outDir) {
     assert.deepEqual(JSON.parse(await evaluate(DOCK_SCRIPT)),dockOf(legalFor(readEngine())),'the next decision\'s dock');
     while(gate.release());
     assert.equal(await seen(),'open');
+    // #479: the lobby around that table says when the table's stream is gone, and no longer once it is back, also
+    // after it has painted its header again from its own read of the app (server/public/lobby.js paintShell).
+    const headerStarted=Date.now();
+    // The reads of the app by the order asked, each marked once its body is read: the lobby paints what it decoded
+    // before anything else runs, and drops only a read that a later one overtook.
+    await evaluate("(()=>{const app=window.__app={asked:0,read:0};const original=window.fetch;window.fetch=async function(url,options){if(String(url)!=='/api/app')return original.apply(this,arguments);const order=++app.asked;const response=await original.apply(this,arguments);const json=response.json.bind(response);response.json=async()=>{const body=await json();app.read=Math.max(app.read,order);return body;};return response;};})()");
+    // A read asked for from here on, and not overtaken by a later one, is one the lobby takes and paints.
+    const lobbyPainted=async()=>{const from=await evaluate("window.__app.asked");await wait(async()=>await evaluate("window.__app.read")>from);};
+    const said=()=>evaluate("document.querySelector('#shell-context .shell-conn')?.textContent??''");
+    await lobbyPainted();
+    assert.equal(await said(),'','connected, the header says nothing of the connection');
+    gate.cut();
+    await wait(()=>evaluate("/연결 재연결 중/.test(document.querySelector('#shell-context')?.textContent??'')"));
+    // Every painting of the header while the stream is gone, by the table's report or by the lobby's own, says so.
+    await evaluate("(()=>{const node=document.querySelector('#shell-context');window.__said=[];window.__saidWatch=new MutationObserver(()=>window.__said.push(node.querySelector('.shell-conn')?.textContent??''));window.__saidWatch.observe(node,{childList:true,subtree:true});})()");
+    await lobbyPainted();
+    const painted=await evaluate("(window.__saidWatch.disconnect(),window.__said)");
+    assert.ok(painted.length>0&&painted.every((words)=>words==='재연결 중'),`while the stream is gone the header goes on saying so: ${JSON.stringify(painted)}`);
+    gate.mend();
+    await wait(()=>evaluate("document.querySelector('#table').contentDocument.getElementById('conn-text').textContent==='연결됨'"),60000);
+    await wait(async()=>!(await said()));
+    await lobbyPainted();
+    assert.equal(await said(),'','back, the warning stays away after the lobby has painted its header again');
+    console.log(`lost-connection header checks: ${Date.now()-headerStarted} ms`);
+    check('lobby-header-connection');
     await browser(["tab","close"]);await browser(["tab","t1"]);
     await gate.close();gate=null;
     await wait(()=>evaluate(HOST_TURN_OPEN));

@@ -300,14 +300,17 @@ export function topSingular(A, n, r) {
   return { sigmas, left, right };
 }
 
+/** How factors get their arrays when nothing else says (`alloc`): each of its own, zeros, on shared memory when `shared`. */
+export const allocOn = (shared) => (shared ? (length) => new Float64Array(new SharedArrayBuffer(length * 8)) : (length) => new Float64Array(length));
+
 /**
  * The decomposition of an independent model's families. `families`: { S: bool, Q: bool }; `rank` defaults to
  * LOWRANK_TERMS (tests may change it; it goes into the spec hash). `owners` [from, to) restricts the owner classes
  * computed (the others are left 0; tests use it to measure one owner's work). The solve decomposes every owner, once,
- * in the thread that prepares it (DESIGN §4.9).
+ * in the thread that prepares it (DESIGN §4.9). `alloc(length)` gives an array of zeros for each factor.
  */
 export function decompose(model, {
-  rank = LOWRANK_TERMS, families = { S: true, Q: true }, owners = null, shared = false,
+  rank = LOWRANK_TERMS, families = { S: true, Q: true }, owners = null, shared = false, alloc = allocOn(shared),
 } = {}) {
   if (model.kind !== 'independent') throw internal('only the independent-seats model is decomposed');
   if (model.S === null) throw internal('the model has no three-way table');
@@ -319,7 +322,6 @@ export function decompose(model, {
   for (let c = 0; c < C; c += 1) if (model.m[c] > 0) active.push(c);
   const n = active.length;
   const root = active.map((c) => Math.sqrt(model.m[c]));
-  const alloc = shared ? (length) => new Float64Array(new SharedArrayBuffer(length * 8)) : (length) => new Float64Array(length);
   const U = families.S ? alloc(C * C * r) : null;
   const lam = families.S ? alloc(C * r) : null;
   const P = families.Q ? alloc(C * C * r) : null;

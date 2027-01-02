@@ -9,6 +9,7 @@
 import { strict as assert } from 'node:assert';
 import fs from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 import { applyAction, createGame, legalFor, startHand } from '../engine/hand.js';
 import { generatePersonas } from '../engine/personas.js';
 import { viewFor } from '../engine/views.js';
@@ -20,13 +21,11 @@ import { HOST_ID } from '../shared/seat-roles.js';
 import { dockOf } from './browser/lobby-engine-fault.mjs';
 import { mulberry32 } from './helpers/fixtures.js';
 import { openPage } from './helpers/page-dom.mjs';
-import { POLICY_RUNS, POLICY_SHAPES, SWEPT_SEEDS, loopChoice, loopDecisions, policyGame, policySeats, sweepLoop, sweepPolicy, tableShape } from './helpers/policy-shapes.mjs';
+import { LOOP_RUNS, LOOP_SHAPES, POLICY_SHAPES, TABLE_TOKEN, loopChoice, loopDecisions, policyGame, policySeats, tableShape } from './helpers/policy-shapes.mjs';
 import { createRelayOracle } from './helpers/relay-oracle.mjs';
 
 const HTML = fs.readFileSync(new URL('../server/public/index.html', import.meta.url), 'utf8');
-// The session's token as init makes one, 16 random bytes in hex (engine/hand.js createGame): the loop's policy draws
-// from it (the game's epoch).
-const TOKEN = '03970397039703970397039703970397', EPOCH = gameEpochOf(TOKEN), GAME = '39700000-0000-4000-8000-000000000397';
+const TOKEN = TABLE_TOKEN, EPOCH = gameEpochOf(TOKEN), GAME = '39700000-0000-4000-8000-000000000397';
 // app-transport.js reads the address once, when it is first loaded: every page of this file has the same one.
 const URL_OF_PAGE = `http://127.0.0.1:8877/table.html?appGame=${GAME}&epoch=${EPOCH}`;
 const RESULT_HOLD_MS = 4000, LOOP_WAIT_MS = 60000;
@@ -57,6 +56,12 @@ const inChips = (chips) => `${won(chips)} 칩`;
 // An amount as the table writes it: the unit the host chose, then the other.
 const both = (chips, bb, unit) => (unit === 'bb' ? [inBb(chips, bb), inChips(chips)] : [inChips(chips), inBb(chips, bb)]);
 const line = (chips, bb, unit) => both(chips, bb, unit).join(' / ');
+// The unit's control by the words the host reads on it, not by the values behind them.
+const UNIT_NAME = { bb: 'BB 중심', chips: '칩 중심' };
+const UNIT_WORD = { bb: 'BB', chips: '칩' };
+// An option says its label attribute where it has one, and its text otherwise.
+const optionName = (option) => option.getAttribute('label') || textOf(option);
+const chosenUnit = (select) => named(select, 'option').filter((option) => option.value === select.value).map(optionName);
 const label = (word, chips, bb, unit) => `${word} ${both(chips, bb, unit).join('')}`;
 const RANK = (code) => (code[0] === 'T' ? '10' : code[0]);
 const SUIT = { s: '스페이드', h: '하트', d: '다이아몬드', c: '클럽' };
@@ -183,7 +188,10 @@ async function openTable({ game, unit = 'bb', parent = null }) {
   const table = {
     page, posts, log, errors, unknown, unit,
     // The host picks the other unit in the table's own control.
-    async showIn(next) { page.set(page.$('display-unit'), next); table.unit = next; await settle(); },
+    async showIn(next) {
+      const option = named(page.$('display-unit'), 'option').find((node) => optionName(node) === UNIT_NAME[next]);
+      page.set(page.$('display-unit'), option.value); table.unit = next; await settle();
+    },
     // Or in another tab of the same origin: this page hears of it wherever its focus is.
     async showInFromAnotherTab(next) { page.store('holdem.display-unit.v1', next); table.unit = next; await settle(); },
     get view() { return view; },
@@ -358,7 +366,11 @@ function seatsExpected({ unit }, view, log) {
     const at = (from + i) % seats.length, seat = seats[at], host = seat.playerId === HOST_ID, playing = view.handInProgress;
     const allIn = playing && seat.allIn, turn = playing && view.toAct === seat.playerId, action = acted[seat.playerId];
     const reveal = showdown?.reveals.find(({ playerId }) => playerId === seat.playerId);
+    const did = action ? `, 마지막 액션 ${action.word}${action.amount === null ? '' : ` ${line(action.amount, bb, unit)}`}` : '';
+    const word = seat.out ? '탈락' : allIn ? '올인' : seat.folded ? '폴드' : turn ? (host ? '내 차례' : '행동 중') : '플레이 중';
     return {
+      // What a screen reader says of the seat's button: the same facts as the plate, with the chips in both units.
+      said: `${seat.name}, ${positions[seat.playerId] ?? ''}, ${word}, 스택 ${line(seat.stack, bb, unit)}, 이번 스트리트 베팅 ${line(seat.bet, bb, unit)}. 좌석 상세${did}`,
       name: host ? '나' : seat.name,
       // A seat that is out keeps its place, its name and the word for it.
       stack: seat.out ? '' : both(seat.stack, bb, unit).join(''),
@@ -374,10 +386,13 @@ function seatsExpected({ unit }, view, log) {
     };
   });
 }
+// What names a control to a screen reader, as far as the page says it: another element it is labelled by comes first.
+const spokenName = (node) => node.getAttribute('aria-labelledby') ?? node.getAttribute('aria-label');
 function seatsShown(page) {
   return [...page.$('seats').children].map((node) => {
     const of = (selector) => { const found = node.querySelector(selector); return found ? textOf(found) : ''; };
     return {
+      said: spokenName(node.querySelector('.plate')),
       name: of('.plate-name'), stack: of('.plate-stack'), status: of('.plate-status'), kind: ['is-out', 'is-allin', 'is-fold', 'is-turn', 'plate-action'].find((name) => node.querySelector(`.plate-status .${name}`)) ?? '', position: of('.dealer-btn'), bet: of('.bet-amount'), plateBet: of('.seat-bet'),
       turn: node.classList.contains('is-to-act'), folded: node.classList.contains('is-folded'), allIn: node.classList.contains('is-allin'), out: node.classList.contains('is-out'),
       cards: cardsIn(node), muck: named(node, '.seat-cards .plate-tag').some((tag) => textOf(tag) === '머크'),
@@ -399,7 +414,7 @@ function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view)
   const hero = view.seats.find(({ playerId }) => playerId === HOST_ID), pot = view.pots.reduce((sum, { amount }) => sum + amount, 0);
   assert.equal($('action-bar').hidden, false, `${where}: the dock is there`);
   // The unit's control says the unit the amounts are in, wherever it was chosen.
-  assert.equal($('display-unit').value, unit, `${where}: the unit's control`);
+  assert.deepEqual([$('display-unit').value, ...chosenUnit($('display-unit'))], [unit, UNIT_NAME[unit]], `${where}: the unit's control`);
   assert.deepEqual({ fold: shown('btn-fold'), check: shown('btn-check'), call: shown('btn-call'), raise: shown('btn-raise'), allIn: shown('btn-allin-only') }, {
     fold: { text: armed ? '체크 가능 — 다시 누르면 폴드' : '폴드', disabled: !open },
     check: legal.canCheck && { text: '체크', disabled: !open },
@@ -415,8 +430,9 @@ function assertDock({ page, unit }, view, { open = true, raiseTo = wagerOf(view)
   assert.deepEqual([$('raise-amount').localName, $('raise-amount').type], ['input', 'text'], `${where}: a text field`);
   assert.equal(textOf($('raise-range')), `이번 스트리트 총액 · 최소 ${line(legal.minRaiseTo, bb, unit)} · 최대 ${line(legal.maxRaiseTo, bb, unit)}`, `${where}: the range`);
   assert.deepEqual(['min', 'max', 'value', 'disabled'].map((key) => $('raise-slider')[key]), [String(legal.minRaiseTo), String(legal.maxRaiseTo), String(raiseTo), !open || !legal.canRaise], `${where}: the slider`);
-  assert.deepEqual([$('raise-amount').value, $('raise-amount').disabled, textOf($('raise-amount-label'))],
-    [unit === 'bb' ? String(Math.round((raiseTo * 100) / bb) / 100) : won(raiseTo), !open || !legal.canRaise, unit === 'bb' ? '총액 (BB)' : '총액 (칩)'], `${where}: the amount's field`);
+  assert.deepEqual([$('raise-amount').value, $('raise-amount').disabled, textOf($('raise-amount-label')), spokenName($('raise-amount'))],
+    [unit === 'bb' ? String(Math.round((raiseTo * 100) / bb) / 100) : won(raiseTo), !open || !legal.canRaise, `총액 (${UNIT_WORD[unit]})`,
+      `이번 스트리트 레이즈 총액 직접 입력 (${UNIT_WORD[unit]})`], `${where}: the amount's field`);
   assert.deepEqual([stepButton($('raise-panel'), false).disabled, stepButton($('raise-panel'), true).disabled],
     [!open || !legal.canRaise || raiseTo <= legal.minRaiseTo, !open || !legal.canRaise || raiseTo >= legal.maxRaiseTo], `${where}: the steps`);
   assert.deepEqual(Object.fromEntries(named($('raise-panel'), '[data-preset]').filter((node) => !node.hidden).map((node) => [textOf(node), node.disabled])),
@@ -561,58 +577,10 @@ test('#397 the games above meet each kind of view', () => {
     'a raise answered all-in only', 'a seat that is out', 'a seat that is out between the button and the big blind', 'a showdown', 'a side pot', 'an all-in the host cannot raise over', 'an amount of big blinds that two decimals do not hold', 'no raise to make though the host has the chips for one', 'two seats in play'].sort());
 });
 
-// The decisions the lobby's policy brings the host to, whatever the games above met. The sampler's sweep is the
-// list test/lobby-engine-fault.test.js reads; the table is held to the loop's, the decisions of the lobby's cash
-// game as the loop plays it (`loopDecisions`, with this file's session token).
-test(`#397 the shapes the table is held to are those ${SWEPT_SEEDS} seeds of the lobby's policy meet, the button on each seat`, { timeout: 900_000 }, () => {
-  const { runs, shapes } = sweepPolicy(SWEPT_SEEDS);
-  assert.deepEqual({ runs, shapes }, { runs: POLICY_RUNS, shapes: POLICY_SHAPES },
-    `test/helpers/policy-shapes.mjs holds another sweep's lists; this one's:\nPOLICY_RUNS = ${JSON.stringify(runs)}\nPOLICY_SHAPES = ${JSON.stringify(shapes)}`);
-});
-const LOOP_RUNS = [
-  [0, 1], [1, 1], [2, 1], [3, 1], [4, 1], [4, 2], [0, 3], [3, 4], [1, 5], [2, 5], [3, 5], [4, 6], [3, 7], [0, 10], [3, 12], [4, 12], [3, 17],
-  [4, 19], [0, 22], [5, 23], [4, 32], [2, 48], [0, 60], [3, 76], [5, 78], [3, 113], [4, 113], [3, 188], [2, 244], [0, 515], [4, 834], [5, 834]];
-const LOOP_SHAPES = [
-  "BB | all-in,below-max,below-max,folded,folded | canRaise=false short=true",
-  "BB | bb,bb,bb,folded,folded | canRaise=true short=false",
-  "BB | bb,bb,folded,folded,folded | canRaise=true short=false",
-  "BB | bb,folded,folded,folded,folded | canRaise=true short=false",
-  "BB | bb,folded,folded,folded,max | canRaise=true short=false",
-  "BB | below-max,folded,folded,folded,max | canRaise=true short=false",
-  "BB | folded,folded,folded,folded,max | canRaise=true short=false",
-  "BB | folded,folded,folded,max,max | canRaise=true short=false",
-  "BB | folded,folded,max,max,max | canRaise=true short=false",
-  "SB | bb,bb,bb,bb,folded | canRaise=true short=false",
-  "SB | bb,bb,bb,folded,folded | canRaise=true short=false",
-  "SB | bb,bb,folded,folded,folded | canRaise=true short=false",
-  "SB | bb,below-max,folded,folded,max | canRaise=true short=false",
-  "SB | bb,folded,folded,folded,folded | canRaise=true short=false",
-  "SB | bb,folded,folded,folded,max | canRaise=true short=false",
-  "SB | bb,folded,folded,max,max | canRaise=true short=false",
-  "SB | bb,folded,max,max,max | canRaise=true short=false",
-  "none | 0,0,0,bb,sb | canRaise=true short=false",
-  "none | 0,0,bb,bb,sb | canRaise=true short=false",
-  "none | 0,0,bb,folded,sb | canRaise=true short=false",
-  "none | 0,0,bb,max,sb | canRaise=true short=false",
-  "none | 0,bb,bb,bb,sb | canRaise=true short=false",
-  "none | 0,bb,bb,folded,sb | canRaise=true short=false",
-  "none | 0,bb,below-max,max,sb | canRaise=true short=false",
-  "none | 0,bb,folded,folded,sb | canRaise=true short=false",
-  "none | 0,bb,folded,max,sb | canRaise=true short=false",
-  "none | 0,bb,max,max,sb | canRaise=true short=false",
-  "none | bb,bb,bb,bb,sb | canRaise=true short=false",
-  "none | bb,bb,bb,folded,sb | canRaise=true short=false",
-  "none | bb,bb,folded,folded,sb | canRaise=true short=false",
-  "none | bb,below-max,folded,max,sb | canRaise=true short=false",
-  "none | bb,folded,folded,folded,sb | canRaise=true short=false",
-  "none | bb,folded,folded,max,sb | canRaise=true short=false",
-  "none | bb,folded,max,max,sb | canRaise=true short=false",
-];
-test(`#397 the shapes the table is held to are those ${SWEPT_SEEDS} seeds of the loop's play meet, the button on each seat`, { timeout: 900_000 }, () => {
-  const { runs, shapes } = sweepLoop(SWEPT_SEEDS, TOKEN);
-  assert.deepEqual({ runs, shapes }, { runs: LOOP_RUNS, shapes: LOOP_SHAPES },
-    `this file holds another sweep's lists; this one's:\nLOOP_RUNS = ${JSON.stringify(runs)}\nLOOP_SHAPES = ${JSON.stringify(shapes, null, 2)}`);
-});
+// The decisions the lobby's policy brings the host to, whatever the games above met. The table is held to the
+// loop's sweep, the decisions of the lobby's cash game as the loop plays it (`loopDecisions`, with this file's
+// session token); test/table-display-sweeps.test.js plays both sweeps and holds their lists
+// (test/helpers/policy-shapes.mjs) to what they find.
 // The sampler's shapes the loop's sweep does not meet: the loop meets each with another policy seed.
 const MORE_RUNS = [[2, 113, 'catalogue:113:2:1'], [4, 163, 'catalogue:163:4:1']];
 // The table shows each shape on both lists: each run of the sweep and those above, in the page.
@@ -677,7 +645,7 @@ for (const unit of ['bb', 'chips']) {
         // A number typed in the unit shown: taken as it is typed, and one big blind up or down with the arrows.
         const write = (chips) => (unit === 'bb' ? String(chips / bb) : won(chips));
         const whole = clamp(least + bb, legal);
-        page.type($('raise-amount'), write(whole));
+        page.keys($('raise-amount'), write(whole), { each: (value, so) => assert.equal(value, so, `${where}: the field keeps what has been typed`) });
         shows(whole, 'a typed amount');
         page.key($('raise-amount'), 'ArrowUp'); at = clamp(whole + bb, legal);
         $('raise-amount').blur(); shows(at, 'ArrowUp in the field');
@@ -708,7 +676,7 @@ for (const unit of ['bb', 'chips']) {
         // What this decision ends with: an amount typed, the preset `choose` presses, or a check or call with text
         // that is no amount left in the field, which the next decision must not keep.
         const end = game.draw();
-        if (end < 0.3) { typed = clamp(least + bb, legal); page.type($('raise-amount'), write(typed)); }
+        if (end < 0.3) { typed = clamp(least + bb, legal); page.keys($('raise-amount'), write(typed)); }
         else if (end < 0.6) { left = true; page.type($('raise-amount'), '12x'); }
       },
       pick(table, game) {
@@ -719,6 +687,48 @@ for (const unit of ['bb', 'chips']) {
       },
     });
     assert.ok(decisions >= 8 && leftOver >= 2, `the panel was tried at ${decisions} decisions, ${leftOver} of them left with no amount in the field`);
+  });
+}
+
+// A host types an amount a key at a time, and each key is an input event of its own: the field is not rewritten
+// between two of them, or the last digit of 2.06 lands after the "2" the rewrite left and reads as 26.
+for (const how of ['keys', 'type']) {
+  test(`#479 an amount of big blinds with two decimals is sent as ${how === 'keys' ? 'typed a key at a time' : 'pasted whole'}`, { timeout: 240_000 }, async () => {
+    const game = newGame({ seed: 71, button: 2 }), table = await openTable({ game, unit: 'bb' }), { page } = table, { $ } = page;
+    try {
+      await toNextDecision(table, game, game.deal());
+      await table.load();
+      const { legal, blinds: [, bb] } = table.view, chips = 103;
+      assert.ok(bb === 50 && legal.canRaise && legal.minRaiseTo <= chips && chips <= legal.maxRaiseTo, `2.06 BB is a legal raise here: ${JSON.stringify(legal)}`);
+      if (how === 'keys') page.keys($('raise-amount'), '2.06', { all: true, each: (value, so) => assert.equal(value, so, 'the field keeps what has been typed') });
+      else page.type($('raise-amount'), '2.06', { all: true });
+      assertDock(table, table.view, { raiseTo: chips });
+      const sent = table.posts.length;
+      page.press($('btn-raise')); await settle();
+      assert.deepEqual([table.posts.length, table.posts.at(-1).action, table.posts.at(-1).amount], [sent + 1, 'raise', chips]);
+    } finally { table.close(); }
+  });
+}
+
+// A host types chips without the separators the table writes: past a thousand, a field written back between two keys
+// would put the next digit after a separator. The same amount pasted as the table writes it has one.
+for (const [how, entered] of [['typed a key at a time with no separators', '1250'], ['pasted whole with its separator', '1,250']]) {
+  test(`#479 an amount of chips past a thousand, ${how}, is kept and sent`, { timeout: 240_000 }, async () => {
+    const game = newGame({ seed: 71, button: 2 }), table = await openTable({ game, unit: 'chips' }), { page } = table, { $ } = page;
+    try {
+      await toNextDecision(table, game, game.deal());
+      await table.load();
+      const { legal } = table.view, chips = 1250;
+      assert.ok(legal.canRaise && legal.minRaiseTo <= chips && chips <= legal.maxRaiseTo, `${chips} chips is a legal raise here: ${JSON.stringify(legal)}`);
+      if (entered.includes(',')) page.type($('raise-amount'), entered, { all: true });
+      else page.keys($('raise-amount'), entered, { all: true, each: (value, so) => assert.equal(value, so, 'the field keeps what has been typed') });
+      // Left, the field is written as the table writes amounts.
+      $('raise-amount').blur();
+      assertDock(table, table.view, { raiseTo: chips });
+      const sent = table.posts.length;
+      page.press($('btn-raise')); await settle();
+      assert.deepEqual([table.posts.length, table.posts.at(-1).action, table.posts.at(-1).amount], [sent + 1, 'raise', chips]);
+    } finally { table.close(); }
   });
 }
 
@@ -790,6 +800,82 @@ test('#397 the table shows the same decision in the other unit when the host pic
       page.$('raise-amount').blur();
     } });
   assert.ok(switched > 20);
+});
+
+test("#479 the relay oracle waits by its own clock while a page's stands in for the global one", () => {
+  const held = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+  // The stand-in moves on at every read, so a wait that does read it still ends. Only the oracle's own reads are counted:
+  // its fixtures time what they make too.
+  let ticks = 0, read = 0;
+  const now = () => { if (new Error().stack.split('\n')[2].includes('relay-oracle.mjs')) read += 1; return ticks++; };
+  Object.defineProperty(globalThis, 'performance', { value: { now }, configurable: true, writable: true });
+  try {
+    const oracle = createRelayOracle({ token: 'session-token-479', label: 'table start', startTimeoutMs: 50, fault: { stall: 'start' } });
+    assert.throws(() => oracle.output(oracle.root), /did not start/);
+    assert.equal(read, 0, "no wait of the oracle's reads the page's clock");
+  } finally { Object.defineProperty(globalThis, 'performance', held); }
+});
+
+test('#479 a change of unit repaints the turn notice in the new unit, and no other status', { timeout: 240_000 }, async () => {
+  const game = newGame({ seed: 71, button: 2 }), table = await openTable({ game, unit: 'bb' }), { page } = table, { $ } = page;
+  const status = () => textOf($('action-status')), field = () => $('raise-amount');
+  try {
+    await toNextDecision(table, game, game.deal());
+    await table.load();
+    const { legal } = table.view;
+    assert.ok(legal.callAmount > 0 && legal.canRaise, 'a notice with an amount in it, and a field to type in');
+    assert.equal(status(), promptOf(table.view, 'bb'));
+    await table.showIn('chips');
+    assert.equal(status(), promptOf(table.view, 'chips'));
+    await table.showInFromAnotherTab('bb');
+    assert.equal(status(), promptOf(table.view, 'bb'));
+    // Text the host has left in the raise field, which is no amount, stays; the notice follows the unit all the same.
+    page.type(field(), 'abc'); await settle();
+    await table.showIn('chips');
+    assert.deepEqual([field().value, status()], ['abc', promptOf(table.view, 'chips')]);
+    // While an action is on its way, and once it is taken, the line says that and keeps saying it.
+    const go = table.hold();
+    page.press($('btn-call')); await settle();
+    const sending = status();
+    assert.equal(sending, '액션을 보내는 중…');
+    await table.showIn('bb');
+    assert.equal(status(), sending);
+    await go();
+    const taken = status();
+    assert.notEqual(taken, promptOf(table.view, 'chips'));
+    await table.showIn('chips');
+    assert.equal(status(), taken);
+    // Nor once the turn has gone to another seat.
+    const events = game.act(HOST_ID, 'call');
+    await table.publish(viewFor(game.state, HOST_ID), events);
+    assert.ok(!table.view.legal, 'another seat is to act');
+    const waiting = status();
+    assert.equal(waiting, '다른 플레이어의 차례를 기다리고 있습니다.');
+    await table.showInFromAnotherTab('bb');
+    assert.equal(status(), waiting);
+  } finally { table.close(); }
+});
+
+// The phone's raise sheet covers the dock and repeats the status and the notice at its top: a turn notice repeated
+// there with a notice beside it is written again with the status line. The function alone, in a VM.
+test('#479 a change of unit rewrites the turn notice where the raise sheet repeats it, and leaves the notice beside it', () => {
+  const app = fs.readFileSync(new URL('../server/public/app.js', import.meta.url), 'utf8');
+  const from = app.indexOf('function changeUnit(unit){'), to = app.indexOf('\n}\n', from);
+  assert.ok(from > 0 && to > from);
+  const status = { textContent: '내 차례 · bb' };
+  const sheet = vm.runInNewContext(`let displayUnit='bb', sheetStatusText='내 차례 · bb · 알림', painted=0;
+    const ui={view:{}}, turnPrompt=()=>'내 차례 · '+displayUnit, $=()=>status, paintSheetStatus=()=>{painted+=1;};
+    ${app.slice(from, to + 2)}
+    changeUnit('chips'); JSON.stringify([sheetStatusText, painted])`, { status });
+  assert.deepEqual([status.textContent, ...JSON.parse(sheet)], ['내 차례 · chips', '내 차례 · chips · 알림', 1]);
+  // A notice with no amount in it, or the unit already chosen: the live region is not written again.
+  let writes = 0;
+  const silent = { get textContent() { return '내 차례 · 체크'; }, set textContent(value) { writes += 1; } };
+  vm.runInNewContext(`let displayUnit='bb', sheetStatusText='';
+    const ui={view:{}}, turnPrompt=()=>'내 차례 · 체크', $=()=>status, paintSheetStatus=()=>{};
+    ${app.slice(from, to + 2)}
+    changeUnit('chips'); changeUnit('chips');`, { status: silent });
+  assert.equal(writes, 0);
 });
 
 // --- A decision that closed elsewhere ----------------------------------------------------------------------
@@ -876,6 +962,10 @@ test('#397 the lobby\'s header says when the table has lost its connection, and 
   // The table tells the lobby at most four times a second.
   const told = async () => { page.advance(250); await settle(); };
   try {
+    // The spacing of those is counted on the page's own clock, not on the machine's.
+    const from = performance.now();
+    page.advance(100);
+    assert.equal(performance.now() - from, 100);
     attach(page);
     await toNextDecision(table, game, game.deal());
     await table.load(); await told();

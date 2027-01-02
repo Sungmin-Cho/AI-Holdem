@@ -28,32 +28,12 @@ import { usageOfEnds } from './labels.js';
 import { valueTable } from './icm-ends.js';
 import { CLIP_WIDTH, clipLists, icmEndsOf } from './icm-prep.js';
 import { ICM_KIND_BASE, createIcmTerms, icmTermOf } from './kernel-icm.js';
+import { axpyRows, crossInto, openLoops } from './loops.js';
 import { orderRowsOf } from './model.js';
 
 const DEST_EDGE = 0;
 const DEST_VECTOR = 1;
 const DEST_SCALAR = 2;
-
-/** y[yo + k] += f * sum over the support s (ns entries) of x[xo + s] * M[s * len + mo + k], k < len (four rows at a time). */
-function axpyRows(y, yo, len, M, mo, x, xo, s, ns, f) {
-  let i = 0;
-  for (; i + 3 < ns; i += 4) {
-    const w0 = f * x[xo + s[i]];
-    const w1 = f * x[xo + s[i + 1]];
-    const w2 = f * x[xo + s[i + 2]];
-    const w3 = f * x[xo + s[i + 3]];
-    const o0 = s[i] * len + mo;
-    const o1 = s[i + 1] * len + mo;
-    const o2 = s[i + 2] * len + mo;
-    const o3 = s[i + 3] * len + mo;
-    for (let k = 0; k < len; k += 1) y[yo + k] += (w0 * M[o0 + k] + w1 * M[o1 + k]) + (w2 * M[o2 + k] + w3 * M[o3 + k]);
-  }
-  for (; i < ns; i += 1) {
-    const w = f * x[xo + s[i]];
-    const o = s[i] * len + mo;
-    for (let k = 0; k < len; k += 1) y[yo + k] += w * M[o + k];
-  }
-}
 
 /** sum over h < r of x[xo + h] * y[yo + h] * z[zo + h], in four running sums (a fixed order). */
 function dot3(x, xo, y, yo, z, zo, r) {
@@ -88,10 +68,11 @@ function supportOf(x, xo, C, out) {
  * What every part shares, read-only: the tree, the model's arrays, the share matrices of the two-seat end states and
  * the EQR rows. `factors` are the decomposition of lowrank.js (independent model, not exact), or null. (ICM) `values`: the
  * end-state value table of this tree (icm-ends.js valueTable), made once for the memory estimate's holders; a solve's holder makes
- * its own.
+ * its own. (ICM) `loops`: this thread's area of the memory the factors are in (loops.js loopsRoom), or null.
  */
 export function prepareShared({
   tree, tables, model, exact, factors, Ssym: givenSsym = null, clip: givenClip = null, orderRows: givenRows = undefined, values: givenValues = null,
+  loops: area = null,
 }) {
   const C = model.classes;
   const n = tree.seats;
@@ -201,6 +182,8 @@ export function prepareShared({
     for (let i = 0; i < node.actions.length; i += 1) depth[node.edge0 + i] = d;
     if (d > maxDepth) maxDepth = d;
   }
+  // the loops of this thread, when it has them (they give the bits of the JavaScript ones: which of them ran is no part of a result)
+  const loops = area === null ? null : openLoops(area, { classes: C, matrices: [...(factors.U === null ? [] : [factors.U]), ...(factors.icm?.mats ?? [])] });
   /** The counts that size what this thread allocated for the shared arrays (footprint.js sharedBytes). */
   const footprint = () => ({
     edges: tree.edges,
@@ -223,7 +206,7 @@ export function prepareShared({
   };
   return {
     tree, tables, model, exact, factors, C, n, mode, mu, ones, ends, rowOfR, allInPair, flopPair, weight2, flopShare3, Ssym, depth, maxDepth,
-    icm, footprint, bytes,
+    icm, loops, footprint, bytes,
   };
 }
 
@@ -565,6 +548,7 @@ export function createPart(shared, unitIndex) {
   const F = shared.factors;
   const r = F === null ? 0 : F.r;
   const CR = C * r;
+  const { loops } = shared;
   const Dkeys = shared.maxDepth + 3;
   const projCache = new Map();
   let projGen = 0;
@@ -578,10 +562,12 @@ export function createPart(shared, unitIndex) {
       projCache.set(key, slot);
     }
     if (slot.row !== row || slot.gen !== projGen) {
-      slot.Y.fill(0);
       const M = matOf(family);
       const ns = supportOf(wv, row * C, C, supA);
-      axpyRows(slot.Y, 0, CR, M, 0, wv, row * C, supA, ns, 1);
+      if (loops === null) {
+        slot.Y.fill(0);
+        axpyRows(slot.Y, 0, CR, M, 0, wv, row * C, supA, ns, 1);
+      } else loops.project(slot.Y, M, wv, row * C, supA, ns);
       slot.row = row;
       slot.gen = projGen;
     }
@@ -600,55 +586,8 @@ export function createPart(shared, unitIndex) {
     }
     target(slot.dest);
     const { Z } = slot;
-    // each row a: sum over the support of Z . M[a], in two running sums (even and odd h); two rows at a time share
-    // the loads of Z (a row's sum is the same alone or paired)
-    const y = tg.v;
-    const yo = tg.vo;
-    for (let a = 0; a < C; a += 1) {
-      if (mu[a] === 0) continue;
-      let a2 = a + 1;
-      while (a2 < C && mu[a2] === 0) a2 += 1;
-      const ao = a * CR;
-      let e0 = 0;
-      let o0 = 0;
-      if (a2 < C) {
-        const ao2 = a2 * CR;
-        let e1 = 0;
-        let o1 = 0;
-        for (let j = 0; j < nb; j += 1) {
-          const bo = supB[j] * r;
-          const m0 = ao + bo;
-          const m1 = ao2 + bo;
-          let h = 0;
-          for (; h + 1 < r; h += 2) {
-            const z0 = Z[bo + h];
-            const z1 = Z[bo + h + 1];
-            e0 += z0 * M[m0 + h];
-            o0 += z1 * M[m0 + h + 1];
-            e1 += z0 * M[m1 + h];
-            o1 += z1 * M[m1 + h + 1];
-          }
-          if (h < r) {
-            e0 += Z[bo + h] * M[m0 + h];
-            e1 += Z[bo + h] * M[m1 + h];
-          }
-        }
-        y[yo + a2] += mu[a2] * (e1 + o1);
-      } else {
-        for (let j = 0; j < nb; j += 1) {
-          const bo = supB[j] * r;
-          const m0 = ao + bo;
-          let h = 0;
-          for (; h + 1 < r; h += 2) {
-            e0 += Z[bo + h] * M[m0 + h];
-            o0 += Z[bo + h + 1] * M[m0 + h + 1];
-          }
-          if (h < r) e0 += Z[bo + h] * M[m0 + h];
-        }
-      }
-      y[yo + a] += mu[a] * (e0 + o0);
-      a = a2;
-    }
+    if (loops === null) crossInto(tg.v, tg.vo, mu, M, Z, supB, nb, C, r);
+    else loops.crossInto(tg.v, tg.vo, mu, M, Z, supB, nb);
     settle();
     for (let j = 0; j < nb; j += 1) Z.fill(0, supB[j] * r, (supB[j] + 1) * r);
     slot.hit.fill(0);

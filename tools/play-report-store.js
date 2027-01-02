@@ -57,7 +57,7 @@ export function createPlayReportReader(storeDir, options = {}) {
     let truncated = false;
     let entries = [];
     try {
-      entries = (await library.listReportGames()).slice(0, MAX_GAMES);
+      entries = (await library.listReportGames({ budget, signal })).slice(0, MAX_GAMES);
     } catch (error) {
       // More sessions than the library lists: say the report is partial rather than fail.
       if (!error?.fatal) throw error;

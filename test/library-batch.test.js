@@ -110,6 +110,7 @@ test('an item that is there already is not solved; one that came meanwhile is no
   await b.batch.ended;
   assert.deepEqual(b.did('start', 'write'), ['start 1', 'write 1']);
   assert.deepEqual(told(b), { state: 'done', code: null, waiting: null, done: 4, failed: 0 });
+  assert.equal(b.batch.status().solved, 1, 'what it solved itself');
   // Going through those that are there, it is stopped as soon as at any other time.
   const all = bench({ count: 50, have: Array.from({ length: 50 }, (_, k) => k) });
   await turns(5);
@@ -206,9 +207,10 @@ test('what comes while the place is made sure of keeps the child from being made
 
 test('a request that comes in the very step after the place was looked at finds nothing of its own ended', async () => {
   // As it is started, and as it comes back from waiting: the place is free as it is looked at, and taken before anything waited for goes on.
-  for (const game of [false, true]) {
+  // (Started with nothing in the way, it looks at the place once to say so, and again before it goes on: the request comes at that look.)
+  for (const [game, last] of [[false, 2], [true, 1]]) {
     let looks = 0;
-    const world = { game, get free() { looks += 1; if (looks === 1) queueMicrotask(() => { this.taken = true; }); return !this.taken; } };
+    const world = { game, get free() { looks += 1; if (looks === last) queueMicrotask(() => { this.taken = true; }); return !this.taken; } };
     const settled = [];
     const b = startLibraryBatch({ items: itemsOf(1), clock: { now: () => 0, after: (ms, run) => { setImmediate(run); return () => {}; } }, playing: () => world.game, measuring: () => 'clear', codeSame: () => true,
       store: { read: () => null, makeRoom: () => true, write: () => true }, solve: async () => ({ content: CONTENT }),
@@ -456,8 +458,10 @@ test('how long is left counts what each item is by the reference machine, not ho
 test('what was gone through is not left, from the very step it is counted in: there already, passed over, or failed', async () => {
   const left = ({ batch }) => batch.status().leftMs;
   const there = bench({ count: 4, have: [0] });
+  await turns(1);
   assert.deepEqual([there.batch.status().done, left(there)], [1, 30_000]);
   const large = bench({ count: 4, look: { fits: (k) => k > 0 } });
+  await turns(1);
   assert.deepEqual([large.batch.status().skipped[0].items, left(large)], [1, 30_000]);
   const both = bench({ count: 5, look: { fits: (k) => k > 2 } });
   await turns();
@@ -469,9 +473,20 @@ test('what was gone through is not left, from the very step it is counted in: th
   for (const b of [there, large, both]) await b.batch.stop();
 });
 
+test('stopped in the very step it was started in, it looks through no folder and waits for nothing', async () => {
+  for (const look of [{ game: true }, {}]) {
+    const b = bench({ look });
+    let last = null;
+    b.batch.stop().then((said) => { last = said; });
+    assert.deepEqual(b.did('room', 'read'), [], 'nor before that');
+    await turns();
+    assert.deepEqual([last?.state, last?.code, b.did('room', 'read', 'admit')], ['stopped', 'USER', []], JSON.stringify(look));
+  }
+});
+
 test('stopped between two items, nothing is left of the one before', async () => {
   const b = bench({ count: 2, have: [0, 1] });
-  while (b.batch.status().done < 1) await Promise.resolve();
+  await turns(1);
   const { state, done, leftMs } = await b.batch.stop();
   assert.deepEqual([state, done, leftMs], ['stopped', 1, 10_000]);
 });
@@ -484,12 +499,15 @@ test('what is told of a batch names no flop and no value', async () => {
   const b = bench({ look: { fits: (k) => k > 0 } });
   await turns();
   const status = b.batch.status();
-  assert.deepEqual(Object.keys(status).sort(), ['basis', 'code', 'done', 'failed', 'leftMs', 'skipped', 'solving', 'state', 'total', 'waiting']);
+  assert.deepEqual(Object.keys(status).sort(), ['basis', 'code', 'done', 'failed', 'leftMs', 'skipped', 'solved', 'solving', 'state', 'total', 'waiting']);
   assert.equal(status.total, 3);
   assert.equal(JSON.stringify(status).includes('flop'), false);
   status.skipped.push(1);
   assert.equal(b.batch.status().skipped.length, 1, 'each asker has its own');
   await b.batch.stop();
+  const five = bench({ count: 5 });
+  assert.equal(five.batch.status().total, 5);
+  await five.batch.stop();
 });
 
 // ---- the solver child's own job, and files --------------------------------------------------------------------------

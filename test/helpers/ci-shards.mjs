@@ -34,7 +34,7 @@ export const NAMED = {
   // (1.6 / 2.1 min each) to study-c. lobby-engine-fault came here from loop (12.0 / 14.9 min; #383).
   // table-display-contract (#397): the table page on the recorded relay and two 1,000-seed sweeps, 6.9 / 8.9 min on
   // Windows Node 20 / 22 and 6.8 / 6.0 on Linux (PR 463's run 50232281251); #470 kept its place here and #514 moved it
-  // to loop-c. game-loop-publish-rejection (1.3 / 1.4) came from the hashed files.
+  // to loop-c. #479 moved the sweeps to table-display-sweeps in study-c. game-loop-publish-rejection (1.3 / 1.4) came from the hashed files.
   // lab-solver-policy (#487 PR-B1): a bot's policy turned into a lock on worker threads, every persona against the policy
   // asked as the game loop asks it: 3.8 / 4.5 min on Windows Node 20 / 22 and 4.6 / 4.5 on Linux in its PR's first run
   // (51247111091, in recovery). Pinned by the test.yml rule in the shard with the lowest max of the #514 table (study-a,
@@ -50,11 +50,7 @@ export const NAMED = {
   // game-loop-identity-changed (3.0 and 3.5 min, #470 pinned them here from rest) left it for loop-b and loop at #489:
   // study-b ran 36.4 / 37.3 min on Node 20, over the 35 minute line.
   'study-b': ['room-manager.test.js', 'session-summary.test.js', 'session-summary-api.test.js', 'final-summary.test.js', 'owned-release-delete-pending.test.js'],
-  'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js',
-    // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
-    // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). #489 pinned it in study-b and
-    // #520 moved it here from there (the table at the top of test.yml); on Linux both are in mixed.
-    'study-lock-permission.test.js'],
+  'learning-a': ['learning-integration.test.js', 'mistake-bank.test.js', 'publish.test.js', 'multi-human-engine.test.js', 'study-service.test.js'],
   // upper-background-resolve: 6.4 min on Windows, the heaviest unnamed file at #317 (it put learning-a at 29.7).
   'learning-b': ['learning-integration-session.test.js', 'action-receipts.test.js', 'drill-generator.test.js', 'drill-cli.test.js', 'coach-prospective-input.test.js', 'upper-background-resolve.test.js'],
   // #397 records the real relay: 11.4-12.6 / 8.6-8.9 min on Windows and 9.6 / 6.2 on Linux in the first two
@@ -69,7 +65,12 @@ export const NAMED = {
   // 33.1/39.1 with it and the hot loops' files, and 27.2/32.5 | 27.7/33.5 without; loop 27.7/33.6 | 28.7/33.2 with it; recovery
   // 28.5/30.3 | 24.6/32.1 with the hot loops' files. Of the four Linux partitions of then, loops is at most 31.2 and mixed 30.5; since
   // #550 loop is in mixed-b and recovery in services.
-  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js'],
+  // study-lock-permission (#418): study service starts and a real deny entry on Windows; 2.0 / 3.0 min on Windows Node 22 / 20 in
+  // its PR's first green run (the file hashed into learning-b, which ran 37 min on Node 20 there). #489 pinned it in study-b,
+  // #520 moved it to learning-a (the table at the top of test.yml) and #479 here, as learning-a reached 36.2 job minutes on
+  // Node 20 (run 52897843078); on Linux it is in mixed-b.
+  loop: ['game-loop.test.js', 'solver-kernel.test.js', 'lab-trainer-log.test.js', 'game-loop-identity-changed.test.js', 'lab-analysis-service.test.js',
+    'study-lock-permission.test.js'],
   // game-loop-finalize (13.7 / 14.6 min on Windows) went to study-c; participant-api joined (#470).
   // lab-solver-differential (#445) was the room #470 kept here and took loop-b to 28.3 / 29.1 min on Node 20 and 35.4 once on
   // Node 22 (#489, four runs); it joined the other lab files in study-c. policy-v3-gates (3.0 / 4.2 min) came from study-b.
@@ -96,7 +97,11 @@ export const NAMED = {
     // Node 20 | 22, median / max: recovery 29.5 / 37.2 | 29.2 / 35.9, study-c 30.5 / 34.8 | 27.0 / 34.2, loop-b 25.8 / 28.9 | 22.5 / 30.2.
     // With 1.6 min more study-c would be at 32.1 / 36.4 | 28.6 / 35.8 and loop-b is at 27.4 / 30.5 | 24.1 / 31.8 (calibrate-eqr,
     // which left loop-b at #611, is still in these). On Linux it is in mixed, 21.1 / 24.6 | 22.2 / 26.5 without it.
-    'solver-threeway-reference.test.js'],
+    'solver-threeway-reference.test.js',
+    // library-batch and library-child (#577): a bundle that is solved, one of them in a real solver child; 1.2 and 1.5 min at most on
+    // Windows and 1.1 and 1.4 on Linux over the six runs named at library-service in study-c. They came from learning-b (the hash),
+    // whose tests took 33.6 min on Windows Node 20 in run 53103405539. On Linux they are in mixed.
+    'library-batch.test.js', 'library-child.test.js'],
   // The tenth Windows shard (#514): participant-api (11.7 / 13.3, from loop-b), table-display-contract (7.9 / 9.1, from
   // study-a), retained-session-resume (3.8 / 4.6, hashed) and timed-levels-loop (2.0 / 2.3, from study-c). On Linux, services.
   'loop-c': ['participant-api.test.js', 'retained-session-resume.test.js', 'table-display-contract.test.js', 'timed-levels-loop.test.js',
@@ -144,7 +149,16 @@ export const NAMED = {
   'study-c': ['game-loop-finalize.test.js', 'lab-service.test.js', 'policy-loop.test.js', 'lab-solver-process.test.js',
     'lab-turn-river-golden.test.js', 'solver-kernel-query.test.js', 'lab-solver-differential.test.js',
     // study-version-service (#446): the numbers are at study-restart in loop-c.
-    'study-version-service.test.js'],
+    'study-version-service.test.js',
+    // table-display-sweeps (#479): the two 1,000-seed sweeps of table-display-contract, on worker threads, apart from it:
+    // in loop-c the two were one file in the ubuntu services job, 34.8 job minutes on Node 20; on Linux this is in loops.
+    'table-display-sweeps.test.js',
+    // the precomputed library in the lab (#577): its service, a study service with it in a process of its own, and its tab. About a
+    // minute each on Windows, reckoned from 0.3 to 0.4 on the dev machine until a run has timed them. Test minutes at most with them
+    // over six green runs (53064378788, 53068787059, 53078993679, 53085429869, 53092948399, 53103405539), Windows Node 20 | 22:
+    // study-c 31.9 | 31.6, loop-b 31.5 | 32.2, learning-b 31.0 | 28.6, study-b 31.1 | 29.4, rest 30.1 | 28.8, and loop, which has none of
+    // them, 32.2 | 29.8. Left to the hash, learning-b is at 33.7 and rest at 32.0. On Linux this shard is in loops, 29.9 | 29.3.
+    'library-service.test.js', 'library-study-service.test.js', 'lab-library-page.test.js'],
 };
 export const DEFAULT_FILE_TIMEOUT_MS = 2_700_000;
 export const SHARD_WARN_MINUTES = 35;

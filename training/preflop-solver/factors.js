@@ -3,7 +3,7 @@
 // what one solve decomposed serves every later one of the same tables that reads the same families. Pure: who keeps the bytes, and
 // where, is the caller's (tools/preflop-factors-cache.js).
 import { canonicalJson, sha256Hex } from './identity.js';
-import { decompose } from './lowrank.js';
+import { allocOn, decompose } from './lowrank.js';
 import { decomposeIcm } from './icm-prep.js';
 import { internal } from './errors.js';
 import { LOWRANK_ICM_VERSION, LOWRANK_VERSION } from './versions.js';
@@ -47,7 +47,7 @@ const arraysOf = (F, { S, Q, orders }) => [...(S ? [F.U, F.lam] : []), ...(Q ? [
  * that is not here (other tables, or a version raised since) is decomposed each time. Found by test/preflop-solver-factors-real.test.js.
  */
 export const FACTORS_PINS = Object.freeze({
-  // chips, no side pot (S); chips (S, Q); prize money (S and the orderings)
+  // prize money (S and the orderings); chips (S, Q); chips, no side pot (S)
   '32c8e73fb25cdc76e936dd582022e225a95889929758ae3042d6b37e7f2ecf57': 'f5abef67f449347b73237e1f0617dae9bbbf8a246f75086945c930d93f34319c',
   '7266f4f84546c9a243b16cdeff81ea3c1c8b3dc68f2e533b192f0ee338f0b482': '6df7c1a0e749f46d9a464643910966cc2c5d5673bc4a238e2905f5661b83e9ed',
   'f89d7452fc7ea7d03dd31a7edf59b42a55f5c02cea3fafef660342e3c79633a9': '35e3c0bac4c3b3e81eb7517a267c8971c30b35630bd047c69e12737c6691d160',
@@ -68,24 +68,28 @@ export function encodeFactors(F, want) {
   return out;
 }
 
-/** The decomposition `want` names, of every owner class or of those of `owners` alone. */
-export const decomposed = (want, model, rows, { shared = false, owners = null } = {}) => (want.icm
-  ? decomposeIcm(model, rows, { rank: want.rank, S: want.S, orders: want.orders, shared, owners })
-  : decompose(model, { rank: want.rank, families: { S: want.S, Q: want.Q }, shared, owners }));
+/**
+ * The decomposition `want` names, of every owner class or of those of `owners` alone. `alloc` gives each array (lowrank.js allocOn;
+ * loops.js loopsRoom take()).
+ */
+export const decomposed = (want, model, rows, { shared = false, owners = null, alloc = allocOn(shared) } = {}) => (want.icm
+  ? decomposeIcm(model, rows, { rank: want.rank, S: want.S, orders: want.orders, alloc, owners })
+  : decompose(model, { rank: want.rank, families: { S: want.S, Q: want.Q }, alloc, owners }));
 
 /**
  * The factors the bytes hold, as `decomposed` gives them, or null when they are not those of this model as this code decomposes
  * it: of another length, with a number that is not finite, or other than what is decomposed here for one owner class (a
  * hundredth of the work: bytes of another rule under a key that should have changed with it are seen by it, whichever class it is).
+ * `alloc` as decomposed's: the arrays may be parts of one memory, and the class decomposed here has arrays of its own.
  */
-export function decodeFactors(bytes, want, model, rows, { shared = false } = {}) {
+export function decodeFactors(bytes, want, model, rows, { shared = false, alloc = allocOn(shared) } = {}) {
   if (!(bytes instanceof Uint8Array) || bytes.length !== factorsBytes(want)) return null;
   const { rank: r, classes: C } = want;
   const plan = layout(want);
   let at = 0;
   const arrays = plan.map(([, length]) => {
-    const x = shared ? new Float64Array(new SharedArrayBuffer(length * 8)) : new Float64Array(length);
-    new Uint8Array(x.buffer).set(bytes.subarray(at, at + length * 8));
+    const x = alloc(length);
+    new Uint8Array(x.buffer, x.byteOffset, x.byteLength).set(bytes.subarray(at, at + length * 8));
     at += length * 8;
     return x;
   });
